@@ -234,12 +234,12 @@ impl FunctionPass for CfgSimplifyPass {
                 round_changed = true;
             }
 
-            // Phase 1: Converge cheap local cleanups (zero `ValUses`, minimal `DomTree`)
-            // before entering heavy branch/diamond/threading/dominance subpasses.
+            // Phase 1: Converge cheap local cleanups (zero `ValUses`, minimal `DomTree`).
             for _cheap in 0..8 {
                 let mut cheap_changed = false;
-
-                if fold_trivial_terminators(func, cfg.level != OptLevel::None, &mut dirty_bw) {
+                if super::cfg_empty_thread::thread_empty_jump_targets(func, &mut dirty_bw)
+                    || fold_trivial_terminators(func, cfg.level != OptLevel::None, &mut dirty_bw)
+                {
                     flush_dirty_branch_weights(func, &mut dirty_bw);
                     shared_cfg = None;
                     shared_dom = None;
@@ -1260,14 +1260,16 @@ impl FunctionPass for SwitchBitTestPass {
             return Ok(PreservedAnalyses::ALL);
         }
         let mut dirty_bw = FxHashSet::default();
-        if lower_switches_to_bit_tests(func, false, &mut None, &mut None, &mut dirty_bw) {
+        let old_blocks = func.blocks.len();
+        let c1 = lower_switches_to_bit_tests(func, false, &mut None, &mut None, &mut dirty_bw);
+        let c2 = super::cfg_empty_thread::try_lower_loop_byte_or_chain_two_step(func, &mut dirty_bw);
+        if c1 || c2 {
             flush_dirty_branch_weights(func, &mut dirty_bw);
-            Ok(PreservedAnalyses::CFG_ONLY)
+            if func.blocks.len() != old_blocks { func.recompute_cfg(); Ok(PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::EFFECTS)) } else { Ok(PreservedAnalyses::CFG_ONLY) }
         } else {
             Ok(PreservedAnalyses::ALL)
         }
     }
-
 }
 
 /// Late release-size pass that collapses groups of `>= 2` reachable non-entry cold
@@ -1451,20 +1453,17 @@ fn lower_switches_to_bit_tests(
         if !(8..=64).contains(&bits) {
             continue;
         }
-        if skip_loop_byte_switches && bits == 8 {
+        let bb_in_loop = if bits == 8 {
             let in_loop = loop_blocks.get_or_insert_with(|| {
                 let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
                 let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
                 let loops = LoopForest::compute(func, cfg, dom);
-                let mut set = FxHashSet::default();
-                for lp in &loops.loops {
-                    set.extend(lp.blocks.iter().copied());
-                }
-                set
+                loops.loops.iter().flat_map(|lp| lp.blocks.iter().copied()).collect()
             });
-            if in_loop.contains(&bb) {
-                continue;
-            }
+            in_loop.contains(&bb)
+        } else { false };
+        if skip_loop_byte_switches && bb_in_loop {
+            continue;
         }
         let Some(sw) = func.aux_switches.get(inst.aux as usize) else {
             continue;
@@ -1515,20 +1514,15 @@ fn lower_switches_to_bit_tests(
         let shift_base = if max_v < 64 { 0 } else { min_v };
         let span = max_v - shift_base + 1;
         let mut bitmask = 0u64;
-        for &v in &vals {
-            bitmask |= 1u64 << (v - shift_base);
+        for &v in &vals { bitmask |= 1u64 << (v - shift_base); }
+        let full_mask = u64::MAX >> (63 - max_v.min(63));
+        if !skip_loop_byte_switches && bb_in_loop && bits == 8 && shift_base == 0 && max_v < 64 && vals.len() <= 8 && bitmask != full_mask {
+            super::cfg_empty_thread::emit_loop_byte_switch_two_step(func, bb, last, scrut, max_v, bitmask, target_bb, default_bb, dirty_bw);
+            changed = true;
+            continue;
         }
 
-        // Emit poison-free bitmask test before `last`:
-        //   x64     = zext scrut to i64 (if bits < 64)
-        //   shifted = x64 - shift_base  (if shift_base != 0)
-        //   in_rng  = ult shifted, span
-        //   safe_sh = select in_rng, shifted, 0
-        //   shr     = lshr bitmask, safe_sh
-        //   bit     = and shr, 1
-        //   bit_set = ne bit, 0
-        //   cond    = and in_rng, bit_set
-        //   br cond, target_bb, default_bb
+        // Emit poison-free bitmask test before `last`.
         let x64 = if bits < 64 {
             let next_id = func.insts.len() as u32;
             let v = func.alloc_value(next_id, wz_ir::TypeId::I64, ValueFlags::NONE);

@@ -48,7 +48,7 @@ use crate::pipeline::{
 };
 
 #[inline]
-fn inst_uses_any(func: &Function, inst: &Inst, mut pred: impl FnMut(ValueId) -> bool) -> bool {
+pub(crate) fn inst_uses_any(func: &Function, inst: &Inst, mut pred: impl FnMut(ValueId) -> bool) -> bool {
     let mut found = false;
     for_each_inst_value_use(func, inst, |v| {
         if !found && pred(v) {
@@ -254,7 +254,7 @@ fn check_raw_vec_grow_one(
 }
 
 #[inline]
-fn check_buffer_only_drop_glue(
+pub(crate) fn check_buffer_only_drop_glue(
     module: &Module,
     summary: Option<&HeapOptSummary>,
     callee_id: FuncId,
@@ -267,7 +267,7 @@ fn check_buffer_only_drop_glue(
 }
 
 #[inline]
-fn check_vecdeque_grow(
+pub(crate) fn check_vecdeque_grow(
     module: &Module,
     summary: Option<&HeapOptSummary>,
     callee_id: FuncId,
@@ -280,7 +280,7 @@ fn check_vecdeque_grow(
 }
 
 #[inline]
-fn check_cold_or_no_inline(
+pub(crate) fn check_cold_or_no_inline(
     module: &Module,
     summary: Option<&HeapOptSummary>,
     callee_id: FuncId,
@@ -295,7 +295,7 @@ fn check_cold_or_no_inline(
 }
 
 #[inline]
-fn check_callee_does_not_capture_param(
+pub(crate) fn check_callee_does_not_capture_param(
     module: &Module,
     summary: Option<&HeapOptSummary>,
     callee_id: FuncId,
@@ -628,10 +628,7 @@ impl FunctionPass for ColdSlotPromotePass {
         let Some(module) = module else {
             return Ok(PreservedAnalyses::ALL);
         };
-        let has_cold_slot_shape = func
-            .slots
-            .iter()
-            .any(|s| s.size >= 8 && s.size <= 96 && s.size.is_multiple_of(8) && s.align >= 8);
+        let has_cold_slot_shape = func.slots.iter().any(|s| s.size >= 2 && s.size <= 96);
         if !has_cold_slot_shape {
             return Ok(PreservedAnalyses::ALL);
         }
@@ -3555,7 +3552,7 @@ fn find_cleanup_landingpad_inst(func: &Function, bb: BlockId) -> Option<InstId> 
     None
 }
 
-fn find_landingpad_inst(func: &Function, bb: BlockId) -> Option<InstId> {
+pub(crate) fn find_landingpad_inst(func: &Function, bb: BlockId) -> Option<InstId> {
     for iid in func.block_insts(bb) {
         let op = func.insts[iid.index()].op;
         if op == Opcode::Phi {
@@ -3892,7 +3889,7 @@ fn promote_cold_call_slots(
         }
     }
     if !has_live_eligible_addr || non_cold_mem_ops < 4 {
-        return false;
+        return super::cold_slot_promote_mixed::promote_mixed_cold_call_slots(func, module, summary, defer_inlinable_vecdeque);
     }
 
     let mut eligible = vec![false; initial_slots];
@@ -3925,7 +3922,7 @@ fn promote_cold_call_slots(
         }
     }
     if !any_addr {
-        return false;
+        return super::cold_slot_promote_mixed::promote_mixed_cold_call_slots(func, module, summary, defer_inlinable_vecdeque);
     }
 
     // Propagate through PtrOffset / Bitcast (bounded fixed point, usually 1-2 sweeps).
@@ -4014,7 +4011,7 @@ fn promote_cold_call_slots(
             changed = true;
         }
     }
-    changed
+    changed || super::cold_slot_promote_mixed::promote_mixed_cold_call_slots(func, module, summary, defer_inlinable_vecdeque)
 }
 
 fn try_promote_cold_call_slot(
@@ -4832,13 +4829,12 @@ fn is_dealloc_only_vec_drop_glue(module: &Module, callee_id: FuncId) -> bool {
             | Opcode::Memmove
             | Opcode::Memset
             | Opcode::IndirectCall
-            | Opcode::TailCall
             | Opcode::InlineAsm
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw
             | Opcode::AtomicCmpXchg => return false,
-            Opcode::Call | Opcode::Invoke => {
+            Opcode::Call | Opcode::Invoke | Opcode::TailCall => {
                 let Some(cd) = callee.aux_calls.get(inst.aux as usize) else {
                     return false;
                 };
@@ -6535,7 +6531,6 @@ fn is_buffer_only_drop_glue_inner(module: &Module, callee_id: FuncId, allow_nest
         match inst.op {
             Opcode::InlineAsm
             | Opcode::IndirectCall
-            | Opcode::TailCall
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw
@@ -6574,7 +6569,7 @@ fn is_buffer_only_drop_glue_inner(module: &Module, callee_id: FuncId, allow_nest
                     }
                 }
             }
-            Opcode::Call | Opcode::Invoke => {
+            Opcode::Call | Opcode::Invoke | Opcode::TailCall => {
                 let Some(cd) = callee.aux_calls.get(inst.aux as usize) else {
                     return false;
                 };
@@ -6673,7 +6668,6 @@ fn is_raw_vec_grow_one(module: &Module, callee_id: FuncId) -> bool {
         match inst.op {
             Opcode::InlineAsm
             | Opcode::IndirectCall
-            | Opcode::TailCall
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw
@@ -6689,7 +6683,7 @@ fn is_raw_vec_grow_one(module: &Module, callee_id: FuncId) -> bool {
                     return false;
                 }
             }
-            Opcode::Call | Opcode::Invoke => {
+            Opcode::Call | Opcode::Invoke | Opcode::TailCall => {
                 let Some(cd) = callee.aux_calls.get(inst.aux as usize) else {
                     return false;
                 };
@@ -6822,7 +6816,7 @@ fn retarget_dedicated_exit(func: &mut Function, old_exit: BlockId, new_exit: Blo
 // Low-Level IR Utilities
 // ===========================================================================
 
-fn collect_live_insts(func: &Function) -> Vec<InstId> {
+pub(crate) fn collect_live_insts(func: &Function) -> Vec<InstId> {
     let mut out = Vec::new();
     for bi in 0..func.blocks.len() {
         out.extend(func.block_insts(BlockId::from_usize(bi)));
@@ -6830,7 +6824,7 @@ fn collect_live_insts(func: &Function) -> Vec<InstId> {
     out
 }
 
-fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
+pub(crate) fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
     let ops = func.inst_raw_operands(inst);
     if inst.op == Opcode::Invoke {
         ops.get(2..).unwrap_or(&[])
@@ -7064,7 +7058,7 @@ fn append_existing_inst(func: &mut Function, bb: BlockId, iid: InstId) {
     func.blocks[bb.index()].last_inst = iid;
 }
 
-fn insert_const_int_before(
+pub(crate) fn insert_const_int_before(
     func: &mut Function,
     before: InstId,
     ty: TypeId,
@@ -7089,7 +7083,7 @@ fn insert_const_int_before(
     res
 }
 
-fn insert_const_zero_before(func: &mut Function, before: InstId, ty: TypeId) -> ValueId {
+pub(crate) fn insert_const_zero_before(func: &mut Function, before: InstId, ty: TypeId) -> ValueId {
     let next_iid = func.insts.len() as u32;
     let res = func.alloc_value(next_iid, ty, ValueFlags::CONST);
     let iid = func.insert_inst_before(
@@ -7107,7 +7101,7 @@ fn insert_const_zero_before(func: &mut Function, before: InstId, ty: TypeId) -> 
     res
 }
 
-fn insert_slot_addr_before(func: &mut Function, before: InstId, slot: SlotId) -> ValueId {
+pub(crate) fn insert_slot_addr_before(func: &mut Function, before: InstId, slot: SlotId) -> ValueId {
     let (os, ol) = func.push_operands(&[slot.raw()]);
     let next_iid = func.insts.len() as u32;
     let res = func.alloc_value(next_iid, TypeId::PTR, ValueFlags::NON_NULL);
@@ -7151,7 +7145,7 @@ fn insert_unary_before(
     res
 }
 
-fn insert_binop_before(
+pub(crate) fn insert_binop_before(
     func: &mut Function,
     before: InstId,
     op: Opcode,
@@ -7177,7 +7171,7 @@ fn insert_binop_before(
     res
 }
 
-fn insert_load_before(
+pub(crate) fn insert_load_before(
     func: &mut Function,
     before: InstId,
     ptr: ValueId,
@@ -7202,7 +7196,7 @@ fn insert_load_before(
     res
 }
 
-fn insert_store_before(
+pub(crate) fn insert_store_before(
     func: &mut Function,
     before: InstId,
     ptr: ValueId,
@@ -7238,7 +7232,7 @@ fn insert_lifetime_before(func: &mut Function, before: InstId, op: Opcode, slot:
     );
 }
 
-fn append_const_int(func: &mut Function, bb: BlockId, ty: TypeId, bits: u128) -> ValueId {
+pub(crate) fn append_const_int(func: &mut Function, bb: BlockId, ty: TypeId, bits: u128) -> ValueId {
     let cidx = func.aux_consts.len() as u32;
     func.aux_consts.push(ConstData::Int(bits));
     let next_iid = func.insts.len() as u32;
@@ -7276,7 +7270,7 @@ fn append_const_zero(func: &mut Function, bb: BlockId, ty: TypeId) -> ValueId {
     res
 }
 
-fn append_slot_addr(func: &mut Function, bb: BlockId, slot: SlotId) -> ValueId {
+pub(crate) fn append_slot_addr(func: &mut Function, bb: BlockId, slot: SlotId) -> ValueId {
     let (os, ol) = func.push_operands(&[slot.raw()]);
     let next_iid = func.insts.len() as u32;
     let res = func.alloc_value(next_iid, TypeId::PTR, ValueFlags::NON_NULL);
@@ -7295,7 +7289,7 @@ fn append_slot_addr(func: &mut Function, bb: BlockId, slot: SlotId) -> ValueId {
     res
 }
 
-fn append_load(
+pub(crate) fn append_load(
     func: &mut Function,
     bb: BlockId,
     ptr: ValueId,
@@ -7320,7 +7314,7 @@ fn append_load(
     res
 }
 
-fn append_store(func: &mut Function, bb: BlockId, ptr: ValueId, val: ValueId, align: u32) {
+pub(crate) fn append_store(func: &mut Function, bb: BlockId, ptr: ValueId, val: ValueId, align: u32) {
     let (os, ol) = func.push_operands(&[ptr.raw(), val.raw(), align]);
     func.append_inst(
         bb,
@@ -7360,7 +7354,7 @@ fn append_unary(
     res
 }
 
-fn append_binop(
+pub(crate) fn append_binop(
     func: &mut Function,
     bb: BlockId,
     op: Opcode,
@@ -7432,7 +7426,7 @@ fn append_branch(
     );
 }
 
-fn append_jump(func: &mut Function, bb: BlockId, target: BlockId) {
+pub(crate) fn append_jump(func: &mut Function, bb: BlockId, target: BlockId) {
     let (os, ol) = func.push_operands(&[target.raw()]);
     func.append_inst(
         bb,

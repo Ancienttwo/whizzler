@@ -104,7 +104,7 @@ impl ModulePass for HotFastPathSplitPass {
             }
             let mut splits_in_fn = 0usize;
             while splits_in_fn < MAX_SPLITS_PER_FN && total_splits < MAX_TOTAL_SPLITS {
-                let Some(plan) = select_best_split_candidate(
+                let Some(mut plan) = select_best_split_candidate(
                     module,
                     caller_id,
                     &cold_or_noreturn,
@@ -114,7 +114,7 @@ impl ModulePass for HotFastPathSplitPass {
                 };
 
                 let names = used_names.get_or_insert_with(|| collect_cold_symbol_names(module));
-                let new_fid = apply_split_plan(module, caller_id, &plan, names);
+                let new_fid = apply_split_plan(module, caller_id, &mut plan, names);
                 if plan.is_cold {
                     cold_or_noreturn.insert(new_fid);
                 }
@@ -1537,10 +1537,9 @@ fn collect_cold_symbol_names(module: &Module) -> FxHashSet<String> {
 fn apply_split_plan(
     module: &mut Module,
     caller_id: FuncId,
-    plan: &SplitPlan,
+    plan: &mut SplitPlan,
     used_names: &mut FxHashSet<String>,
 ) -> FuncId {
-    // 1. Choose a fresh unique symbol name.
     let (fresh_name, helper_sig, helper_meta) = {
         let caller = module.defined_func(caller_id).unwrap();
         let base_name = caller.name.as_str();
@@ -1550,21 +1549,20 @@ fn apply_split_plan(
             split_idx += 1;
             name = format!("{base_name}.__wz_cold_{split_idx}");
         }
-
-        let param_tys: Vec<TypeId> = plan
-            .live_in
-            .iter()
-            .map(|&v| caller.value_type(v).unwrap())
-            .collect();
-        let ret_tys: Vec<TypeId> = match &plan.exit_mode {
-            ExitMode::TailReturn => caller.sig.returns.clone(),
-            ExitMode::NoReturn => Vec::new(),
-            ExitMode::SingleExit { live_out, .. } => match live_out {
-                Some(spec) => vec![spec.ty],
-                None => Vec::new(),
-            },
+        let (void_ret_merge, live_out_ty) = match &plan.exit_mode {
+            ExitMode::SingleExit { merge_bb, live_out, phi_updates } => (
+                (live_out.is_none() && phi_updates.is_empty()).then_some(*merge_bb),
+                live_out.as_ref().map(|s| s.ty),
+            ),
+            _ => (None, None),
         };
-        let sig = Signature::new(param_tys, ret_tys, CallingConv::Rust);
+        let sig = super::hot_split_sig::build_helper_signature_and_order(
+            caller,
+            matches!(plan.exit_mode, ExitMode::TailReturn),
+            void_ret_merge,
+            live_out_ty,
+            &mut plan.live_in,
+        );
         let mut meta = FunctionMeta::new(caller.meta.target_features);
         meta.opt_level = caller.meta.opt_level;
         meta.calling_conv = CallingConv::Rust;

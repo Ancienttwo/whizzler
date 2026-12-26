@@ -1196,12 +1196,13 @@ impl OptPipeline {
     fn add_post_lto_late_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
             BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
-            ColdSlotPromotePass, DseAdcePass, FillMemsetPass, FuseProducerConsumerPass, GvnPass,
-            HeapOptPass, InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass,
-            MergeColdPanicsPass, MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass,
-            OnceLockCsePass, PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass,
-            SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
-            SwitchBitTestPass, SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
+            ColdSlotPromotePass, DseAdcePass, FastTailDispatchPass, FillMemsetPass,
+            FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
+            LicmPass, LoopRotatePass, MergeColdPanicsPass, MultiversionX86Pass, NarrowCopiesPass,
+            NarrowLoopArrayPass, OnceLockCsePass, PrefixScanPass, ReassocPass, ScanUnrollPass,
+            SccpPass, SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
+            StrLenSwitchPass, SwitchBitTestPass, SwitchLutPass, TailRecPass,
+            TinyConstLoopUnrollPass,
         };
 
         if level == OptLevel::Aggressive {
@@ -1333,8 +1334,6 @@ impl OptPipeline {
                 ],
             );
         }
-        // Re-run TailRecPass after late inlining/CFG/DSE cleanup so newly exposed
-        // `Call (+ LifetimeEnd*); Return` sites become sibling `TailCall`s.
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_function_pass(TailRecPass);
         }
@@ -1342,25 +1341,24 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(
                 ColdSlotPromotePass,
                 vec![
-                    Box::new(SroaMem2RegPass),
-                    Box::new(InstCombinePass),
-                    Box::new(GvnPass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
+                    Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass),
+                    Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
                 ],
             );
             pipe.add_function_then_cleanup(
                 NarrowLoopArrayPass,
                 vec![
-                    Box::new(InstCombinePass),
-                    Box::new(GvnPass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
+                    Box::new(InstCombinePass), Box::new(GvnPass),
+                    Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
                 ],
             );
+            pipe.add_function_then_cleanup(
+                StrLenSwitchPass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+            );
         }
-        // Release size & pre-backend late passes (collapse any Invoke sites newly proven
-        // nounwind by late opts before SwitchLut/BisimulationIcf merge drop_glue functions).
+        // Release size & pre-backend late passes (collapse late-nounwind Invokes before SwitchLut/ICF).
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) { pipe.add_module_pass(FastTailDispatchPass); }
         pipe.add_module_pass(InvokeToCallPass);
         pipe.add_module_then_cleanup(
             SwitchLutPass,

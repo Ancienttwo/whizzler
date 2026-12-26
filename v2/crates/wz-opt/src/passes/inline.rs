@@ -826,19 +826,12 @@ fn inline_into_caller(
                 continue;
             }
 
-            let unescapes_local_slot_leaf =
-                matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
-                    && !caller.meta.cold
-                    && callee.meta.inline_hint
-                    && !summary.is_drop_glue
-                    && !summary.has_calls
-                    && !summary.has_invoke_or_dealloc
-                    && callee_inst_count <= 96
-                    && call_arg_operands(caller, &call_inst)
-                        .iter()
-                        .any(|&raw_arg| {
-                            crate::analysis::ptr_base_slot(caller, ValueId::new(raw_arg)).is_some()
-                        });
+            let has_local_slot_arg = call_arg_operands(caller, &call_inst)
+                .iter().any(|&raw_arg| crate::analysis::ptr_base_slot(caller, ValueId::new(raw_arg)).is_some());
+            let unescapes_local_slot_leaf = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                && !caller.meta.cold && callee.meta.inline_hint
+                && !summary.is_drop_glue && !summary.has_calls && !summary.has_invoke_or_dealloc
+                && callee_inst_count <= 96 && has_local_slot_arg;
 
             // Never inline call- or dealloc-containing drop glue into cold cleanup pads
             // (even if marked `always_inline`), and block non-tiny callees (`> 30` insts,
@@ -945,11 +938,8 @@ fn inline_into_caller(
                 } else {
                     false
                 };
-                if (caller_is_recursive || caller_is_rec_wrapper)
-                    && callee_has_loop
-                    && !callee.meta.inline_hint
-                    && callee_inst_count > 100
-                {
+                let is_small_rec_leaf_loop = callee_has_loop && call_site_tier == Tier::Hot && !has_non_cold_calls && !summary.has_fp_ops && !summary.is_drop_glue && non_cold_insts <= 95 && callee_inst_count <= 165 && caller_site_count <= 2;
+                if (caller_is_recursive || caller_is_rec_wrapper) && callee_has_loop && !callee.meta.inline_hint && callee_inst_count > 100 && !is_small_rec_leaf_loop {
                     continue;
                 }
                 let is_rec_hint_helper = caller_is_recursive
@@ -978,11 +968,7 @@ fn inline_into_caller(
                 {
                     continue;
                 }
-                let callee_is_rec_safe = !(caller_is_recursive
-                    && (callee_has_loop
-                        || (summary.has_calls && summary.has_switch)
-                        || (has_non_cold_calls && summary.has_fp_ops)
-                        || callee_inst_count > 200));
+                let callee_is_rec_safe = !(caller_is_recursive && ((callee_has_loop && !is_small_rec_leaf_loop) || (summary.has_calls && summary.has_switch) || (has_non_cold_calls && summary.has_fp_ops) || callee_inst_count > 200));
                 // Keep multi-caller or fmt/cold large jump tables out of `fmt`/cold callers
                 // (e.g. `ErrorCode::fmt` -> `Error::fmt`) without blocking single-caller
                 // non-fmt `Internal` helpers that disappear completely after inlining.
@@ -1032,7 +1018,7 @@ fn inline_into_caller(
                     && !is_multi_call_bloat_callee
                     && !is_large_caller_call_panic_bloat
                     && (!has_non_cold_calls || (caller_site_count == 1 && !summary.has_fp_ops))
-                    && (!caller_is_recursive || !callee_has_loop);
+                    && (!caller_is_recursive || !callee_has_loop || is_small_rec_leaf_loop);
                 if used_single_hot_followup
                     && !is_single_caller_hot_internal
                     && !is_small_non_fp_default_helper
@@ -1185,7 +1171,7 @@ fn inline_into_caller(
                 let block_drop_glue_calls = summary.is_drop_glue
                     && (summary.has_calls || summary.has_invoke_or_dealloc)
                     && callee_inst_count > drop_glue_inst_limit;
-                if block_drop_glue_calls && caller_live_insts > 40 {
+                if block_drop_glue_calls && (caller_live_insts > 40 || (is_drop_glue_name(&caller.name) && summary.has_switch && callee_inst_count > 30)) {
                     continue;
                 }
                 let is_hot_small_cold_call_leaf = call_site_tier == Tier::Hot
@@ -1288,8 +1274,16 @@ fn inline_into_caller(
                 } as u32;
                 let allow_aggressive_bonus =
                     !caller.meta.cold && (!caller_is_recursive || non_cold_insts <= 60);
+                let is_default_slot_leaf_hint = cfg.level == OptLevel::Aggressive
+                    && call_site_tier == Tier::Default && !caller.meta.cold && !caller_is_recursive
+                    && !summary.is_drop_glue && !summary.has_calls && !summary.has_invoke_or_dealloc
+                    && !summary.has_fp_ops && callee.sig.sret_index().is_none()
+                    && has_local_slot_arg && callee_inst_count <= 165
+                    && caller_non_cold_insts <= 260 && caller_site_count <= 16;
                 if unescapes_local_slot_leaf && call_site_tier == Tier::Cold {
                     threshold = threshold.max(120);
+                } else if is_default_slot_leaf_hint {
+                    threshold = threshold.max(1100);
                 }
                 if is_tiny_cold_call_leaf && !is_bloat_callee {
                     threshold = threshold.max(360);
@@ -1418,6 +1412,7 @@ fn inline_into_caller(
                     cost_insts
                 };
                 let apply_multi_caller_penalty = !is_tiny_cold_call_leaf
+                    && !is_default_slot_leaf_hint
                     && ((caller_site_count >= 3
                         && penalty_insts > 80
                         && (is_cold_heavy || penalty_insts > 180))

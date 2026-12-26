@@ -172,14 +172,14 @@ impl FunctionPass for ScanUnrollPass {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AddrIndexExt {
+pub(super) enum AddrIndexExt {
     None,
     ZExt64,
     SExt64,
 }
 
 #[derive(Clone, Debug)]
-enum ByteExpr {
+pub(super) enum ByteExpr {
     LoadedByte,
     ConstByte(u8),
     InvariantByte(ValueId),
@@ -192,7 +192,7 @@ enum ByteExpr {
 }
 
 #[derive(Clone, Debug)]
-enum BytePred {
+pub(super) enum BytePred {
     Cmp {
         pred: ICmpPred,
         lhs: ByteExpr,
@@ -2539,7 +2539,7 @@ fn block_jumps_to(func: &Function, bb: BlockId, target: BlockId) -> bool {
 // 4×W Unrolled Scan + Cold Deferred Rewind + 1×W + Scalar Remainder Emission
 // ---------------------------------------------------------------------------
 
-struct PredSplatEnv {
+pub(super) struct PredSplatEnv {
     vec_ty: TypeId,
     vec_bytes: u8,
     const_vecs: FxHashMap<u8, ValueId>,
@@ -3146,37 +3146,29 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
     let w4 = w * 4;
 
     // 3. `hdr`: `has_elems -> neon_check : scalar_hdr`.
-    let mut em = BlockEmitter {
-        func,
-        bb: plan.hdr,
-    };
+    let mut em = BlockEmitter { func, bb: plan.hdr };
     let (guard_start, guard_end, cmp_pred) = match &plan.iv_kind {
-        FastSkipIvKind::IntIndex {
-            end_val, iv_signed, ..
-        } => (
-            iv_outer,
-            *end_val,
-            if *iv_signed {
-                ICmpPred::Slt
-            } else {
-                ICmpPred::Ult
-            },
-        ),
+        FastSkipIvKind::IntIndex { end_val, iv_signed, .. } => {
+            (iv_outer, *end_val, if *iv_signed { ICmpPred::Slt } else { ICmpPred::Ult })
+        }
         FastSkipIvKind::PtrStep { ptr_end, .. } => {
-            let s_int = em.cast(Opcode::PtrToInt, iv_outer, TypeId::I64);
-            let e_int = em.cast(Opcode::PtrToInt, *ptr_end, TypeId::I64);
-            (s_int, e_int, ICmpPred::Ult)
+            (em.cast(Opcode::PtrToInt, iv_outer, TypeId::I64), em.cast(Opcode::PtrToInt, *ptr_end, TypeId::I64), ICmpPred::Ult)
         }
     };
     let has_elems = em.icmp(cmp_pred, guard_start, guard_end, TypeId::I1);
     em.branch(has_elems, neon_check, scalar_hdr);
 
-    // 4. `neon_check`: 2 scalar ops (`rem = end - start; rem >= W ? neon_wide : scalar_hdr`).
+    // 4. `neon_check`: route `rem >= min_w` to `neon_wide` (`4` for V16I8 short tail, else `W`).
+    let use_short_v16 = plan.vec_ty == TypeId::V128_I8 && plan.vec_width_bytes == 16;
+    let wide_src = if use_short_v16 { em.func.create_block() } else { neon_wide };
+    let short_check = if use_short_v16 { em.func.create_block() } else { neon_done };
+    let neon_tail_check = if use_short_v16 { em.func.create_block() } else { neon_done };
     em.bb = neon_check;
     let rem = em.binop(Opcode::Sub, InstFlags::NONE, guard_end, guard_start);
     let c_w = em.const_int(plan.iv_ty, w);
-    let ge_1w = em.icmp(ICmpPred::Uge, rem, c_w, TypeId::I1);
-    em.branch(ge_1w, neon_wide, scalar_hdr);
+    let c_min = if use_short_v16 { em.const_int(plan.iv_ty, 4) } else { c_w };
+    let ge_min = em.icmp(ICmpPred::Uge, rem, c_min, TypeId::I1);
+    em.branch(ge_min, neon_wide, scalar_hdr);
 
     // 5. `neon_wide`: materialize NEON constants/splats here (zero V128 live across `slow_bb`!).
     em.bb = neon_wide;
@@ -3188,17 +3180,13 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
         FastSkipIvKind::IntIndex { .. } => plan.ptr_base.expect("IntIndex requires ptr_base"),
         FastSkipIvKind::PtrStep { .. } => iv_outer,
     };
-    let base_ptr = if plan.const_byte_off == 0 {
-        raw_base
-    } else {
+    let base_ptr = if plan.const_byte_off == 0 { raw_base } else {
         let c = em.const_int(TypeId::I64, plan.const_byte_off as i128 as u128);
         em.ptr_offset(raw_base, c)
     };
     let mut env = PredSplatEnv {
-        vec_ty: plan.vec_ty,
-        vec_bytes: plan.vec_width_bytes as u8,
-        const_vecs: FxHashMap::default(),
-        inv_vecs: FxHashMap::default(),
+        vec_ty: plan.vec_ty, vec_bytes: plan.vec_width_bytes as u8,
+        const_vecs: FxHashMap::default(), inv_vecs: FxHashMap::default(),
     };
     hoist_pred_splats(&mut em, &plan.pred, &mut env);
 
@@ -3207,19 +3195,18 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
     let off_w = em.const_int(TypeId::I64, w);
     let off_2w = em.const_int(TypeId::I64, w * 2);
     let off_3w = em.const_int(TypeId::I64, w * 3);
+    if use_short_v16 {
+        let ge_1w = em.icmp(ICmpPred::Uge, rem, c_w, TypeId::I1);
+        em.branch(ge_1w, wide_src, short_check);
+        em.bb = wide_src;
+    }
     let ge_4w = em.icmp(ICmpPred::Uge, rem, c_4w, TypeId::I1);
     em.branch(ge_4w, vec4_loop, cleanup1w_loop);
 
     // 6. `vec4_loop` & `vec4_latch`.
     em.bb = vec4_loop;
-    let (v4_idx_phi, v4_idx) = em.phi(
-        plan.iv_ty,
-        &[(neon_wide, vec_iv_start), (vec4_latch, vec_iv_start)],
-    );
-    let (v4_rem_phi, v4_rem) = em.phi(
-        plan.iv_ty,
-        &[(neon_wide, rem), (vec4_latch, rem)],
-    );
+    let (v4_idx_phi, v4_idx) = em.phi(plan.iv_ty, &[(wide_src, vec_iv_start), (vec4_latch, vec_iv_start)]);
+    let (v4_rem_phi, v4_rem) = em.phi(plan.iv_ty, &[(wide_src, rem), (vec4_latch, rem)]);
     let idx4_ptr = extend_idx(&mut em, v4_idx, plan.addr_ext);
     let p0 = em.ptr_offset(base_ptr, idx4_ptr);
     let p1 = em.ptr_offset(p0, off_w);
@@ -3254,7 +3241,7 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
 
     em.bb = post_vec4_check;
     let ge_1w_after4 = em.icmp(ICmpPred::Uge, v4_rem_next, c_w, TypeId::I1);
-    em.branch(ge_1w_after4, cleanup1w_loop, neon_done);
+    em.branch(ge_1w_after4, cleanup1w_loop, neon_tail_check);
 
     // 7. `rewind_4w` -> reconstruct exact IV at hit and jump to `scalar_hdr`.
     let (rewind_4w_final, match_idx_4w) = emit_rewind_4w_idx(
@@ -3283,19 +3270,11 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
     em.bb = cleanup1w_loop;
     let (v1_idx_phi, v1_idx) = em.phi(
         plan.iv_ty,
-        &[
-            (neon_wide, vec_iv_start),
-            (post_vec4_check, v4_idx_next),
-            (cleanup1w_latch, vec_iv_start),
-        ],
+        &[(wide_src, vec_iv_start), (post_vec4_check, v4_idx_next), (cleanup1w_latch, vec_iv_start)],
     );
     let (v1_rem_phi, v1_rem) = em.phi(
         plan.iv_ty,
-        &[
-            (neon_wide, rem),
-            (post_vec4_check, v4_rem_next),
-            (cleanup1w_latch, rem),
-        ],
+        &[(wide_src, rem), (post_vec4_check, v4_rem_next), (cleanup1w_latch, rem)],
     );
     let idx1_ptr = extend_idx(&mut em, v1_idx, plan.addr_ext);
     let p1w = em.ptr_offset(base_ptr, idx1_ptr);
@@ -3322,17 +3301,21 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
     let v1_idx_next = em.binop(Opcode::Add, InstFlags::NONE, v1_idx, c_w);
     let v1_rem_next = em.binop(Opcode::Sub, InstFlags::NONE, v1_rem, c_w);
     let cont1 = em.icmp(ICmpPred::Uge, v1_rem_next, c_w, TypeId::I1);
-    em.branch(cont1, cleanup1w_loop, neon_done);
+    em.branch(cont1, cleanup1w_loop, neon_tail_check);
     set_phi_incoming_val(em.func, v1_idx_phi, cleanup1w_latch, v1_idx_next);
     set_phi_incoming_val(em.func, v1_rem_phi, cleanup1w_latch, v1_rem_next);
 
-    em.bb = neon_done;
-    let (_, done_off) = em.phi(
-        plan.iv_ty,
-        &[(post_vec4_check, v4_idx_next), (cleanup1w_latch, v1_idx_next)],
-    );
-    let (done_iv, done_idx) =
-        reconstruct_fast_skip_iv(&mut em, &plan.iv_kind, iv_outer, idx_outer, done_off);
+    let done_off = if use_short_v16 {
+        super::scan_unroll_short::emit_short_v16_tail_and_done(
+            &mut em, plan.iv_ty, plan.addr_ext, &plan.pred, &env, plan.movemask_ty,
+            neon_wide, post_vec4_check, cleanup1w_latch, neon_tail_check, short_check, neon_done,
+            vec_iv_start, rem, base_ptr, zero_mask, v4_idx_next, v4_rem_next, v1_idx_next, v1_rem_next,
+        )
+    } else {
+        em.bb = neon_done;
+        em.phi(plan.iv_ty, &[(post_vec4_check, v4_idx_next), (cleanup1w_latch, v1_idx_next)]).1
+    };
+    let (done_iv, done_idx) = reconstruct_fast_skip_iv(&mut em, &plan.iv_kind, iv_outer, idx_outer, done_off);
     em.jump(scalar_hdr);
 
     // 9. Update `scalar_hdr`'s moved original IV Phi(s) with all 6 predecessor edges.
@@ -3596,7 +3579,7 @@ fn hoist_byte_expr_splats(em: &mut BlockEmitter<'_>, expr: &ByteExpr, env: &mut 
     }
 }
 
-fn emit_pred_vec(
+pub(super) fn emit_pred_vec(
     em: &mut BlockEmitter<'_>,
     pred: &BytePred,
     vec_bytes: ValueId,
@@ -3642,7 +3625,7 @@ fn emit_byte_expr_vec(
     }
 }
 
-fn extend_idx(em: &mut BlockEmitter<'_>, idx: ValueId, ext: AddrIndexExt) -> ValueId {
+pub(super) fn extend_idx(em: &mut BlockEmitter<'_>, idx: ValueId, ext: AddrIndexExt) -> ValueId {
     match ext {
         AddrIndexExt::None => idx,
         AddrIndexExt::ZExt64 => em.cast(Opcode::ZExt, idx, TypeId::I64),
@@ -3667,13 +3650,13 @@ fn widen_movemask_to_iv(
 // Local IR Emission Helpers
 // ---------------------------------------------------------------------------
 
-struct BlockEmitter<'a> {
-    func: &'a mut Function,
-    bb: BlockId,
+pub(super) struct BlockEmitter<'a> {
+    pub(super) func: &'a mut Function,
+    pub(super) bb: BlockId,
 }
 
 impl BlockEmitter<'_> {
-    fn emit_val(
+    pub(super) fn emit_val(
         &mut self,
         op: Opcode,
         flags: InstFlags,
@@ -3703,7 +3686,7 @@ impl BlockEmitter<'_> {
         append_void(self.func, self.bb, op, flags, words, aux);
     }
 
-    fn const_int(&mut self, ty: TypeId, raw_bits: u128) -> ValueId {
+    pub(super) fn const_int(&mut self, ty: TypeId, raw_bits: u128) -> ValueId {
         let bits = ty.int_bits().unwrap_or(64);
         let masked = mask_bits(raw_bits, bits);
         if masked == 0 {
@@ -3750,7 +3733,7 @@ impl BlockEmitter<'_> {
         val
     }
 
-    fn phi(&mut self, ty: TypeId, incomings: &[(BlockId, ValueId)]) -> (InstId, ValueId) {
+    pub(super) fn phi(&mut self, ty: TypeId, incomings: &[(BlockId, ValueId)]) -> (InstId, ValueId) {
         let mut words = Vec::with_capacity(incomings.len() * 2);
         for &(b, v) in incomings {
             words.push(b.raw());
@@ -3759,7 +3742,7 @@ impl BlockEmitter<'_> {
         self.emit_val(Opcode::Phi, InstFlags::NONE, ty, ValueFlags::NONE, &words, 0)
     }
 
-    fn binop(&mut self, op: Opcode, flags: InstFlags, a: ValueId, b: ValueId) -> ValueId {
+    pub(super) fn binop(&mut self, op: Opcode, flags: InstFlags, a: ValueId, b: ValueId) -> ValueId {
         let ty = self.func.value_type(a).unwrap();
         self.emit_val(op, flags, ty, ValueFlags::NONE, &[a.raw(), b.raw()], 0)
             .1
@@ -3771,12 +3754,12 @@ impl BlockEmitter<'_> {
             .1
     }
 
-    fn cast(&mut self, op: Opcode, a: ValueId, dst_ty: TypeId) -> ValueId {
+    pub(super) fn cast(&mut self, op: Opcode, a: ValueId, dst_ty: TypeId) -> ValueId {
         self.emit_val(op, InstFlags::NONE, dst_ty, ValueFlags::NONE, &[a.raw()], 0)
             .1
     }
 
-    fn icmp(&mut self, pred: ICmpPred, a: ValueId, b: ValueId, res_ty: TypeId) -> ValueId {
+    pub(super) fn icmp(&mut self, pred: ICmpPred, a: ValueId, b: ValueId, res_ty: TypeId) -> ValueId {
         self.emit_val(
             Opcode::ICmp,
             InstFlags::NONE,
@@ -3788,7 +3771,7 @@ impl BlockEmitter<'_> {
         .1
     }
 
-    fn ptr_offset(&mut self, base: ValueId, off: ValueId) -> ValueId {
+    pub(super) fn ptr_offset(&mut self, base: ValueId, off: ValueId) -> ValueId {
         self.emit_val(
             Opcode::PtrOffset,
             InstFlags::NONE,
@@ -3800,7 +3783,7 @@ impl BlockEmitter<'_> {
         .1
     }
 
-    fn load(&mut self, ptr: ValueId, ty: TypeId, align: u32) -> ValueId {
+    pub(super) fn load(&mut self, ptr: ValueId, ty: TypeId, align: u32) -> ValueId {
         self.emit_val(
             Opcode::Load,
             InstFlags::NONE,
@@ -3824,7 +3807,7 @@ impl BlockEmitter<'_> {
         .1
     }
 
-    fn vec_splat(&mut self, scalar: ValueId, vec_ty: TypeId) -> ValueId {
+    pub(super) fn vec_splat(&mut self, scalar: ValueId, vec_ty: TypeId) -> ValueId {
         self.emit_val(
             Opcode::VecSplat,
             InstFlags::NONE,
@@ -3836,7 +3819,7 @@ impl BlockEmitter<'_> {
         .1
     }
 
-    fn vec_movemask(&mut self, vec: ValueId, dst_ty: TypeId) -> ValueId {
+    pub(super) fn vec_movemask(&mut self, vec: ValueId, dst_ty: TypeId) -> ValueId {
         self.emit_val(
             Opcode::VecMovemask,
             InstFlags::NONE,
@@ -3848,11 +3831,11 @@ impl BlockEmitter<'_> {
         .1
     }
 
-    fn jump(&mut self, target: BlockId) {
+    pub(super) fn jump(&mut self, target: BlockId) {
         self.emit_void(Opcode::Jump, InstFlags::NONE, &[target.raw()], 0);
     }
 
-    fn branch(&mut self, cond: ValueId, then_bb: BlockId, else_bb: BlockId) {
+    pub(super) fn branch(&mut self, cond: ValueId, then_bb: BlockId, else_bb: BlockId) {
         self.emit_void(
             Opcode::Branch,
             InstFlags::NONE,

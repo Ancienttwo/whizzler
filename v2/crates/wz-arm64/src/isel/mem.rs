@@ -1041,16 +1041,9 @@ impl Lower<'_> {
                 o.raw(use_fixed(v, p));
             }
             o.clobbers = Some(self.call_clobber_set());
-            self.emit(
-                MKind::InlineCopyDyn {
-                    sym,
-                    inline_fast: in_loop
-                        || (aggressive
-                            && self.f.insts.len() <= 120
-                            && self.dyn_memcpy_count == 1),
-                },
-                o,
-            );
+            let src_is_slot = self.def_inst(src).is_some_and(|d| d.op == Opcode::AddrOfSlot || (d.op == Opcode::PtrOffset && self.f.inst_raw_operands(d).first().and_then(|&w| self.def_inst(ValueId::new(w))).is_some_and(|b| b.op == Opcode::AddrOfSlot)));
+            let inline_fast = in_loop || (aggressive && self.dyn_memcpy_count == 1 && (self.f.insts.len() <= 120 || (src_is_slot && self.f.insts.len() <= 450)));
+            self.emit(MKind::InlineCopyDyn { sym, inline_fast }, o);
             return Ok(());
         }
         self.call_helper(sym, vec![(d, px(0)), (s, px(1)), (l, px(2))], &[]);

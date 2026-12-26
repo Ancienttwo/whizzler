@@ -708,49 +708,15 @@ fn mark_tail_calls(
                 let Some(&raw_target) = func.inst_raw_operands(&term_inst).first() else {
                     continue;
                 };
-                let target = BlockId::new(raw_target);
-                if target.is_invalid()
-                    || target == bb
-                    || target.index() >= func.blocks.len()
-                    || is_in_eh_region(func, func.blocks[target.index()].region)
-                {
-                    continue;
-                }
-                // `merge_bb` must contain ONLY leading `Phi`s, optional `LifetimeEnd`s,
-                // and a terminating `Return` (which also rejects any EH pad block).
-                let mut seen_non_phi = false;
-                let mut found_ret: Option<Inst> = None;
-                let mut merge_ok = true;
-                for m_iid in func.block_insts(target) {
-                    if found_ret.is_some() {
-                        merge_ok = false;
-                        break;
-                    }
-                    let m_inst = func.insts[m_iid.index()];
-                    match m_inst.op {
-                        Opcode::Phi => {
-                            if seen_non_phi {
-                                merge_ok = false;
-                                break;
-                            }
-                        }
-                        Opcode::LifetimeEnd => {
-                            seen_non_phi = true;
-                        }
-                        Opcode::Return => {
-                            seen_non_phi = true;
-                            found_ret = Some(m_inst);
-                        }
-                        _ => {
-                            merge_ok = false;
-                            break;
-                        }
-                    }
-                }
-                let Some(m_ret) = (merge_ok.then_some(found_ret)).flatten() else {
+                let Some((tgt, m_ret)) = super::hot_split_sig::find_tail_merge_return_block(
+                    func,
+                    bb,
+                    BlockId::new(raw_target),
+                    |b| is_in_eh_region(func, func.blocks[b.index()].region),
+                ) else {
                     continue;
                 };
-                (Some(target), Some(m_ret))
+                (Some(tgt), Some(m_ret))
             }
             _ => continue,
         };

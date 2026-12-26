@@ -10,7 +10,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     BlockId, CallTarget, ConstData, FuncId, Function, Inst, InstFlags, InstId, Linkage, Module,
-    Opcode, TypeId, ValueFlags, ValueId,
+    Opcode, TypeId, ValueFlags, ValueId, Visibility,
 };
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, OptLevel};
@@ -25,9 +25,9 @@ const MAX_CALLEE_INSTS: usize = 450;
 /// Tight live instruction cap for `Tier::Default` specialization sites to prevent code bloat.
 const MAX_CALLEE_INSTS_DEFAULT_TIER: usize = 80;
 /// Maximum specialized clones created per original callee.
-const MAX_CLONES_PER_CALLEE: usize = 2;
+const MAX_CLONES_PER_CALLEE: usize = 4;
 /// Maximum total specialized clones created across one module run.
-const MAX_TOTAL_CLONES: usize = 12;
+const MAX_TOTAL_CLONES: usize = 20;
 
 /// `-O3`-only module pass cloning internal callees on constant integer arguments.
 pub struct ConstSpecializePass;
@@ -54,14 +54,17 @@ impl ModulePass for ConstSpecializePass {
         // Snapshot existing defined function IDs before adding clones.
         let caller_ids: Vec<FuncId> = module.functions.iter().map(|f| f.id).collect();
 
-        // Collect candidate `(caller_id, call_iid, callee_id, spec_args)` sites.
+        // Collect candidate `(caller_id, call_iid, callee_id, spec_args)` sites with
+        // per-module memoization so large modules never re-scan callee bodies per call site.
         type SpecCandidate = (FuncId, InstId, FuncId, Vec<(usize, u128, TypeId)>);
         let mut candidates: Vec<SpecCandidate> = Vec::new();
+        let mut callee_insts_cache: FxHashMap<FuncId, Option<usize>> = FxHashMap::default();
+        let mut param_benefit_cache: FxHashMap<(FuncId, usize), bool> = FxHashMap::default();
         for &caller_id in &caller_ids {
             let Some(caller) = module.defined_func(caller_id) else {
                 continue;
             };
-            if caller.blocks.is_empty() {
+            if caller.blocks.is_empty() || caller.aux_calls.is_empty() {
                 continue;
             }
             for bi in 0..caller.blocks.len() {
@@ -87,7 +90,10 @@ impl ModulePass for ConstSpecializePass {
                     let Some(callee) = module.defined_func(callee_id) else {
                         continue;
                     };
-                    let Some(callee_live_insts) = callee_eligible_live_insts(callee) else {
+                    let Some(callee_live_insts) = *callee_insts_cache
+                        .entry(callee_id)
+                        .or_insert_with(|| callee_eligible_live_insts(callee))
+                    else {
                         continue;
                     };
                     let args = call_arg_slice(caller, &inst);
@@ -108,7 +114,11 @@ impl ModulePass for ConstSpecializePass {
                         }
                         if arg_ty.int_bits().is_some()
                             && let Some((bits, _width)) = const_int_of(caller, arg_v)
-                            && param_benefits_from_const(callee, callee.params[idx])
+                            && *param_benefit_cache
+                                .entry((callee_id, idx))
+                                .or_insert_with(|| {
+                                    param_benefits_from_const(callee, callee.params[idx])
+                                })
                         {
                             spec_args.push((idx, bits, arg_ty));
                         }
@@ -123,7 +133,10 @@ impl ModulePass for ConstSpecializePass {
                         if cfg.cold_tier_enabled && tier == Tier::Cold {
                             break;
                         }
-                        if tier != Tier::Hot && callee_live_insts > MAX_CALLEE_INSTS_DEFAULT_TIER {
+                        if tier != Tier::Hot
+                            && callee_live_insts > MAX_CALLEE_INSTS_DEFAULT_TIER
+                            && !(spec_args.len() >= 2 && callee_live_insts <= 260)
+                        {
                             continue;
                         }
                         candidates.push((caller_id, iid, callee_id, spec_args));
@@ -160,16 +173,44 @@ impl ModulePass for ConstSpecializePass {
             }
         }
 
+        // Prioritize specialization groups with the highest `(site_count * spec_arg_count)`
+        // score so hot multi-site multi-constant helpers (e.g. `RawVecInner::try_allocate_in`)
+        // never lose clone budget to single-site single-constant specializations.
+        type SpecKeyArgs = Vec<(usize, u128)>;
+        let mut group_counts: FxHashMap<(FuncId, SpecKeyArgs), usize> = FxHashMap::default();
+        let mut key_args_list: Vec<SpecKeyArgs> = Vec::with_capacity(candidates.len());
+        for (_, _, callee_id, spec_args) in &candidates {
+            let key_args: SpecKeyArgs =
+                spec_args.iter().map(|&(idx, bits, _)| (idx, bits)).collect();
+            *group_counts.entry((*callee_id, key_args.clone())).or_insert(0) += 1;
+            key_args_list.push(key_args);
+        }
+        let mut scored: Vec<(usize, SpecCandidate, SpecKeyArgs)> = candidates
+            .into_iter()
+            .zip(key_args_list)
+            .map(|(cand, key_args)| {
+                let score =
+                    group_counts.get(&(cand.2, key_args.clone())).copied().unwrap_or(1)
+                        * cand.3.len();
+                (score, cand, key_args)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.2.cmp(&b.1.2))
+                .then_with(|| a.1.0.cmp(&b.1.0))
+                .then_with(|| a.1.1.cmp(&b.1.1))
+        });
+
         // Deduplicate clones by `(callee_id, [(param_idx, bits)])`.
-        let mut clone_map: FxHashMap<(FuncId, Vec<(usize, u128)>), FuncId> = FxHashMap::default();
+        let mut clone_map: FxHashMap<(FuncId, SpecKeyArgs), FuncId> = FxHashMap::default();
         let mut clones_per_callee: FxHashMap<FuncId, usize> = FxHashMap::default();
+        let mut mutated_callers: FxHashSet<FuncId> = FxHashSet::default();
         let mut total_clones = 0usize;
         let mut name_seq = 0usize;
         let mut changed = false;
 
-        for (caller_id, call_iid, callee_id, spec_args) in candidates {
-            let key_args: Vec<(usize, u128)> =
-                spec_args.iter().map(|&(idx, bits, _)| (idx, bits)).collect();
+        for (_, (caller_id, call_iid, callee_id, spec_args), key_args) in scored {
             let key = (callee_id, key_args);
 
             let target_fid = if let Some(&existing) = clone_map.get(&key) {
@@ -218,17 +259,22 @@ impl ModulePass for ConstSpecializePass {
                 let aux = caller.insts[call_iid.index()].aux as usize;
                 if let Some(cd) = caller.aux_calls.get_mut(aux) {
                     cd.target = CallTarget::Direct(target_fid);
+                    mutated_callers.insert(caller_id);
                     changed = true;
                 }
             }
         }
 
         if changed {
-            // Specialized clones inherit their original callee's effect summary and callers
-            // only redirect direct call targets, preserving CFG, ColdTier, and Effects.
-            Ok(PreservedAnalyses::CFG_ONLY
+            // Specialized clones inherit their original callee's effect summary and only
+            // mutated callers redirect direct call targets; keep untouched functions' caches.
+            let preserved = PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::COLD_TIER)
-                .union(PreservedAnalyses::EFFECTS))
+                .union(PreservedAnalyses::EFFECTS);
+            for caller_id in mutated_callers {
+                analyses.func_cache(caller_id).invalidate(preserved);
+            }
+            Ok(preserved.union(PreservedAnalyses::FUNC_CACHES_MANAGED))
         } else {
             Ok(PreservedAnalyses::ALL)
         }
@@ -245,11 +291,16 @@ fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
 }
 
 fn callee_eligible_live_insts(callee: &Function) -> Option<usize> {
+    let link_ok = matches!(
+        callee.meta.linkage,
+        Linkage::Internal | Linkage::Private | Linkage::AvailableExternally
+    ) || (callee.meta.linkage == Linkage::External
+        && callee.meta.visibility == Visibility::Hidden);
     if callee.blocks.is_empty()
         || callee.sig.variadic
         || callee.meta.no_inline
         || callee.meta.calling_conv == CallingConv::Naked
-        || !matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+        || !link_ok
     {
         return None;
     }
@@ -321,6 +372,10 @@ fn param_benefits_from_const(func: &Function, param: ValueId) -> bool {
                     | Opcode::Add
                     | Opcode::Sub
                     | Opcode::Mul
+                    | Opcode::AddOverflow
+                    | Opcode::SubOverflow
+                    | Opcode::MulOverflow
+                    | Opcode::ExtractResult
                         if hop < 2
                             && inst.result.is_valid()
                             && inst_value_uses(func, &inst)

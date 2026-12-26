@@ -2792,10 +2792,7 @@ fn try_combine_inst(
                     return Some(act);
                 }
             }
-            // SWAR `skip_to_escape` combine when `& M` is pushed into each `Or` leaf.
-            if bits >= 2
-                && let Some(act) = try_fold_swar_or_pushed_mask(func, res_ty, bits, a, b)
-            {
+            if bits >= 2 && let Some(act) = try_fold_swar_or_pushed_mask(func, res_ty, bits, a, b).or_else(|| pack_fold::try_fold_or_repack(func, bits, a, b)) {
                 return Some(act);
             }
             None
@@ -2813,7 +2810,7 @@ fn try_combine_inst(
             {
                 return Some(Action::ReplaceWithValue(ValueId::new(inner_raw)));
             }
-            None
+            pack_fold::try_fold_not_neg_sub_one(func, res_ty, bits, src)
         }
         Opcode::Xor if res_ty.is_int() && ops.len() >= 2 => {
             let bits = res_ty.int_bits()?;

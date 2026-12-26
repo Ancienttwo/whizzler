@@ -4368,20 +4368,15 @@ fn materialize_recovered_vec64_v128<'a, 'tcx>(
     }
 }
 
-/// Proven 16-byte source backing an indexed AArch64 `.s[0..3]` or `.h[0..7]` lane operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MatchedLaneSrc {
-    /// Already present in an SSA `V128` register (no load needed).
+pub(crate) enum MatchedLaneSrc {
     Vec(ValueId),
-    /// Strictly bounds-checked immutable global `DataObject` 16-byte window with zero relocs.
-    GlobalConstVec {
-        bytes: [u8; 16],
-        lane_ty: TypeId,
-    },
+    GlobalConstVec { bytes: [u8; 16], lane_ty: TypeId },
+    ParamV128Load { param: ValueId, win_start: i64, lane_ty: TypeId, align: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PtrRoot {
+pub(crate) enum PtrRoot {
     Slot(u32),
     GlobalData(DataId),
     Param { index: u32 },
@@ -4487,6 +4482,11 @@ fn match_comment_only_ptr_passthrough_asm(
         } => Some(in_value),
         _ => None,
     }
+}
+
+pub(crate) fn ptr_matches_param_offset(f: &wz_ir::Function, ptr: ValueId, param: ValueId, off: i64) -> bool {
+    match_ptr_root_and_const_offset(f, ptr, 6)
+        .is_some_and(|(root, _, o)| o == off && matches!(root, PtrRoot::Param { index } if f.params.get(index as usize) == Some(&param)))
 }
 
 fn match_ptr_root_and_const_offset(
@@ -5077,42 +5077,19 @@ fn match_aarch64_lane_src_from_load(
         }
     }
 
-    // 2. Reuse an already-present same-block `Load(V128)` covering this lane.
-    let is_immutable_global = matches!(root, PtrRoot::GlobalData(did)
-        if m.and_then(|mod_| mod_.data_object(did))
-            .is_some_and(|obj| {
-                is_immutable_rodata_object(obj)
-                    && lane_off >= 0
-                    && lane_off
-                        .checked_add(elem_bytes_i64)
-                        .is_some_and(|end| (end as usize) <= obj.bytes.len())
-            }));
-    if let Some(hit) = find_same_block_v128_load(
-        f,
-        load_iid,
-        root,
-        lane_off,
-        elem_bytes_i64,
-        is_immutable_global,
-    ) {
+    // 2. Reuse an already-present same-block `V128` load covering this lane.
+    let is_immutable = matches!(root, PtrRoot::GlobalData(did) if m.and_then(|mod_| mod_.data_object(did)).is_some_and(|obj| is_immutable_rodata_object(obj) && lane_off >= 0 && lane_off.checked_add(elem_bytes_i64).is_some_and(|end| (end as usize) <= obj.bytes.len())))
+        || crate::simd_param_lanes::is_readonly_noalias_param(f, root);
+    if let Some(hit) = find_same_block_v128_load(f, load_iid, root, lane_off, elem_bytes_i64, is_immutable) {
         return Some((MatchedLaneSrc::Vec(hit.0), hit.1));
     }
-
-    // 3. Strictly bounds-checked immutable global `Rodata` `DataObject` -> hoisted `ConstVec`.
-    if let PtrRoot::GlobalData(did) = root
-        && let Some(module) = m
-        && let Some(hit) = match_global_const_v128_window(
-            module,
-            did,
-            lane_off,
-            elem_bytes_i64,
-            elem_ty,
-            ext_rodata,
-        )
+    // 3. Immutable global `Rodata` -> `ConstVec`, or dereferenceable `READONLY + NO_ALIAS` param -> `V128` load.
+    if let PtrRoot::GlobalData(did) = root && let Some(module) = m
+        && let Some(hit) = match_global_const_v128_window(module, did, lane_off, elem_bytes_i64, elem_ty, ext_rodata)
     {
         return Some(hit);
     }
-    None
+    crate::simd_param_lanes::match_readonly_param_v128_window(f, root, lane_off, elem_bytes_i64, elem_ty)
 }
 
 fn match_aarch64_lane_src_from_i64_subbyte(
@@ -5727,17 +5704,13 @@ fn materialize_matched_lane_src(bx: &mut WzBuilder<'_, '_>, src: MatchedLaneSrc)
     match src {
         MatchedLaneSrc::Vec(v) => v,
         MatchedLaneSrc::GlobalConstVec { bytes, lane_ty } => {
-            let vty = if lane_ty == TypeId::I16 {
-                TypeId::V128_I16
-            } else {
-                TypeId::V128_I32
-            };
+            let vty = if lane_ty == TypeId::I16 { TypeId::V128_I16 } else { TypeId::V128_I32 };
             let mut buf = [0u8; 64];
             buf[..16].copy_from_slice(&bytes);
-            bx.cx().state.borrow_mut().materialize_hoisted_const(
-                bx.func,
-                crate::cx::HoistedConstKey::Vec(vty, Box::new((buf, 16))),
-            )
+            bx.cx().state.borrow_mut().materialize_hoisted_const(bx.func, crate::cx::HoistedConstKey::Vec(vty, Box::new((buf, 16))))
+        }
+        MatchedLaneSrc::ParamV128Load { param, win_start, lane_ty, align } => {
+            crate::simd_param_lanes::materialize_param_v128_load(bx, param, win_start, lane_ty, align)
         }
     }
 }

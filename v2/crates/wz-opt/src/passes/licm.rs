@@ -207,9 +207,8 @@ impl FunctionPass for LicmPass {
                 }
 
                 if !had_orig_ph {
-                    if split_created_ph {
-                        break;
-                    }
+                    if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, active_ph, split_branch, &loop_blocks, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; break; }
+                    if split_created_ph { break; }
                     continue;
                 }
                 let (ph, ph_term) = orig_ph.unwrap();
@@ -240,9 +239,10 @@ impl FunctionPass for LicmPass {
                     }
                 }
 
-                // Delete provably-terminating empty pure counted loops (e.g., ZST slice
-                // `for idx in 0..usize::MAX {}` comparisons) by bypassing directly from
-                // `preheader` to the unique `exit` block.
+                if !cfg_changed && super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, Some((ph, ph_term)), None, &loop_blocks, &escapes, &param_safe, ptr_bytes) {
+                    changed = true; cfg_changed = true; break;
+                }
+                // Delete provably-terminating empty pure counted loops.
                 if !cfg_changed
                     && lp.children.is_empty()
                     && try_delete_empty_counted_loop(
@@ -582,7 +582,7 @@ impl DirtyState {
 }
 
 #[inline]
-fn is_ptr_loop_invariant(func: &Function, ptr: ValueId, loop_blocks: &FxHashSet<BlockId>) -> bool {
+pub(crate) fn is_ptr_loop_invariant(func: &Function, ptr: ValueId, loop_blocks: &FxHashSet<BlockId>) -> bool {
     let Some(meta) = func.value_meta(ptr) else {
         return false;
     };
@@ -2282,7 +2282,7 @@ fn splittable_branch_preheader(
     Some((pred, last))
 }
 
-fn materialize_split_preheader(
+pub(crate) fn materialize_split_preheader(
     func: &mut Function,
     outside_pred: BlockId,
     branch_iid: InstId,

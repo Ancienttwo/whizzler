@@ -87,7 +87,7 @@ enum ExprKey {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum MemConst {
+pub(crate) enum MemConst {
     /// Every byte in `[ptr, ptr + size)` equals `byte` (e.g. `ConstZero`, `ConstInt(_, 0)`, `Memset`).
     FillByte(u8),
     /// Exact little-endian bytes of a byte-aligned `ConstInt` store (`size` in `1..=16`).
@@ -95,12 +95,12 @@ enum MemConst {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct MemEntry {
-    ptr: ValueId,
-    size: u64,
-    ty: TypeId,
-    val: ValueId,
-    const_mem: Option<MemConst>,
+pub(crate) struct MemEntry {
+    pub(crate) ptr: ValueId,
+    pub(crate) size: u64,
+    pub(crate) ty: TypeId,
+    pub(crate) val: ValueId,
+    pub(crate) const_mem: Option<MemConst>,
 }
 
 enum EdgeFact {
@@ -121,7 +121,7 @@ type KnownConstEntry = (BlockId, TypeId, u128);
 struct GvnScratch {
     decomp_cache: FxHashMap<ValueId, PtrDecomp>,
     arg_mem_only_memo: FxHashMap<(FuncId, bool), bool>,
-    pure_loop_cache: FxHashMap<BlockId, Option<Vec<BlockId>>>,
+    pure_loop_cache: FxHashMap<BlockId, Option<super::gvn_loop_mem::LoopEntryMemInfo>>,
     branch_eq_facts: Vec<(ValueId, TypeId, u128)>,
     expr_table: FxHashMap<ExprKey, ValueId>,
     undo_log: Vec<ExprKey>,
@@ -681,39 +681,53 @@ impl FunctionPass for GvnPass {
                             )
                         }
                         _ if preds.iter().any(|&p| dom.dominates(bb, p)) => {
-                            if let Some(preheaders) = pure_ro_loop_preheaders(
+                            if let Some(info) = super::gvn_loop_mem::analyze_loop_entry_mem(
                                 func,
                                 cfg_info,
                                 dom,
                                 effects,
+                                ptr_bytes,
                                 bb,
                                 pure_loop_cache,
                             ) {
-                                if let [single_ph] = preheaders.as_slice() {
-                                    let mut inherited = take_or_clone_mem_state(
+                                let mut inherited = if let [single_ph] = info.preheaders.as_slice()
+                                {
+                                    let mut inh = take_or_clone_mem_state(
                                         mem_states,
                                         mem_consumers,
                                         *single_ph,
                                     );
-                                    inherited.retain(|entry| {
+                                    inh.retain(|entry| {
                                         ((entry.val.is_valid()
                                             && val_dominates_block(func, dom, entry.val, bb))
                                             || (entry.val.is_invalid()
                                                 && entry.const_mem.is_some()))
                                             && val_dominates_block(func, dom, entry.ptr, bb)
                                     });
-                                    inherited
+                                    inh
                                 } else {
                                     intersect_pred_mem_states(
                                         func,
                                         dom,
                                         decomp_cache,
                                         bb,
-                                        &preheaders,
+                                        &info.preheaders,
                                         mem_states,
                                         mem_consumers,
                                     )
-                                }
+                                };
+                                super::gvn_loop_mem::filter_and_seed_loop_mem_state(
+                                    func,
+                                    module,
+                                    dom,
+                                    &escapes,
+                                    &param_safe,
+                                    decomp_cache,
+                                    bb,
+                                    &info,
+                                    &mut inherited,
+                                );
+                                inherited
                             } else {
                                 Vec::new()
                             }
@@ -1425,15 +1439,16 @@ impl FunctionPass for GvnPass {
                                     consumers += 1;
                                 }
                             } else if !dom.dominates(s, bb)
-                                && let Some(preheaders) = pure_ro_loop_preheaders(
+                                && let Some(info) = super::gvn_loop_mem::analyze_loop_entry_mem(
                                     func,
                                     cfg_info,
                                     dom,
                                     effects,
+                                    ptr_bytes,
                                     s,
                                     pure_loop_cache,
                                 )
-                                && preheaders.contains(&bb)
+                                && info.preheaders.contains(&bb)
                             {
                                 consumers += 1;
                             }
@@ -1642,7 +1657,7 @@ impl FunctionPass for GvnPass {
 /// immediately before `rem(x, C)` so the dominator walk shares the quotient and rewrites
 /// `rem(x, C)` to `x - q * C`.
 #[inline]
-fn ensure_decomp(
+pub(crate) fn ensure_decomp(
     cache: &mut FxHashMap<ValueId, PtrDecomp>,
     func: &Function,
     module: Option<&Module>,
@@ -1657,7 +1672,7 @@ fn ensure_decomp(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn alias_cached(
+pub(crate) fn alias_cached(
     func: &Function,
     module: Option<&Module>,
     escapes: &[EscapeKind],
@@ -1950,7 +1965,7 @@ fn is_readonly_no_unwind_inline_asm(func: &Function, inst: &Inst) -> bool {
 /// Returns `true` when `inst` is a side-effect-free `InlineAsm` that neither reads nor
 /// writes memory, does not touch the stack, cannot unwind or diverge, and has no clobbers.
 #[inline]
-fn is_pure_nomem_inline_asm(func: &Function, inst: &Inst) -> bool {
+pub(crate) fn is_pure_nomem_inline_asm(func: &Function, inst: &Inst) -> bool {
     func.aux_asm.get(inst.aux as usize).is_some_and(|asm| {
         asm.options.pure_asm
             && asm.options.nomem
@@ -1961,117 +1976,7 @@ fn is_pure_nomem_inline_asm(func: &Function, inst: &Inst) -> bool {
     })
 }
 
-/// Returns the deduplicated non-backedge (preheader) predecessors of loop header `bb`
-/// iff `bb` heads a single-entry natural loop (`<= 128` blocks) whose blocks (including
-/// `bb` itself) execute no memory-writing or barrier instructions.
-fn pure_ro_loop_preheaders(
-    func: &Function,
-    cfg_info: &CfgInfo,
-    dom: &DomTree,
-    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
-    bb: BlockId,
-    cache: &mut FxHashMap<BlockId, Option<Vec<BlockId>>>,
-) -> Option<Vec<BlockId>> {
-    if let Some(cached) = cache.get(&bb) {
-        return cached.clone();
-    }
-    const MAX_PURE_LOOP_BLOCKS: usize = 128;
-    let compute = || -> Option<Vec<BlockId>> {
-        let preds = cfg_info.preds(bb);
-        let mut preheaders: Vec<BlockId> = Vec::new();
-        let mut loop_blocks: FxHashSet<BlockId> = FxHashSet::default();
-        let mut stack: Vec<BlockId> = Vec::new();
-        loop_blocks.insert(bb);
-        for &p in preds {
-            if !cfg_info.is_reachable(p) {
-                continue;
-            }
-            if dom.dominates(bb, p) {
-                if loop_blocks.insert(p) {
-                    if loop_blocks.len() > MAX_PURE_LOOP_BLOCKS {
-                        return None;
-                    }
-                    stack.push(p);
-                }
-            } else if !preheaders.contains(&p) {
-                preheaders.push(p);
-            }
-        }
-        if preheaders.is_empty() || preheaders.len() > 4 {
-            return None;
-        }
-        while let Some(n) = stack.pop() {
-            for &np in cfg_info.preds(n) {
-                if !cfg_info.is_reachable(np) {
-                    continue;
-                }
-                if loop_blocks.insert(np) {
-                    if loop_blocks.len() > MAX_PURE_LOOP_BLOCKS {
-                        return None;
-                    }
-                    stack.push(np);
-                }
-            }
-        }
-        // Require a true single-entry loop so no side entry can jump into a body block
-        // after mutating memory.
-        for &n in &loop_blocks {
-            if n != bb {
-                for &np in cfg_info.preds(n) {
-                    if cfg_info.is_reachable(np) && !loop_blocks.contains(&np) {
-                        return None;
-                    }
-                }
-            }
-            for iid in func.block_insts(n) {
-                let inst = &func.insts[iid.index()];
-                match inst.op {
-                    Opcode::InlineAsm if is_pure_nomem_inline_asm(func, inst) => {}
-                    Opcode::Store
-                    | Opcode::Memcpy
-                    | Opcode::Memmove
-                    | Opcode::Memset
-                    | Opcode::AtomicLoad
-                    | Opcode::AtomicStore
-                    | Opcode::AtomicRmw
-                    | Opcode::AtomicCmpXchg
-                    | Opcode::Fence
-                    | Opcode::VecMaskedStore
-                    | Opcode::InlineAsm
-                    | Opcode::IndirectCall
-                    | Opcode::LifetimeStart
-                    | Opcode::LifetimeEnd => return None,
-                    Opcode::Load | Opcode::VecMaskedLoad
-                        if inst.flags.contains(InstFlags::VOLATILE) =>
-                    {
-                        return None;
-                    }
-                    Opcode::Call | Opcode::TailCall | Opcode::Invoke => {
-                        let is_ro = func
-                            .aux_calls
-                            .get(inst.aux as usize)
-                            .is_some_and(|cd| match cd.target {
-                                CallTarget::Direct(callee) => {
-                                    effects.and_then(|m| m.get(&callee)).is_some_and(|s| s.readonly)
-                                }
-                                _ => false,
-                            });
-                        if !is_ro {
-                            return None;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some(preheaders)
-    };
-    let res = compute();
-    cache.insert(bb, res.clone());
-    res
-}
-
-fn val_dominates_block(func: &Function, dom: &DomTree, v: ValueId, bb: BlockId) -> bool {
+pub(crate) fn val_dominates_block(func: &Function, dom: &DomTree, v: ValueId, bb: BlockId) -> bool {
     let Some(meta) = func.value_meta(v) else {
         return false;
     };

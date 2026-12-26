@@ -153,30 +153,30 @@ impl FunctionPass for NarrowCopiesPass {
                 }
             }
         }
+        let widen_changed =
+            super::widen_copies::widen_adjacent_scalar_copies(func, module, cfg.target.target);
         if !has_candidate {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if widen_changed {
+                PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::COLD_TIER).union(PreservedAnalyses::EFFECTS)
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
         let rodata_changed = eliminate_rodata_stack_memcpys(func, module, analyses, ptr_bytes);
 
         let cfg_info = analyses.cfg(func);
         if cfg_info.rpo().is_empty() {
-            return Ok(if rodata_changed {
-                PreservedAnalyses::CFG_ONLY
-                    .union(PreservedAnalyses::CALL_GRAPH)
-                    .union(PreservedAnalyses::COLD_TIER)
-                    .union(PreservedAnalyses::EFFECTS)
+            return Ok(if rodata_changed || widen_changed {
+                PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::COLD_TIER).union(PreservedAnalyses::EFFECTS)
             } else {
                 PreservedAnalyses::ALL
             });
         }
 
-        let changed = run_narrow_copies(func, module, cfg_info, ptr_bytes) || rodata_changed;
+        let changed = run_narrow_copies(func, module, cfg_info, ptr_bytes) || rodata_changed || widen_changed;
         if changed {
-            Ok(PreservedAnalyses::CFG_ONLY
-                .union(PreservedAnalyses::CALL_GRAPH)
-                .union(PreservedAnalyses::COLD_TIER)
-                .union(PreservedAnalyses::EFFECTS))
+            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::COLD_TIER).union(PreservedAnalyses::EFFECTS))
         } else {
             Ok(PreservedAnalyses::ALL)
         }

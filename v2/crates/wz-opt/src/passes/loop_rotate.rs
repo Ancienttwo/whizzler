@@ -208,7 +208,7 @@ impl FunctionPass for LoopRotatePass {
             };
         }
         // Iterate a bounded number of times so nested/consecutive loops rotate cleanly.
-        for _ in 0..8 {
+        for _ in 0..16 {
             // Check cheap structural rotation eligibility on borrowed analyses BEFORE
             // computing PostDomTree/ColdTierMap or cloning CfgInfo/DomTree/LoopForest.
             let has_candidate = {
@@ -597,30 +597,22 @@ fn peel_first_iteration_flag_loop(
     if first_blk != header {
         return false;
     }
-    let Some(pre) = lp.preheader else {
-        return false;
-    };
-    if pre == header {
-        return false;
-    }
-    let pre_last = func.blocks[pre.index()].last_inst;
-    if pre_last.is_invalid() {
-        return false;
-    }
-    let pre_term = func.insts[pre_last.index()];
-    if pre_term.op != Opcode::Jump || BlockId::new(func.inst_raw_operands(&pre_term)[0]) != header {
-        return false;
-    }
-    let [latch] = *lp.latches.as_slice() else {
-        return false;
-    };
-    if latch == header {
-        return false;
-    }
+    let [latch] = *lp.latches.as_slice() else { return false; };
+    if latch == header { return false; }
     let hdr_preds = cfg.preds(header);
-    if hdr_preds.len() != 2 || !hdr_preds.contains(&pre) || !hdr_preds.contains(&latch) {
-        return false;
-    }
+    if hdr_preds.len() != 2 || !hdr_preds.contains(&latch) { return false; }
+    let pre = if let Some(p) = lp.preheader { p } else {
+        let p = if hdr_preds[0] == latch { hdr_preds[1] } else { hdr_preds[0] };
+        if p == header || !dom.dominates(p, header) { return false; }
+        p
+    };
+    if pre == header || !hdr_preds.contains(&pre) { return false; }
+    let pre_last = func.blocks[pre.index()].last_inst;
+    if pre_last.is_invalid() { return false; }
+    let pre_term = func.insts[pre_last.index()];
+    let pre_is_jump = pre_term.op == Opcode::Jump && BlockId::new(func.inst_raw_operands(&pre_term)[0]) == header;
+    let pre_is_branch = pre_term.op == Opcode::Branch && { let po = func.inst_raw_operands(&pre_term); po.len() >= 3 && (BlockId::new(po[1]) == header) ^ (BlockId::new(po[2]) == header) };
+    if !pre_is_jump && !pre_is_branch { return false; }
 
     let loop_set: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
     let pos_in_loop: FxHashMap<BlockId, usize> = lp
@@ -661,7 +653,7 @@ fn peel_first_iteration_flag_loop(
             if !blk_is_cold {
                 non_cold_insts += 1;
             }
-            if non_cold_insts > 72 || total_insts > 128 {
+            if non_cold_insts > if pre_is_branch { 48 } else { 72 } || total_insts > if pre_is_branch { 72 } else { 128 } {
                 return false;
             }
             let inst = func.insts[iid.index()];
@@ -699,7 +691,7 @@ fn peel_first_iteration_flag_loop(
             }
             if inst.op == Opcode::Call || inst.op == Opcode::Invoke {
                 call_count += 1;
-                if call_count > 4 {
+                if call_count > if pre_is_branch { 1 } else { 4 } {
                     return false;
                 }
                 if inst.op == Opcode::Invoke {
@@ -1155,8 +1147,13 @@ fn peel_first_iteration_flag_loop(
         func.insts[new_iid.index()].ops_len = ops_len;
     }
 
-    // Redirect `pre` to enter the peeled first iteration.
-    let (pre_start, pre_len) = func.push_operands(&[peel_header.raw()]);
+    let (pre_start, pre_len) = if pre_is_jump {
+        func.push_operands(&[peel_header.raw()])
+    } else {
+        let mut po = func.inst_raw_operands(&func.insts[pre_last.index()]).to_vec();
+        if BlockId::new(po[1]) == header { po[1] = peel_header.raw(); } else { po[2] = peel_header.raw(); }
+        func.push_operands(&po)
+    };
     func.insts[pre_last.index()].ops_start = pre_start;
     func.insts[pre_last.index()].ops_len = pre_len;
 

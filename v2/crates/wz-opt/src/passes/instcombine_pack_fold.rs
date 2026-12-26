@@ -17,6 +17,139 @@ use wz_ir::{Function, InstFlags, Opcode, TypeId, ValueId};
 use super::{Action, LazyKnownBits, defining_inst};
 use crate::passes::util::{const_int_of, mask_bits};
 
+/// Folds `Not(Sub(Neg(x), 1)) -> x`, `Not(Add(Neg(x), -1)) -> x`, and sign-extended
+/// `Not(SExt(Sub(Neg(x), 1))) -> SExt(x)` (`~(-x - 1) == x` identically in two's complement).
+pub(super) fn try_fold_not_neg_sub_one(
+    func: &Function,
+    _res_ty: TypeId,
+    bits: u8,
+    src: ValueId,
+) -> Option<Action> {
+    let match_neg_sub_one = |v: ValueId, w: u8| -> Option<ValueId> {
+        let mask = mask_bits(u128::MAX, w);
+        let def = defining_inst(func, v)?;
+        let ops = func.inst_raw_operands(&def);
+        if ops.len() < 2 {
+            return None;
+        }
+        let neg_cand = match def.op {
+            Opcode::Sub if const_int_of(func, ValueId::new(ops[1])).is_some_and(|(c, _)| (c & mask) == 1) => {
+                ValueId::new(ops[0])
+            }
+            Opcode::Add if const_int_of(func, ValueId::new(ops[1])).is_some_and(|(c, _)| (c & mask) == mask) => {
+                ValueId::new(ops[0])
+            }
+            Opcode::Add if const_int_of(func, ValueId::new(ops[0])).is_some_and(|(c, _)| (c & mask) == mask) => {
+                ValueId::new(ops[1])
+            }
+            _ => return None,
+        };
+        let ndef = defining_inst(func, neg_cand)?;
+        let nops = func.inst_raw_operands(&ndef);
+        match ndef.op {
+            Opcode::Neg if !nops.is_empty() => Some(ValueId::new(nops[0])),
+            Opcode::Sub
+                if nops.len() >= 2
+                    && const_int_of(func, ValueId::new(nops[0])).is_some_and(|(c, _)| c == 0) =>
+            {
+                Some(ValueId::new(nops[1]))
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(x) = match_neg_sub_one(src, bits) {
+        return Some(Action::ReplaceWithValue(x));
+    }
+    if let Some(sdef) = defining_inst(func, src)
+        && sdef.op == Opcode::SExt
+        && let Some(&inner_raw) = func.inst_raw_operands(&sdef).first()
+    {
+        let inner = ValueId::new(inner_raw);
+        let inner_bits = func.value_type(inner)?.int_bits()?;
+        if let Some(x) = match_neg_sub_one(inner, inner_bits) {
+            return Some(Action::RewriteUnary {
+                op: Opcode::SExt,
+                src: x,
+            });
+        }
+    }
+    None
+}
+
+/// Folds identity low/high half repacking `Or(ZExt(Trunc(x, W/2), W), Shl(LShr(x, W/2), W/2)) -> x`
+/// (and `Or(And(x, low_mask), Shl(LShr(x, W/2), W/2)) -> x`), common when Rust unpacks and
+/// immediately repacks a 64-bit `(u32, u32)` pair.
+pub(super) fn try_fold_or_repack(
+    func: &Function,
+    bits: u8,
+    a: ValueId,
+    b: ValueId,
+) -> Option<Action> {
+    if bits != 64 && bits != 32 {
+        return None;
+    }
+    let half = bits / 2;
+    let low_mask = (1u128 << half) - 1;
+    let match_lo = |v: ValueId| -> Option<ValueId> {
+        let def = defining_inst(func, v)?;
+        let ops = func.inst_raw_operands(&def);
+        match def.op {
+            Opcode::ZExt if !ops.is_empty() => {
+                let t = ValueId::new(ops[0]);
+                let tdef = defining_inst(func, t)?;
+                if tdef.op == Opcode::Trunc
+                    && func.value_type(t).and_then(TypeId::int_bits) == Some(half)
+                    && let Some(&orig) = func.inst_raw_operands(&tdef).first()
+                    && func.value_type(ValueId::new(orig)).and_then(TypeId::int_bits) == Some(bits)
+                {
+                    return Some(ValueId::new(orig));
+                }
+                None
+            }
+            Opcode::And if ops.len() >= 2 => {
+                let (x, y) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                if const_int_of(func, y).is_some_and(|(c, _)| c == low_mask) {
+                    Some(x)
+                } else if const_int_of(func, x).is_some_and(|(c, _)| c == low_mask) {
+                    Some(y)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let match_hi = |v: ValueId| -> Option<ValueId> {
+        let def = defining_inst(func, v)?;
+        let ops = func.inst_raw_operands(&def);
+        if def.op != Opcode::Shl
+            || ops.len() < 2
+            || !const_int_of(func, ValueId::new(ops[1])).is_some_and(|(c, _)| c == u128::from(half))
+        {
+            return None;
+        }
+        let sdef = defining_inst(func, ValueId::new(ops[0]))?;
+        let sops = func.inst_raw_operands(&sdef);
+        if sdef.op == Opcode::LShr
+            && sops.len() >= 2
+            && const_int_of(func, ValueId::new(sops[1])).is_some_and(|(c, _)| c == u128::from(half))
+        {
+            return Some(ValueId::new(sops[0]));
+        }
+        None
+    };
+
+    for (lo_v, hi_v) in [(a, b), (b, a)] {
+        if let (Some(x1), Some(x2)) = (match_lo(lo_v), match_hi(hi_v))
+            && x1 == x2
+        {
+            return Some(Action::ReplaceWithValue(x1));
+        }
+    }
+    None
+}
+
 /// Folds constant-amount `Shl`/`LShr`/`AShr` (`0 < sh < bits`) using `KnownBits`
 /// and packed-integer shift patterns.
 pub(super) fn try_fold_shift_pack(

@@ -45,6 +45,7 @@ pub mod repr;
 pub mod rmeta_loader;
 pub mod rustc_compat;
 pub mod simd;
+pub(crate) mod simd_param_lanes;
 pub mod timings;
 pub mod types;
 pub(crate) mod vendor_intrinsics;

@@ -3435,14 +3435,12 @@ impl Assembler {
                     }
                 }
                 return;
-            } else if (w & 0xFFF8_FC00) == 0x2F00_E400
-                || (w & 0xFFF8_FC00) == 0x0F00_E400
-                || (w & 0xFF80_FC00) == 0x0F00_8400
-                || (w & 0xFFFF_FC00) == 0x0E20_5800
-                || (w & 0xFFE0_FC00) == 0x0E20_1C00
+            } else if (w & 0xFFF8_FC00) == 0x2F00_E400 || (w & 0xFFF8_FC00) == 0x0F00_E400
+                || (w & 0xFF80_FC00) == 0x0F00_8400 || (w & 0xFFFF_FC00) == 0x0E20_5800
+                || (w & 0xFFE0_FC00) == 0x0E20_1C00 || (w & 0xFF20_FC00) == 0x0E20_B400
+                || (w & 0xDF20_FC00) == 0x0E20_9400 || (w & 0xFF00_F400) == 0x0F00_C000
+                || (w & 0xFF00_B400) == 0x2F00_0000 || ((w & 0xDF80_FC00) == 0x0F00_0400 && ((w >> 19) & 0xF) != 0)
             {
-                // 64-bit (`Q == 0`) `movi d/8b`, `shrn.{8b,4h,2s}`, `cnt.8b`, `and.8b`
-                // all zero bits `127..64` of `vD`.
                 Some(true)
             } else {
                 let is_pure_int = w == 0xD503_201F
