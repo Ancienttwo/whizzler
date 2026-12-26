@@ -1,17 +1,18 @@
 //! Pass manager (`OptPipeline`), target cost model, [`PreservedAnalyses`],
 //! [`AnalysisCache`], and centralized `-Os`/`-Oz` expansion oracle.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::fmt;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, FuncId, Function, Module, Opcode, RegionKind, Signature, verify_function,
-    verify_module,
+    BlockId, FuncId, Function, ICmpPred, LaneType, Module, Opcode, RegionKind, Signature, VecWidth,
+    verify_function, verify_module,
 };
-use wz_runtime::ContentCache;
-use wz_target::{Arch, CallingConv, OptLevel, SimdWidth, TargetSpec};
+use wz_runtime::{ContentCache, WzPgoProfile};
+use wz_target::{Arch, CallingConv, CpuFeatures, OptLevel, SimdWidth, TargetSpec};
 
 use crate::analysis::{
     CallGraph, CfgInfo, ColdTierMap, DomTree, FnEffectSummary, LoopForest, PostDomTree,
@@ -97,6 +98,7 @@ impl TargetCostModel {
         let (avg_inst_bytes, switch_case_bytes, lut_overhead_bytes) = match target.arch {
             Arch::AArch64 => (4, 8, 20),
             Arch::X86_64 => (4, 10, 24),
+            Arch::Wasm32 => (3, 6, 16),
         };
         Self {
             target,
@@ -129,9 +131,259 @@ impl TargetCostModel {
             base
         }
     }
+
+    /// Returns `true` iff `(op, width, lane, cmp_pred)` is natively legal for
+    /// cross-arch SLP vectorization on `self.target` (zero LLVM fallbacks).
+    pub fn slp_op_legal(
+        &self,
+        op: Opcode,
+        width: VecWidth,
+        lane: LaneType,
+        cmp_pred: Option<ICmpPred>,
+    ) -> bool {
+        // Never emit FP16 vector arithmetic or V512 in SLP.
+        if lane == LaneType::F16 || width == VecWidth::V512 {
+            return false;
+        }
+        // Strictly forbidden cross-arch vector conversions / FP rounding / swizzle.
+        if matches!(
+            op,
+            Opcode::VecSwizzle
+                | Opcode::FCopySign
+                | Opcode::FCeil
+                | Opcode::FFloor
+                | Opcode::FTrunc
+                | Opcode::FRound
+                | Opcode::SExt
+                | Opcode::ZExt
+                | Opcode::Trunc
+                | Opcode::SIToFP
+                | Opcode::UIToFP
+                | Opcode::FPToSI
+                | Opcode::FPToUI
+                | Opcode::FPToSISat
+                | Opcode::FPToUISat
+                | Opcode::FPTrunc
+                | Opcode::FPExt
+        ) {
+            return false;
+        }
+        match self.target.arch {
+            Arch::AArch64 => {
+                if width != VecWidth::V128 {
+                    return false;
+                }
+                if lane.is_int() {
+                    match op {
+                        Opcode::Load
+                        | Opcode::Store
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Neg
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Not
+                        | Opcode::Shl
+                        | Opcode::LShr
+                        | Opcode::AShr
+                        | Opcode::ICmp
+                        | Opcode::Select
+                        | Opcode::VecSelect
+                        | Opcode::VecAddSatS
+                        | Opcode::VecAddSatU
+                        | Opcode::VecSubSatS
+                        | Opcode::VecSubSatU
+                        | Opcode::BitRev => true,
+                        // AArch64 NEON has no `mul.2d` / `mla.2d` / `mls.2d`.
+                        Opcode::Mul => lane != LaneType::I64,
+                        Opcode::Clz => lane != LaneType::I64,
+                        Opcode::Bswap => lane != LaneType::I8,
+                        _ => false,
+                    }
+                } else {
+                    matches!(
+                        op,
+                        Opcode::Load
+                            | Opcode::Store
+                            | Opcode::FAdd
+                            | Opcode::FSub
+                            | Opcode::FMul
+                            | Opcode::FDiv
+                            | Opcode::FNeg
+                            | Opcode::FAbs
+                            | Opcode::FSqrt
+                            | Opcode::FMin
+                            | Opcode::FMax
+                            | Opcode::Fma
+                            | Opcode::FCmp
+                            | Opcode::Select
+                            | Opcode::VecSelect
+                    )
+                }
+            }
+            Arch::X86_64 => {
+                let CpuFeatures::X86_64(f) = self.target.features else {
+                    return false;
+                };
+                if width == VecWidth::V256 {
+                    if lane.is_int() && !f.supports_avx2() {
+                        return false;
+                    }
+                    if lane.is_float() && !f.supports_avx() {
+                        return false;
+                    }
+                    if matches!(op, Opcode::Select | Opcode::VecSelect) && !f.supports_avx2() {
+                        return false;
+                    }
+                }
+                if lane.is_int() {
+                    match op {
+                        Opcode::Load
+                        | Opcode::Store
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Neg
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Not => true,
+                        Opcode::Mul => match lane {
+                            LaneType::I16 => true,
+                            LaneType::I32 => f.sse41 || f.supports_avx2(),
+                            _ => false,
+                        },
+                        Opcode::Shl | Opcode::LShr => {
+                            matches!(lane, LaneType::I16 | LaneType::I32 | LaneType::I64)
+                        }
+                        Opcode::AShr => matches!(lane, LaneType::I16 | LaneType::I32),
+                        Opcode::ICmp => match lane {
+                            LaneType::I8 | LaneType::I16 | LaneType::I32 => true,
+                            LaneType::I64 => f.sse41 || f.supports_avx2(),
+                            _ => false,
+                        },
+                        Opcode::Select | Opcode::VecSelect => {
+                            // Never emit SSE2 i8/i32 min/max (lacks pminsb/pmaxsb/pminsd/pmaxsd).
+                            if !f.sse41
+                                && !f.supports_avx2()
+                                && matches!(lane, LaneType::I8 | LaneType::I32)
+                                && cmp_pred.is_some_and(|p| !matches!(p, ICmpPred::Eq | ICmpPred::Ne))
+                            {
+                                return false;
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    match op {
+                        Opcode::Load
+                        | Opcode::Store
+                        | Opcode::FAdd
+                        | Opcode::FSub
+                        | Opcode::FMul
+                        | Opcode::FDiv
+                        | Opcode::FNeg
+                        | Opcode::FAbs
+                        | Opcode::FSqrt
+                        | Opcode::FMin
+                        | Opcode::FMax
+                        | Opcode::FCmp
+                        | Opcode::Select
+                        | Opcode::VecSelect => true,
+                        Opcode::Fma => f.fma || f.supports_avx512(),
+                        _ => false,
+                    }
+                }
+            }
+            Arch::Wasm32 => false,
+        }
+    }
+
+    /// Estimated scalar cost (in abstract µop units) of one scalar instruction.
+    pub fn slp_scalar_op_cost(&self, op: Opcode, _lane: LaneType) -> u32 {
+        match op {
+            Opcode::Load | Opcode::Store => 2,
+            Opcode::FDiv | Opcode::FSqrt => 6,
+            Opcode::Mul | Opcode::FMul | Opcode::Fma => 2,
+            Opcode::Select => 2,
+            _ => 1,
+        }
+    }
+
+    /// Estimated vector cost (in abstract µop units) of one SIMD instruction.
+    pub fn slp_vec_op_cost(&self, op: Opcode, width: VecWidth, lane: LaneType) -> u32 {
+        let width_scale = match (self.target.arch, width) {
+            (Arch::AArch64, VecWidth::V256) => 2,
+            _ => 1,
+        };
+        let base = match op {
+            Opcode::Load | Opcode::Store => 2,
+            Opcode::FDiv | Opcode::FSqrt => 7,
+            Opcode::Mul | Opcode::FMul | Opcode::Fma => 2,
+            Opcode::Select | Opcode::VecSelect => match self.target.arch {
+                Arch::AArch64 => 2,
+                Arch::X86_64 => 3,
+                Arch::Wasm32 => 2,
+            },
+            Opcode::ICmp => match (self.target.arch, lane) {
+                (Arch::X86_64, LaneType::I64) => 3,
+                _ => 1,
+            },
+            _ => 1,
+        };
+        base * width_scale
+    }
+
+    /// Estimated vector leaf materialization cost for SLP leaves.
+    pub fn slp_pack_cost(
+        &self,
+        width: VecWidth,
+        lane: LaneType,
+        all_const: bool,
+        all_splat: bool,
+        contiguous_loads: bool,
+    ) -> u32 {
+        if contiguous_loads {
+            return self.slp_vec_op_cost(Opcode::Load, width, lane);
+        }
+        if all_const || all_splat {
+            return 2;
+        }
+        let lanes = width.bytes() / lane.bytes();
+        lanes.saturating_mul(2).saturating_add(1)
+    }
+
+    /// Estimated vector horizontal reduction cost (`VecReduceAdd`/`Or`/`And`/`Xor`).
+    pub fn slp_reduce_cost(&self, width: VecWidth, lane: LaneType) -> u32 {
+        let lanes = width.bytes() / lane.bytes();
+        match self.target.arch {
+            Arch::AArch64 => {
+                if lane == LaneType::I64 {
+                    3
+                } else {
+                    4
+                }
+            }
+            Arch::X86_64 => lanes.ilog2().saturating_mul(2).saturating_add(2),
+            Arch::Wasm32 => lanes.saturating_mul(2),
+        }
+    }
 }
 
 /// Configuration for [`OptPipeline`] (`06-wz-opt.md` §1.2).
+/// Optimizer-level Profile-Guided Optimization mode (`TS-1602`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PgoMode {
+    /// PGO completely disabled (default).
+    #[default]
+    Off,
+    /// Instrumentation mode: emit sharded non-atomic MST counters + `.wzpgo` flusher.
+    Record,
+    /// Use mode: apply loaded `.wzpgo` v1 profile to drive hot/cold tiers, inlining, and splitting.
+    Use,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptPipelineConfig {
     pub level: OptLevel,
@@ -153,19 +405,54 @@ pub struct OptPipelineConfig {
     /// Cross-partition external symbols provably guaranteed never to unwind (populated by
     /// ThinLTO from globally sound per-partition summaries; `None` outside cross-partition LTO).
     pub extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    /// PGO operating mode (strictly ignored at `OptLevel::None`).
+    pub pgo_mode: PgoMode,
+    /// Loaded `.wzpgo` v1 profile for `PgoMode::Use`.
+    pub pgo_profile: Option<Arc<WzPgoProfile>>,
+}
+
+/// Resolves the effective optimization level for a single function given the crate/pipeline
+/// level and the function's per-function `meta.opt_level` override.
+///
+/// - `OptLevel::None` skips optimization passes on this function even in release crates.
+/// - `OptLevel::Default` inherits `pipeline_level` (so default-initialized functions inherit
+///   `-O3`, `-Os`, `-Oz`, `-O1`, etc.).
+/// - `OptLevel::Size` enforces size thresholds (`MinSize` if crate root is already `-Oz`).
+/// - `OptLevel::MinSize` enforces `-Oz` thresholds.
+/// - `OptLevel::Aggressive` (`#[optimize(speed)]`) overrides `-Os`/`-Oz`/`-O2`/`-O1` crate root.
+#[inline]
+pub const fn effective_func_opt_level(
+    pipeline_level: OptLevel,
+    func_level: OptLevel,
+) -> OptLevel {
+    match func_level {
+        OptLevel::None => OptLevel::None,
+        OptLevel::Default => pipeline_level,
+        OptLevel::Size => match pipeline_level {
+            OptLevel::MinSize => OptLevel::MinSize,
+            _ => OptLevel::Size,
+        },
+        other => other,
+    }
 }
 
 impl OptPipelineConfig {
-    /// Builds default configuration for `(level, target)`.
-    pub fn for_level(level: OptLevel, target: TargetSpec) -> Self {
-        let max_inline_budget = match level {
+    /// Default upper clamp on inline cost threshold for `level`.
+    #[inline]
+    pub const fn max_inline_budget_for_level(level: OptLevel) -> u32 {
+        match level {
             OptLevel::None => 0,
             OptLevel::MinSize => 12,
             OptLevel::Size => 28,
             OptLevel::Less => 35,
             OptLevel::Default => 220,
             OptLevel::Aggressive => 650,
-        };
+        }
+    }
+
+    /// Builds default configuration for `(level, target)`.
+    pub fn for_level(level: OptLevel, target: TargetSpec) -> Self {
+        let max_inline_budget = Self::max_inline_budget_for_level(level);
         Self {
             level,
             target: TargetCostModel::from_target(target),
@@ -176,13 +463,57 @@ impl OptPipelineConfig {
             allow_uninit_memcpy_scalarize: false,
             threads: 1,
             extern_nounwind: None,
+            pgo_mode: PgoMode::Off,
+            pgo_profile: None,
         }
+    }
+
+    /// Derives the per-function effective pipeline configuration from `func_level`.
+    /// Returns `None` when the function's effective level is `OptLevel::None` (skip passes).
+    /// Borrows `self` with zero allocation in the common case where effective level matches
+    /// `self.level`.
+    #[inline]
+    pub fn for_function(&self, func_level: OptLevel) -> Option<Cow<'_, Self>> {
+        let eff = effective_func_opt_level(self.level, func_level);
+        if eff == OptLevel::None {
+            return None;
+        }
+        if eff == self.level {
+            return Some(Cow::Borrowed(self));
+        }
+        let mut derived = self.clone();
+        derived.level = eff;
+        let level_budget = Self::max_inline_budget_for_level(eff);
+        derived.max_inline_budget = if eff == OptLevel::Aggressive
+            && crate::optimize_for_size(self.level)
+        {
+            level_budget
+        } else if crate::optimize_for_size(eff) {
+            self.max_inline_budget.min(level_budget)
+        } else {
+            level_budget
+        };
+        derived.cold_tier_enabled = matches!(eff, OptLevel::Aggressive | OptLevel::Default);
+        Some(Cow::Owned(derived))
     }
 
     /// Sets the intra-module worker thread count (`>= 1`).
     #[inline]
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);
+        self
+    }
+
+    /// Configures PGO mode and optional profile (automatically disabled at `OptLevel::None`).
+    #[inline]
+    pub fn with_pgo(mut self, mode: PgoMode, profile: Option<Arc<WzPgoProfile>>) -> Self {
+        if self.level.is_optimized() {
+            self.pgo_mode = mode;
+            self.pgo_profile = if mode == PgoMode::Use { profile } else { None };
+        } else {
+            self.pgo_mode = PgoMode::Off;
+            self.pgo_profile = None;
+        }
         self
     }
 }
@@ -205,7 +536,11 @@ impl PreservedAnalyses {
     /// Signals that a `ModulePass` already invalidated every individual `FunctionAnalysisCache`
     /// it mutated, so `AnalysisCache::invalidate_module` must preserve untouched functions' caches.
     pub const FUNC_CACHES_MANAGED: Self = Self(1 << 9);
-    pub const ALL: Self = Self(0x3FF);
+    /// Signals (when returned on a mutating pass, i.e. `preserved != ALL`) that the pass
+    /// removed a stack-slot escape, prompting the pipeline to re-trigger `SroaMem2RegPass`
+    /// and invalidate cached clean bits for `Sroa`/`Gvn`/`Licm`/`DseAdce`.
+    pub const SROA_ESCAPE_CLEARED: Self = Self(1 << 10);
+    pub const ALL: Self = Self(0x7FF);
 
     /// Preserves all CFG-shape analyses (valid when a pass only edits non-terminator instructions).
     pub const CFG_ONLY: Self = Self(
@@ -497,6 +832,11 @@ impl FunctionAnalysisCache {
     #[inline]
     fn clear_clean_passes(&mut self) {
         self.clean_passes = 0;
+    }
+
+    #[inline]
+    fn invalidate_sroa_escape_clean_bits(&mut self) {
+        self.clean_passes &= !(CLEAN_SROA | CLEAN_GVN | CLEAN_LICM | CLEAN_DSE_ADCE);
     }
 
     pub fn cfg(&mut self, func: &Function) -> &CfgInfo {
@@ -948,7 +1288,7 @@ impl OptPipeline {
     pub fn for_level(level: OptLevel, target: TargetSpec) -> Self {
         use crate::passes::{
             CfgSimplifyPass, DseAdcePass, GvnPass, HotFastPathSplitPass, InlinePass,
-            InstCombinePass, InvokeToCallPass, SroaMem2RegPass,
+            InstCombinePass, InvokeToCallPass, PgoApplyPass, PgoInstrumentPass, SroaMem2RegPass,
         };
 
         let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
@@ -960,6 +1300,8 @@ impl OptPipeline {
                 pipe.add_function_pass(SroaMem2RegPass);
                 pipe.add_function_pass(InstCombinePass);
                 pipe.add_function_pass(DseAdcePass);
+                pipe.add_module_pass(PgoInstrumentPass);
+                pipe.add_module_pass(PgoApplyPass);
             }
             OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
                 // Early canonicalization
@@ -968,7 +1310,9 @@ impl OptPipeline {
                 pipe.add_function_pass(InstCombinePass);
                 pipe.add_function_pass(GvnPass);
                 pipe.add_function_pass(DseAdcePass);
-                if level == OptLevel::Aggressive {
+                pipe.add_module_pass(PgoInstrumentPass);
+                pipe.add_module_pass(PgoApplyPass);
+                if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
                     pipe.add_module_then_cleanup(
                         HotFastPathSplitPass,
                         vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1052,7 +1396,7 @@ impl OptPipeline {
                 Box::new(DseAdcePass),
             ],
         );
-        if level == OptLevel::Aggressive {
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_module_then_cleanup(
                 HotFastPathSplitPass,
                 vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1195,15 +1539,21 @@ impl OptPipeline {
 
     fn add_post_lto_late_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
-            BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
-            ColdSlotPromotePass, DseAdcePass, FillMemsetPass, FuseProducerConsumerPass, GvnPass,
-            HeapOptPass, InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass,
-            MergeColdPanicsPass, MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass,
-            OnceLockCsePass, PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass,
-            SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
-            SwitchBitTestPass, SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
+            BisimulationIcfPass, BufferAppendBatchPass, ByteReductionsPass, CarriedValuesPass,
+            CfgSimplifyPass, ColdSlotPromotePass, DseAdcePass, FillMemsetPass,
+            FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
+            LatePgoInlinePass, LicmPass, LoadJoinPass, LoopRotatePass, MergeColdPanicsPass,
+            MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass, OnceLockCsePass,
+            PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass, SimdLoopVecPass,
+            SinkColdDefsPass, SlpVectorizePass, SroaMem2RegPass, StackColoringPass,
+            SwitchBitTestPass, SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass, X86VecExtPass,
         };
 
+        // Late PGO hot inline round right before HeapOptPass (strictly no-op unless PgoMode::Use).
+        pipe.add_module_then_cleanup(
+            LatePgoInlinePass,
+            vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
+        );
         if level == OptLevel::Aggressive {
             pipe.add_function_then_cleanup(
                 HeapOptPass,
@@ -1241,6 +1591,7 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(InstCombinePass, vec![Box::new(SroaMem2RegPass)]);
         }
         pipe.add_function_pass(NarrowCopiesPass);
+        pipe.add_function_pass(LoadJoinPass);
         pipe.add_function_pass(CarriedValuesPass);
         if target.arch == Arch::X86_64 {
             if matches!(level, OptLevel::Aggressive) {
@@ -1261,6 +1612,9 @@ impl OptPipeline {
             pipe.add_function_pass(FillMemsetPass);
         }
         pipe.add_function_pass(ByteReductionsPass);
+        if target.arch == Arch::X86_64 && level.allows_wide_vectorization() {
+            pipe.add_function_pass(X86VecExtPass);
+        }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(
                 TinyConstLoopUnrollPass,
@@ -1268,6 +1622,10 @@ impl OptPipeline {
                     Box::new(CfgSimplifyPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass),
                     Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
                 ],
+            );
+            pipe.add_function_then_cleanup(
+                BufferAppendBatchPass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             if level == OptLevel::Aggressive {
                 pipe.add_module_then_cleanup(
@@ -1313,6 +1671,11 @@ impl OptPipeline {
                     Box::new(LicmPass),
                     Box::new(InstCombinePass),
                     Box::new(GvnPass),
+                    // One dirty-gated post-exit-threading SIMD retry (runs ONLY on functions
+                    // mutated by `LoopRotatePass`, zero overhead on untouched functions).
+                    Box::new(SimdLoopVecPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
                 ],
             );
         }
@@ -1359,6 +1722,19 @@ impl OptPipeline {
                 ],
             );
         }
+        // Run SLP vectorization AFTER `ColdSlotPromotePass` and `NarrowLoopArrayPass` so wide
+        // vector stores/loads never inhibit late SROA / cold-slot scalar promotion of structs
+        // like `VecDeque` (`head`/`len` zero-init).
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_function_then_cleanup(
+                SlpVectorizePass,
+                vec![
+                    Box::new(InstCombinePass),
+                    Box::new(GvnPass),
+                    Box::new(DseAdcePass),
+                ],
+            );
+        }
         // Release size & pre-backend late passes (collapse any Invoke sites newly proven
         // nounwind by late opts before SwitchLut/BisimulationIcf merge drop_glue functions).
         pipe.add_module_pass(InvokeToCallPass);
@@ -1381,7 +1757,7 @@ impl OptPipeline {
     pub fn for_pre_lto(level: OptLevel, target: TargetSpec) -> Self {
         use crate::passes::{
             CfgSimplifyPass, DseAdcePass, InlinePass, InstCombinePass, InvokeToCallPass,
-            SroaMem2RegPass,
+            PgoApplyPass, PgoInstrumentPass, SroaMem2RegPass,
         };
 
         let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
@@ -1392,6 +1768,8 @@ impl OptPipeline {
         pipe.add_function_pass(SroaMem2RegPass);
         pipe.add_function_pass(InstCombinePass);
         pipe.add_function_pass(DseAdcePass);
+        pipe.add_module_pass(PgoInstrumentPass);
+        pipe.add_module_pass(PgoApplyPass);
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_module_then_cleanup(
                 InlinePass,
@@ -1418,6 +1796,13 @@ impl OptPipeline {
     #[inline]
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.config.threads = threads.max(1);
+        self
+    }
+
+    /// Configures PGO mode and optional profile on this pipeline (ignored at `OptLevel::None`).
+    #[inline]
+    pub fn with_pgo(mut self, mode: PgoMode, profile: Option<Arc<WzPgoProfile>>) -> Self {
+        self.config = self.config.with_pgo(mode, profile);
         self
     }
 
@@ -1478,14 +1863,32 @@ impl OptPipeline {
                 details: format!("unknown or extern function {func_id}"),
             });
         };
+        let Some(fn_cfg) = cfg.for_function(func.meta.opt_level) else {
+            return Ok(PreservedAnalyses::ALL);
+        };
         analyses.fresh_cfg_dom = false;
         let preserved = pass
-            .run(func, None, cfg, analyses)
+            .run(func, None, &fn_cfg, analyses)
             .map_err(|details| OptError::PassFailed {
                 pass: pass.name().to_owned(),
                 details,
             })?;
         analyses.invalidate(preserved);
+        if preserved != PreservedAnalyses::ALL
+            && preserved.contains(PreservedAnalyses::SROA_ESCAPE_CLEARED)
+        {
+            analyses.invalidate_sroa_escape_clean_bits();
+            if pass.name() != "sroa-mem2reg" {
+                let sroa_pres = crate::passes::SroaMem2RegPass
+                    .run(func, None, &fn_cfg, analyses)
+                    .map_err(|details| OptError::PassFailed {
+                        pass: "sroa-mem2reg".to_owned(),
+                        details,
+                    })?;
+                analyses.invalidate(sroa_pres);
+                analyses.invalidate_sroa_escape_clean_bits();
+            }
+        }
         if cfg.verify_each {
             verify_function(module, func_id).map_err(|errs| OptError::VerifyFailed {
                 pass: pass.name().to_owned(),
@@ -1807,7 +2210,13 @@ impl OptPipeline {
 fn pass_needs_module_effects(name: &str) -> bool {
     matches!(
         name,
-        "gvn" | "licm" | "dse-adce" | "heap-opt" | "stack-coloring"
+        "gvn"
+            | "licm"
+            | "dse-adce"
+            | "heap-opt"
+            | "stack-coloring"
+            | "load-join"
+            | "buffer-append-batch"
     )
 }
 
@@ -2145,6 +2554,9 @@ fn run_single_function_pass_seq(
     let pass_name = pass.name();
     let mut dirty_indices = Vec::new();
     for &fi in active_indices {
+        let Some(fn_cfg) = config.for_function(module.functions[fi].meta.opt_level) else {
+            continue;
+        };
         let fid = module.functions[fi].id;
         if cache
             .funcs
@@ -2166,7 +2578,7 @@ fn run_single_function_pass_seq(
         fcache.fresh_cfg_dom = false;
         let had_calls = !placeholder.aux_calls.is_empty();
         let t0 = timer.start();
-        let res = pass.run(placeholder, Some(module), config, fcache);
+        let res = pass.run(placeholder, Some(module), &fn_cfg, fcache);
         let dt = t0.map(|t| t.elapsed());
         let reached_fp = fcache.take_fixpoint_reached();
         let has_calls_after = !placeholder.aux_calls.is_empty();
@@ -2191,6 +2603,8 @@ fn run_single_function_pass_seq(
         // (recomputed only when a ModulePass alters the call graph).
         // Likewise, if a function had zero calls before and after the pass,
         // the module-wide call graph cannot have changed.
+        let escape_cleared = preserved != PreservedAnalyses::ALL
+            && preserved.contains(PreservedAnalyses::SROA_ESCAPE_CLEARED);
         let mut eff_preserved = preserved.union(PreservedAnalyses::EFFECTS);
         if !had_calls && !has_calls_after {
             eff_preserved = eff_preserved.union(PreservedAnalyses::CALL_GRAPH);
@@ -2203,11 +2617,52 @@ fn run_single_function_pass_seq(
         } else {
             let fc = cache.func_cache(fid);
             fc.clear_clean_passes();
-            if reached_fp {
+            if reached_fp && !escape_cleared {
                 fc.mark_pass_clean(pass_name, &module.functions[fi], module, summary_gens);
+            }
+            if escape_cleared {
+                fc.invalidate_sroa_escape_clean_bits();
             }
         }
         stats.passes_executed += 1;
+
+        // Re-trigger `SroaMem2RegPass` immediately when a pass cleared a stack-slot escape.
+        if escape_cleared && pass_name != "sroa-mem2reg" {
+            let sroa_sigs = shared_sigs
+                .clone()
+                .unwrap_or_else(|| cache.func_sigs_arc(module));
+            placeholder.id = fid;
+            placeholder.meta = module.functions[fi].meta.clone();
+            std::mem::swap(&mut module.functions[fi], placeholder);
+            let fcache = cache.func_cache(fid);
+            fcache.set_module_effects(shared_effects.clone());
+            fcache.set_func_sigs(Some(sroa_sigs));
+            fcache.fixpoint_reached = false;
+            fcache.fresh_cfg_dom = false;
+            let sroa_had_calls = !placeholder.aux_calls.is_empty();
+            let t_sroa = timer.start();
+            let sroa_res =
+                crate::passes::SroaMem2RegPass.run(placeholder, Some(module), &fn_cfg, fcache);
+            let sroa_dt = t_sroa.map(|t| t.elapsed());
+            let sroa_has_calls_after = !placeholder.aux_calls.is_empty();
+            fcache.set_func_sigs(None);
+            std::mem::swap(&mut module.functions[fi], placeholder);
+            let sroa_pres = sroa_res.map_err(|details| OptError::PassFailed {
+                pass: "sroa-mem2reg".to_owned(),
+                details,
+            })?;
+            if let Some(sroa_dt) = sroa_dt {
+                timer.record("sroa-mem2reg", sroa_dt, sroa_pres == PreservedAnalyses::ALL);
+            }
+            let mut sroa_eff = sroa_pres.union(PreservedAnalyses::EFFECTS);
+            if !sroa_had_calls && !sroa_has_calls_after {
+                sroa_eff = sroa_eff.union(PreservedAnalyses::CALL_GRAPH);
+            }
+            cache.invalidate_function(fid, sroa_eff);
+            let fc = cache.func_cache(fid);
+            fc.invalidate_sroa_escape_clean_bits();
+            stats.passes_executed += 1;
+        }
     }
     Ok(dirty_indices)
 }
@@ -2371,6 +2826,9 @@ fn run_function_passes_parallel(
         let mut executed_passes = 0usize;
 
         for (fi, func, fcache) in &mut items {
+            let Some(fn_cfg) = config.for_function(func.meta.opt_level) else {
+                continue;
+            };
             for (pi, pass) in passes_ref.iter().enumerate() {
                 let pass_name = pass.name();
                 if fcache.is_pass_clean(pass_name, func, module_ref, summary_gens) {
@@ -2389,7 +2847,7 @@ fn run_function_passes_parallel(
                 fcache.fresh_cfg_dom = false;
                 let had_calls = !func.aux_calls.is_empty();
                 let t0 = opt_time.then(std::time::Instant::now);
-                let res = pass.run(func, Some(module_ref), config, fcache);
+                let res = pass.run(func, Some(module_ref), &fn_cfg, fcache);
                 let dt = t0.map(|t| t.elapsed());
                 let reached_fp = fcache.take_fixpoint_reached();
                 let has_calls_after = !func.aux_calls.is_empty();
@@ -2414,6 +2872,8 @@ fn run_function_passes_parallel(
                                 dirty.push(*fi);
                             }
                         }
+                        let escape_cleared = preserved != PreservedAnalyses::ALL
+                            && preserved.contains(PreservedAnalyses::SROA_ESCAPE_CLEARED);
                         let mut eff_preserved = preserved.union(PreservedAnalyses::EFFECTS);
                         if !had_calls && !has_calls_after {
                             eff_preserved = eff_preserved.union(PreservedAnalyses::CALL_GRAPH);
@@ -2423,8 +2883,11 @@ fn run_function_passes_parallel(
                             fcache.mark_pass_clean(pass_name, func, module_ref, summary_gens);
                         } else {
                             fcache.clear_clean_passes();
-                            if reached_fp {
+                            if reached_fp && !escape_cleared {
                                 fcache.mark_pass_clean(pass_name, func, module_ref, summary_gens);
+                            }
+                            if escape_cleared {
+                                fcache.invalidate_sroa_escape_clean_bits();
                             }
                         }
                         if !eff_preserved.contains(PreservedAnalyses::CALL_GRAPH) {
@@ -2432,6 +2895,54 @@ fn run_function_passes_parallel(
                         }
                         if !eff_preserved.contains(PreservedAnalyses::CFG) {
                             invalidated_cfg = true;
+                        }
+                        if escape_cleared && pass_name != "sroa-mem2reg" {
+                            fcache.set_module_effects(s.effects.clone());
+                            fcache.set_func_sigs(s.sigs.clone());
+                            fcache.fixpoint_reached = false;
+                            fcache.fresh_cfg_dom = false;
+                            let sroa_had_calls = !func.aux_calls.is_empty();
+                            let sroa_res = crate::passes::SroaMem2RegPass.run(
+                                func,
+                                Some(module_ref),
+                                &fn_cfg,
+                                fcache,
+                            );
+                            let sroa_has_calls_after = !func.aux_calls.is_empty();
+                            fcache.set_func_sigs(None);
+                            match sroa_res {
+                                Ok(sroa_pres) => {
+                                    executed_passes += 1;
+                                    let mut sroa_eff =
+                                        sroa_pres.union(PreservedAnalyses::EFFECTS);
+                                    if !sroa_had_calls && !sroa_has_calls_after {
+                                        sroa_eff =
+                                            sroa_eff.union(PreservedAnalyses::CALL_GRAPH);
+                                    }
+                                    fcache.invalidate(sroa_eff);
+                                    fcache.invalidate_sroa_escape_clean_bits();
+                                    if !sroa_eff.contains(PreservedAnalyses::CALL_GRAPH) {
+                                        invalidated_call_graph = true;
+                                    }
+                                    if !sroa_eff.contains(PreservedAnalyses::CFG) {
+                                        invalidated_cfg = true;
+                                    }
+                                }
+                                Err(details) => {
+                                    let err = OptError::PassFailed {
+                                        pass: "sroa-mem2reg".to_owned(),
+                                        details,
+                                    };
+                                    let take_err = match &first_err {
+                                        None => true,
+                                        Some((epi, efi, _)) => (pi, *fi) < (*epi, *efi),
+                                    };
+                                    if take_err {
+                                        first_err = Some((pi, *fi, err));
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         if gate_rest_on_first && pi == 0 && preserved == PreservedAnalyses::ALL {
                             break;
@@ -2638,813 +3149,5 @@ fn format_verify_errors(errs: &[wz_ir::VerifyError]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use wz_ir::{ModuleBuilder, TypeId};
-    use wz_target::{CallingConv, OptLevel, TargetSpec};
-
-    use super::*;
-
-    struct RecordEffectsPass {
-        name: &'static str,
-        return_preserved: PreservedAnalyses,
-        seen_ptrs: Arc<Mutex<Vec<usize>>>,
-    }
-
-    impl FunctionPass for RecordEffectsPass {
-        fn name(&self) -> &'static str {
-            self.name
-        }
-
-        fn run(
-            &self,
-            _func: &mut Function,
-            _module: Option<&Module>,
-            _cfg: &OptPipelineConfig,
-            analyses: &mut FunctionAnalysisCache,
-        ) -> Result<PreservedAnalyses, String> {
-            if let Some(arc) = analyses.module_effects_arc() {
-                self.seen_ptrs
-                    .lock()
-                    .unwrap()
-                    .push(Arc::as_ptr(&arc) as usize);
-            }
-            Ok(self.return_preserved)
-        }
-    }
-
-    #[test]
-    fn function_then_cleanup_preserves_module_effects_arc() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function("f", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
-        {
-            let mut fb = mb.build_function(fid);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let p0 = fb.param(0);
-            fb.ret(&[p0]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut pipe =
-            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
-        // Main pass uses effects (`"heap-opt"`) and returns `NONE` (triggering cleanup).
-        // Cleanup pass returns `NONE` (like `CfgSimplifyPass`) followed by `"dse-adce"`.
-        // Post-stage `"gvn"` also reads effects. All three effects readers must share
-        // the exact same `Arc` allocation without recomputing `analysis:effects`.
-        pipe.add_function_then_cleanup(
-            RecordEffectsPass {
-                name: "heap-opt",
-                return_preserved: PreservedAnalyses::NONE,
-                seen_ptrs: Arc::clone(&seen),
-            },
-            vec![
-                Box::new(RecordEffectsPass {
-                    name: "cfg-simplify",
-                    return_preserved: PreservedAnalyses::NONE,
-                    seen_ptrs: Arc::clone(&seen),
-                }),
-                Box::new(RecordEffectsPass {
-                    name: "dse-adce",
-                    return_preserved: PreservedAnalyses::NONE,
-                    seen_ptrs: Arc::clone(&seen),
-                }),
-            ],
-        );
-        pipe.add_function_pass(RecordEffectsPass {
-            name: "gvn",
-            return_preserved: PreservedAnalyses::ALL,
-            seen_ptrs: Arc::clone(&seen),
-        });
-
-        pipe.run_module(&mut module, None).unwrap();
-
-        let ptrs = seen.lock().unwrap();
-        assert_eq!(
-            ptrs.len(),
-            3,
-            "expected heap-opt, cleanup dse-adce, and post gvn to each receive module effects"
-        );
-        assert_eq!(
-            ptrs[0], ptrs[1],
-            "FunctionThenCleanup cleanup returning NONE must not invalidate EFFECTS before dse-adce"
-        );
-        assert_eq!(
-            ptrs[0], ptrs[2],
-            "FunctionThenCleanup cleanup must preserve EFFECTS across stage boundary"
-        );
-    }
-
-    fn build_48_func_opt_module(target: TargetSpec) -> Module {
-        use wz_ir::{ICmpPred, InstFlags, Opcode};
-
-        let mut mb = ModuleBuilder::new(target);
-        let mut fids = Vec::with_capacity(48);
-        for i in 0..48usize {
-            let fid = mb.declare_function(
-                format!("opt_fn_{i}"),
-                vec![TypeId::I64, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            fids.push(fid);
-        }
-        for (i, &fid) in fids.iter().enumerate() {
-            let mut fb = mb.build_function(fid);
-            let entry = fb.create_block();
-            let then_bb = fb.create_block();
-            let else_bb = fb.create_block();
-            let merge = fb.create_block();
-
-            let slot = fb.create_slot(8, 8);
-            fb.switch_to_block(entry);
-            let a = fb.param(0);
-            let b = fb.param(1);
-            let slot_ptr = fb.addr_of_slot(slot);
-            fb.store(slot_ptr, a, 8);
-            let mut acc = fb.load(slot_ptr, TypeId::I64, 8);
-
-            // Mix live arithmetic, redundant expressions (for GVN), and dead ops (for ADCE)
-            // so total_insts >= 2048 across 48 functions and multiple optimization passes mutate IR.
-            let steps = 14 + (i % 4) * 4;
-            for step in 0..steps {
-                let c = fb.const_int(
-                    TypeId::I64,
-                    ((i as u64 * 11) + (step as u64 * 7) + 3) as u128,
-                );
-                let s1 = fb.add(acc, c);
-                let s2 = fb.add(acc, c); // redundant for GVN
-                let dead = fb.binop(Opcode::Xor, InstFlags::NONE, s2, c);
-                let _ = fb.sub(dead, s1); // dead for ADCE
-                acc = fb.binop(Opcode::Xor, InstFlags::NONE, s1, b);
-            }
-            // Constant branch on even functions (folded by SCCP/CfgSimplify), dynamic on odd.
-            let cond = if i % 2 == 0 {
-                let k1 = fb.const_int(TypeId::I64, 5);
-                let k2 = fb.const_int(TypeId::I64, 3);
-                fb.icmp(ICmpPred::Sgt, k1, k2)
-            } else {
-                fb.icmp(ICmpPred::Slt, acc, b)
-            };
-            fb.branch(cond, then_bb, else_bb);
-
-            fb.switch_to_block(then_bb);
-            let v1 = fb.add(acc, b);
-            let v1_call = if i > 0 && i % 6 == 0 {
-                let prev = fids[i - 1];
-                fb.call(prev, &[v1, b], TypeId::I64, None, None)
-                    .expect("call returns i64")
-            } else {
-                v1
-            };
-            fb.jump(merge);
-
-            fb.switch_to_block(else_bb);
-            let v2 = fb.sub(acc, b);
-            fb.jump(merge);
-
-            fb.switch_to_block(merge);
-            let (_, out) = fb.phi(TypeId::I64, &[(then_bb, v1_call), (else_bb, v2)]);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        mb.finish()
-    }
-
-    #[test]
-    fn parallel_opt_pipeline_is_bit_identical_to_single_thread() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let base = build_48_func_opt_module(target);
-        let total_insts: usize = base.functions.iter().map(|f| f.insts.len()).sum();
-        assert_eq!(base.functions.len(), 48);
-        assert!(
-            total_insts >= 2048,
-            "test module must exceed parallel gate (got {total_insts} insts)"
-        );
-
-        // Test both fused (`verify_each = false`) and per-pass (`verify_each = true`) modes.
-        for verify_each in [false, true] {
-            let mut m1 = base.clone();
-            let mut p1 = OptPipeline::for_level(OptLevel::Aggressive, target).with_threads(1);
-            p1.config_mut().verify_each = verify_each;
-            let s1 = p1.run_module(&mut m1, None).expect("1-thread opt failed");
-            wz_ir::verify_module(&m1).expect("1-thread output must verify");
-
-            let mut m4 = base.clone();
-            let mut p4 = OptPipeline::for_level(OptLevel::Aggressive, target).with_threads(4);
-            p4.config_mut().verify_each = verify_each;
-            let s4 = p4.run_module(&mut m4, None).expect("4-thread opt failed");
-            wz_ir::verify_module(&m4).expect("4-thread output must verify");
-
-            assert_eq!(
-                s1, s4,
-                "PassStats must match (verify_each={verify_each})"
-            );
-            assert_eq!(
-                wz_ir::print_module(&m1),
-                wz_ir::print_module(&m4),
-                "printed IR must be identical between 1 and 4 threads (verify_each={verify_each})"
-            );
-            assert_eq!(
-                m1, m4,
-                "Module IR structures must be bit-identical between 1 and 4 threads (verify_each={verify_each})"
-            );
-        }
-    }
-
-    #[test]
-    fn parallel_fusion_splits_before_effects_when_effects_uncached() {
-        use wz_ir::{InstFlags, Opcode, Signature};
-
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-
-        let impure_ext = mb.declare_extern(
-            "external_side_effect",
-            Signature::new(Vec::new(), Vec::new(), CallingConv::C),
-        );
-        let callee_fid = mb.declare_function(
-            "callee_with_dead_impure_branch",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let caller_fid = mb.declare_function(
-            "caller_with_dead_call",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let mut pad_fids = Vec::with_capacity(46);
-        for i in 0..46usize {
-            pad_fids.push(mb.declare_function(
-                format!("pad_fn_{i}"),
-                vec![TypeId::I64, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            ));
-        }
-
-        // Callee has a constant-false branch calling an impure extern function.
-        // Once `cfg-simplify` prunes the dead branch, `callee` becomes pure (`readnone + nounwind + willreturn`).
-        {
-            let mut fb = mb.build_function(callee_fid);
-            let entry = fb.create_block();
-            let dead_impure = fb.create_block();
-            let live_pure = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let x = fb.param(0);
-            let zero = fb.const_int(TypeId::I1, 0);
-            fb.branch(zero, dead_impure, live_pure);
-
-            fb.switch_to_block(dead_impure);
-            let _ = fb.call(impure_ext, &[], TypeId::VOID, None, None);
-            fb.jump(live_pure);
-
-            fb.switch_to_block(live_pure);
-            let k = fb.const_int(TypeId::I64, 42);
-            let out = fb.add(x, k);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-
-        // Caller makes a dead call to `callee_with_dead_impure_branch` (result unused).
-        // `dse-adce` can eliminate this call ONLY if `analysis:effects` runs AFTER `cfg-simplify`.
-        {
-            let mut fb = mb.build_function(caller_fid);
-            let entry = fb.create_block();
-            fb.switch_to_block(entry);
-            let x = fb.param(0);
-            let _unused = fb.call(callee_fid, &[x], TypeId::I64, None, None);
-            fb.ret(&[x]);
-            fb.finish();
-        }
-
-        // Padding functions so total functions == 48 (>= 32) and total_insts >= 2048.
-        for (i, &fid) in pad_fids.iter().enumerate() {
-            let mut fb = mb.build_function(fid);
-            let entry = fb.create_block();
-            fb.switch_to_block(entry);
-            let mut acc = fb.param(0);
-            let b = fb.param(1);
-            for step in 0..16usize {
-                let c = fb.const_int(TypeId::I64, ((i * 19) + (step * 3) + 1) as u128);
-                let tmp = fb.add(acc, c);
-                acc = fb.binop(Opcode::Xor, InstFlags::NONE, tmp, b);
-            }
-            fb.ret(&[acc]);
-            fb.finish();
-        }
-
-        let base = mb.finish();
-        let total_insts: usize = base.functions.iter().map(|f| f.insts.len()).sum();
-        assert_eq!(base.functions.len(), 48);
-        assert!(
-            total_insts >= 2048,
-            "regression module must exceed parallel gate (got {total_insts} insts)"
-        );
-
-        let build_pipe = |threads: usize| {
-            let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target)
-                .with_threads(threads);
-            cfg.verify_each = false;
-            let mut pipe = OptPipeline::empty(cfg);
-            pipe.add_function_pass(crate::passes::CfgSimplifyPass);
-            pipe.add_function_pass(crate::passes::DseAdcePass);
-            pipe
-        };
-
-        let mut m1 = base.clone();
-        let s1 = build_pipe(1).run_module(&mut m1, None).expect("1-thread opt failed");
-        wz_ir::verify_module(&m1).expect("1-thread output must verify");
-
-        let mut m4 = base.clone();
-        let s4 = build_pipe(4).run_module(&mut m4, None).expect("4-thread opt failed");
-        wz_ir::verify_module(&m4).expect("4-thread output must verify");
-
-        assert_eq!(s1, s4, "PassStats must match between 1 and 4 threads");
-        assert_eq!(
-            wz_ir::print_module(&m1),
-            wz_ir::print_module(&m4),
-            "printed IR must be bit-identical when effects are uncached before fusion"
-        );
-        assert_eq!(m1, m4, "Module IR must be bit-identical between 1 and 4 threads");
-
-        let live_call_count = |m: &Module, fid: FuncId| {
-            let f = m.defined_func(fid).unwrap();
-            let mut count = 0usize;
-            for bi in 0..f.blocks.len() {
-                for iid in f.block_insts(wz_ir::BlockId::from_usize(bi)) {
-                    if f.insts[iid.index()].op == Opcode::Call {
-                        count += 1;
-                    }
-                }
-            }
-            count
-        };
-        assert_eq!(
-            live_call_count(&m1, callee_fid),
-            0,
-            "1-thread cfg-simplify must prune the dead impure branch in callee"
-        );
-        assert_eq!(
-            live_call_count(&m1, caller_fid),
-            0,
-            "1-thread dse-adce must eliminate dead call after cfg-simplify prunes impure branch"
-        );
-        assert_eq!(
-            live_call_count(&m4, caller_fid),
-            0,
-            "4-thread dse-adce must eliminate dead call after cfg-simplify prunes impure branch"
-        );
-    }
-
-    #[test]
-    fn parallel_six_newly_unlocked_passes_match_sequential() {
-        use wz_ir::{ICmpPred, InstFlags, Opcode, Signature};
-
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-
-        let ro_callee = mb.declare_function(
-            "ro_helper",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let tail_target = mb.declare_function(
-            "tail_callee",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let tail_caller = mb.declare_function(
-            "tail_caller",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let licm_fn = mb.declare_function(
-            "licm_with_ro_call",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let cold_panic = mb.declare_extern(
-            "core::panicking::panic",
-            Signature::new(Vec::new(), Vec::new(), CallingConv::C),
-        );
-
-        {
-            let mut fb = mb.build_function(ro_callee);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let one = fb.const_int(TypeId::I64, 1);
-            let out = fb.add(fb.param(0), one);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        {
-            let mut fb = mb.build_function(tail_target);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let two = fb.const_int(TypeId::I64, 2);
-            let out = fb.add(fb.param(0), two);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        {
-            let mut fb = mb.build_function(tail_caller);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let r = fb.call(tail_target, &[fb.param(0)], TypeId::I64, None, None).unwrap();
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        {
-            let mut fb = mb.build_function(licm_fn);
-            let [ph, hdr, body, exit] = std::array::from_fn(|_| fb.create_block());
-            let (p, n) = (fb.param(0), fb.param(1));
-            fb.switch_to_block(ph);
-            let [zero, one] = [0u128, 1].map(|v| fb.const_int(TypeId::I64, v));
-            let enter = fb.icmp(ICmpPred::Slt, zero, n);
-            fb.branch(enter, hdr, exit);
-
-            fb.switch_to_block(hdr);
-            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            fb.jump(body);
-
-            fb.switch_to_block(body);
-            let inv = fb.load(p, TypeId::I64, 8);
-            let helper_v = fb.call(ro_callee, &[i], TypeId::I64, None, None).unwrap();
-            let step_sum = fb.add(inv, helper_v);
-            let next_acc = fb.add(acc, step_sum);
-            let next_i = fb.add(i, one);
-            let cont = fb.icmp(ICmpPred::Slt, next_i, n);
-            fb.add_phi_incoming(i_phi, body, next_i);
-            fb.add_phi_incoming(acc_phi, body, next_acc);
-            fb.branch(cont, hdr, exit);
-
-            fb.switch_to_block(exit);
-            let (_, total) = fb.phi(TypeId::I64, &[(ph, zero), (body, next_acc)]);
-            fb.ret(&[total]);
-            fb.finish();
-        }
-
-        // Pad to 48 functions and >= 2048 instructions so all 6 passes execute in parallel.
-        for i in 0..44usize {
-            let fid = mb.declare_function(
-                format!("pad_six_{i}"),
-                vec![TypeId::I64, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            let mut fb = mb.build_function(fid);
-            let entry = fb.create_block();
-            let cold_bb = fb.create_block();
-            let ok_bb = fb.create_block();
-            fb.switch_to_block(entry);
-            let mut acc = fb.param(0);
-            let b = fb.param(1);
-            for step in 0..16usize {
-                let c = fb.const_int(TypeId::I64, ((i * 13) + (step * 5) + 1) as u128);
-                let t = fb.add(acc, c);
-                acc = fb.binop(Opcode::Xor, InstFlags::NONE, t, b);
-            }
-            let z = fb.const_int(TypeId::I64, 0);
-            let is_bad = fb.icmp(ICmpPred::Eq, b, z);
-            fb.branch(is_bad, cold_bb, ok_bb);
-
-            fb.switch_to_block(cold_bb);
-            let _ = fb.call(cold_panic, &[], TypeId::VOID, None, None);
-            fb.unreachable();
-
-            fb.switch_to_block(ok_bb);
-            fb.ret(&[acc]);
-            fb.finish();
-        }
-
-        let base = mb.finish();
-        assert!(base.functions.len() >= 32);
-        let total_insts: usize = base.functions.iter().map(|f| f.insts.len()).sum();
-        assert!(total_insts >= 2048);
-
-        let build_pipe = |threads: usize| {
-            let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target)
-                .with_threads(threads);
-            cfg.verify_each = false;
-            let mut pipe = OptPipeline::empty(cfg);
-            pipe.add_function_pass(crate::passes::TailRecPass);
-            pipe.add_function_pass(crate::passes::LicmPass);
-            pipe.add_function_pass(crate::passes::HeapOptPass);
-            pipe.add_function_pass(crate::passes::PrefixScanPass);
-            pipe.add_function_pass(crate::passes::ByteReductionsPass);
-            pipe.add_function_pass(crate::passes::ScanUnrollPass);
-            pipe
-        };
-
-        let mut m1 = base.clone();
-        let s1 = build_pipe(1).run_module(&mut m1, None).unwrap();
-        wz_ir::verify_module(&m1).unwrap();
-
-        let mut m4 = base.clone();
-        let s4 = build_pipe(4).run_module(&mut m4, None).unwrap();
-        wz_ir::verify_module(&m4).unwrap();
-
-        assert_eq!(s1, s4);
-        assert_eq!(m1, m4, "parallel execution of all 6 newly unlocked passes must match 1-thread");
-
-        // Confirm `tail_rec` actually marked `TailCall` in parallel mode.
-        let tc = m4.defined_func(tail_caller).unwrap();
-        let has_tail_call = (0..tc.blocks.len()).any(|bi| {
-            tc.block_insts(wz_ir::BlockId::from_usize(bi))
-                .any(|iid| tc.insts[iid.index()].op == Opcode::TailCall)
-        });
-        assert!(has_tail_call, "parallel TailRecPass must mark TailCall using precomputed func_sigs");
-    }
-
-    #[test]
-    fn arm64_o3_omits_multiversion_and_trailing_gvn_dirty_gates_clean_functions() {
-        let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let x86 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-
-        let arm_pipe = OptPipeline::for_level(OptLevel::Aggressive, arm64);
-        let x86_pipe = OptPipeline::for_level(OptLevel::Aggressive, x86);
-
-        let has_multiversion = |pipe: &OptPipeline| {
-            pipe.stages.iter().any(|s| match s {
-                PipelineStage::Module(p) | PipelineStage::ModuleThenCleanup { pass: p, .. } => {
-                    p.name() == "multiversion-x86"
-                }
-                _ => false,
-            })
-        };
-        assert!(
-            !has_multiversion(&arm_pipe),
-            "ARM64 -O3 pipeline must omit MultiversionX86Pass"
-        );
-        assert!(
-            has_multiversion(&x86_pipe),
-            "x86-64 -O3 pipeline must retain MultiversionX86Pass"
-        );
-
-        let has_dirty_gated_trailing_gvn = arm_pipe.stages.iter().any(|s| match s {
-            PipelineStage::FunctionThenCleanup { pass, cleanup } => {
-                pass.name() == "instcombine"
-                    && cleanup.iter().any(|p| p.name() == "gvn")
-            }
-            _ => false,
-        });
-        assert!(
-            has_dirty_gated_trailing_gvn,
-            "-O3 pipeline must dirty-gate trailing GvnPass behind InstCombinePass"
-        );
-    }
-
-    #[test]
-    fn post_lto_pipeline_skips_early_canon_and_retains_hot_passes() {
-        let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let full = OptPipeline::for_level(OptLevel::Aggressive, arm64);
-        let post = OptPipeline::for_post_lto(OptLevel::Aggressive, arm64);
-
-        assert!(
-            post.stages.len() < full.stages.len(),
-            "post-LTO pipeline must skip duplicate early canonicalization"
-        );
-        let inline_rounds = post
-            .stages
-            .iter()
-            .filter(|s| matches!(
-                s,
-                PipelineStage::Module(p) | PipelineStage::ModuleThenCleanup { pass: p, .. }
-                if p.name() == "inline"
-            ))
-            .count();
-        assert_eq!(
-            inline_rounds, 3,
-            "post-LTO -O3 must run post-import inline, conditional post-ConstSpecialize inline, and conditional post-HotFastPathSplit inline"
-        );
-
-        let has_switch_lut_cleanup = post.stages.iter().any(|s| match s {
-            PipelineStage::ModuleThenCleanup { pass, cleanup, .. } => {
-                pass.name() == "switch-lut"
-                    && cleanup.len() == 2
-                    && cleanup[0].name() == "cfg-simplify"
-                    && cleanup[1].name() == "dse-adce"
-            }
-            _ => false,
-        });
-        assert!(has_switch_lut_cleanup, "SwitchLutPass must dirty-gate late CfgSimplify+DseAdce");
-
-        let invoke_before_switch_lut = post.stages.windows(2).any(|w| {
-            matches!(
-                (&w[0], &w[1]),
-                (
-                    PipelineStage::Module(p0),
-                    PipelineStage::ModuleThenCleanup { pass: p1, .. }
-                ) if p0.name() == "invoke-to-call" && p1.name() == "switch-lut"
-            )
-        });
-        assert!(
-            invoke_before_switch_lut,
-            "post-LTO late pipeline must run InvokeToCallPass immediately before SwitchLutPass"
-        );
-
-        for pass_name in ["prefix-scan", "fill-memset", "instcombine"] {
-            let has_gvn_cleanup = post.stages.iter().any(|s| match s {
-                PipelineStage::FunctionThenCleanup { pass, cleanup } => {
-                    pass.name() == pass_name && cleanup.iter().any(|p| p.name() == "gvn")
-                }
-                _ => false,
-            });
-            assert!(has_gvn_cleanup, "{pass_name} must dirty-gate GvnPass under -O3");
-        }
-    }
-
-    #[test]
-    fn materialize_cold_blocks_marks_unlikely_and_panic_blocks_cold() {
-        use wz_ir::{ICmpPred, Signature};
-
-        let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(arm64);
-        let panic_fn = mb.declare_extern(
-            "core::panicking::panic",
-            Signature::new(Vec::new(), Vec::new(), CallingConv::C),
-        );
-        let fid = mb.declare_function(
-            "hot_and_cold",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let (entry, cold_bb, hot_bb);
-        {
-            let mut fb = mb.build_function(fid);
-            let x = fb.param(0);
-            entry = fb.create_block();
-            cold_bb = fb.create_block();
-            hot_bb = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let is_bad = fb.icmp(ICmpPred::Eq, x, zero);
-            fb.set_branch_weight(entry, 1, 2000);
-            fb.branch(is_bad, cold_bb, hot_bb);
-
-            fb.switch_to_block(cold_bb);
-            let _ = fb.call(panic_fn, &[], TypeId::VOID, None, None);
-            fb.unreachable();
-
-            fb.switch_to_block(hot_bb);
-            let one = fb.const_int(TypeId::I64, 1);
-            let out = fb.add(x, one);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        let mut m = mb.finish();
-        assert!(!m.defined_func(fid).unwrap().blocks[cold_bb.index()].cold);
-
-        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, arm64));
-        pipe.add_function_pass(MaterializeColdBlocksPass);
-        pipe.run_module(&mut m, None).unwrap();
-        wz_ir::verify_module(&m).unwrap();
-
-        let f = m.defined_func(fid).unwrap();
-        assert!(!f.blocks[entry.index()].cold, "entry block must remain hot");
-        assert!(!f.blocks[hot_bb.index()].cold, "hot path block must remain non-cold");
-        assert!(
-            f.blocks[cold_bb.index()].cold,
-            "cold panic/unlikely block must be materialized onto Block::cold"
-        );
-    }
-
-    #[test]
-    fn inline_threshold_tightens_aggressive_default_and_preserves_hot() {
-        let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let tm = TargetCostModel::from_target(arm64);
-        assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Default, 650), 150);
-        assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Hot, 650), 550);
-        assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Default, 220), 110);
-        assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Hot, 220), 220);
-    }
-
-    #[test]
-    fn clean_pass_tracking_skips_redundant_runs_and_invalidates_on_effects_or_mutation() {
-        struct CountingPass {
-            name: &'static str,
-            return_preserved: PreservedAnalyses,
-            calls: Arc<Mutex<usize>>,
-        }
-        impl FunctionPass for CountingPass {
-            fn name(&self) -> &'static str {
-                self.name
-            }
-            fn run(
-                &self,
-                _func: &mut Function,
-                _module: Option<&Module>,
-                _cfg: &OptPipelineConfig,
-                _analyses: &mut FunctionAnalysisCache,
-            ) -> Result<PreservedAnalyses, String> {
-                *self.calls.lock().unwrap() += 1;
-                Ok(self.return_preserved)
-            }
-        }
-        struct InvalidateEffectsModPass;
-        impl ModulePass for InvalidateEffectsModPass {
-            fn name(&self) -> &'static str {
-                "inv-effects"
-            }
-            fn run(
-                &self,
-                _module: &mut Module,
-                _cfg: &OptPipelineConfig,
-                _analyses: &mut AnalysisCache,
-                _wfc6: Option<&ContentCache>,
-            ) -> Result<PreservedAnalyses, String> {
-                // Preserves per-function caches (function untouched) while invalidating EFFECTS.
-                Ok(PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::FUNC_CACHES_MANAGED))
-            }
-        }
-
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function("f", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
-        {
-            let mut fb = mb.build_function(fid);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let p0 = fb.param(0);
-            fb.ret(&[p0]);
-            fb.finish();
-        }
-        let mut m = mb.finish();
-
-        let ic_calls = Arc::new(Mutex::new(0usize));
-        let dse_calls = Arc::new(Mutex::new(0usize));
-        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
-        // 1. Run instcombine (clean) + dse-adce (clean).
-        pipe.add_function_pass(CountingPass {
-            name: "instcombine",
-            return_preserved: PreservedAnalyses::ALL,
-            calls: Arc::clone(&ic_calls),
-        });
-        pipe.add_function_pass(CountingPass {
-            name: "dse-adce",
-            return_preserved: PreservedAnalyses::ALL,
-            calls: Arc::clone(&dse_calls),
-        });
-        // 2. Repeat both immediately -> BOTH must be skipped!
-        pipe.add_function_pass(CountingPass {
-            name: "instcombine",
-            return_preserved: PreservedAnalyses::ALL,
-            calls: Arc::clone(&ic_calls),
-        });
-        pipe.add_function_pass(CountingPass {
-            name: "dse-adce",
-            return_preserved: PreservedAnalyses::ALL,
-            calls: Arc::clone(&dse_calls),
-        });
-        // 3. ModulePass invalidates EFFECTS only (function untouched) -> dse-adce re-runs, instcombine stays skipped!
-        pipe.add_module_pass(InvalidateEffectsModPass);
-        pipe.add_function_pass(CountingPass {
-            name: "instcombine",
-            return_preserved: PreservedAnalyses::ALL,
-            calls: Arc::clone(&ic_calls),
-        });
-        pipe.add_function_pass(CountingPass {
-            name: "dse-adce",
-            return_preserved: PreservedAnalyses::ALL,
-            calls: Arc::clone(&dse_calls),
-        });
-        // 4. Another pass mutates the function -> instcombine MUST re-run!
-        pipe.add_function_pass(CountingPass {
-            name: "reassoc",
-            return_preserved: PreservedAnalyses::CFG_ONLY,
-            calls: Arc::new(Mutex::new(0)),
-        });
-        pipe.add_function_pass(CountingPass {
-            name: "instcombine",
-            return_preserved: PreservedAnalyses::ALL,
-            calls: Arc::clone(&ic_calls),
-        });
-
-        pipe.run_module(&mut m, None).unwrap();
-        assert_eq!(
-            *ic_calls.lock().unwrap(),
-            2,
-            "instcombine should run initially, skip repeats + effects invalidation, and re-run after mutation"
-        );
-        assert_eq!(
-            *dse_calls.lock().unwrap(),
-            2,
-            "dse-adce should run initially, skip repeat, and re-run after EFFECTS invalidation"
-        );
-    }
-}
+#[path = "pipeline_tests.rs"]
+mod tests;

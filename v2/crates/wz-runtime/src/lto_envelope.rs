@@ -2,6 +2,7 @@
 //! and bounds-checked zero-panic decoding.
 
 use std::fmt;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::hash::{self, Digest};
 
@@ -474,6 +475,137 @@ impl LtoEnvelopeBuilder {
     }
 }
 
+/// Streaming `WZLT` v1 writer computing incremental BLAKE3 while writing records directly
+/// to a `Write + Seek` sink (e.g. `BufWriter<File>`) and backpatching the 52-byte header
+/// (`record_count`, `payload_len`, `digest`) on [`Self::finish`].
+///
+/// Produces bit-for-bit identical bytes to [`LtoEnvelopeBuilder::encode`] without holding
+/// a contiguous full-bundle `Vec<u8>` or performing a second full-buffer hash pass.
+pub struct WzltStreamWriter<W: Write + Seek> {
+    writer: W,
+    start_pos: u64,
+    flags: u16,
+    record_count: u32,
+    payload_len: u64,
+    hasher: blake3::Hasher,
+}
+
+impl<W: Write + Seek> WzltStreamWriter<W> {
+    /// Reserves the 52-byte `WZLT` v1 header at the current stream position of `writer`.
+    pub fn new(mut writer: W, flags: u16) -> io::Result<Self> {
+        let start_pos = writer.stream_position()?;
+        writer.write_all(&[0u8; WZLT_HEADER_SIZE])?;
+        Ok(Self {
+            writer,
+            start_pos,
+            flags,
+            record_count: 0,
+            payload_len: 0,
+            hasher: blake3::Hasher::new(),
+        })
+    }
+
+    /// Returns the number of records written so far.
+    #[inline]
+    pub fn record_count(&self) -> u32 {
+        self.record_count
+    }
+
+    /// Returns the payload byte count written after the 52-byte header so far.
+    #[inline]
+    pub fn payload_len(&self) -> u64 {
+        self.payload_len
+    }
+
+    fn write_record_header(&mut self, kind: RecordKind, flags: u32, len: u64) -> io::Result<()> {
+        let next_count = self.record_count.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WZLT stream writer record count overflowed u32::MAX",
+            )
+        })?;
+        let rec_bytes = (WZLT_RECORD_HEADER_SIZE as u64)
+            .checked_add(len)
+            .and_then(|n| self.payload_len.checked_add(n))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "WZLT stream writer payload length overflowed u64::MAX",
+                )
+            })?;
+        let mut hdr = [0u8; WZLT_RECORD_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&(kind as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&flags.to_le_bytes());
+        hdr[8..16].copy_from_slice(&len.to_le_bytes());
+        self.hasher.update(&hdr);
+        self.writer.write_all(&hdr)?;
+        self.record_count = next_count;
+        self.payload_len = rec_bytes;
+        Ok(())
+    }
+
+    /// Streams a single record header and `payload` slice directly to the underlying sink
+    /// while updating the incremental BLAKE3 digest.
+    pub fn write_record(&mut self, kind: RecordKind, flags: u32, payload: &[u8]) -> io::Result<()> {
+        self.write_record_header(kind, flags, payload.len() as u64)?;
+        self.hasher.update(payload);
+        self.writer.write_all(payload)?;
+        Ok(())
+    }
+
+    /// Streams a single record of known byte length `len` from `reader` in bounded chunks
+    /// directly into the underlying sink while updating the incremental BLAKE3 digest.
+    pub fn write_record_from_reader<R: Read>(
+        &mut self,
+        kind: RecordKind,
+        flags: u32,
+        len: u64,
+        reader: &mut R,
+    ) -> io::Result<()> {
+        self.write_record_header(kind, flags, len)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk_len = remaining.min(buf.len() as u64) as usize;
+            let n = reader.read(&mut buf[..chunk_len])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "WZLT stream record reader ended before declared length",
+                ));
+            }
+            self.hasher.update(&buf[..n]);
+            self.writer.write_all(&buf[..n])?;
+            remaining -= n as u64;
+        }
+        Ok(())
+    }
+
+    /// Finalizes the incremental BLAKE3 digest, backpatches the 52-byte `WZLT` v1 header
+    /// (`record_count`, `payload_len`, `digest`), seeks back to the end of the envelope,
+    /// flushes the writer, and returns `(writer, digest, total_bytes)`.
+    pub fn finish(mut self) -> io::Result<(W, Digest, u64)> {
+        let end_pos = self.writer.stream_position()?;
+        let digest = *self.hasher.finalize().as_bytes();
+
+        let mut header = [0u8; WZLT_HEADER_SIZE];
+        header[0..4].copy_from_slice(&WZLT_MAGIC);
+        header[4..6].copy_from_slice(&WZLT_VERSION_1.to_le_bytes());
+        header[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        header[8..12].copy_from_slice(&self.record_count.to_le_bytes());
+        header[12..20].copy_from_slice(&self.payload_len.to_le_bytes());
+        header[20..52].copy_from_slice(&digest);
+
+        self.writer.seek(SeekFrom::Start(self.start_pos))?;
+        self.writer.write_all(&header)?;
+        self.writer.seek(SeekFrom::Start(end_pos))?;
+        self.writer.flush()?;
+
+        let total_bytes = (WZLT_HEADER_SIZE as u64).saturating_add(self.payload_len);
+        Ok((self.writer, digest, total_bytes))
+    }
+}
+
 /// Quick prefix probe checking whether `bytes` begins with `WZLT` v1 header magic + version.
 pub fn is_wzlt_v1(bytes: &[u8]) -> bool {
     bytes.len() >= 6
@@ -668,5 +800,47 @@ mod tests {
         // Invalid magic or truncated header returns None.
         assert_eq!(LtoEnvelopeRef::header_digest(b"WZIR\x02\x00\x00\x00"), None);
         assert_eq!(LtoEnvelopeRef::header_digest(&encoded[..encoded.len() - 1]), None);
+    }
+
+    #[test]
+    fn stream_writer_is_bit_identical_to_builder_and_supports_non_zero_offset() {
+        let mut builder = LtoEnvelopeBuilder::with_flags(0b11);
+        builder
+            .add_record(RecordKind::WzirBitcode, 0, vec![0xAB; 70_000])
+            .add_record(RecordKind::TargetMeta, 2, b"aarch64-apple-darwin".to_vec())
+            .add_record(RecordKind::ReachSummary, 0, b"WZRS_STREAM".to_vec());
+        let expected = builder.encode().unwrap();
+
+        // 1. Stream directly into Cursor<Vec<u8>> using both slice and reader APIs.
+        let mut sw = WzltStreamWriter::new(io::Cursor::new(Vec::new()), 0b11).unwrap();
+        let big = vec![0xAB; 70_000];
+        let mut big_reader = io::Cursor::new(&big);
+        sw.write_record_from_reader(RecordKind::WzirBitcode, 0, big.len() as u64, &mut big_reader)
+            .unwrap();
+        sw.write_record(RecordKind::TargetMeta, 2, b"aarch64-apple-darwin")
+            .unwrap();
+        sw.write_record(RecordKind::ReachSummary, 0, b"WZRS_STREAM")
+            .unwrap();
+        let (cursor, digest, total) = sw.finish().unwrap();
+        let streamed = cursor.into_inner();
+        assert_eq!(streamed, expected);
+        assert_eq!(total, expected.len() as u64);
+        let decoded = LtoEnvelopeRef::decode(&streamed).unwrap();
+        assert_eq!(decoded.digest(), digest);
+
+        // 2. Non-zero starting offset inside a stream preserves prefix and backpatches accurately.
+        let mut prefixed = io::Cursor::new(b"PREFIX12".to_vec());
+        prefixed.seek(SeekFrom::End(0)).unwrap();
+        let mut sw2 = WzltStreamWriter::new(prefixed, 0b11).unwrap();
+        sw2.write_record(RecordKind::WzirBitcode, 0, &big).unwrap();
+        sw2.write_record(RecordKind::TargetMeta, 2, b"aarch64-apple-darwin")
+            .unwrap();
+        sw2.write_record(RecordKind::ReachSummary, 0, b"WZRS_STREAM")
+            .unwrap();
+        let (cursor2, digest2, _) = sw2.finish().unwrap();
+        let full = cursor2.into_inner();
+        assert_eq!(&full[..8], b"PREFIX12");
+        assert_eq!(&full[8..], expected.as_slice());
+        assert_eq!(digest2, digest);
     }
 }

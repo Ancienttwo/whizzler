@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
-use crate::toolfacts::plugin_file::v2_dylib_leaf;
+use crate::toolfacts::plugin_file::{BACKEND_DIR, driver_tag_of, v2_dylib_leaf};
 use crate::toolfacts::run::exe_leaf;
 
 /// How long a fresh worker may take to say `READY` (or, on Windows, to accept).
@@ -42,12 +42,102 @@ pub fn seek_whizzlerd(explicit: Option<&Path>, self_exe: &Path, home: &Path) -> 
     beside.into_iter().chain([home.join("bin").join(&leaf)]).find(|p| p.is_file())
 }
 
-/// The plugin a whizzlerd loads: its rpath looks in `../backend` first, then beside it.
+/// Like [`seek_whizzlerd`], preferring a per-slot `<plugin_dir>/whizzlerd-v2[.exe]`
+/// (for example `backend/<toolchain-tag>/whizzlerd-v2`) when present before falling
+/// back to `<self_exe_dir>/whizzlerd-v2` and `$WHIZZLER_HOME/bin/whizzlerd-v2`.
+pub fn seek_whizzlerd_for_plugin(
+    explicit: Option<&Path>,
+    self_exe: &Path,
+    home: &Path,
+    plugin: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let leaf = exe_leaf("whizzlerd-v2");
+    if let Some(dir) = plugin.parent() {
+        let per_slot = dir.join(&leaf);
+        if per_slot.is_file() {
+            return Some(per_slot);
+        }
+    }
+    seek_whizzlerd(None, self_exe, home)
+}
+
+/// The plugin a whizzlerd loads:
+/// - If `whizzlerd` lives inside a named slot `backend/<tc>/whizzlerd-v2`, returns
+///   the adapter beside it (`backend/<tc>/<leaf>`).
+/// - If `whizzlerd` links against a specific `rustc_driver-<hash>`, inspects
+///   `../backend/<leaf>` and every `../backend/<tc>/<leaf>` slot to return the
+///   matching adapter slot.
+/// - Otherwise falls back to `../backend/<leaf>`, then beside `whizzlerd`, then
+///   the first `../backend/<tc>/<leaf>` slot.
 pub fn plugin_loaded_by(whizzlerd: &Path) -> Option<PathBuf> {
     let dir = whizzlerd.parent()?;
     let leaf = v2_dylib_leaf();
-    let backend = dir.parent().map(|up| up.join("backend").join(leaf));
-    backend.into_iter().chain([dir.join(leaf)]).find(|p| p.is_file())
+
+    // Per-slot daemon inside `backend/<tc>/whizzlerd-v2`: its adapter sits right beside it.
+    if dir.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some(BACKEND_DIR) {
+        let beside = dir.join(leaf);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+
+    let backend_dir = dir.parent().map(|up| up.join(BACKEND_DIR));
+    let backend_default = backend_dir.as_ref().map(|b| b.join(leaf)).filter(|p| p.is_file());
+    let beside = dir.join(leaf);
+    let beside_opt = beside.is_file().then_some(beside);
+    let named_slots: Vec<PathBuf> = backend_dir
+        .as_deref()
+        .and_then(|b| std::fs::read_dir(b).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path().join(leaf))
+        .filter(|p| p.is_file())
+        .collect();
+    let mut named_slots = named_slots;
+    named_slots.sort();
+
+    if let Some(daemon_tag) = driver_tag_of(whizzlerd) {
+        for candidate in backend_default.iter().chain(named_slots.iter()).chain(beside_opt.iter()) {
+            if driver_tag_of(candidate).as_deref() == Some(daemon_tag.as_str()) {
+                return Some(candidate.clone());
+            }
+        }
+    }
+
+    backend_default
+        .or(beside_opt)
+        .or_else(|| named_slots.into_iter().next())
+}
+
+/// Computes the worker [`super::berth::CrewIdentity::badge_mark`] for `(whizzlerd, plugin)`
+/// using `toolchain::engine_id_of(plugin, home)`, which automatically incorporates the paired
+/// `libwhizzler_core` BLAKE3 digest when present so pool workers auto-recycle whenever
+/// `libwhizzler_core` changes.
+pub fn crew_badge_for_loaded(
+    whizzlerd: &Path,
+    plugin: &Path,
+    home: &Path,
+    claimed_root: Option<&Path>,
+    generic_cache: Option<&std::ffi::OsStr>,
+    cache_dir: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let engine_id = crate::toolchain::engine_id_of(plugin, home)?;
+    Some(
+        super::berth::CrewIdentity {
+            whizzlerd,
+            plugin,
+            engine_id: &engine_id,
+            claimed_root,
+            generic_cache,
+            cache_dir,
+        }
+        .badge_mark(),
+    )
 }
 
 /// The descriptors the child marks close-on-exec: 3 up to the limit, capped.

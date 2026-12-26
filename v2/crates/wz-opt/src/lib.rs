@@ -27,5 +27,5 @@ pub use analysis::{
 pub use fuzz::{DiffCheckError, diff_check_module, diff_check_pass, diff_check_pipeline};
 pub use pipeline::{
     AnalysisCache, FunctionPass, ModulePass, OptError, OptPipeline, OptPipelineConfig,
-    PassStats, PreservedAnalyses, TargetCostModel, allow_loop_expansion,
+    PassStats, PgoMode, PreservedAnalyses, TargetCostModel, allow_loop_expansion,
 };

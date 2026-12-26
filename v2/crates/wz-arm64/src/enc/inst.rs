@@ -503,7 +503,8 @@ pub enum VecBinOp {
     Sqrdmulh,
     Mla,
     Mls,
-    /// Widening multiply-accumulate (`smlal`/`smlal2`/`umlal`/`umlal2`/`smlsl`/`smlsl2`).
+    /// Widening multiply-accumulate (`smlal`/`smlal2`/`umlal`/`umlal2`/`smlsl`/`smlsl2`/`umlsl`/`umlsl2`)
+    /// and widening multiply (`smull`/`smull2`/`umull`/`umull2`).
     /// `arr` specifies the narrow source element size (`B8`/`B16`, `H4`/`H8`, `S2`/`S4`).
     Smlal,
     Smlal2,
@@ -511,6 +512,17 @@ pub enum VecBinOp {
     Umlal2,
     Smlsl,
     Smlsl2,
+    Umlsl,
+    Umlsl2,
+    Smull,
+    Smull2,
+    Umull,
+    Umull2,
+    /// Unsigned rounding halving add (`urhadd`; `8b`/`16b`/`4h`/`8h`/`2s`/`4s`).
+    Urhadd,
+    /// Signed/unsigned absolute difference (`sabd`/`uabd`; `8b`/`16b`/`4h`/`8h`/`2s`/`4s`).
+    Sabd,
+    Uabd,
     Cmeq,
     Cmgt,
     Cmge,
@@ -604,6 +616,8 @@ pub enum VecUnOp {
     Cnt,
     /// Bitwise not (`mvn`); `B8`/`B16`.
     Not,
+    /// Reverse bits per byte (`rbit`); `B8`/`B16`.
+    Rbit,
     Abs,
     Neg,
     Clz,
@@ -653,6 +667,12 @@ pub enum VecUnOp {
     Ucvtf,
     Frecpe,
     Frsqrte,
+    /// Floating-point compare against `#0.0` (`2s`/`4s`/`2d`).
+    FcmeqZero,
+    FcmgtZero,
+    FcmgeZero,
+    FcmltZero,
+    FcmleZero,
 }
 
 /// Advanced SIMD across-lanes reductions.
@@ -674,6 +694,12 @@ pub enum VecShiftOp {
     Sshr,
     /// Unsigned shift right, `1 <= shift <= esize`.
     Ushr,
+    /// Signed shift right and accumulate (`ssra`), `1 <= shift <= esize`.
+    Ssra,
+    /// Unsigned shift right and accumulate (`usra`), `1 <= shift <= esize`.
+    Usra,
+    /// Shift right and insert (`sri`), `1 <= shift <= esize`.
+    Sri,
     /// Signed widening shift left (`sxtl` when `shift == 0`). The arrangement
     /// is the **source** (`B8/H4/S2`, or `B16/H8/S4` for the `2` form).
     Sshll,
@@ -1219,6 +1245,20 @@ pub enum A64Inst {
         shift: u8,
         invert: bool,
     },
+    /// `orr vd.<4h|8h|2s|4s>, #imm8{, lsl #shift}` (read-modify-write `rd`).
+    VecOrrImm {
+        arr: VArr,
+        rd: VReg,
+        imm8: u8,
+        shift: u8,
+    },
+    /// `bic vd.<4h|8h|2s|4s>, #imm8{, lsl #shift}` (read-modify-write `rd`).
+    VecBicImm {
+        arr: VArr,
+        rd: VReg,
+        imm8: u8,
+        shift: u8,
+    },
     /// `fmov vd.<2s|4s|2d>, #imm`.
     VecFmovImm { arr: VArr, rd: VReg, imm8: u8 },
     /// `ld1/st1 {vt.<arr> .. }, [rn]{, #imm|xm}` (multiple structures,
@@ -1228,6 +1268,22 @@ pub enum A64Inst {
         arr: VArr,
         rt: VReg,
         regs: u8,
+        rn: Gpr,
+        post: Option<PostInc>,
+    },
+    /// `ld1r {vt.<arr>}, [rn]{, #imm|xm}` (load single element and replicate to all lanes).
+    VecLd1r {
+        arr: VArr,
+        rt: VReg,
+        rn: Gpr,
+        post: Option<PostInc>,
+    },
+    /// `ld{2,3,4}/st{2,3,4} {vt.<arr>, ...}, [rn]{, #imm|xm}` (`n` in `2..=4`).
+    VecLdStStruct {
+        load: bool,
+        arr: VArr,
+        rt: VReg,
+        n: u8,
         rn: Gpr,
         post: Option<PostInc>,
     },

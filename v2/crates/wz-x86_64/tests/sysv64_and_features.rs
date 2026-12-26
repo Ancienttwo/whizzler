@@ -105,6 +105,7 @@ fn build_object_with_opts(
     let abs64_reloc = match ir.target.object_format() {
         ObjectFormat::Coff => RelocKind::CoffAddr64,
         ObjectFormat::Elf | ObjectFormat::MachO => RelocKind::Abs64,
+        ObjectFormat::Wasm => unreachable!("x86_64 test never emits Wasm"),
     };
     for (idx, d) in ir.data_objects.iter().enumerate() {
         let id = ObjSymbolId(data_syms[idx].0);
@@ -130,6 +131,9 @@ fn build_object_with_opts(
             DataSection::Data => SectionKind::Data,
             DataSection::Bss => SectionKind::Bss,
             DataSection::Tls => SectionKind::TlsData,
+            DataSection::InitArray => SectionKind::InitArray,
+            DataSection::PgoCnt => SectionKind::Custom(".wz_pgo_cnt".to_owned()),
+            DataSection::PgoMeta => SectionKind::Custom(".wz_pgo_meta".to_owned()),
         };
         let relocs: Vec<Relocation> = d
             .relocs
@@ -171,6 +175,7 @@ fn build_object_with_opts(
             section_override: None,
         });
     }
+    obj.data.extend(compiled.const_pools.iter().cloned());
 
     for h in &compiled.helper_externs {
         obj.extern_symbols.push(SymbolDecl {
@@ -339,7 +344,7 @@ fn sysv64_itanium_eh_lsda_elf_and_macho() {
                 "__text",
                 "__Unwind_Resume",
             ),
-            ObjectFormat::Coff => unreachable!(),
+            ObjectFormat::Coff | ObjectFormat::Wasm => unreachable!(),
         };
         let eh_sec = parsed
             .section_by_name(eh_name)
@@ -580,6 +585,7 @@ fn debug_line_tables_emitted_on_coff_elf_and_macho() {
                     .expect("missing __debug_line");
                 assert!(!line.data().unwrap().is_empty());
             }
+            ObjectFormat::Wasm => unreachable!(),
         }
     }
 }

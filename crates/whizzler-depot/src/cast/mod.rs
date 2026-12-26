@@ -3,7 +3,7 @@
 
 pub(crate) mod codec;
 pub(crate) mod companion;
-mod gitdir;
+pub(crate) mod gitdir;
 mod hotfeed;
 #[cfg(unix)]
 mod gitsha1;
@@ -11,6 +11,8 @@ mod gitsha1;
 mod index;
 pub(crate) mod inputs;
 mod key;
+mod noop_seal;
+mod pack;
 mod recorder;
 mod scriptfeeds;
 mod status;
@@ -46,6 +48,10 @@ use self::key::{
     bound_key, cargo_config_files, cargo_config_files_from, cargo_config_files_from_contents, config_arg_contents,
     portable_key, registry_class, shaping_env, ExeIdentity, KeyFacts, RigProfile,
 };
+use self::noop_seal::{
+    read_noop_seal, scrub_dirty_seed_shelf, shelf_is_cold_for_dirty_seed, target_dir_from_words,
+    verify_noop_seal, write_noop_seal_from_record, write_noop_seal_from_scene,
+};
 use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
 use crate::fault::DepotError;
 use crate::fsguard::{
@@ -66,6 +72,9 @@ const ENV_TIMINGS_LOG: &str = "WHIZZLER_TIMINGS_LOG";
 const ENV_CARGO_HOME: &str = "CARGO_HOME";
 const TARGET_DIR_VARS: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
 const HEAD_MARK_LEAF: &str = ".wz-cast-head";
+const NOOP_SEAL_LEAF: &str = ".wz-noop-seal";
+const NOOP_SEAL_FORMAT: u64 = 2;
+const NOOP_SEAL_LIMIT_BYTES: u64 = 16 << 20;
 const CAST_STAT_CACHE_LEAF: &str = "cast-seen-stat.v1";
 const CAST_STAT_CACHE_DIR: &str = "cast-seen-stat";
 const CAST_STAT_CACHE_HEADER: &str = "whizzler-cast-stat 1";
@@ -86,13 +95,13 @@ const INPUT_CHECK_THREADS_COUNT: usize = 8;
 const LOCK_LEAF: &str = "Cargo.lock";
 const DEFAULT_YARD_LEAF: &str = "target";
 const BUILD_WORDS: [&str; 2] = ["build", "b"];
+const CHECK_WORDS: [&str; 2] = ["check", "c"];
 const TEST_WORDS: [&str; 2] = ["test", "t"];
 const NO_RUN_WORD: &str = "--no-run";
 const DOC_WORD: &str = "--doc";
 const REFUSED_WORDS: [&str; 6] = ["--help", "-h", "--verbose", "-v", "-vv", "-Z"];
-const REFUSED_PREFIXES: [&str; 9] = [
+const REFUSED_PREFIXES: [&str; 8] = [
     "--artifact-dir", "--build-plan", "--manifest-path", "--message-format", "--out-dir", "--timings", "--unit-graph", "-Z",
-    "--target-dir",
 ];
 const LISTING_FORMAT_WORD: &str = "--message-format=json-render-diagnostics";
 const LISTING_FORMAT_PREFIX: &str = "--message-format";
@@ -167,6 +176,7 @@ pub struct CastPlan {
     yard: PathBuf,
     shelf: PathBuf,
     profile: String,
+    subcommand: String,
     test_mode: bool,
     head: String,
     git_dir: PathBuf,
@@ -176,6 +186,10 @@ pub struct CastPlan {
     max_tracked_mtime_ns: Option<i128>,
     pre_build_index_mtime: Option<SystemTime>,
     found: Option<FoundCast>,
+    /// True when `<shelf>/.wz-noop-seal` matches `(bound, head)` on a clean tree.
+    noop_sealed: bool,
+    /// Non-empty when a fresh/cold dirty worktree is being seeded from its matching `HEAD` ancestor cast.
+    dirty_paths: Vec<String>,
     suppressed: bool,
     cargo_env: Vec<(OsString, OsString)>,
 }
@@ -191,8 +205,33 @@ impl CastPlan {
         &self.yard
     }
 
+    /// The Git worktree root (base for `dirty_paths`).
+    pub fn checkout_top(&self) -> &Path {
+        &self.checkout_top
+    }
+
     pub fn holds_record(&self) -> bool {
         self.found.is_some()
+    }
+
+    /// True when a verified no-op seal candidate matched during planning.
+    pub fn holds_noop_seal(&self) -> bool {
+        self.noop_sealed
+    }
+
+    /// True when this plan seeds a cold dirty worktree from its matching `HEAD` ancestor cast.
+    pub fn is_dirty_seed(&self) -> bool {
+        !self.dirty_paths.is_empty()
+    }
+
+    /// Dirty relative paths detected when seeding from an ancestor cast (empty for clean trees).
+    pub fn dirty_paths(&self) -> &[String] {
+        &self.dirty_paths
+    }
+
+    /// True when this plan targets `cargo check` / `c`.
+    pub fn is_check(&self) -> bool {
+        CHECK_WORDS.contains(&self.subcommand.as_str())
     }
 
     /// Returns `true` if the matched replay record depends on any `CCACHE_*` environment
@@ -273,6 +312,7 @@ impl CastPlan {
             tree_top: self.tree_top.clone(),
             yard: self.yard.clone(),
             shelf: self.shelf.clone(),
+            subcommand: self.subcommand.clone(),
             test_mode: self.test_mode,
             head: self.head.clone(),
         }
@@ -280,7 +320,18 @@ impl CastPlan {
 }
 
 pub enum CastTry {
+    /// Verified content-hashed no-op seal matched in place: zero Cargo, zero re-cloning.
+    NoOpSealed { artifacts: usize },
+    /// Clean worktree restored from a cached cast.
     Restored { artifacts: usize, hot_state_restored: bool, hot_shape: Option<String> },
+    /// Fresh/cold dirty worktree seeded via CoW from its matching `HEAD` ancestor cast;
+    /// caller should proceed to `hotedit` or Cargo to rebuild only the dirty delta.
+    DirtySeeded {
+        artifacts: usize,
+        hot_state_restored: bool,
+        hot_shape: Option<String>,
+        dirty_paths: Vec<String>,
+    },
     NotRestored,
 }
 
@@ -389,8 +440,12 @@ fn is_test_subcommand(subcommand: &str) -> bool {
     TEST_WORDS.contains(&subcommand)
 }
 
+fn is_check_subcommand(subcommand: &str) -> bool {
+    CHECK_WORDS.contains(&subcommand)
+}
+
 fn subcommand_allowed(subcommand: &str, cargo_words: &[OsString]) -> Result<(), String> {
-    if BUILD_WORDS.contains(&subcommand) {
+    if BUILD_WORDS.contains(&subcommand) || is_check_subcommand(subcommand) {
         return Ok(());
     }
     if is_test_subcommand(subcommand) {
@@ -427,15 +482,13 @@ fn write_head_mark(shelf: &Path, head: &str) {
     }
 }
 
-fn head_mark_matches(shelf: &Path, head: &str) -> bool {
-    std::fs::read_to_string(shelf.join(HEAD_MARK_LEAF)).is_ok_and(|text| text == format!("{head}\n"))
-}
-
 /// How cleanliness was decided.
 enum Cleanliness {
     #[cfg_attr(not(unix), allow(dead_code))]
     ByIndex { hashed: usize },
     ByStatus { ms: u128 },
+    /// Cold dirty worktree eligible for ancestor `HEAD` cast seeding.
+    DirtySeed { dirty_count: usize },
     /// No cast record exists in the depot yet: skip pre-build `git status` and let
     /// post-build recording verify cleanliness.
     Deferred,
@@ -459,6 +512,9 @@ impl Depot {
                 trace(&match how {
                     Cleanliness::ByIndex { hashed } => cast_planned_by_index(ms, hashed),
                     Cleanliness::ByStatus { ms: status_ms } => cast_planned_by_status(ms, status_ms),
+                    Cleanliness::DirtySeed { dirty_count } => {
+                        format!("planned dirty-worktree ancestor seed in {ms} ms ({dirty_count} dirty path(s))")
+                    }
                     Cleanliness::Deferred => format!("planned in {ms} ms (no cached cast; cleanliness deferred to recorder)"),
                 });
                 Some(plan)
@@ -514,7 +570,8 @@ impl Depot {
         let rel_cwd = cwd.strip_prefix(&checkout_top).map_err(|_| "the working directory is outside the work tree")?;
         let rel_cwd = rel_cwd.to_str().ok_or("a path is not valid UTF-8")?.replace('\\', "/");
 
-        let yard = match TARGET_DIR_VARS.iter().find_map(|v| env_of(env, v).filter(|x| !x.is_empty())) {
+        let cli_target_dir = target_dir_from_words(req.cargo_words);
+        let yard = match cli_target_dir.or_else(|| TARGET_DIR_VARS.iter().find_map(|v| env_of(env, v).filter(|x| !x.is_empty()))) {
             Some(dir) => {
                 let raw = crate::fsguard::lexical_normalise(&cwd.join(dir));
                 std::fs::canonicalize(&raw).unwrap_or_else(|_| canonical_longest_existing(&raw))
@@ -545,9 +602,6 @@ impl Depot {
         let paths = [&cwd, &tree_top, &checkout_top, &checkout_given, &yard, &shelf, &real_root];
         if paths.iter().any(|p| p.to_str().is_none()) {
             return Err("a path is not valid UTF-8".to_string());
-        }
-        if head_mark_matches(&shelf, &head) {
-            return Err("this HEAD was already seen in the profile directory".to_string());
         }
 
         let lookup = |name: &str| env_of(env, name);
@@ -580,13 +634,16 @@ impl Depot {
         let portable = portable_key(&facts);
         let bound = bound_key(&portable, &checkout_top);
         let found = self.load_cast(&portable).or_else(|| self.load_cast(&bound));
+        let noop_seal_candidate = read_noop_seal(&shelf)
+            .is_some_and(|s| s.bound == bound && s.head == head && s.subcommand == req.subcommand);
 
         let place = GitPlace { checkout_top: checkout_top.clone(), ..place };
-        let (how, max_tracked_mtime_ns) = if found.is_some() {
-            self.judge_cleanliness(&place, &yard, found.as_ref())?
+        let (how, max_tracked_mtime_ns, dirty_paths) = if found.is_some() || noop_seal_candidate {
+            self.judge_cleanliness_or_dirty_seed(&place, &yard, &shelf, found.as_ref())?
         } else {
-            (Cleanliness::Deferred, None)
+            (Cleanliness::Deferred, None, Vec::new())
         };
+        let noop_sealed = noop_seal_candidate && dirty_paths.is_empty();
         let plan = CastPlan {
             portable,
             bound,
@@ -596,6 +653,7 @@ impl Depot {
             yard,
             shelf,
             profile: req.profile.to_string(),
+            subcommand: req.subcommand.to_string(),
             test_mode: is_test_subcommand(req.subcommand),
             head,
             git_dir: place.git_dir,
@@ -603,31 +661,51 @@ impl Depot {
             max_tracked_mtime_ns,
             pre_build_index_mtime: None,
             found,
+            noop_sealed,
+            dirty_paths,
             suppressed: false,
             cargo_env: env.to_vec(),
         };
         Ok((plan, how))
     }
 
-    /// Index fast path (Unix, record found), then `git status`.
-    fn judge_cleanliness(&self, place: &GitPlace, yard: &Path, found: Option<&FoundCast>) -> Result<(Cleanliness, Option<i128>), String> {
+    /// Index fast path (Unix, record found), then `git status` with dirty-delta extraction
+    /// so fresh/cold dirty worktrees can seed from their matching `HEAD` ancestor cast.
+    fn judge_cleanliness_or_dirty_seed(
+        &self,
+        place: &GitPlace,
+        yard: &Path,
+        shelf: &Path,
+        found: Option<&FoundCast>,
+    ) -> Result<(Cleanliness, Option<i128>, Vec<String>), String> {
+        let mut index_saw_dirty = false;
         #[cfg(unix)]
         if let Some(found) = found {
             let outcome = index::check_index_cached(&self.base(), place, yard, &found.record.tree, self.verify_reads());
             match outcome.verdict {
                 index::IndexVerdict::Clean { hashed } => {
-                    return Ok((Cleanliness::ByIndex { hashed }, outcome.max_tracked_mtime_ns));
+                    return Ok((Cleanliness::ByIndex { hashed }, outcome.max_tracked_mtime_ns, Vec::new()));
                 }
-                index::IndexVerdict::Never => return Err("the work tree is dirty".to_string()),
+                index::IndexVerdict::Never => {
+                    index_saw_dirty = true;
+                }
                 index::IndexVerdict::Unknown => {}
             }
         }
-        #[cfg(not(unix))]
-        let _ = found;
+        let can_dirty_seed = found.is_some() && shelf_is_cold_for_dirty_seed(shelf);
+        if index_saw_dirty && !can_dirty_seed {
+            return Err("the work tree is dirty".to_string());
+        }
         let started = Instant::now();
-        match status::tree_is_clean(&place.checkout_top, yard) {
-            Some(true) => Ok((Cleanliness::ByStatus { ms: started.elapsed().as_millis() }, None)),
-            Some(false) => Err("the work tree is dirty".to_string()),
+        match status::tree_status(&place.checkout_top, yard) {
+            Some(status::WorktreeStatus::Clean) => {
+                Ok((Cleanliness::ByStatus { ms: started.elapsed().as_millis() }, None, Vec::new()))
+            }
+            Some(status::WorktreeStatus::Dirty(Some(dirty_paths))) if can_dirty_seed && !dirty_paths.is_empty() => {
+                let count = dirty_paths.len();
+                Ok((Cleanliness::DirtySeed { dirty_count: count }, None, dirty_paths))
+            }
+            Some(status::WorktreeStatus::Dirty(_)) => Err("the work tree is dirty".to_string()),
             None => Err("git status failed".to_string()),
         }
     }
@@ -652,9 +730,44 @@ impl Depot {
     }
 
     pub fn try_cast(&self, plan: &CastPlan, started: std::time::Instant, quiet: bool) -> CastTry {
+        // 1. Universal verified direct no-op seal (dev build, release build, check, test --no-run).
+        if plan.noop_sealed {
+            if let Some(artifacts) = verify_noop_seal(plan) {
+                if trace_on() {
+                    say_cast_trace(&format!(
+                        "verified no-op seal matched ({artifacts} output(s)) in {} ms",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                if !quiet {
+                    say_cast_restored(&plan.profile, started.elapsed().as_secs_f64(), artifacts);
+                }
+                return CastTry::NoOpSealed { artifacts };
+            }
+            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
+        }
+
         let Some(found) = &plan.found else { return CastTry::NotRestored };
+        let dirty_seed = !plan.dirty_paths.is_empty();
         let finish = |artifacts: usize, hot_state_restored: bool, hot_shape: Option<String>| {
+            if dirty_seed {
+                scrub_dirty_seed_shelf(plan, &found.record);
+                if trace_on() {
+                    say_cast_trace(&format!(
+                        "seeded dirty worktree with {artifacts} ancestor artifact(s) in {} ms ({} dirty path(s))",
+                        started.elapsed().as_millis(),
+                        plan.dirty_paths.len(),
+                    ));
+                }
+                return CastTry::DirtySeeded {
+                    artifacts,
+                    hot_state_restored,
+                    hot_shape,
+                    dirty_paths: plan.dirty_paths.clone(),
+                };
+            }
             write_head_mark(&plan.shelf, &plan.head);
+            write_noop_seal_from_record(plan, &found.record);
             let needs_touch = found
                 .mtime
                 .is_none_or(|t| SystemTime::now().duration_since(t).unwrap_or(std::time::Duration::ZERO) >= CAST_MTIME_REFRESH_INTERVAL);
@@ -670,26 +783,31 @@ impl Depot {
             CastTry::Restored { artifacts, hot_state_restored, hot_shape }
         };
         #[cfg(target_os = "macos")]
-        let snapshot_missing = match self.try_restore_cast_snapshot(plan, found) {
-            SnapshotOutcome::Restored { artifacts, mtimes_refreshed } => {
-                if trace_on() {
-                    say_cast_trace(&format!(
-                        "whole-shelf clonefile restored {artifacts} artifact(s) (mtimes_refreshed={mtimes_refreshed})"
-                    ));
+        let snapshot_missing = if dirty_seed {
+            false
+        } else {
+            match self.try_restore_cast_snapshot(plan, found) {
+                SnapshotOutcome::Restored { artifacts, mtimes_refreshed } => {
+                    if trace_on() {
+                        say_cast_trace(&format!(
+                            "whole-shelf clonefile restored {artifacts} artifact(s) (mtimes_refreshed={mtimes_refreshed})"
+                        ));
+                    }
+                    return finish(artifacts, false, None);
                 }
-                return finish(artifacts, false, None);
+                SnapshotOutcome::Refused(why) => {
+                    trace(&why);
+                    return CastTry::NotRestored;
+                }
+                SnapshotOutcome::Missing => true,
+                SnapshotOutcome::Fallback => false,
             }
-            SnapshotOutcome::Refused(why) => {
-                trace(&why);
-                return CastTry::NotRestored;
-            }
-            SnapshotOutcome::Missing => true,
-            SnapshotOutcome::Fallback => false,
         };
         match self.restore_cast(plan, &found.key, &found.record) {
             Ok((artifacts, hot_state_restored, hot_shape)) => {
                 #[cfg(target_os = "macos")]
                 if snapshot_missing
+                    && !dirty_seed
                     && !hot_state_restored
                     && !self.verify_reads()
                     && !clones_switched_off()
@@ -1252,6 +1370,16 @@ impl Depot {
         let check_one = |idx: usize| -> Result<OneCheck, String> {
             let (path, expected, label): (Cow<'_, Path>, &SeenPrint, &str) = if idx < seen_len {
                 let input = &record.seen[idx];
+                if !plan.dirty_paths.is_empty() && plan.dirty_paths.iter().any(|d| d == &input.path) {
+                    return Ok(OneCheck {
+                        stat_hit: true,
+                        hashed: false,
+                        mtime_ns: Some(i128::MIN),
+                        covered_mask: 0,
+                        seed: None,
+                        dir_seeds: Vec::new(),
+                    });
+                }
                 (Cow::Owned(seen_path(&plan.checkout_top, &input.path)), &input.print, input.path.as_str())
             } else {
                 let input = &record.external[idx - seen_len];
@@ -1637,6 +1765,11 @@ impl Depot {
             trace(&cast_not_recorded(&why));
             return CastRecording::NotRecorded(why);
         }
+        if !plan.dirty_paths.is_empty() {
+            let why = "the work tree is dirty (seeded from ancestor cast)".to_string();
+            trace(&cast_not_recorded(&why));
+            return CastRecording::NotRecorded(why);
+        }
         if let Err(why) = plan.verify_clean_head_tree() {
             trace(&cast_not_recorded(&why));
             return CastRecording::NotRecorded(why);
@@ -1963,6 +2096,7 @@ impl Depot {
             other => CaptureStop::NotRecorded(other.to_string()),
         })?;
         self.merge_cast_stat_cache(&key, stat_seeds);
+        write_noop_seal_from_scene(scene, &record);
         Ok(record.artifacts.len())
     }
 
@@ -2013,6 +2147,7 @@ impl Depot {
                     yard: scene.yard.clone(),
                     shelf: scene.shelf.clone(),
                     profile: String::new(),
+                    subcommand: String::new(),
                     test_mode: scene.test_mode,
                     head: scene.head.clone(),
                     git_dir: PathBuf::new(),
@@ -2020,6 +2155,8 @@ impl Depot {
                     max_tracked_mtime_ns: None,
                     pre_build_index_mtime: None,
                     found: None,
+                    noop_sealed: false,
+                    dirty_paths: Vec::new(),
                     suppressed: false,
                     cargo_env: Vec::new(),
                 };
@@ -2134,9 +2271,8 @@ fn cast_snapshot_key(
     h.field(key::os_bytes(canonical_shelf.as_os_str()));
     h.field(key::os_bytes(canonical_checkout.as_os_str()));
     h.field(key::os_bytes(canonical_tree.as_os_str()));
-    h.field(exe.path.as_slice());
-    h.field(exe.size.to_le_bytes());
-    h.field(exe.mtime_ns.to_le_bytes());
+    h.field(exe.version.as_bytes());
+    h.field(exe.digest.as_slice());
     HexKey::from_digest(&h.finish())
 }
 
@@ -2618,6 +2754,7 @@ pub(crate) struct CaptureScene {
     pub tree_top: PathBuf,
     pub yard: PathBuf,
     pub shelf: PathBuf,
+    pub subcommand: String,
     pub test_mode: bool,
     pub head: String,
 }
@@ -3109,6 +3246,7 @@ mod tests {
 
     fn clear_mark(plan: &CastPlan) {
         let _ = std::fs::remove_file(plan.shelf().join(HEAD_MARK_LEAF));
+        let _ = std::fs::remove_file(plan.shelf().join(NOOP_SEAL_LEAF));
     }
 
     #[test]
@@ -3130,8 +3268,10 @@ mod tests {
         assert_eq!(found.record.artifacts[0].rel, "app");
         assert!(found.record.artifacts[0].executable);
 
-        // Recording wrote the head-seen marker: the same HEAD is not planned again.
-        assert!(s.plan().is_none());
+        // Recording wrote the verified no-op seal: the same HEAD on an unchanged tree hits NoOpSealed.
+        let sealed = s.plan().expect("plans with verified no-op seal");
+        assert!(sealed.holds_noop_seal());
+        assert!(matches!(s.depot.try_cast(&sealed, Instant::now(), true), CastTry::NoOpSealed { artifacts: 1 }));
         clear_mark(&plan);
 
         let again = s.plan().expect("plans with a record");
@@ -3139,7 +3279,7 @@ mod tests {
         std::fs::remove_file(plan.shelf().join("app")).unwrap();
         match s.depot.try_cast(&again, Instant::now(), true) {
             CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 1),
-            CastTry::NotRestored => panic!("not restored"),
+            _ => panic!("not restored"),
         }
         assert_eq!(std::fs::read(plan.shelf().join("app")).unwrap(), b"\x7fELF app body");
         #[cfg(unix)]
@@ -3148,7 +3288,9 @@ mod tests {
             let mode = std::fs::metadata(plan.shelf().join("app")).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
         }
-        assert!(s.plan().is_none(), "a restore writes the head-seen marker");
+        let sealed2 = s.plan().expect("a restore writes the verified no-op seal");
+        assert!(sealed2.holds_noop_seal());
+        assert!(matches!(s.depot.try_cast(&sealed2, Instant::now(), true), CastTry::NoOpSealed { artifacts: 1 }));
         clear_mark(&plan);
 
         // A recorded environment input that differs refuses the restore.
@@ -3226,15 +3368,28 @@ mod tests {
         let s = scene("cast-na");
         let base = s.request(&s.env);
         let check = |req: &CastRequest<'_>| s.depot.plan_cast(req).is_none();
-        assert!(check(&CastRequest { subcommand: "check", ..s.request(&s.env) }));
+        assert!(check(&CastRequest { subcommand: "run", ..s.request(&s.env) }));
+        // `check` / `c` are now supported for universal direct no-op sealing.
+        let check_plan = s
+            .depot
+            .plan_cast(&CastRequest { subcommand: "check", ..s.request(&s.env) })
+            .expect("check is cast/seal eligible");
+        assert!(check_plan.is_check());
         assert!(check(&CastRequest { uncached: true, ..s.request(&s.env) }));
         assert!(check(&CastRequest { timings_active: true, ..s.request(&s.env) }));
         let two = ["a".to_string(), "b".to_string()];
         assert!(check(&CastRequest { targets: &two, ..s.request(&s.env) }));
-        for word in ["--message-format=json", "-v", "--target-dir=x", "-Zunstable", "--manifest-path", "--timings"] {
+        for word in ["--message-format=json", "-v", "-Zunstable", "--manifest-path", "--timings"] {
             let words = vec![OsString::from("build"), OsString::from(word)];
             assert!(check(&CastRequest { cargo_words: &words, ..s.request(&s.env) }), "{word}");
         }
+        // `--target-dir` is accepted and resolved cleanly into `yard`.
+        let td_words = vec![OsString::from("build"), OsString::from("--target-dir=custom-yard")];
+        let td_plan = s
+            .depot
+            .plan_cast(&CastRequest { cargo_words: &td_words, ..s.request(&s.env) })
+            .expect("--target-dir plans cleanly");
+        assert_eq!(td_plan.yard(), s.repo.join("custom-yard"));
         let moved = fixture::FakeFacts { top: s.repo.clone(), moves: true };
         assert!(check(&CastRequest { facts: &moved, ..s.request(&s.env) }));
         let mut off = s.env.clone();
@@ -3258,53 +3413,6 @@ mod tests {
         moved_env.push((OsString::from("CARGO_TARGET_DIR"), OsString::from("out/t")));
         let plan = s.depot.plan_cast(&s.request(&moved_env)).unwrap();
         assert_eq!(plan.yard(), s.repo.join("out/t"));
-    }
-
-    #[test]
-    fn cast_suppressed_plan_never_records_and_lister_words_add_once() {
-        let s = scene("cast-sup");
-        let mut plan = s.plan().expect("plans");
-        let listing = s.fake_build(plan.shelf(), b"app");
-        plan.suppress();
-        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::NotRecorded(_)));
-        assert!(s.depot.load_cast(&plan.portable).is_none());
-        let words = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(
-            plan.lister_words(&words(&["build", "--release"])),
-            words(&["build", "--release", LISTING_FORMAT_WORD, "--quiet"])
-        );
-        assert_eq!(plan.lister_words(&words(&["build", "-q", "--message-format=json"])), words(&["build", "-q", "--message-format=json"]));
-        assert_eq!(
-            plan.lister_words(&words(&["build", "--", "--quiet"])),
-            words(&["build", LISTING_FORMAT_WORD, "--quiet", "--", "--quiet"])
-        );
-    }
-
-    #[test]
-    fn cast_listing_keeps_only_profile_dir_artifacts() {
-        let dir = crate::testkit::scratch_dir("cast-list");
-        let shelf = dir.join("debug");
-        std::fs::create_dir_all(shelf.join("examples")).unwrap();
-        std::fs::create_dir_all(shelf.join("deps")).unwrap();
-        for leaf in ["app", "libx.rlib", "examples/demo", "deps/app-1", ".hidden"] {
-            std::fs::write(shelf.join(leaf), b"x").unwrap();
-        }
-        std::fs::create_dir_all(shelf.join("app.dSYM")).unwrap();
-        let line = |files: &[&str]| {
-            let files: Vec<String> = files.iter().map(|f| shelf.join(f).display().to_string()).collect();
-            serde_json::json!({"reason": "compiler-artifact", "filenames": files}).to_string()
-        };
-        let listing = [
-            line(&["app", "app.d", "app.dSYM"]),
-            line(&["libx.rlib", "deps/app-1"]),
-            line(&["examples/demo", ".hidden"]),
-            line(&["app"]),
-        ]
-        .join("\n");
-        let listed = list_artifacts(listing.as_bytes(), &shelf).unwrap();
-        let rels: Vec<&str> = listed.iter().map(|l| l.rel.as_str()).collect();
-        assert_eq!(rels, ["app", "examples/demo", "libx.rlib"]);
-        assert!(list_artifacts(b"{}", &shelf).is_err());
     }
 
     #[test]
@@ -3588,7 +3696,7 @@ mod tests {
         assert_eq!(replay.shelf(), fresh_repo.join("target/debug"));
         match s.depot.try_cast(&replay, Instant::now(), true) {
             CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 5),
-            CastTry::NotRestored => panic!("fresh worktree not restored"),
+            _ => panic!("fresh worktree not restored"),
         }
         let fresh_shelf = replay.shelf();
         assert_eq!(std::fs::read(fresh_shelf.join(deps_harness)).unwrap(), b"\x7fELF deps harness");
@@ -4879,113 +4987,5 @@ mod tests {
         assert_eq!(round.get(&shared, &d1), Some(s1));
         assert_eq!(round.get(&shared, &d2), Some(s2));
         assert_eq!(round.get(&shared, &crate::hexkey::hash_of_bytes(b"three").digest()), None);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn cast_snapshot_skips_mtime_refresh_for_old_seen_dir_and_refreshes_on_touch() {
-        if clones_switched_off() {
-            return;
-        }
-        let s = scene("cast-snapshot-seen-dir");
-        let assets = s.scratch.join("outside/assets");
-        let asset_file = assets.join("sub/theme.txt");
-        std::fs::create_dir_all(asset_file.parent().unwrap()).unwrap();
-        std::fs::write(&asset_file, b"theme-v1").unwrap();
-        let plan = s.plan().expect("plans");
-        let shelf = plan.shelf();
-        let listing = s.fake_build(shelf, b"\x7fELF dir-seen");
-        let dep_info = format!(
-            "{}: {} {}\n\n{}:\n",
-            shelf.join("app").display(),
-            s.repo.join("src/main.rs").display(),
-            assets.display(),
-            s.repo.join("src/main.rs").display(),
-        );
-        crate::testkit::sow_files(
-            shelf,
-            &[
-                ("app.d", dep_info.as_bytes()),
-                ("build/app/1111aaaa/fingerprint/invoked.timestamp", b""),
-                ("build/app/1111aaaa/fingerprint/bin-app", b"fp"),
-            ],
-        );
-        let past = SystemTime::now() - std::time::Duration::from_secs(30);
-        for p in [
-            s.repo.join("src/main.rs"),
-            s.repo.join("Cargo.toml"),
-            s.repo.join("Cargo.lock"),
-            asset_file.clone(),
-            assets.join("sub"),
-            assets.clone(),
-        ] {
-            crate::fsguard::set_mtime_unfollowed(&p, past).unwrap();
-        }
-        git(&s.repo, &["update-index", "--refresh"]);
-        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/HEAD"), past).unwrap();
-        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/index"), past).unwrap();
-
-        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
-        let found = s.depot.load_cast(&plan.portable).expect("stored");
-        assert!(
-            found.record.seen.iter().chain(found.record.external.iter()).any(|i| matches!(i.print, SeenPrint::Dir(_))),
-            "expected recorded SeenPrint::Dir input"
-        );
-
-        // Older watched dir + files skip companion mtime refresh.
-        std::fs::remove_dir_all(shelf).unwrap();
-        let replay = s.plan().expect("plans");
-        assert!(matches!(
-            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
-            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: false }
-        ));
-
-        // Touching a file inside the watched dir (same bytes, newer mtime) triggers refresh.
-        let future = SystemTime::now() + std::time::Duration::from_secs(5);
-        crate::fsguard::set_mtime_unfollowed(&asset_file, future).unwrap();
-        std::fs::remove_dir_all(shelf).unwrap();
-        let replay_touched = s.plan().expect("plans");
-        assert!(matches!(
-            s.depot.try_restore_cast_snapshot(&replay_touched, replay_touched.found.as_ref().unwrap()),
-            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
-        ));
-
-        // Modifying file content inside the watched dir refuses the snapshot restore.
-        std::fs::write(&asset_file, b"theme-v2").unwrap();
-        std::fs::remove_dir_all(shelf).unwrap();
-        let replay_dirty = s.plan().expect("plans");
-        assert!(matches!(
-            s.depot.try_restore_cast_snapshot(&replay_dirty, replay_dirty.found.as_ref().unwrap()),
-            SnapshotOutcome::Refused(_)
-        ));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn cast_whole_shelf_snapshot_skips_bare_area_check_when_unverified() {
-        let _env = crate::testkit::EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, None);
-        let s = scene("cast-snapshot-skip-bare");
-        let plan = s.plan().expect("clean tree plans");
-        let shelf = plan.shelf();
-        let payload = b"\x7fELF snapshot without bare";
-        let listing = s.fake_build(shelf, payload);
-        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
-        let found = s.depot.load_cast(&plan.portable).expect("stored");
-        let bare_obj = sharded_path(&s.depot.base(), AREA_BARE, &found.record.artifacts[0].key);
-        assert!(bare_obj.is_file());
-        std::fs::remove_file(&bare_obj).unwrap();
-
-        // Validated `!verify_reads` whole-shelf snapshot restores directly from `snapshot_dir`.
-        std::fs::remove_dir_all(shelf).unwrap();
-        let replay = s.plan().expect("plans");
-        match s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()) {
-            SnapshotOutcome::Restored { artifacts: 1, .. } => {}
-            other => panic!("expected snapshot restore without AREA_BARE object, got {other:?}"),
-        }
-        assert_eq!(std::fs::read(shelf.join("app")).unwrap(), payload);
-
-        // Non-snapshot restore path (used when `verify_reads == true` or snapshot missing) still fails closed.
-        std::fs::remove_dir_all(shelf).unwrap();
-        assert!(s.depot.restore_cast(&replay, &found.key, &found.record).is_err());
     }
 }

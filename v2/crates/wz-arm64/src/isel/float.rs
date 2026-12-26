@@ -1,6 +1,6 @@
 //! Scalar `f32`/`f64` lowering (arith, compares, conversions).
 
-use wz_ir::{FCmpPred, Opcode, TypeId, ValueId};
+use wz_ir::{BlockId, ConstData, FCmpPred, Inst, InstFlags, Opcode, TypeId, ValueId};
 
 use super::{HelperId, Lower, int_bits};
 use crate::CodegenError;
@@ -16,6 +16,35 @@ pub(crate) fn fp_size(ty: TypeId) -> Result<FpSize, CodegenError> {
         TypeId::F64 => Ok(FpSize::D),
         t if t.is_vec() => Err(CodegenError::unsupported(&format!("SIMD float type {t}"))),
         t => Err(CodegenError::unsupported(&format!("float type {t}"))),
+    }
+}
+
+/// If `bits` is a normal finite IEEE-754 power-of-two `±2^k` whose exact reciprocal
+/// `±2^-k` is also strictly normal (so `a / ±2^k == a * ±2^-k` bit-for-bit across all
+/// inputs including subnormals, zeros, infinities, and NaNs), returns the bit pattern of
+/// `±2^-k`.
+pub(crate) fn exact_pow2_recip_bits(size: FpSize, bits: u64) -> Option<u64> {
+    match size {
+        FpSize::S => {
+            let b = bits as u32;
+            let exp = (b >> 23) & 0xff;
+            let mant = b & 0x7f_ffff;
+            if mant == 0 && (2..=253).contains(&exp) {
+                Some(u64::from((b & 0x8000_0000) | ((254 - exp) << 23)))
+            } else {
+                None
+            }
+        }
+        FpSize::D => {
+            let exp = (bits >> 52) & 0x7ff;
+            let mant = bits & 0x000f_ffff_ffff_ffff;
+            if mant == 0 && (2..=2045).contains(&exp) {
+                Some((bits & (1u64 << 63)) | ((2046 - exp) << 52))
+            } else {
+                None
+            }
+        }
+        FpSize::H => None,
     }
 }
 
@@ -79,11 +108,144 @@ impl Lower<'_> {
         });
         Ok(cond)
     }
+    fn const_float_bits(&self, v: ValueId) -> Option<u64> {
+        let def = self.def_inst(v)?;
+        match def.op {
+            Opcode::ConstFloat => match self.f.aux_consts.get(def.ops_start as usize)? {
+                ConstData::Float(bits) => Some(*bits as u64),
+                _ => None,
+            },
+            Opcode::ConstZero => Some(0),
+            _ => None,
+        }
+    }
+
+    fn is_const_pos_one(&self, size: FpSize, v: ValueId) -> bool {
+        let Some(bits) = self.const_float_bits(v) else {
+            return false;
+        };
+        match size {
+            FpSize::S => (bits as u32) == 1.0f32.to_bits(),
+            FpSize::D => bits == 1.0f64.to_bits(),
+            FpSize::H => false,
+        }
+    }
+
+    /// Matches fast-math (`FM_ARCP`) scalar `FDiv(a, FSqrt(x))` where `FSqrt(x)` is
+    /// single-use in the same block, enabling `frsqrte` + Newton-Raphson `frsqrts`.
+    pub(crate) fn match_fast_fdiv_sqrt(
+        &self,
+        bb: BlockId,
+        inst: &Inst,
+    ) -> Option<(ValueId, ValueId, ValueId)> {
+        if inst.op != Opcode::FDiv || !inst.flags.contains(InstFlags::FM_ARCP) {
+            return None;
+        }
+        let ops = self.f.inst_raw_operands(inst);
+        if ops.len() < 2 {
+            return None;
+        }
+        let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if !matches!(self.ty(a), TypeId::F32 | TypeId::F64) {
+            return None;
+        }
+        if self.uses.get(b.index()).copied().unwrap_or(0) != 1 || !self.in_block(b, bb) {
+            return None;
+        }
+        let bdef = self.def_inst(b)?;
+        if bdef.op != Opcode::FSqrt {
+            return None;
+        }
+        let x = ValueId::new(*self.f.inst_raw_operands(bdef).first()?);
+        if self.is_fused(x) || self.is_fused(a) {
+            return None;
+        }
+        Some((b, a, x))
+    }
+
+    fn fp_un(&mut self, op: FpUnaryOp, size: FpSize, rn: wz_regalloc::VReg) -> wz_regalloc::VReg {
+        let d = self.new_f();
+        self.real(|o| A64Inst::FpUnary {
+            op,
+            size,
+            rd: o.dv(d),
+            rn: o.uv(rn),
+        });
+        d
+    }
+
+    fn fp_bin(
+        &mut self,
+        op: FpBinOp,
+        size: FpSize,
+        rn: wz_regalloc::VReg,
+        rm: wz_regalloc::VReg,
+    ) -> wz_regalloc::VReg {
+        let d = self.new_f();
+        self.real(|o| A64Inst::FpBinary {
+            op,
+            size,
+            rd: o.dv(d),
+            rn: o.uv(rn),
+            rm: o.uv(rm),
+        });
+        d
+    }
+
     pub(crate) fn lower_fbinop(&mut self, op: Opcode, a: ValueId, b: ValueId, res: ValueId) -> Result<(), CodegenError> {
         if self.ty(a).is_vec() {
             return self.lower_vec_fbinop(op, a, b, res);
         }
         let orig_size = fp_size(self.ty(a))?;
+        if op == Opcode::FDiv && matches!(orig_size, FpSize::S | FpSize::D) {
+            // 1. Exact IEEE-754 power-of-2 division `a / (±2^k) -> a * (±2^-k)` (strict-safe).
+            if let Some(b_bits) = self.const_float_bits(b)
+                && let Some(inv_bits) = exact_pow2_recip_bits(orig_size, b_bits)
+            {
+                let ra = self.reg(a)?;
+                let inv = self.fconst(orig_size, inv_bits);
+                let d = self.fp_bin(FpBinOp::Fmul, orig_size, ra, inv);
+                self.set1(res, d);
+                return Ok(());
+            }
+            // 2. Fast-math (`FM_ARCP`) reciprocal / reciprocal-sqrt refinement.
+            if let Some(inst) = self.def_inst(res)
+                && inst.flags.contains(InstFlags::FM_ARCP)
+            {
+                let steps = if orig_size == FpSize::S { 2 } else { 3 };
+                if let Some((_, num, x)) = self.match_fast_fdiv_sqrt(self.cur_ir(), inst) {
+                    let rx = self.reg(x)?;
+                    let mut y = self.fp_un(FpUnaryOp::Frsqrte, orig_size, rx);
+                    for _ in 0..steps {
+                        let yy = self.fp_bin(FpBinOp::Fmul, orig_size, y, y);
+                        let step = self.fp_bin(FpBinOp::Frsqrts, orig_size, rx, yy);
+                        y = self.fp_bin(FpBinOp::Fmul, orig_size, y, step);
+                    }
+                    let d = if self.is_const_pos_one(orig_size, num) {
+                        y
+                    } else {
+                        let ra = self.reg(num)?;
+                        self.fp_bin(FpBinOp::Fmul, orig_size, ra, y)
+                    };
+                    self.set1(res, d);
+                    return Ok(());
+                }
+                let rb = self.reg(b)?;
+                let mut y = self.fp_un(FpUnaryOp::Frecpe, orig_size, rb);
+                for _ in 0..steps {
+                    let step = self.fp_bin(FpBinOp::Frecps, orig_size, rb, y);
+                    y = self.fp_bin(FpBinOp::Fmul, orig_size, y, step);
+                }
+                let d = if self.is_const_pos_one(orig_size, a) {
+                    y
+                } else {
+                    let ra = self.reg(a)?;
+                    self.fp_bin(FpBinOp::Fmul, orig_size, ra, y)
+                };
+                self.set1(res, d);
+                return Ok(());
+            }
+        }
         let mut ra = self.reg(a)?;
         let mut rb = self.reg(b)?;
         if orig_size == FpSize::H && op == Opcode::FCopySign {
@@ -671,6 +833,107 @@ mod tests {
                 "expected {want_op:?}.{want_arr:?} for {op:?} {src} -> {dst}"
             );
         }
+    }
+
+    #[test]
+    fn fdiv_strict_vs_pow2_vs_fast_math_arcp_precision_safety() {
+        use wz_ir::InstFlags;
+        use crate::enc::{FpBinOp, FpUnaryOp};
+
+        let lower_fn = |build: &dyn Fn(&mut FunctionBuilder<'_>, wz_ir::ValueId, wz_ir::ValueId)| -> Lowered {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![TypeId::F32, TypeId::F32], vec![TypeId::F32], CallingConv::Aapcs64);
+            let fid = m.define_function("fp_test", sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let bb = f.create_block();
+                let (a, b) = (f.params[0], f.params[1]);
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(bb);
+                build(&mut fb, a, b);
+            }
+            verify_module(&m).expect("test IR must verify");
+            let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+            let ctx = ModuleCtx {
+                func_syms: &func_syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: func_syms.len() as u32,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            };
+            let mi = ModuleInfo::new(&m, &ctx);
+            lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("lower")
+        };
+
+        // 1. Strict `fdiv` (`FM_NONE`) MUST emit exact IEEE-754 `fdiv`, never `frecpe`.
+        let strict_div = lower_fn(&|fb, a, b| {
+            let r = fb.binop(Opcode::FDiv, InstFlags::NONE, a, b);
+            fb.ret(&[r]);
+        });
+        assert!(strict_div.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpBinary { op: FpBinOp::Fdiv, .. })
+        )));
+        assert!(!strict_div.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpUnary { op: FpUnaryOp::Frecpe, .. })
+        )));
+
+        // 2. Strict `fdiv(a, 4.0)` (exact power-of-2) lowers to exact `fmul(a, 0.25)`.
+        let pow2_div = lower_fn(&|fb, a, _b| {
+            let k4 = fb.const_f32(4.0);
+            let r = fb.binop(Opcode::FDiv, InstFlags::NONE, a, k4);
+            fb.ret(&[r]);
+        });
+        assert!(pow2_div.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpBinary { op: FpBinOp::Fmul, .. })
+        )));
+        assert!(!pow2_div.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpBinary { op: FpBinOp::Fdiv, .. })
+        )));
+
+        // 3. Fast-math `FM_ARCP` `fdiv(1.0, b)` emits `frecpe` + `frecps`.
+        let fast_div = lower_fn(&|fb, _a, b| {
+            let k1 = fb.const_f32(1.0);
+            let r = fb.binop(Opcode::FDiv, InstFlags::FM_ARCP, k1, b);
+            fb.ret(&[r]);
+        });
+        assert!(fast_div.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpUnary { op: FpUnaryOp::Frecpe, .. })
+        )));
+        assert!(fast_div.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpBinary { op: FpBinOp::Frecps, .. })
+        )));
+
+        // 4. Fast-math `FM_ARCP` `fdiv(1.0, fsqrt(a))` emits `frsqrte` + `frsqrts` and fuses `fsqrt`.
+        let fast_rsqrt = lower_fn(&|fb, a, _b| {
+            let k1 = fb.const_f32(1.0);
+            let sq = fb.unop(Opcode::FSqrt, InstFlags::NONE, a);
+            let r = fb.binop(Opcode::FDiv, InstFlags::FM_ARCP, k1, sq);
+            fb.ret(&[r]);
+        });
+        assert!(fast_rsqrt.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpUnary { op: FpUnaryOp::Frsqrte, .. })
+        )));
+        assert!(fast_rsqrt.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpBinary { op: FpBinOp::Frsqrts, .. })
+        )));
+        assert!(!fast_rsqrt.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::FpUnary { op: FpUnaryOp::Fsqrt, .. })
+        )));
     }
 }
 

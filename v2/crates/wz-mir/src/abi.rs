@@ -7,21 +7,25 @@ use rustc_abi::{Align, BackendRepr, Size};
 use rustc_codegen_ssa::mir::operand::OperandValue;
 use rustc_codegen_ssa::mir::place::PlaceRef;
 use rustc_codegen_ssa::mir::store_cast;
+#[cfg(wz_rustc_1_101_plus)]
+use rustc_codegen_ssa::traits::BaseTypeCodegenMethods;
 use rustc_codegen_ssa::traits::{
-    AbiBuilderMethods, ArgAbiBuilderMethods, BaseTypeCodegenMethods, BuilderMethods,
-    ConstCodegenMethods, LayoutTypeCodegenMethods,
+    AbiBuilderMethods, ArgAbiBuilderMethods, BuilderMethods, ConstCodegenMethods,
+    LayoutTypeCodegenMethods,
 };
 use rustc_middle::ty::{self, Ty};
-use rustc_middle::ty::layout::LayoutOf;
+use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
+#[cfg(wz_has_indirect_mode)]
+use rustc_target::callconv::IndirectMode;
 use rustc_target::callconv::{
-    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, FnAbi, IndirectMode, PassMode,
+    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, FnAbi, PassMode,
 };
 use wz_ir::{AbiExt, ParamAttrs, RetAttrs, Signature, TypeId};
 
 use crate::builder::WzBuilder;
 use crate::cx::WzCodegenCx;
 use crate::repr::{ParamAbi, RetAbi, WzFnSigDef, WzType, WzValue};
-use crate::rustc_compat::calling_conv_from_canon_abi;
+use crate::rustc_compat::{calling_conv_from_canon_abi, layout_align};
 use crate::types::{decompose_cast_target, scalar_to_ir};
 
 /// Maps rustc's `ArgExtension` onto a `wz_ir` extension contract for an IR scalar.
@@ -52,13 +56,70 @@ fn ret_attrs_for(ir_ty: TypeId, ext: ArgExtension) -> RetAttrs {
     }
 }
 
-fn direct_param_abi(ir_ty: TypeId, attrs: &ArgAttributes) -> ParamAbi {
+/// Returns `true` if `ty` is (or contains, via references, raw pointers, ADTs, or
+/// tuples) a pointer whose pointee is `!Freeze` (e.g. `Cell<T>`, `UnsafeCell<T>`,
+/// `RefCell<T>`, `dyn Trait`, `[Cell<T>]`).
+///
+/// Pointer parameters whose pointee is `!Freeze` MUST NOT receive `ValueFlags::NO_ALIAS`
+/// because interior mutability permits mutation through aliased shared pointers.
+fn ty_contains_unfreeze_pointee<'tcx>(
+    cx: &WzCodegenCx<'tcx>,
+    ty: Ty<'tcx>,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        // Conservatively block `NO_ALIAS` on deeply nested recursive pointer-wrapping ADTs.
+        return true;
+    }
+    let typing_env = cx.typing_env();
+    match *ty.kind() {
+        ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => !pointee.is_freeze(cx.tcx, typing_env),
+        ty::Adt(adt_def, args) => {
+            if adt_def.is_unsafe_cell() {
+                return true;
+            }
+            adt_def.all_fields().any(|field| {
+                let fty = cx.tcx.normalize_erasing_regions(typing_env, field.ty(cx.tcx, args));
+                ty_contains_unfreeze_pointee(cx, fty, depth + 1)
+            })
+        }
+        ty::Tuple(elems) => elems
+            .iter()
+            .any(|elem| ty_contains_unfreeze_pointee(cx, elem, depth + 1)),
+        ty::Array(elem, _) | ty::Slice(elem) => ty_contains_unfreeze_pointee(cx, elem, depth + 1),
+        _ => false,
+    }
+}
+
+/// Computes `(block_a, block_b)` for a `PassMode::Pair` argument:
+/// - For a 2-field non-ZST tuple `(A, B)`, inspects each field independently so
+///   `(&mut i32, &Cell<i32>)` only blocks `NO_ALIAS` on slot 1.
+/// - For fat pointers (`&[Cell<T>]`, `&dyn Trait`) and all other pair layouts,
+///   inspects the whole argument type conservatively.
+fn pair_noalias_blocked<'tcx>(cx: &WzCodegenCx<'tcx>, ty: Ty<'tcx>) -> (bool, bool) {
+    if let ty::Tuple(elems) = *ty.kind() {
+        let non_zst: Vec<Ty<'tcx>> = elems
+            .iter()
+            .filter(|&e| !cx.layout_of(e).is_zst())
+            .collect();
+        if non_zst.len() == 2 {
+            return (
+                ty_contains_unfreeze_pointee(cx, non_zst[0], 0),
+                ty_contains_unfreeze_pointee(cx, non_zst[1], 0),
+            );
+        }
+    }
+    let blocked = ty_contains_unfreeze_pointee(cx, ty, 0);
+    (blocked, blocked)
+}
+
+fn direct_param_abi(ir_ty: TypeId, attrs: &ArgAttributes, block_noalias: bool) -> ParamAbi {
     ParamAbi::Direct {
         ir_ty,
         zext: attrs.arg_ext == ArgExtension::Zext,
         sext: attrs.arg_ext == ArgExtension::Sext,
         nonnull: attrs.contains(ArgAttribute::NonNull),
-        noalias: attrs.contains(ArgAttribute::NoAlias),
+        noalias: !block_noalias && ir_ty == TypeId::PTR && attrs.contains(ArgAttribute::NoAlias),
         readonly: attrs.contains(ArgAttribute::ReadOnly),
     }
 }
@@ -215,6 +276,7 @@ pub fn lower_fn_abi<'tcx>(cx: &WzCodegenCx<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>
                 }
             }
         }
+        #[cfg(wz_rustc_1_101_plus)]
         PassMode::IndirectUnsized { .. } => {
             panic!("unsized return types are not supported");
         }
@@ -276,13 +338,14 @@ fn finish_abi_with_params<'tcx>(
             PassMode::Ignore => {}
             PassMode::Direct(attrs) => {
                 let wz_ty = cx.immediate_backend_type(arg.layout);
+                let block_noalias = ty_contains_unfreeze_pointee(cx, arg.layout.ty, 0);
                 let start = ir_params.len();
                 match wz_ty {
                     WzType::Ir(ir_ty) => {
                         ir_params.push(ir_ty);
                         ir_param_attrs.push(direct_param_attrs(ir_ty, attrs));
                         logical_params.push((start, 1, wz_ty));
-                        param_abis.push(direct_param_abi(ir_ty, attrs));
+                        param_abis.push(direct_param_abi(ir_ty, attrs, block_noalias));
                     }
                     other => {
                         // SoftVec passed directly: decompose into lane IR params or pass packed int.
@@ -291,7 +354,7 @@ fn finish_abi_with_params<'tcx>(
                         for &et in &elems {
                             ir_params.push(et);
                             ir_param_attrs.push(direct_param_attrs(et, attrs));
-                            param_abis.push(direct_param_abi(et, attrs));
+                            param_abis.push(direct_param_abi(et, attrs, block_noalias));
                         }
                         logical_params.push((start, count, other));
                     }
@@ -302,29 +365,28 @@ fn finish_abi_with_params<'tcx>(
                 let tb = cx.scalar_pair_element_backend_type(arg.layout, 1, true);
                 let ir_a = ta.as_ir().expect("pair element 0 must be IR scalar");
                 let ir_b = tb.as_ir().expect("pair element 1 must be IR scalar");
+                let (block_a, block_b) = pair_noalias_blocked(cx, arg.layout.ty);
 
                 let s0 = ir_params.len();
                 ir_params.push(ir_a);
                 ir_param_attrs.push(direct_param_attrs(ir_a, a_attrs));
                 logical_params.push((s0, 1, ta));
-                param_abis.push(direct_param_abi(ir_a, a_attrs));
+                param_abis.push(direct_param_abi(ir_a, a_attrs, block_a));
 
                 let s1 = ir_params.len();
                 ir_params.push(ir_b);
                 ir_param_attrs.push(direct_param_attrs(ir_b, b_attrs));
                 logical_params.push((s1, 1, tb));
-                param_abis.push(direct_param_abi(ir_b, b_attrs));
+                param_abis.push(direct_param_abi(ir_b, b_attrs, block_b));
             }
+            #[cfg(wz_has_indirect_mode)]
             PassMode::Indirect { attrs, mode, .. } => {
+                let is_on_stack = *mode == IndirectMode::OnStack;
                 let start = ir_params.len();
                 let size = arg.layout.size.bytes();
                 let align = (arg.layout.align.bytes() as u32).max(1);
                 ir_params.push(TypeId::PTR);
-                // `OnStack` (LLVM `byval`): the backend copies the aggregate into the
-                // outgoing stack-argument area, honouring `pointee_align` when present.
-                // `Pointer`: a plain pointer to the caller-owned temporary that
-                // `rustc_codegen_ssa` already materialised, so no attribute is needed.
-                ir_param_attrs.push(if *mode == IndirectMode::OnStack {
+                ir_param_attrs.push(if is_on_stack {
                     let byval_align = attrs
                         .pointee_align
                         .map_or(align, |a| (a.bytes() as u32).max(1));
@@ -339,36 +401,102 @@ fn finish_abi_with_params<'tcx>(
                 param_abis.push(ParamAbi::ByVal {
                     size,
                     align,
-                    on_stack: *mode == IndirectMode::OnStack,
+                    on_stack: is_on_stack,
                 });
             }
+            #[cfg(not(wz_has_indirect_mode))]
+            PassMode::Indirect {
+                attrs, on_stack, ..
+            } => {
+                let is_on_stack = *on_stack;
+                let start = ir_params.len();
+                let size = arg.layout.size.bytes();
+                let align = (arg.layout.align.bytes() as u32).max(1);
+                ir_params.push(TypeId::PTR);
+                ir_param_attrs.push(if is_on_stack {
+                    let byval_align = attrs
+                        .pointee_align
+                        .map_or(align, |a| (a.bytes() as u32).max(1));
+                    ParamAttrs::byval(
+                        u32::try_from(size).expect("byval aggregate exceeds 4 GiB"),
+                        byval_align,
+                    )
+                } else {
+                    ParamAttrs::PLAIN
+                });
+                logical_params.push((start, 1, WzType::Ir(TypeId::PTR)));
+                param_abis.push(ParamAbi::ByVal {
+                    size,
+                    align,
+                    on_stack: is_on_stack,
+                });
+            }
+            #[cfg(wz_rustc_1_101_plus)]
             PassMode::IndirectUnsized { attrs, meta_attrs } => {
+                let block_data_noalias =
+                    !arg.layout.ty.is_freeze(cx.tcx, cx.typing_env());
                 let s0 = ir_params.len();
                 ir_params.push(TypeId::PTR);
                 ir_param_attrs.push(ParamAttrs::PLAIN);
                 logical_params.push((s0, 1, WzType::Ir(TypeId::PTR)));
-                param_abis.push(direct_param_abi(TypeId::PTR, attrs));
+                param_abis.push(direct_param_abi(TypeId::PTR, attrs, block_data_noalias));
 
-                // Preserve pointer provenance when the unsized metadata is a vtable pointer
-                // (`dyn Trait`) instead of an integer slice length.
                 let ptr_ty = Ty::new_imm_ptr(cx.tcx, arg.layout.ty);
                 let ptr_layout = cx.layout_of(ptr_ty);
                 let meta_ty = match ptr_layout.backend_repr {
                     BackendRepr::ScalarPair { b, .. } => WzType::Ir(scalar_to_ir(b, true)),
                     _ => cx.type_isize(),
                 };
-                let meta_ir = meta_ty.as_ir().unwrap_or(TypeId::I64);
+                let meta_ir = meta_ty.as_ir().unwrap_or_else(|| cx.ptr_sized_ir_int());
                 let s1 = ir_params.len();
                 ir_params.push(meta_ir);
                 ir_param_attrs.push(direct_param_attrs(meta_ir, meta_attrs));
                 logical_params.push((s1, 1, meta_ty));
-                param_abis.push(direct_param_abi(meta_ir, meta_attrs));
+                param_abis.push(direct_param_abi(meta_ir, meta_attrs, false));
             }
+            #[cfg(wz_rustc_1_100_plus)]
             PassMode::Cast {
                 pad_i32_count,
                 cast,
             } => {
-                for _ in 0..usize::from(*pad_i32_count) {
+                let pad_count = usize::from(*pad_i32_count);
+                for _ in 0..pad_count {
+                    let s = ir_params.len();
+                    ir_params.push(TypeId::I32);
+                    ir_param_attrs.push(ParamAttrs::PLAIN);
+                    logical_params.push((s, 1, WzType::Ir(TypeId::I32)));
+                    param_abis.push(ParamAbi::Direct {
+                        ir_ty: TypeId::I32,
+                        zext: false,
+                        sext: false,
+                        nonnull: false,
+                        noalias: false,
+                        readonly: false,
+                    });
+                }
+                let cast_ty = cx.cast_backend_type(cast);
+                let (units, offsets, _, _) = decompose_cast_target(cast, ptr_bytes);
+                let start = ir_params.len();
+                let count = units.len();
+                for &u in &units {
+                    ir_params.push(u);
+                    ir_param_attrs.push(if units.len() == 1 {
+                        ParamAttrs::ext(abi_ext_for(u, cast.attrs.arg_ext))
+                    } else {
+                        ParamAttrs::PLAIN
+                    });
+                }
+                logical_params.push((start, count, cast_ty));
+                param_abis.push(ParamAbi::Cast {
+                    cast_ty,
+                    units,
+                    offsets,
+                });
+            }
+            #[cfg(not(wz_rustc_1_100_plus))]
+            PassMode::Cast { pad_i32, cast } => {
+                let pad_count = usize::from(*pad_i32);
+                for _ in 0..pad_count {
                     let s = ir_params.len();
                     ir_params.push(TypeId::I32);
                     ir_param_attrs.push(ParamAttrs::PLAIN);
@@ -530,6 +658,7 @@ impl<'a, 'tcx> ArgAbiBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let arg = next();
                 self.store_arg(arg_abi, arg, dst);
             }
+            #[cfg(wz_rustc_1_101_plus)]
             PassMode::IndirectUnsized { .. } => {
                 let ptr = next();
                 let meta = next();
@@ -549,7 +678,7 @@ impl<'a, 'tcx> ArgAbiBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             PassMode::Indirect { .. } => {
                 OperandValue::Ref(rustc_codegen_ssa::mir::place::PlaceValue::new_sized(
                     val,
-                    arg_abi.layout.align,
+                    layout_align(arg_abi.layout.align),
                 ))
                 .store(self, dst);
             }
@@ -589,6 +718,7 @@ impl<'a, 'tcx> ArgAbiBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     self.lifetime_end(scratch, scratch_size);
                 }
             }
+            #[cfg(wz_rustc_1_101_plus)]
             PassMode::IndirectUnsized { .. } => {
                 let ptr = self.extract_value(val, 0);
                 let meta = self.extract_value(val, 1);
@@ -617,7 +747,9 @@ pub fn compute_param_deref<'tcx>(
     sig_def: &WzFnSigDef,
 ) -> Vec<(u32, u32, u32)> {
     let mut ir_idx: usize = match &fn_abi.ret.mode {
-        PassMode::Ignore | PassMode::Pair(_, _) | PassMode::IndirectUnsized { .. } => 0,
+        PassMode::Ignore | PassMode::Pair(_, _) => 0,
+        #[cfg(wz_rustc_1_101_plus)]
+        PassMode::IndirectUnsized { .. } => 0,
         PassMode::Indirect { .. } => 1,
         PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
     };
@@ -680,7 +812,11 @@ pub fn compute_param_deref<'tcx>(
                     }
                 }
             }
-            PassMode::Pair(_, _) | PassMode::IndirectUnsized { .. } => {
+            PassMode::Pair(_, _) => {
+                ir_idx += 2;
+            }
+            #[cfg(wz_rustc_1_101_plus)]
+            PassMode::IndirectUnsized { .. } => {
                 ir_idx += 2;
             }
             PassMode::Indirect { attrs, .. } => {
@@ -692,6 +828,7 @@ pub fn compute_param_deref<'tcx>(
                 record(&mut out, ir_idx, sz, al);
                 ir_idx += 1;
             }
+            #[cfg(wz_rustc_1_100_plus)]
             PassMode::Cast {
                 pad_i32_count,
                 cast,
@@ -699,7 +836,144 @@ pub fn compute_param_deref<'tcx>(
                 let (units, _, _, _) = decompose_cast_target(cast, ptr_bytes);
                 ir_idx += usize::from(*pad_i32_count) + units.len();
             }
+            #[cfg(not(wz_rustc_1_100_plus))]
+            PassMode::Cast { pad_i32, cast } => {
+                let (units, _, _, _) = decompose_cast_target(cast, ptr_bytes);
+                ir_idx += usize::from(*pad_i32) + units.len();
+            }
         }
     }
     out
+}
+
+/// Defense-in-depth per-IR-parameter mask indicating non-`SRet` pointer parameters whose
+/// Rust pointee is `!Freeze` (e.g. `&Cell<T>`, `&UnsafeCell<T>`, `&[Cell<T>]`, or newtype
+/// ADTs wrapping interior-mutable pointers) and therefore MUST NOT receive `ValueFlags::NO_ALIAS`.
+pub fn compute_noalias_blocked_params<'tcx>(
+    cx: &WzCodegenCx<'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    sig_def: &WzFnSigDef,
+) -> Vec<bool> {
+    let mut blocked = vec![false; sig_def.ir_sig.params.len()];
+    let mut ir_idx: usize = match &fn_abi.ret.mode {
+        PassMode::Ignore | PassMode::Pair(_, _) => 0,
+        #[cfg(wz_rustc_1_101_plus)]
+        PassMode::IndirectUnsized { .. } => 0,
+        PassMode::Indirect { .. } => 1,
+        PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
+    };
+    let ptr_bytes = cx.target.pointer_bytes() as u32;
+    let mark = |blocked: &mut [bool], idx: usize, flag: bool| {
+        if flag
+            && idx < blocked.len()
+            && sig_def.ir_sig.params[idx] == TypeId::PTR
+            && !matches!(sig_def.ir_sig.param_attr(idx).kind, wz_ir::ParamKind::SRet)
+        {
+            blocked[idx] = true;
+        }
+    };
+
+    for (arg_i, arg) in fn_abi.args.iter().enumerate() {
+        if fn_abi.c_variadic && arg_i >= fn_abi.fixed_count as usize {
+            break;
+        }
+        match &arg.mode {
+            PassMode::Ignore => {}
+            PassMode::Direct(_) => {
+                let wz_ty = cx.immediate_backend_type(arg.layout);
+                let is_unfreeze = ty_contains_unfreeze_pointee(cx, arg.layout.ty, 0);
+                match wz_ty {
+                    WzType::Ir(_) => {
+                        mark(&mut blocked, ir_idx, is_unfreeze);
+                        ir_idx += 1;
+                    }
+                    other => {
+                        let (elems, _) = cx.flatten_soft_vec_params(other);
+                        for off in 0..elems.len() {
+                            mark(&mut blocked, ir_idx + off, is_unfreeze);
+                        }
+                        ir_idx += elems.len();
+                    }
+                }
+            }
+            PassMode::Pair(_, _) => {
+                let (b0, b1) = pair_noalias_blocked(cx, arg.layout.ty);
+                mark(&mut blocked, ir_idx, b0);
+                mark(&mut blocked, ir_idx + 1, b1);
+                ir_idx += 2;
+            }
+            #[cfg(wz_rustc_1_101_plus)]
+            PassMode::IndirectUnsized { .. } => {
+                let is_unfreeze = !arg.layout.ty.is_freeze(cx.tcx, cx.typing_env());
+                mark(&mut blocked, ir_idx, is_unfreeze);
+                ir_idx += 2;
+            }
+            PassMode::Indirect { .. } => {
+                let is_unfreeze = !arg.layout.ty.is_freeze(cx.tcx, cx.typing_env());
+                mark(&mut blocked, ir_idx, is_unfreeze);
+                ir_idx += 1;
+            }
+            #[cfg(wz_rustc_1_100_plus)]
+            PassMode::Cast {
+                pad_i32_count,
+                cast,
+            } => {
+                let (units, _, _, _) = decompose_cast_target(cast, ptr_bytes);
+                ir_idx += usize::from(*pad_i32_count) + units.len();
+            }
+            #[cfg(not(wz_rustc_1_100_plus))]
+            PassMode::Cast { pad_i32, cast } => {
+                let (units, _, _, _) = decompose_cast_target(cast, ptr_bytes);
+                ir_idx += usize::from(*pad_i32) + units.len();
+            }
+        }
+    }
+    blocked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_param_abi_blocks_noalias_for_unfreeze_and_non_ptr_params() {
+        let mut attrs = ArgAttributes::new();
+        attrs.set(ArgAttribute::NoAlias);
+        attrs.set(ArgAttribute::NonNull);
+
+        // Freeze pointer param keeps `noalias` and `nonnull`.
+        let freeze_ptr = direct_param_abi(TypeId::PTR, &attrs, false);
+        assert!(matches!(
+            freeze_ptr,
+            ParamAbi::Direct {
+                ir_ty: TypeId::PTR,
+                noalias: true,
+                nonnull: true,
+                ..
+            }
+        ));
+
+        // `!Freeze` pointee (`&Cell<T>` / `&UnsafeCell<T>`) MUST clear `noalias` while keeping `nonnull`.
+        let unfreeze_ptr = direct_param_abi(TypeId::PTR, &attrs, true);
+        assert!(matches!(
+            unfreeze_ptr,
+            ParamAbi::Direct {
+                ir_ty: TypeId::PTR,
+                noalias: false,
+                nonnull: true,
+                ..
+            }
+        ));
+
+        // Non-pointer scalars never receive `noalias`.
+        let scalar = direct_param_abi(TypeId::I64, &attrs, false);
+        assert!(matches!(
+            scalar,
+            ParamAbi::Direct {
+                ir_ty: TypeId::I64,
+                noalias: false,
+                ..
+            }
+        ));
+    }
 }

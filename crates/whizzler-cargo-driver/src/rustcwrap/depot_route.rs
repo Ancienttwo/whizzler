@@ -296,9 +296,37 @@ pub fn tree_digest(dir: &Path) -> Result<String, String> {
     Ok(keyer.finish().0.as_str().to_string())
 }
 
-/// A native search path outside the target dir: accepted only when it holds regular `ar` archives.
-fn archive_dir_digest(dir: &Path) -> Result<String, String> {
-    let mut keyer = Keyer::new("whizzler-archives/k1", false);
+fn is_native_lib_filename(name: &str, referenced_libs: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".a")
+        || lower.ends_with(".lib")
+        || lower.ends_with(".so")
+        || lower.contains(".so.")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".tbd")
+    {
+        return true;
+    }
+    referenced_libs.iter().any(|lib| {
+        let lib_lower = lib.to_ascii_lowercase();
+        lower == lib_lower
+            || lower == format!("lib{lib_lower}")
+            || lower.starts_with(&format!("lib{lib_lower}."))
+            || lower.starts_with(&format!("{lib_lower}."))
+    })
+}
+
+/// A native search path outside the target dir: hashes all linkable native library files
+/// (`.a`, `.lib`, `.so`, `.dylib`, `.dll`, `.tbd`, `!<arch>\n` archives, or files matching
+/// referenced `-l` libs) while ignoring unrelated files in mixed `-L` dirs. Fails closed
+/// on `-L framework=` directories or `.framework` bundle subdirectories so framework
+/// headers/binaries are never silently skipped.
+fn archive_dir_digest(dir: &Path, is_framework: bool, native_libs: &[(String, String)]) -> Result<String, String> {
+    if is_framework {
+        return Err(format!("framework search directory {} cannot be hashed", dir.display()));
+    }
+    let mut keyer = Keyer::new("whizzler-archives/k2", false);
     let mut entries: Vec<_> = match std::fs::read_dir(dir) {
         Ok(rd) => rd.filter_map(Result::ok).collect(),
         Err(_) => {
@@ -306,16 +334,45 @@ fn archive_dir_digest(dir: &Path) -> Result<String, String> {
             return Ok(keyer.finish().0.as_str().to_string());
         }
     };
+    let referenced: Vec<&str> = native_libs
+        .iter()
+        .map(|(_, name)| name.split(':').next().unwrap_or(name.as_str()))
+        .filter(|s| !s.is_empty())
+        .collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        let mut magic = [0u8; 8];
-        let is_archive = meta.is_file()
-            && std::fs::File::open(&path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok()
-            && &magic == b"!<arch>\n";
-        if !is_archive {
-            return Err(format!("native search path {} holds {}, which is not a static archive", dir.display(), path.display()));
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.is_file() {
+            if meta.is_dir() && entry.file_name().to_string_lossy().ends_with(".framework") {
+                return Err(format!("framework bundle {} in native search path cannot be hashed", path.display()));
+            }
+            // Skip other subdirectories and non-regular entries in mixed `-L` directories.
+            if meta.file_type().is_symlink() {
+                // Follow symlinks only if they point to a linkable native library file (e.g. `libfoo.so -> libfoo.so.1`).
+                let Some(name_str) = entry.file_name().to_str().map(str::to_string) else { continue };
+                if is_native_lib_filename(&name_str, &referenced)
+                    && std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+                    && let Ok(real) = std::fs::canonicalize(&path)
+                {
+                    let (sha, _) = digest_file_memoized(&real).map_err(|e| e.to_string())?;
+                    keyer.field("name", name_str.as_bytes());
+                    keyer.field("sha", sha.as_str());
+                }
+            }
+            continue;
+        }
+        let name_str = entry.file_name().to_string_lossy().into_owned();
+        let mut is_linkable = is_native_lib_filename(&name_str, &referenced);
+        if !is_linkable {
+            let mut magic = [0u8; 8];
+            is_linkable = std::fs::File::open(&path)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+                .is_ok()
+                && &magic == b"!<arch>\n";
+        }
+        if !is_linkable {
+            continue;
         }
         let (sha, _) = digest_file_memoized(&path).map_err(|e| e.to_string())?;
         keyer.field("name", entry.file_name().as_encoded_bytes());
@@ -444,7 +501,7 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
         if yard.is_some_and(|y| abs.starts_with(y)) {
             keyer.field("search-tree", tree_digest(&abs)?);
         } else {
-            keyer.field("search-archives", archive_dir_digest(&abs)?);
+            keyer.field("search-archives", archive_dir_digest(&abs, kind == "framework", &line.native_libs)?);
         }
     }
 
@@ -454,7 +511,12 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
         if name.starts_with("WHIZZLER_") {
             if matches!(
                 name,
-                "WHIZZLER_ASYNC_SHELVE" | "WHIZZLER_RUSTC_THREADS" | "WHIZZLER_POOL_WORKERS"
+                "WHIZZLER_ASYNC_SHELVE"
+                    | "WHIZZLER_RUSTC_THREADS"
+                    | "WHIZZLER_POOL_WORKERS"
+                    | names::PGO
+                    | names::PGO_PROFILE
+                    | names::PGO_OUT
             ) {
                 continue;
             }
@@ -473,6 +535,18 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
     for (name, value) in tracked {
         keyer.field("env", &name);
         keyer.field("value", &value);
+    }
+
+    let pgo_place = crate::rustcwrap::backend_choice::UnitPlace {
+        target: &job.target,
+        host_side: crate::rustcwrap::backend_choice::host_side(job.handoff, job.line),
+    };
+    match crate::rustcwrap::backend_choice::resolve_unit_pgo(job.handoff, job.line, &pgo_place, job.base_env, &job.cwd)? {
+        crate::rustcwrap::backend_choice::UnitPgoPlan::Off => {}
+        crate::rustcwrap::backend_choice::UnitPgoPlan::Record => keyer.field("pgo-mode", "record"),
+        crate::rustcwrap::backend_choice::UnitPgoPlan::Use { profile_sha, .. } => {
+            keyer.field("pgo-profile-sha", &profile_sha);
+        }
     }
 
     if let Some(out_dir) = job.base_env.present_value(names::OUT_DIR).map(PathBuf::from) {
@@ -754,6 +828,10 @@ pub fn reap_outputs(job: &UnitJob<'_>, started: SystemTime) -> Result<Vec<PathBu
             continue;
         }
         if meta.is_dir() {
+            if name.ends_with(".dSYM") {
+                collect_dsym_bundle_files(&entry.path(), &mut found)?;
+                continue;
+            }
             return Err(format!("the compile produced the directory {name}"));
         }
         if !meta.is_file() {
@@ -763,6 +841,37 @@ pub fn reap_outputs(job: &UnitJob<'_>, started: SystemTime) -> Result<Vec<PathBu
     }
     found.sort();
     Ok(found)
+}
+
+/// Walks a macOS `.dSYM` bundle directory (e.g. `libfoo.dylib.dSYM`) and collects every
+/// regular file inside it so the bundle is shelved and restored alongside its artifact.
+/// Fails closed on symlinks or excessive file counts.
+fn collect_dsym_bundle_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    const DSYM_MAX_FILES: usize = 256;
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > DSYM_MAX_FILES {
+                return Err(format!("dSYM bundle {} holds too many files", root.display()));
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("dSYM bundle {} contains a symlink", root.display()));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.push(path);
+            } else {
+                return Err(format!("dSYM bundle {} contains a non-file entry", root.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn executable(meta: &std::fs::Metadata) -> bool {
@@ -905,11 +1014,12 @@ pub fn shelve_staged_unit(depot: &Depot, unit: &StagedUnit) -> Result<Option<She
         .collect::<Result<Vec<_>, _>>()?;
     let total_bytes: u64 = output_metas.iter().fold(0u64, |acc, (_, meta)| acc.saturating_add(meta.len()));
     let ingest_one = |(out, _meta): (&StagedOutput, &Metadata)| -> Result<(UnitOutput, (PathBuf, HexKey), u64), String> {
-        // MSVC `.pdb` symbol sidecars always embed their own output path in DBI headers;
-        // `.exe`/`.dll`/`.rlib` outputs remain strictly scanned for workspace leaks in the
-        // same single streaming pass that hashes and stores the object.
+        // MSVC `.pdb` symbol sidecars and macOS `.dSYM` DWARF debug bundles embed
+        // debug path metadata by design; `.exe`/`.dll`/`.dylib`/`.rlib` outputs remain
+        // strictly scanned for workspace leaks in the same single streaming pass.
         let is_pdb = out.source_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdb"));
-        let receipt = if !leak_needles.is_empty() && !is_pdb {
+        let is_dsym = out.rel_path.contains(".dSYM/");
+        let receipt = if !leak_needles.is_empty() && !is_pdb && !is_dsym {
             match depot
                 .put_file_digest_if_clean(&out.source_path, &leak_needles)
                 .map_err(|e| e.to_string())?
@@ -1197,9 +1307,23 @@ mod tests {
         assert!(tree_digest(&base.join("missing")).is_ok());
 
         plant("ar/libz.a", b"!<arch>\nrest");
-        assert!(archive_dir_digest(&archives).is_ok());
+        let h1 = archive_dir_digest(&archives, false, &[]).expect("static archive hashes");
+        // Unrelated metadata/readme files in a mixed `-L` directory are ignored.
+        plant("ar/README.md", b"docs");
+        plant("ar/foo.pc", b"pkg-config");
+        assert_eq!(archive_dir_digest(&archives, false, &[]).unwrap(), h1, "unrelated files must not perturb mixed -L digest");
+        // Dynamic libraries in a mixed `-L` directory are hashed instead of rejected.
         plant("ar/libz.dylib", b"\xcf\xfa\xed\xfe");
-        assert!(archive_dir_digest(&archives).is_err(), "a dynamic library makes the unit uncacheable");
+        let h2 = archive_dir_digest(&archives, false, &[]).expect("mixed -L dir with dylib hashes cleanly");
+        assert_ne!(h2, h1, "linkable dylib changes digest");
+        // Explicitly referenced `-l custom` file is also hashed.
+        plant("ar/custom.dat", b"rawlib");
+        let h3 = archive_dir_digest(&archives, false, &[("static".to_string(), "custom".to_string())]).unwrap();
+        assert_ne!(h3, h2);
+        // `-L framework=` and `.framework` bundles fail closed instead of silently skipping.
+        assert!(archive_dir_digest(&archives, true, &[]).is_err(), "-L framework= must fail closed");
+        std::fs::create_dir_all(archives.join("Foo.framework")).unwrap();
+        assert!(archive_dir_digest(&archives, false, &[]).is_err(), ".framework bundle subdir must fail closed");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -1345,6 +1469,7 @@ mod tests {
             ("untracked env", Box::new(|b| b.set_env("HOME", "/elsewhere"))),
             ("driver-only knob", Box::new(|b| b.set_env("WHIZZLER_POOL_OFF", "1"))),
             ("diagnostic knob", Box::new(|b| b.set_env("WHIZZLER_EXPLAIN", "1"))),
+            ("unrelated file in mixed -L dir", Box::new(|b| b.write("native/notes.txt", b"hello"))),
         ];
         for (row, change) in &holds {
             assert_eq!(key_after(change.as_ref()), base, "{row} must not change the key");
@@ -1364,7 +1489,6 @@ mod tests {
             }))),
             ("explicit -o", Box::new(|b| b.words.extend(["-o".into(), "out/x.rlib".into()]))),
             ("unregistered knob", Box::new(|b| b.set_env("WHIZZLER_NO_SUCH_KNOB", "1"))),
-            ("non-archive native dir", Box::new(|b| b.write("native/notes.txt", b"hello"))),
         ];
         for (why, change) in &cases {
             let mut bench = UnitBench::new("uncacheable");
@@ -1652,14 +1776,21 @@ mod tests {
         let reaped_fallback = bench.with_job(|job| reap_outputs(job, started)).unwrap();
         assert_eq!(reaped_fallback, vec![out_dir.join("libx-1a.rlib")]);
 
-        // Linking bin target always uses read_dir and catches `.dSYM` directories.
+        // Linking bin/proc-macro target reaps `.dSYM` bundle files cleanly and still rejects unknown dirs.
         for w in &mut bench.words {
             if *w == "lib" {
                 *w = "bin".into();
             }
         }
         bench.write("out/x-1a", b"bin");
-        std::fs::create_dir_all(out_dir.join("x-1a.dSYM")).unwrap();
+        std::fs::create_dir_all(out_dir.join("x-1a.dSYM/Contents/Resources/DWARF")).unwrap();
+        bench.write("out/x-1a.dSYM/Contents/Info.plist", b"<plist/>");
+        bench.write("out/x-1a.dSYM/Contents/Resources/DWARF/x-1a", b"dwarf");
+        let reaped_dsym = bench.with_job(|job| reap_outputs(job, started)).unwrap();
+        assert!(reaped_dsym.contains(&out_dir.join("x-1a")));
+        assert!(reaped_dsym.contains(&out_dir.join("x-1a.dSYM/Contents/Info.plist")));
+        assert!(reaped_dsym.contains(&out_dir.join("x-1a.dSYM/Contents/Resources/DWARF/x-1a")));
+        std::fs::create_dir_all(out_dir.join("x-1a.unknown-dir")).unwrap();
         assert!(bench.with_job(|job| reap_outputs(job, started)).is_err());
     }
 

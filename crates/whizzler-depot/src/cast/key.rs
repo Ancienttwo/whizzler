@@ -10,8 +10,9 @@ use wz_runtime::conductor::sha256::Sha256;
 
 use crate::hexkey::HexKey;
 
-const CAST_KEY_TAG: &str = "whizzler-cast/k1";
+const CAST_KEY_TAG: &str = "whizzler-cast/k2";
 const CAST_BOUND_TAG: &str = "whizzler-cast-bound/k1";
+const TARGET_DIR_PLACEHOLDER: &[u8] = b"@@wz:target-dir@@";
 #[cfg(target_os = "linux")]
 const OS_RELEASE_FILE: &str = "/etc/os-release";
 const CARGO_CONFIG_LEAVES: [&str; 2] = ["config.toml", "config"];
@@ -69,6 +70,19 @@ pub(crate) fn shaping_env(handed_env: &[(OsString, OsString)], classify: &Classi
             shapes_build(name, classify).then(|| (key_name(name), os_bytes(value)))
         })
         .collect();
+    // Commit to the file contents of `WHIZZLER_PGO_PROFILE` (not just its path string)
+    // so overwriting a profile file in place invalidates whole-tree Cast keys.
+    if let Some((_, raw_path)) = handed_env
+        .iter()
+        .rev()
+        .find(|(name, val)| name.to_str().is_some_and(|n| key_name(n) == "WHIZZLER_PGO_PROFILE") && !val.is_empty())
+    {
+        let content_sig = match std::fs::read(Path::new(raw_path)) {
+            Ok(bytes) => blake3::hash(&bytes).to_hex().as_str().as_bytes().to_vec(),
+            Err(_) => b"\0unreadable".to_vec(),
+        };
+        out.push(("WHIZZLER_PGO_PROFILE#blake3".to_owned(), content_sig));
+    }
     out.sort();
     out.dedup_by(|a, b| a.0 == b.0);
     out
@@ -110,25 +124,30 @@ pub(crate) struct KeyFacts<'a> {
     pub host: RigProfile,
 }
 
-/// The running whizzler executable: path, size, modification time.
+/// The running whizzler executable: path-free version + binary content digest so
+/// identical `whizzler` binaries installed at different paths share portable casts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExeIdentity {
-    pub path: Vec<u8>,
-    pub size: u64,
-    pub mtime_ns: i128,
+    pub version: String,
+    pub digest: [u8; 32],
 }
 
 impl ExeIdentity {
     pub(crate) fn current() -> ExeIdentity {
-        let path = std::env::current_exe().unwrap_or_default();
-        let meta = std::fs::metadata(&path).ok();
-        let mtime_ns = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i128)
-            .unwrap_or(0);
-        ExeIdentity { path: os_bytes(path.as_os_str()), size: meta.map(|m| m.len()).unwrap_or(0), mtime_ns }
+        static CACHED: std::sync::OnceLock<ExeIdentity> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                let version = option_env!("WHIZZLER_BUILD_TAG")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .to_string();
+                let digest = std::env::current_exe()
+                    .ok()
+                    .and_then(|path| crate::hexkey::digest_file(&path).ok().map(|(key, _)| key.digest()))
+                    .unwrap_or([0u8; 32]);
+                ExeIdentity { version, digest }
+            })
+            .clone()
     }
 }
 
@@ -183,6 +202,35 @@ where
     }
 }
 
+/// Templates `--target-dir <path>` / `--target-dir=<path>` values before `--` so
+/// builds differing only in target directory path share portable cast keys.
+fn normalize_cargo_words(cargo_words: &[OsString]) -> Vec<Cow<'_, [u8]>> {
+    let mut out = Vec::with_capacity(cargo_words.len());
+    let mut after_dashes = false;
+    let mut skip_next_target_dir = false;
+    for word in cargo_words {
+        if skip_next_target_dir {
+            skip_next_target_dir = false;
+            out.push(Cow::Borrowed(TARGET_DIR_PLACEHOLDER));
+            continue;
+        }
+        if !after_dashes {
+            if word == "--" {
+                after_dashes = true;
+            } else if word == "--target-dir" {
+                out.push(Cow::Borrowed(b"--target-dir"));
+                skip_next_target_dir = true;
+                continue;
+            } else if word.to_str().is_some_and(|w| w.starts_with("--target-dir=")) {
+                out.push(Cow::Borrowed(b"--target-dir=@@wz:target-dir@@"));
+                continue;
+            }
+        }
+        out.push(os_bytes_cow(word));
+    }
+    out
+}
+
 /// The portable key: tag, then the eleven fields of §11.8.2 in order.
 pub(crate) fn portable_key(facts: &KeyFacts<'_>) -> HexKey {
     let mut h = Sha256::new();
@@ -190,7 +238,7 @@ pub(crate) fn portable_key(facts: &KeyFacts<'_>) -> HexKey {
     h.field(facts.head);
     h.field(facts.rel_cwd);
     h.field(facts.lock_bytes);
-    let words: Vec<Cow<'_, [u8]>> = facts.cargo_words.iter().map(|w| os_bytes_cow(w)).collect();
+    let words = normalize_cargo_words(facts.cargo_words);
     hash_packed_items(
         &mut h,
         words.iter().map(Cow::as_ref).chain(facts.config_args.iter().map(Vec::as_slice)),
@@ -200,9 +248,7 @@ pub(crate) fn portable_key(facts: &KeyFacts<'_>) -> HexKey {
         std::iter::once(facts.profile.as_bytes()).chain(facts.targets.iter().map(|t| t.as_bytes())),
     );
     hash_packed_items(&mut h, [facts.compiler_banner.as_bytes(), facts.setup_print.as_bytes()]);
-    let size = facts.exe.size.to_le_bytes();
-    let mtime = facts.exe.mtime_ns.to_le_bytes();
-    hash_packed_items(&mut h, [facts.exe.path.as_slice(), &size, &mtime]);
+    hash_packed_items(&mut h, [facts.exe.version.as_bytes(), facts.exe.digest.as_slice()]);
     hash_packed_items(&mut h, facts.shaping.iter().flat_map(|(n, v)| [n.as_bytes(), v.as_slice()]));
     hash_packed_items(&mut h, facts.cargo_configs.iter().flat_map(|(p, c)| [p.as_bytes(), c.as_slice()]));
     hash_packed_items(&mut h, facts.flag_files.iter().flat_map(|(p, sha)| [p.as_bytes(), sha.as_bytes()]));
@@ -293,10 +339,23 @@ pub(crate) fn cargo_config_files_from_contents(
         .collect()
 }
 
+/// Formats a Cargo config path portably: relative `/`-separated inside `checkout_top`,
+/// or a path-free canonical label (`external/.cargo/<leaf>` / `external/<leaf>`) outside
+/// the work tree so checkouts in different home/container directories share portable casts.
 fn format_cargo_config_path(path: &Path, checkout_top: &Path) -> String {
-    match path.strip_prefix(checkout_top) {
-        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-        Err(_) => path.to_string_lossy().into_owned(),
+    if let Ok(rel) = path.strip_prefix(checkout_top) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    let leaf = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let parent_is_dot_cargo = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == ".cargo");
+    if parent_is_dot_cargo {
+        format!("external/.cargo/{leaf}")
+    } else {
+        format!("external/{leaf}")
     }
 }
 
@@ -315,7 +374,7 @@ mod tests {
             targets: &[],
             compiler_banner: "rustc 1.99.0",
             setup_print: "setup",
-            exe: ExeIdentity { path: b"/bin/whizzler".to_vec(), size: 10, mtime_ns: 20 },
+            exe: ExeIdentity { version: "2.0.0".to_string(), digest: [0x11; 32] },
             shaping,
             cargo_configs: Vec::new(),
             flag_files: &[],
@@ -339,8 +398,18 @@ mod tests {
         g.host.release = Some(Vec::new());
         assert_ne!(portable_key(&g), one, "an empty os-release differs from none");
         let mut e = facts(&ab, Vec::new());
-        e.exe.mtime_ns += 1;
+        e.exe.digest[0] ^= 0xff;
         assert_ne!(portable_key(&e), one);
+        let mut v = facts(&ab, Vec::new());
+        v.exe.version = "2.0.1".to_string();
+        assert_ne!(portable_key(&v), one);
+        // Different --target-dir paths normalize to the same portable key.
+        let td_a = vec![OsString::from("build"), OsString::from("--target-dir"), OsString::from("/tmp/out-a")];
+        let td_b = vec![OsString::from("build"), OsString::from("--target-dir"), OsString::from("/var/out-b")];
+        assert_eq!(portable_key(&facts(&td_a, Vec::new())), portable_key(&facts(&td_b, Vec::new())));
+        let td_eq_a = vec![OsString::from("build"), OsString::from("--target-dir=/tmp/out-a")];
+        let td_eq_b = vec![OsString::from("build"), OsString::from("--target-dir=/var/out-b")];
+        assert_eq!(portable_key(&facts(&td_eq_a, Vec::new())), portable_key(&facts(&td_eq_b, Vec::new())));
         let named = [("link.def".to_string(), "aa".to_string())];
         let renamed = [("link.def".to_string(), "bb".to_string())];
         let mut n = facts(&ab, Vec::new());

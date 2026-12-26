@@ -252,25 +252,28 @@ enum ReductionKind {
     /// Unsigned byte sum (`acc += zext(loaded_byte)`), accumulated directly into
     /// four `V128(I32)` vectors via `VecUDot(acc_r, v_r, [1u8; 16])`.
     ByteSum,
+    /// Two-slice byte sum-of-absolute-differences (`acc += |a[i] - b[i]|`),
+    /// lowered to `uabd`/`sabd` + `udot` on AArch64 NEON and `psubusb`/`psadbw` on x86-64.
+    ByteSad { signed: bool },
 }
 
 impl ReductionKind {
     /// Maximum safe inner-chunk iterations:
     /// - `Predicate` / `Popcnt` accumulate into `V128(I8)` lanes (`floor(255 / Delta_max)`).
-    /// - `ByteSum` accumulates into 4×`V128(I32)` via `VecUDot`; `262_143 * 64 * 255 = 4_278_173_760 <= u32::MAX`
+    /// - `ByteSum` / `ByteSad` accumulate into 4×`V128(I32)` via `VecUDot`; `262_143 * 64 * 255 = 4_278_173_760 <= u32::MAX`
     ///   guarantees zero `u32` overflow even across the final horizontal `VecReduceAdd`.
     #[inline]
     const fn k_max(&self) -> u64 {
         match self {
             Self::Predicate(_) => 255,
             Self::Popcnt => 31,
-            Self::ByteSum => 262_143,
+            Self::ByteSum | Self::ByteSad { .. } => 262_143,
         }
     }
 
     #[inline]
     const fn is_byte_sum(&self) -> bool {
-        matches!(self, Self::ByteSum)
+        matches!(self, Self::ByteSum | Self::ByteSad { .. })
     }
 }
 
@@ -307,6 +310,7 @@ struct ByteReductionPlan {
     acc_next: ValueId,
     ptr_base: ValueId,
     const_byte_off: i64,
+    ptr_base2: Option<(ValueId, i64, AddrIndexExt)>,
     addr_ext: AddrIndexExt,
     kind: ReductionKind,
 }
@@ -542,8 +546,8 @@ fn analyze_byte_reduction_loop(
         phi_incomings_for_shape(func, &acc_phi_inst, shape, ph, latch_opt)?;
     let acc_next = acc_latch_vals[0];
 
-    // Inspect all instructions in the loop: require pure ops + exactly one non-volatile I8 load.
-    let mut load_id: Option<InstId> = None;
+    // Inspect all instructions in the loop: require pure ops + 1 (or 2 for ByteSad) non-volatile I8 loads.
+    let mut load_ids: Vec<InstId> = Vec::new();
     let mut orig_insts: u32 = 0;
     for &bb in &lp.blocks {
         for iid in func.block_insts(bb) {
@@ -552,19 +556,19 @@ fn analyze_byte_reduction_loop(
             if inst.op == Opcode::Load {
                 if bb != body_bb
                     || inst.flags.contains(InstFlags::VOLATILE)
-                    || load_id.is_some()
+                    || load_ids.len() >= 2
                     || func.value_type(inst.result) != Some(TypeId::I8)
                 {
                     return None;
                 }
-                load_id = Some(iid);
+                load_ids.push(iid);
             } else if classify_inst_effect(func, &inst, None) != EffectKind::Pure {
                 return None;
             }
         }
     }
 
-    let load_inst_id = load_id?;
+    let load_inst_id = *load_ids.first()?;
     let load_inst = func.insts[load_inst_id.index()];
     let loaded_byte = load_inst.result;
     let lops = func.inst_raw_operands(&load_inst);
@@ -582,6 +586,25 @@ fn analyze_byte_reduction_loop(
         }
     };
 
+    let (second_byte, ptr_base2) = if load_ids.len() == 2 {
+        // Two-slice SAD requires integer-index IV and non-diamond shape.
+        if !matches!(iv_kind, ReductionIvKind::IntIndex { .. })
+            || !matches!(shape, LoopShape::SingleBlock | LoopShape::TwoBlock { .. })
+        {
+            return None;
+        }
+        let l2 = func.insts[load_ids[1].index()];
+        let l2_ops = func.inst_raw_operands(&l2);
+        if l2_ops.len() < 2 {
+            return None;
+        }
+        let (pb2, off2, ext2) =
+            match_byte_addr(func, ValueId::new(l2_ops[0]), iv_phi, &loop_blocks)?;
+        (Some(l2.result), Some((pb2, off2, ext2)))
+    } else {
+        (None, None)
+    };
+
     // Check centralized SizeBudget gate (`06-wz-opt.md` §4.3).
     let tier = cold_tiers.tier(hdr);
     let orig_est_bytes = orig_insts.saturating_mul(cfg.target.avg_inst_bytes);
@@ -592,58 +615,70 @@ fn analyze_byte_reduction_loop(
     }
 
     // Match the reduction update on `acc_next` (or diamond `Branch`/`Switch` arms).
-    let kind = match shape {
-        LoopShape::SingleBlock | LoopShape::TwoBlock { .. } => {
-            match_reduction_kind(func, acc_next, acc_phi, loaded_byte, body_bb, &loop_blocks)?
-        }
-        LoopShape::DiamondToHeader { body, inc_bb } => {
-            let inc_on_inc_bb = match_diamond_acc_pair(
-                func,
-                acc_latch_vals[0],
-                acc_latch_vals[1],
-                acc_phi,
-                &loop_blocks,
-            )?;
-            let pred =
-                match_diamond_pred(func, body, loaded_byte, &loop_blocks, hdr, inc_bb, inc_on_inc_bb)?;
-            ReductionKind::Predicate(pred)
-        }
-        LoopShape::DiamondWithLatch {
-            body,
-            inc_bb,
-            latch,
-        } => {
-            let acc_phi_latch_id = defining_inst_id(func, acc_next)?;
-            if func.inst_links[acc_phi_latch_id.index()].block != latch {
-                return None;
+    let kind = if let Some(loaded_byte2) = second_byte {
+        let signed = match_byte_sad_kind(func, acc_next, acc_phi, loaded_byte, loaded_byte2, body_bb)?;
+        ReductionKind::ByteSad { signed }
+    } else {
+        match shape {
+            LoopShape::SingleBlock | LoopShape::TwoBlock { .. } => {
+                match_reduction_kind(func, acc_next, acc_phi, loaded_byte, body_bb, &loop_blocks)?
             }
-            let acc_latch_inst = func.insts[acc_phi_latch_id.index()];
-            if acc_latch_inst.op != Opcode::Phi {
-                return None;
+            LoopShape::DiamondToHeader { body, inc_bb } => {
+                let inc_on_inc_bb = match_diamond_acc_pair(
+                    func,
+                    acc_latch_vals[0],
+                    acc_latch_vals[1],
+                    acc_phi,
+                    &loop_blocks,
+                )?;
+                let pred = match_diamond_pred(
+                    func,
+                    body,
+                    loaded_byte,
+                    &loop_blocks,
+                    hdr,
+                    inc_bb,
+                    inc_on_inc_bb,
+                )?;
+                ReductionKind::Predicate(pred)
             }
-            // Reject any extra latch Phis beyond `acc_next` (and optional `iv_next`).
-            let iv_next_def = defining_inst_id(func, iv_next_val);
-            let latch_phis_ok = func
-                .block_insts(latch)
-                .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
-                .all(|iid| iid == acc_phi_latch_id || Some(iid) == iv_next_def);
-            if !latch_phis_ok {
-                return None;
-            }
-            let (v_body, v_inc) =
-                phi_two_arm_incomings(func, &acc_latch_inst, body, inc_bb)?;
-            let inc_on_inc_bb =
-                match_diamond_acc_pair(func, v_body, v_inc, acc_phi, &loop_blocks)?;
-            let pred = match_diamond_pred(
-                func,
+            LoopShape::DiamondWithLatch {
                 body,
-                loaded_byte,
-                &loop_blocks,
-                latch,
                 inc_bb,
-                inc_on_inc_bb,
-            )?;
-            ReductionKind::Predicate(pred)
+                latch,
+            } => {
+                let acc_phi_latch_id = defining_inst_id(func, acc_next)?;
+                if func.inst_links[acc_phi_latch_id.index()].block != latch {
+                    return None;
+                }
+                let acc_latch_inst = func.insts[acc_phi_latch_id.index()];
+                if acc_latch_inst.op != Opcode::Phi {
+                    return None;
+                }
+                // Reject any extra latch Phis beyond `acc_next` (and optional `iv_next`).
+                let iv_next_def = defining_inst_id(func, iv_next_val);
+                let latch_phis_ok = func
+                    .block_insts(latch)
+                    .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+                    .all(|iid| iid == acc_phi_latch_id || Some(iid) == iv_next_def);
+                if !latch_phis_ok {
+                    return None;
+                }
+                let (v_body, v_inc) =
+                    phi_two_arm_incomings(func, &acc_latch_inst, body, inc_bb)?;
+                let inc_on_inc_bb =
+                    match_diamond_acc_pair(func, v_body, v_inc, acc_phi, &loop_blocks)?;
+                let pred = match_diamond_pred(
+                    func,
+                    body,
+                    loaded_byte,
+                    &loop_blocks,
+                    latch,
+                    inc_bb,
+                    inc_on_inc_bb,
+                )?;
+                ReductionKind::Predicate(pred)
+            }
         }
     };
 
@@ -706,9 +741,170 @@ fn analyze_byte_reduction_loop(
         acc_next,
         ptr_base,
         const_byte_off,
+        ptr_base2,
         addr_ext,
         kind,
     })
+}
+
+/// Matches `acc_next = Add(acc_phi, abs_diff(b0, b1))` returning `Some(signed)`:
+/// - Unsigned (`false`): `ZExt(Select(ICmp(Ugt|Uge|Ult|Ule, b0, b1), Sub(b0, b1), Sub(b1, b0)))`
+///   or `ZExt(abs(Sub(ZExt(b0), ZExt(b1))))`
+/// - Signed (`true`): `ZExt(abs(Sub(SExt(b0), SExt(b1))))` or `Select(ICmp(Sgt|Sge, b0, b1), ...)`
+fn match_byte_sad_kind(
+    func: &Function,
+    acc_next: ValueId,
+    acc_phi: ValueId,
+    b0: ValueId,
+    b1: ValueId,
+    body_bb: BlockId,
+) -> Option<bool> {
+    let id = defining_inst_id(func, acc_next)?;
+    if func.inst_links[id.index()].block != body_bb {
+        return None;
+    }
+    let inst = func.insts[id.index()];
+    if inst.op != Opcode::Add {
+        return None;
+    }
+    let ops = func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return None;
+    }
+    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let mut delta = if a == acc_phi {
+        b
+    } else if b == acc_phi {
+        a
+    } else {
+        return None;
+    };
+    // Unwrap widening ZExt/SExt on the non-negative absolute difference.
+    for _ in 0..3 {
+        let did = defining_inst_id(func, delta)?;
+        let dinst = func.insts[did.index()];
+        if matches!(dinst.op, Opcode::ZExt | Opcode::SExt) {
+            delta = ValueId::new(*func.inst_raw_operands(&dinst).first()?);
+        } else {
+            break;
+        }
+    }
+    let did = defining_inst_id(func, delta)?;
+    if func.inst_links[did.index()].block != body_bb {
+        return None;
+    }
+    let dinst = func.insts[did.index()];
+    if dinst.op != Opcode::Select {
+        return None;
+    }
+    let sops = func.inst_raw_operands(&dinst);
+    if sops.len() < 3 {
+        return None;
+    }
+    let (cond, tv, fv) = (ValueId::new(sops[0]), ValueId::new(sops[1]), ValueId::new(sops[2]));
+    let cid = defining_inst_id(func, cond)?;
+    let cinst = func.insts[cid.index()];
+    if cinst.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(cinst.aux)?;
+    let cops = func.inst_raw_operands(&cinst);
+    if cops.len() < 2 {
+        return None;
+    }
+    let (ca, cb) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+
+    // Helper: unwraps `ZExt(b)` -> `(b, false)`, `SExt(b)` -> `(b, true)`, or direct `b: I8`.
+    let unwrap_byte = |v: ValueId| -> Option<(ValueId, Option<bool>)> {
+        if v == b0 || v == b1 {
+            return Some((v, None));
+        }
+        let vid = defining_inst_id(func, v)?;
+        let vi = func.insts[vid.index()];
+        if matches!(vi.op, Opcode::ZExt | Opcode::SExt) {
+            let inner = ValueId::new(*func.inst_raw_operands(&vi).first()?);
+            if inner == b0 || inner == b1 {
+                return Some((inner, Some(vi.op == Opcode::SExt)));
+            }
+        }
+        None
+    };
+
+    // Pattern A: `Select(ICmp(pred, x, y), Sub(x, y), Sub(y, x))`
+    let as_sub = |v: ValueId| -> Option<(ValueId, ValueId)> {
+        let sid = defining_inst_id(func, v)?;
+        let si = func.insts[sid.index()];
+        if si.op == Opcode::Sub {
+            let so = func.inst_raw_operands(&si);
+            if so.len() >= 2 {
+                return Some((ValueId::new(so[0]), ValueId::new(so[1])));
+            }
+        }
+        None
+    };
+    if let (Some((t0, t1)), Some((f0, f1))) = (as_sub(tv), as_sub(fv))
+        && t0 == f1
+        && t1 == f0
+        && let (Some((ub0, s0)), Some((ub1, s1))) = (unwrap_byte(t0), unwrap_byte(t1))
+        && ((ub0 == b0 && ub1 == b1) || (ub0 == b1 && ub1 == b0))
+        && s0 == s1
+    {
+        if ca == t0 && cb == t1 {
+            return match (pred, s0) {
+                (ICmpPred::Ugt | ICmpPred::Uge, None | Some(false)) => Some(false),
+                (ICmpPred::Sgt | ICmpPred::Sge, Some(false)) => Some(false),
+                (ICmpPred::Sgt | ICmpPred::Sge, None | Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+        if ca == t1 && cb == t0 {
+            return match (pred, s0) {
+                (ICmpPred::Ult | ICmpPred::Ule, None | Some(false)) => Some(false),
+                (ICmpPred::Slt | ICmpPred::Sle, Some(false)) => Some(false),
+                (ICmpPred::Slt | ICmpPred::Sle, None | Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+    }
+
+    // Pattern B: `diff = Sub(ext(b0), ext(b1)); Select(ICmp(Slt|Sle, diff, 0), Neg(diff), diff)` (or swapped)
+    let is_zero = |v: ValueId| const_int_of(func, v).is_some_and(|(c, _)| c == 0);
+    let is_neg_of = |v: ValueId, x: ValueId| -> bool {
+        defining_inst_id(func, v).is_some_and(|nid| {
+            let ni = func.insts[nid.index()];
+            if ni.op == Opcode::Neg {
+                return func.inst_raw_operands(&ni).first().copied() == Some(x.raw());
+            }
+            if ni.op == Opcode::Sub {
+                let no = func.inst_raw_operands(&ni);
+                return no.len() >= 2 && is_zero(ValueId::new(no[0])) && ValueId::new(no[1]) == x;
+            }
+            false
+        })
+    };
+    let diff_v = if is_neg_of(tv, fv)
+        && ((ca == fv && is_zero(cb) && matches!(pred, ICmpPred::Slt | ICmpPred::Sle))
+            || (is_zero(ca) && cb == fv && matches!(pred, ICmpPred::Sgt | ICmpPred::Sge)))
+    {
+        Some(fv)
+    } else if is_neg_of(fv, tv)
+        && ((ca == tv && is_zero(cb) && matches!(pred, ICmpPred::Sgt | ICmpPred::Sge))
+            || (is_zero(ca) && cb == tv && matches!(pred, ICmpPred::Slt | ICmpPred::Sle)))
+    {
+        Some(tv)
+    } else {
+        None
+    };
+    if let Some(dv) = diff_v
+        && let Some((x, y)) = as_sub(dv)
+        && let (Some((ub0, Some(s0))), Some((ub1, Some(s1)))) = (unwrap_byte(x), unwrap_byte(y))
+        && s0 == s1
+        && ((ub0 == b0 && ub1 == b1) || (ub0 == b1 && ub1 == b0))
+    {
+        return Some(s0);
+    }
+
+    None
 }
 
 fn phi_two_arm_incomings(
@@ -2653,7 +2849,8 @@ fn emit_byte_reduction_vectorized(
     plan: &ByteReductionPlan,
     cfg: &OptPipelineConfig,
 ) {
-    let use_sad = cfg.target.target.arch == Arch::X86_64;
+    let arch = cfg.target.target.arch;
+    let use_sad = arch == Arch::X86_64;
     let use_v256 = use_sad && cfg.target.native_vec_bytes >= 32;
     let vec_bytes: u64 = if use_v256 { 32 } else { 16 };
     let vec_i8_ty = if use_v256 {
@@ -2671,7 +2868,7 @@ fn emit_byte_reduction_vectorized(
 
     // Fast path for x86-64 `ByteSum`: 4× `V128_I64`/`V256_I64` `VecSadZero` (`psadbw + paddq`)
     // directly with zero outer `k_max` chunk loop (u64 lane modular addition is exact!).
-    if use_sad && plan.kind.is_byte_sum() && plan.acc_ty != TypeId::I128 {
+    if use_sad && matches!(plan.kind, ReductionKind::ByteSum) && plan.acc_ty != TypeId::I128 {
         let vec_dispatch = func.create_block();
         let main_loop = func.create_block();
         let main_drain = func.create_block();
@@ -2853,6 +3050,17 @@ fn emit_byte_reduction_vectorized(
         let c = em.const_int(TypeId::I64, plan.const_byte_off as i128 as u128);
         em.ptr_offset(plan.ptr_base, c)
     };
+    let base_ptr2 = plan.ptr_base2.map(|(pb2, off2, ext2)| {
+        let bp2 = if off2 == 0 {
+            pb2
+        } else {
+            let c = em.const_int(TypeId::I64, off2 as i128 as u128);
+            em.ptr_offset(pb2, c)
+        };
+        (bp2, ext2)
+    });
+    let sign_flip_vec = matches!(plan.kind, ReductionKind::ByteSad { signed: true })
+        .then(|| em.const_vec_splat_u8_ty(0x80, vec_i8_ty));
     let ones_vec = em.const_vec_splat_u8_ty(1, vec_i8_ty);
     let vec_acc_ty = if plan.kind.is_byte_sum() {
         if use_sad {
@@ -2943,28 +3151,50 @@ fn emit_byte_reduction_vectorized(
     let v2 = em.load(p2, vec_i8_ty, 1);
     let v3 = em.load(p3, vec_i8_ty, 1);
 
+    let (d0, d1, d2, d3) = if let (ReductionKind::ByteSad { signed }, Some((bp2, ext2))) =
+        (&plan.kind, base_ptr2)
+    {
+        let idx_ptr2 = extend_idx(&mut em, in_idx, ext2);
+        let q0 = em.ptr_offset(bp2, idx_ptr2);
+        let q1 = em.ptr_offset(q0, off16);
+        let q2 = em.ptr_offset(q0, off32);
+        let q3 = em.ptr_offset(q0, off48);
+        let w0 = em.load(q0, vec_i8_ty, 1);
+        let w1 = em.load(q1, vec_i8_ty, 1);
+        let w2 = em.load(q2, vec_i8_ty, 1);
+        let w3 = em.load(q3, vec_i8_ty, 1);
+        (
+            emit_byte_abs_diff(&mut em, v0, w0, *signed, sign_flip_vec, arch),
+            emit_byte_abs_diff(&mut em, v1, w1, *signed, sign_flip_vec, arch),
+            emit_byte_abs_diff(&mut em, v2, w2, *signed, sign_flip_vec, arch),
+            emit_byte_abs_diff(&mut em, v3, w3, *signed, sign_flip_vec, arch),
+        )
+    } else {
+        (v0, v1, v2, v3)
+    };
+
     let (acc0_next, acc1_next, acc2_next, acc3_next) = if plan.kind.is_byte_sum() {
         if use_sad {
             (
-                em.vec_sad_zero(Some(acc0), v0, vec_i64_ty),
-                em.vec_sad_zero(Some(acc1), v1, vec_i64_ty),
-                em.vec_sad_zero(Some(acc2), v2, vec_i64_ty),
-                em.vec_sad_zero(Some(acc3), v3, vec_i64_ty),
+                em.vec_sad_zero(Some(acc0), d0, vec_i64_ty),
+                em.vec_sad_zero(Some(acc1), d1, vec_i64_ty),
+                em.vec_sad_zero(Some(acc2), d2, vec_i64_ty),
+                em.vec_sad_zero(Some(acc3), d3, vec_i64_ty),
             )
         } else {
             (
-                em.vec_udot(Some(acc0), v0, env.ones_vec),
-                em.vec_udot(Some(acc1), v1, env.ones_vec),
-                em.vec_udot(Some(acc2), v2, env.ones_vec),
-                em.vec_udot(Some(acc3), v3, env.ones_vec),
+                em.vec_udot(Some(acc0), d0, env.ones_vec),
+                em.vec_udot(Some(acc1), d1, env.ones_vec),
+                em.vec_udot(Some(acc2), d2, env.ones_vec),
+                em.vec_udot(Some(acc3), d3, env.ones_vec),
             )
         }
     } else {
         (
-            emit_lane_accum(&mut em, acc0, v0, &plan.kind, &env),
-            emit_lane_accum(&mut em, acc1, v1, &plan.kind, &env),
-            emit_lane_accum(&mut em, acc2, v2, &plan.kind, &env),
-            emit_lane_accum(&mut em, acc3, v3, &plan.kind, &env),
+            emit_lane_accum(&mut em, acc0, d0, &plan.kind, &env),
+            emit_lane_accum(&mut em, acc1, d1, &plan.kind, &env),
+            emit_lane_accum(&mut em, acc2, d2, &plan.kind, &env),
+            emit_lane_accum(&mut em, acc3, d3, &plan.kind, &env),
         )
     };
 
@@ -3053,14 +3283,24 @@ fn emit_byte_reduction_vectorized(
     let idx16_ptr = extend_idx(&mut em, l16_idx, plan.addr_ext);
     let p16 = em.ptr_offset(base_ptr, idx16_ptr);
     let v16 = em.load(p16, vec_i8_ty, 1);
+    let d16 = if let (ReductionKind::ByteSad { signed }, Some((bp2, ext2))) =
+        (&plan.kind, base_ptr2)
+    {
+        let idx16_ptr2 = extend_idx(&mut em, l16_idx, ext2);
+        let q16 = em.ptr_offset(bp2, idx16_ptr2);
+        let w16 = em.load(q16, vec_i8_ty, 1);
+        emit_byte_abs_diff(&mut em, v16, w16, *signed, sign_flip_vec, arch)
+    } else {
+        v16
+    };
     let l16_vec_next = if plan.kind.is_byte_sum() {
         if use_sad {
-            em.vec_sad_zero(Some(l16_vec), v16, vec_i64_ty)
+            em.vec_sad_zero(Some(l16_vec), d16, vec_i64_ty)
         } else {
-            em.vec_udot(Some(l16_vec), v16, env.ones_vec)
+            em.vec_udot(Some(l16_vec), d16, env.ones_vec)
         }
     } else {
-        emit_lane_accum(&mut em, l16_vec, v16, &plan.kind, &env)
+        emit_lane_accum(&mut em, l16_vec, d16, &plan.kind, &env)
     };
     let l16_idx_next = em.binop(Opcode::Add, InstFlags::NONE, l16_idx, c16);
     let l16_rem_next = em.binop(Opcode::Sub, InstFlags::NONE, l16_rem, c16);
@@ -3329,7 +3569,44 @@ fn emit_lane_accum(
             let d = em.unop(Opcode::VecPopcnt, InstFlags::NONE, vec_bytes);
             em.binop(Opcode::Add, InstFlags::NONE, acc, d)
         }
-        ReductionKind::ByteSum => unreachable!("ByteSum accumulates directly via VecUDot"),
+        ReductionKind::ByteSum | ReductionKind::ByteSad { .. } => {
+            unreachable!("ByteSum/ByteSad accumulates directly via VecUDot/VecSadZero")
+        }
+    }
+}
+
+/// Emits per-byte absolute difference `|va - vb|` (unsigned `u8` or signed `i8`):
+/// - Unsigned (`signed == false`): `Or(VecSubSatU(va, vb), VecSubSatU(vb, va))` -> NEON `uabd.16b` / x86 `psubusb + por`.
+/// - Signed (`signed == true`):
+///   - AArch64: `Sub(Smax(va, vb), Smin(va, vb))` -> NEON `sabd.16b`.
+///   - x86-64: `uabd(va ^ 0x80, vb ^ 0x80)` -> 100% SSE2/AVX2 legal without `pminsb`/`pmaxsb`.
+fn emit_byte_abs_diff(
+    em: &mut BlockEmitter<'_>,
+    va: ValueId,
+    vb: ValueId,
+    signed: bool,
+    sign_flip_vec: Option<ValueId>,
+    arch: Arch,
+) -> ValueId {
+    if !signed {
+        let d1 = em.binop(Opcode::VecSubSatU, InstFlags::NONE, va, vb);
+        let d2 = em.binop(Opcode::VecSubSatU, InstFlags::NONE, vb, va);
+        return em.binop(Opcode::Or, InstFlags::NONE, d1, d2);
+    }
+    if arch == Arch::AArch64 {
+        let vty = em.func.value_type(va).unwrap_or(TypeId::V128_I8);
+        let gt = em.icmp(ICmpPred::Sgt, va, vb, vty);
+        let smax = em.vec_select(gt, va, vb);
+        let lt = em.icmp(ICmpPred::Slt, va, vb, vty);
+        let smin = em.vec_select(lt, va, vb);
+        em.binop(Opcode::Sub, InstFlags::NONE, smax, smin)
+    } else {
+        let flip = sign_flip_vec.expect("sign_flip_vec for signed ByteSad");
+        let xa = em.binop(Opcode::Xor, InstFlags::NONE, va, flip);
+        let xb = em.binop(Opcode::Xor, InstFlags::NONE, vb, flip);
+        let d1 = em.binop(Opcode::VecSubSatU, InstFlags::NONE, xa, xb);
+        let d2 = em.binop(Opcode::VecSubSatU, InstFlags::NONE, xb, xa);
+        em.binop(Opcode::Or, InstFlags::NONE, d1, d2)
     }
 }
 
@@ -3701,6 +3978,19 @@ impl BlockEmitter<'_> {
         .1
     }
 
+    fn vec_select(&mut self, mask: ValueId, t: ValueId, f: ValueId) -> ValueId {
+        let ty = self.func.value_type(t).unwrap();
+        self.emit_val(
+            Opcode::VecSelect,
+            InstFlags::NONE,
+            ty,
+            ValueFlags::NONE,
+            &[mask.raw(), t.raw(), f.raw()],
+            0,
+        )
+        .1
+    }
+
     fn cast(&mut self, op: Opcode, a: ValueId, dst_ty: TypeId) -> ValueId {
         self.emit_val(op, InstFlags::NONE, dst_ty, ValueFlags::NONE, &[a.raw()], 0)
             .1
@@ -3928,1313 +4218,5 @@ fn set_phi_incoming_val(func: &mut Function, phi_id: InstId, pred: BlockId, new_
 }
 
 #[cfg(test)]
-mod tests {
-    use wz_ir::{
-        CallingConv, DataSection, ICmpPred, InstFlags, InterpConfig, InterpValue, ModuleBuilder,
-        Opcode, TargetSpec, TypeId,
-    };
-    use wz_target::OptLevel;
-
-    use super::*;
-    use crate::fuzz::diff_check_pass;
-
-    fn build_count_byte_eq_module(
-        target: TargetSpec,
-        buf: Vec<u8>,
-        needle: u8,
-    ) -> (Module, wz_ir::FuncId) {
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data("haystack", 1, DataSection::Rodata, buf);
-
-        let kernel = mb.declare_function(
-            "count_eq",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(kernel);
-            let ptr = fb.param(0);
-            let len = fb.param(1);
-
-            let ph = fb.create_block();
-            let hdr = fb.create_block();
-            let body = fb.create_block();
-            let exit_bb = fb.create_block();
-
-            fb.switch_to_block(ph);
-            let zero = fb.const_zero(TypeId::I64);
-            let one = fb.const_int(TypeId::I64, 1);
-            let needle_c = fb.const_int(TypeId::I8, u128::from(needle));
-            fb.jump(hdr);
-
-            fb.switch_to_block(hdr);
-            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let cond = fb.icmp(ICmpPred::Ult, i_phi, len);
-            fb.branch(cond, body, exit_bb);
-
-            fb.switch_to_block(body);
-            let p = fb.ptr_offset(ptr, i_phi);
-            let b = fb.load(p, TypeId::I8, 1);
-            let eq = fb.icmp(ICmpPred::Eq, b, needle_c);
-            let inc = fb.cast(Opcode::ZExt, eq, TypeId::I64);
-            let acc_next = fb.add(acc_phi, inc);
-            let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one);
-            fb.add_phi_incoming(i_phi_id, body, i_next);
-            fb.add_phi_incoming(acc_phi_id, body, acc_next);
-            fb.jump(hdr);
-
-            fb.switch_to_block(exit_bb);
-            fb.ret(&[acc_phi]);
-            fb.finish();
-        }
-
-        // Driver accepts `(offset, len)` so we can also test unaligned starts & varied lengths.
-        let driver = mb.declare_function(
-            "driver",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(driver);
-            let bb0 = fb.create_block();
-            fb.switch_to_block(bb0);
-            let off = fb.param(0);
-            let len = fb.param(1);
-            let base = fb.addr_of_data(data_id);
-            let p = fb.ptr_offset(base, off);
-            let res = fb.call(kernel, &[p, len], TypeId::I64, None, None).unwrap();
-            fb.ret(&[res]);
-            fb.finish();
-        }
-
-        (mb.finish(), driver)
-    }
-
-    fn build_popcnt_module(target: TargetSpec, buf: Vec<u8>) -> (Module, wz_ir::FuncId) {
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data("bits_buf", 1, DataSection::Rodata, buf);
-
-        let kernel = mb.declare_function(
-            "count_bits",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(kernel);
-            let ptr = fb.param(0);
-            let len = fb.param(1);
-
-            let ph = fb.create_block();
-            let hdr = fb.create_block();
-            let body = fb.create_block();
-            let exit_bb = fb.create_block();
-
-            fb.switch_to_block(ph);
-            let zero = fb.const_zero(TypeId::I64);
-            let one = fb.const_int(TypeId::I64, 1);
-            fb.jump(hdr);
-
-            fb.switch_to_block(hdr);
-            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let cond = fb.icmp(ICmpPred::Ult, i_phi, len);
-            fb.branch(cond, body, exit_bb);
-
-            fb.switch_to_block(body);
-            let p = fb.ptr_offset(ptr, i_phi);
-            let b = fb.load(p, TypeId::I8, 1);
-            let pc = fb.unop(Opcode::Popcnt, InstFlags::NONE, b);
-            let inc = fb.cast(Opcode::ZExt, pc, TypeId::I64);
-            let acc_next = fb.add(acc_phi, inc);
-            let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one);
-            fb.add_phi_incoming(i_phi_id, body, i_next);
-            fb.add_phi_incoming(acc_phi_id, body, acc_next);
-            fb.jump(hdr);
-
-            fb.switch_to_block(exit_bb);
-            fb.ret(&[acc_phi]);
-            fb.finish();
-        }
-
-        let driver = mb.declare_function(
-            "driver_popcnt",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(driver);
-            let bb0 = fb.create_block();
-            fb.switch_to_block(bb0);
-            let off = fb.param(0);
-            let len = fb.param(1);
-            let base = fb.addr_of_data(data_id);
-            let p = fb.ptr_offset(base, off);
-            let res = fb.call(kernel, &[p, len], TypeId::I64, None, None).unwrap();
-            fb.ret(&[res]);
-            fb.finish();
-        }
-
-        (mb.finish(), driver)
-    }
-
-    fn has_vec_udot(func: &Function) -> bool {
-        (0..func.blocks.len()).any(|bi| {
-            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
-                matches!(
-                    func.insts[iid.index()].op,
-                    Opcode::VecUDot | Opcode::VecSadZero
-                )
-            })
-        })
-    }
-
-    #[test]
-    fn byte_predicate_count_multi_chunk_over_20000_bytes() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        // 20,500 identical bytes (320 chunks of 64B > K_max=255): exercises multi-chunk drain!
-        let buf = vec![b'A'; 20_500];
-        let (module, driver) = build_count_byte_eq_module(target, buf, b'A');
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let interp_cfg = InterpConfig {
-            step_fuel: 2_000_000,
-            max_call_depth: 64,
-        };
-
-        let after = diff_check_pass(
-            &module,
-            &ByteReductionsPass,
-            driver,
-            &[InterpValue::i64(0), InterpValue::i64(20_500)],
-            cfg,
-            interp_cfg,
-        )
-        .unwrap();
-        let kfn = after.functions.iter().find(|f| f.name == "count_eq").unwrap();
-        assert!(has_vec_udot(kfn), "expected VecUDot drain in vectorized count_eq");
-    }
-
-    #[test]
-    fn byte_popcnt_multi_chunk_over_2500_bytes() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        // 2,600 bytes of 0xFF (40 chunks of 64B > K_max=31): exercises multi-chunk popcnt drain!
-        let buf = vec![0xFFu8; 2_600];
-        let (module, driver) = build_popcnt_module(target, buf);
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let interp_cfg = InterpConfig {
-            step_fuel: 2_000_000,
-            max_call_depth: 64,
-        };
-
-        let after = diff_check_pass(
-            &module,
-            &ByteReductionsPass,
-            driver,
-            &[InterpValue::i64(0), InterpValue::i64(2_600)],
-            cfg,
-            interp_cfg,
-        )
-        .unwrap();
-        let kfn = after
-            .functions
-            .iter()
-            .find(|f| f.name == "count_bits")
-            .unwrap();
-        assert!(
-            has_vec_udot(kfn),
-            "expected VecUDot drain in vectorized count_bits"
-        );
-    }
-
-    #[test]
-    fn byte_reductions_short_and_unaligned_tails() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let buf: Vec<u8> = (0usize..128)
-            .map(|i| if i.is_multiple_of(3) { b',' } else { (i & 0x7F) as u8 })
-            .collect();
-        let (module, driver) = build_count_byte_eq_module(target, buf, b',');
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-
-        for off in [0i64, 1, 3] {
-            for len in [0i64, 1, 15, 16, 63, 64, 65, 100] {
-                diff_check_pass(
-                    &module,
-                    &ByteReductionsPass,
-                    driver,
-                    &[InterpValue::i64(off), InterpValue::i64(len)],
-                    cfg.clone(),
-                    InterpConfig::default(),
-                )
-                .unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn byte_reductions_suppressed_under_os() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let buf = vec![b'x'; 256];
-        let (module, driver) = build_count_byte_eq_module(target, buf, b'x');
-        let cfg = OptPipelineConfig::for_level(OptLevel::Size, target);
-
-        let after = diff_check_pass(
-            &module,
-            &ByteReductionsPass,
-            driver,
-            &[InterpValue::i64(0), InterpValue::i64(256)],
-            cfg,
-            InterpConfig::default(),
-        )
-        .unwrap();
-        let kfn = after.functions.iter().find(|f| f.name == "count_eq").unwrap();
-        assert!(
-            !has_vec_udot(kfn),
-            "ByteReductionsPass must be suppressed under -Os"
-        );
-    }
-
-    #[test]
-    fn byte_reductions_rejects_wrapping_zext_sext_and_i32_ptr_offset() {
-        // A2 regression: wrapping `ZExt64(Add(iv_i32, 80))`, `SExt64(Add(iv_i32, 80))`, and
-        // wrapping `I32` `PtrOffset` must be rejected (zero OOB trap under `diff_check_pass`).
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-
-        for mode in 0u8..3 {
-            let buf: Vec<u8> = (0usize..80)
-                .map(|i| if i.is_multiple_of(3) { b'Z' } else { b'a' })
-                .collect();
-            let mut mb = ModuleBuilder::new(target);
-            let data_id = mb.add_data("wrap_buf", 1, DataSection::Rodata, buf);
-
-            let kernel = mb.declare_function(
-                "count_wrap_idx",
-                vec![TypeId::PTR],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            {
-                let mut fb = mb.build_function(kernel);
-                let ptr = fb.param(0);
-
-                let ph = fb.create_block();
-                let hdr = fb.create_block();
-                let body = fb.create_block();
-                let exit_bb = fb.create_block();
-
-                fb.switch_to_block(ph);
-                let zero64 = fb.const_zero(TypeId::I64);
-                let one32 = fb.const_int(TypeId::I32, 1);
-                let c80 = fb.const_int(TypeId::I32, 80);
-                let needle = fb.const_int(TypeId::I8, u128::from(b'Z'));
-                let (i_start, i_end, pred, base_ptr) = match mode {
-                    0 => {
-                        let s = fb.const_int(TypeId::I32, u128::from(0xFFFF_FFB0u32));
-                        let e = fb.const_int(TypeId::I32, u128::from(0xFFFF_FFFFu32));
-                        (s, e, ICmpPred::Ult, ptr)
-                    }
-                    _ => {
-                        let s = fb.const_int(TypeId::I32, u128::from(0x7FFF_FFB0u32));
-                        let e = fb.const_int(TypeId::I32, u128::from(0x7FFF_FFFFu32));
-                        let shift = fb.const_int(TypeId::I64, 0x8000_0000u128);
-                        let shifted = fb.ptr_offset(ptr, shift);
-                        (s, e, ICmpPred::Slt, shifted)
-                    }
-                };
-                fb.jump(hdr);
-
-                fb.switch_to_block(hdr);
-                let (i_phi_id, i_phi) = fb.phi(TypeId::I32, &[(ph, i_start)]);
-                let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
-                let cond = fb.icmp(pred, i_phi, i_end);
-                fb.branch(cond, body, exit_bb);
-
-                fb.switch_to_block(body);
-                let p = match mode {
-                    0 => {
-                        let wrapped = fb.add(i_phi, c80); // no NUW!
-                        let idx64 = fb.cast(Opcode::ZExt, wrapped, TypeId::I64);
-                        fb.ptr_offset(base_ptr, idx64)
-                    }
-                    1 => {
-                        let wrapped = fb.add(i_phi, c80); // no NSW!
-                        let idx64 = fb.cast(Opcode::SExt, wrapped, TypeId::I64);
-                        fb.ptr_offset(base_ptr, idx64)
-                    }
-                    _ => {
-                        let wrapped = fb.add(i_phi, c80); // no NSW!
-                        fb.ptr_offset(base_ptr, wrapped)
-                    }
-                };
-                let b = fb.load(p, TypeId::I8, 1);
-                let eq = fb.icmp(ICmpPred::Eq, b, needle);
-                let inc = fb.cast(Opcode::ZExt, eq, TypeId::I64);
-                let acc_next = fb.add(acc_phi, inc);
-                let i_next = fb.add(i_phi, one32);
-                fb.add_phi_incoming(i_phi_id, body, i_next);
-                fb.add_phi_incoming(acc_phi_id, body, acc_next);
-                fb.jump(hdr);
-
-                fb.switch_to_block(exit_bb);
-                fb.ret(&[acc_phi]);
-                fb.finish();
-            }
-
-            let driver =
-                mb.declare_function("driver_a2", vec![], vec![TypeId::I64], CallingConv::Rust);
-            {
-                let mut fb = mb.build_function(driver);
-                let bb0 = fb.create_block();
-                fb.switch_to_block(bb0);
-                let base = fb.addr_of_data(data_id);
-                let res = fb.call(kernel, &[base], TypeId::I64, None, None).unwrap();
-                fb.ret(&[res]);
-                fb.finish();
-            }
-
-            let module = mb.finish();
-            let after = diff_check_pass(
-                &module,
-                &ByteReductionsPass,
-                driver,
-                &[],
-                cfg.clone(),
-                InterpConfig::default(),
-            )
-            .unwrap();
-            let kfn = after
-                .functions
-                .iter()
-                .find(|f| f.name == "count_wrap_idx")
-                .unwrap();
-            assert!(
-                !has_vec_udot(kfn),
-                "ByteReductionsPass mode {mode} must reject wrapping i32 index arithmetic"
-            );
-        }
-    }
-
-    #[test]
-    fn byte_reductions_two_sequential_single_block_loops_verify_cleanly() {
-        // A3 regression: two sequential SingleBlock byte-reduction loops where loop 2 uses
-        // loop 1's exit accumulator value must recompute analyses between transforms.
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let buf: Vec<u8> = (0usize..140)
-            .map(|i| match i % 5 {
-                0 => b'a',
-                1 => b'b',
-                _ => b'.',
-            })
-            .collect();
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data("seq_buf", 1, DataSection::Rodata, buf);
-
-        let kernel = mb.declare_function(
-            "two_sb_byte_counts",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(kernel);
-            let ptr = fb.param(0);
-            let len = fb.param(1);
-
-            let ph1 = fb.create_block();
-            let hdr1 = fb.create_block();
-            let ph2 = fb.create_block();
-            let hdr2 = fb.create_block();
-            let exit2 = fb.create_block();
-
-            fb.switch_to_block(ph1);
-            let zero = fb.const_zero(TypeId::I64);
-            let one = fb.const_int(TypeId::I64, 1);
-            let ca = fb.const_int(TypeId::I8, u128::from(b'a'));
-            let cb = fb.const_int(TypeId::I8, u128::from(b'b'));
-            fb.jump(hdr1);
-
-            // Loop 1 (SingleBlock): count 'a'.
-            fb.switch_to_block(hdr1);
-            let (i1_id, i1) = fb.phi(TypeId::I64, &[(ph1, zero)]);
-            let (a1_id, a1) = fb.phi(TypeId::I64, &[(ph1, zero)]);
-            let p1 = fb.ptr_offset(ptr, i1);
-            let b1 = fb.load(p1, TypeId::I8, 1);
-            let eq1 = fb.icmp(ICmpPred::Eq, b1, ca);
-            let inc1 = fb.cast(Opcode::ZExt, eq1, TypeId::I64);
-            let a1_next = fb.add(a1, inc1);
-            let i1_next = fb.binop(Opcode::Add, InstFlags::NUW, i1, one);
-            let c1 = fb.icmp(ICmpPred::Ult, i1_next, len);
-            fb.add_phi_incoming(i1_id, hdr1, i1_next);
-            fb.add_phi_incoming(a1_id, hdr1, a1_next);
-            fb.branch(c1, hdr1, ph2);
-
-            // Dedicated exit of Loop 1 / Preheader of Loop 2.
-            fb.switch_to_block(ph2);
-            fb.jump(hdr2);
-
-            // Loop 2 (SingleBlock): count 'b', seeded with `a1_next` from Loop 1!
-            fb.switch_to_block(hdr2);
-            let (i2_id, i2) = fb.phi(TypeId::I64, &[(ph2, zero)]);
-            let (a2_id, a2) = fb.phi(TypeId::I64, &[(ph2, a1_next)]);
-            let p2 = fb.ptr_offset(ptr, i2);
-            let b2 = fb.load(p2, TypeId::I8, 1);
-            let eq2 = fb.icmp(ICmpPred::Eq, b2, cb);
-            let inc2 = fb.cast(Opcode::ZExt, eq2, TypeId::I64);
-            let a2_next = fb.add(a2, inc2);
-            let i2_next = fb.binop(Opcode::Add, InstFlags::NUW, i2, one);
-            let c2 = fb.icmp(ICmpPred::Ult, i2_next, len);
-            fb.add_phi_incoming(i2_id, hdr2, i2_next);
-            fb.add_phi_incoming(a2_id, hdr2, a2_next);
-            fb.branch(c2, hdr2, exit2);
-
-            fb.switch_to_block(exit2);
-            fb.ret(&[a2_next]);
-            fb.finish();
-        }
-
-        let driver = mb.declare_function(
-            "driver_seq_sb",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(driver);
-            let bb0 = fb.create_block();
-            fb.switch_to_block(bb0);
-            let len = fb.param(0);
-            let base = fb.addr_of_data(data_id);
-            let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
-            fb.ret(&[res]);
-            fb.finish();
-        }
-
-        let module = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let mut last_after = None;
-        for len in [1i64, 16, 64, 65, 130] {
-            let after = diff_check_pass(
-                &module,
-                &ByteReductionsPass,
-                driver,
-                &[InterpValue::i64(len)],
-                cfg.clone(),
-                InterpConfig::default(),
-            )
-            .unwrap();
-            wz_ir::verify_function(&after, kernel).expect("post-pass kernel must verify");
-            last_after = Some(after);
-        }
-        let after = last_after.unwrap();
-        let kfn = after.defined_func(kernel).unwrap();
-        let udot_count: usize = (0..kfn.blocks.len())
-            .map(|bi| {
-                kfn.block_insts(BlockId::from_usize(bi))
-                    .filter(|&iid| {
-                        matches!(
-                            kfn.insts[iid.index()].op,
-                            Opcode::VecUDot | Opcode::VecSadZero
-                        )
-                    })
-                    .count()
-            })
-            .sum();
-        assert!(
-            udot_count >= 10,
-            "expected both sequential SingleBlock loops to vectorize, got {udot_count} VecUDot/VecSadZero ops"
-        );
-    }
-
-    #[test]
-    fn byte_reductions_single_block_exit_with_unreachable_pred_and_direct_use() {
-        // A4 regression: SingleBlock exit with an unreachable predecessor + direct non-Phi use.
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let buf: Vec<u8> = (0usize..128)
-            .map(|i| if i.is_multiple_of(4) { b'x' } else { b'y' })
-            .collect();
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data("sb_dead_buf", 1, DataSection::Rodata, buf);
-
-        let kernel = mb.declare_function(
-            "sb_dead_pred",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(kernel);
-            let ptr = fb.param(0);
-            let len = fb.param(1);
-
-            let ph = fb.create_block();
-            let hdr = fb.create_block();
-            let exit_bb = fb.create_block();
-            let dead_bb = fb.create_block();
-
-            fb.switch_to_block(ph);
-            let zero = fb.const_zero(TypeId::I64);
-            let one = fb.const_int(TypeId::I64, 1);
-            let cx = fb.const_int(TypeId::I8, u128::from(b'x'));
-            fb.jump(hdr);
-
-            fb.switch_to_block(hdr);
-            let (i_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let (a_id, a_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let p = fb.ptr_offset(ptr, i_phi);
-            let b = fb.load(p, TypeId::I8, 1);
-            let eq = fb.icmp(ICmpPred::Eq, b, cx);
-            let inc = fb.cast(Opcode::ZExt, eq, TypeId::I64);
-            let a_next = fb.add(a_phi, inc);
-            let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one);
-            let cond = fb.icmp(ICmpPred::Ult, i_next, len);
-            fb.add_phi_incoming(i_id, hdr, i_next);
-            fb.add_phi_incoming(a_id, hdr, a_next);
-            fb.branch(cond, hdr, exit_bb);
-
-            fb.switch_to_block(dead_bb);
-            fb.jump(exit_bb);
-
-            fb.switch_to_block(exit_bb);
-            fb.ret(&[a_next]);
-            fb.finish();
-        }
-
-        let driver = mb.declare_function(
-            "driver_a4",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(driver);
-            let bb0 = fb.create_block();
-            fb.switch_to_block(bb0);
-            let len = fb.param(0);
-            let base = fb.addr_of_data(data_id);
-            let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
-            fb.ret(&[res]);
-            fb.finish();
-        }
-
-        let module = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let after = diff_check_pass(
-            &module,
-            &ByteReductionsPass,
-            driver,
-            &[InterpValue::i64(100)],
-            cfg,
-            InterpConfig::default(),
-        )
-        .unwrap();
-        wz_ir::verify_function(&after, kernel).expect("post-pass kernel must verify");
-        let kfn = after.defined_func(kernel).unwrap();
-        assert!(
-            !has_vec_udot(kfn),
-            "SingleBlock exit with unreachable pred + direct use must not vectorize into broken merge"
-        );
-    }
-
-    #[test]
-    fn u8_const_range_fold_matches_all_256_bytes() {
-        let eval_signed = |bias_add: u8, cmp_bound: u8, b: u8| -> bool {
-            let shifted = b.wrapping_add(bias_add) as i8;
-            shifted < (cmp_bound as i8)
-        };
-        let cases: &[(&str, BytePred, u8, u8)] = &[
-            (
-                "digits",
-                BytePred::BinOp {
-                    op: Opcode::And,
-                    lhs: Box::new(BytePred::Cmp {
-                        pred: ICmpPred::Uge,
-                        lhs: ByteExpr::LoadedByte,
-                        rhs: ByteExpr::ConstByte(b'0'),
-                    }),
-                    rhs: Box::new(BytePred::Cmp {
-                        pred: ICmpPred::Ule,
-                        lhs: ByteExpr::LoadedByte,
-                        rhs: ByteExpr::ConstByte(b'9'),
-                    }),
-                },
-                b'0',
-                b'9',
-            ),
-            (
-                "reversed_exclusive",
-                BytePred::BinOp {
-                    op: Opcode::And,
-                    lhs: Box::new(BytePred::Cmp {
-                        pred: ICmpPred::Ugt,
-                        lhs: ByteExpr::ConstByte(0x80),
-                        rhs: ByteExpr::LoadedByte,
-                    }),
-                    rhs: Box::new(BytePred::Cmp {
-                        pred: ICmpPred::Ult,
-                        lhs: ByteExpr::ConstByte(0x0F),
-                        rhs: ByteExpr::LoadedByte,
-                    }),
-                },
-                0x10,
-                0x7F,
-            ),
-            (
-                "span_254",
-                BytePred::BinOp {
-                    op: Opcode::And,
-                    lhs: Box::new(BytePred::Cmp {
-                        pred: ICmpPred::Uge,
-                        lhs: ByteExpr::LoadedByte,
-                        rhs: ByteExpr::ConstByte(0),
-                    }),
-                    rhs: Box::new(BytePred::Cmp {
-                        pred: ICmpPred::Ule,
-                        lhs: ByteExpr::LoadedByte,
-                        rhs: ByteExpr::ConstByte(254),
-                    }),
-                },
-                0,
-                254,
-            ),
-            (
-                "single_ult",
-                BytePred::Cmp {
-                    pred: ICmpPred::Ult,
-                    lhs: ByteExpr::LoadedByte,
-                    rhs: ByteExpr::ConstByte(10),
-                },
-                0,
-                9,
-            ),
-            (
-                "single_ugt",
-                BytePred::Cmp {
-                    pred: ICmpPred::Ugt,
-                    lhs: ByteExpr::LoadedByte,
-                    rhs: ByteExpr::ConstByte(200),
-                },
-                201,
-                255,
-            ),
-        ];
-        for (name, pred, lo, hi) in cases {
-            let (bias, bound) = match_u8_const_range(pred)
-                .unwrap_or_else(|| panic!("{name} should fold"));
-            for b in 0..=255u8 {
-                let got = eval_signed(bias, bound, b);
-                let exp = b >= *lo && b <= *hi;
-                assert_eq!(got, exp, "{name}: mismatch at b={b} (bias={bias:#x}, bound={bound:#x})");
-            }
-        }
-        let full_span = BytePred::BinOp {
-            op: Opcode::And,
-            lhs: Box::new(BytePred::Cmp {
-                pred: ICmpPred::Uge,
-                lhs: ByteExpr::LoadedByte,
-                rhs: ByteExpr::ConstByte(0),
-            }),
-            rhs: Box::new(BytePred::Cmp {
-                pred: ICmpPred::Ule,
-                lhs: ByteExpr::LoadedByte,
-                rhs: ByteExpr::ConstByte(255),
-            }),
-        };
-        assert_eq!(match_u8_const_range(&full_span), None);
-    }
-
-    fn build_ptr_step_switch_diamond_to_header_module(
-        target: TargetSpec,
-        buf: Vec<u8>,
-        cases: &[(u8, bool)], // (byte, to_third_bb)
-        inc_step: u128,
-        ptr_step: u128,
-        cmp_pred: ICmpPred,
-        exit_on_true: bool,
-    ) -> (Module, wz_ir::FuncId) {
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data("delim_buf", 1, DataSection::Rodata, buf);
-        let kernel = mb.declare_function(
-            "wz_delimiters_ir",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(kernel);
-            let ptr_start = fb.param(0);
-            let len = fb.param(1);
-
-            let ph = fb.create_block();
-            let hdr = fb.create_block();
-            let body = fb.create_block();
-            let inc_bb = fb.create_block();
-            let exit_bb = fb.create_block();
-            let has_third = cases.iter().any(|&(_, third)| third);
-            let third_bb = has_third.then(|| fb.create_block());
-
-            fb.switch_to_block(ph);
-            let zero = fb.const_zero(TypeId::I64);
-            let step_p = fb.const_int(TypeId::I64, ptr_step);
-            let step_a = fb.const_int(TypeId::I64, inc_step);
-            let step_a2 = has_third.then(|| fb.const_int(TypeId::I64, 2));
-            let ptr_end = fb.ptr_offset(ptr_start, len);
-            fb.jump(hdr);
-
-            fb.switch_to_block(hdr);
-            let (ptr_phi_id, ptr_phi) = fb.phi(TypeId::PTR, &[(ph, ptr_start)]);
-            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-            let cond = fb.icmp(cmp_pred, ptr_phi, ptr_end);
-            if exit_on_true {
-                fb.branch(cond, exit_bb, body);
-            } else {
-                fb.branch(cond, body, exit_bb);
-            }
-
-            fb.switch_to_block(body);
-            let ptr_next = fb.ptr_offset(ptr_phi, step_p);
-            let b = fb.load(ptr_phi, TypeId::I8, 1);
-            let sw_cases = cases
-                .iter()
-                .map(|&(ch, third)| {
-                    let dest = if third {
-                        third_bb.unwrap()
-                    } else {
-                        inc_bb
-                    };
-                    (u128::from(ch), dest)
-                })
-                .collect();
-            fb.switch(b, hdr, sw_cases);
-            fb.add_phi_incoming(ptr_phi_id, body, ptr_next);
-            fb.add_phi_incoming(acc_phi_id, body, acc_phi);
-
-            fb.switch_to_block(inc_bb);
-            let acc_inc = fb.add(acc_phi, step_a);
-            fb.add_phi_incoming(ptr_phi_id, inc_bb, ptr_next);
-            fb.add_phi_incoming(acc_phi_id, inc_bb, acc_inc);
-            fb.jump(hdr);
-
-            if let Some(tbb) = third_bb {
-                fb.switch_to_block(tbb);
-                let acc_t = fb.add(acc_phi, step_a2.unwrap());
-                fb.add_phi_incoming(ptr_phi_id, tbb, ptr_next);
-                fb.add_phi_incoming(acc_phi_id, tbb, acc_t);
-                fb.jump(hdr);
-            }
-
-            fb.switch_to_block(exit_bb);
-            fb.ret(&[acc_phi]);
-            fb.finish();
-        }
-
-        let driver = mb.declare_function(
-            "driver_delims",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(driver);
-            let bb0 = fb.create_block();
-            fb.switch_to_block(bb0);
-            let len = fb.param(0);
-            let base = fb.addr_of_data(data_id);
-            let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
-            fb.ret(&[res]);
-            fb.finish();
-        }
-
-        (mb.finish(), driver)
-    }
-
-    fn has_vec_i8_op(func: &Function, op: Opcode) -> bool {
-        (0..func.blocks.len()).any(|bi| {
-            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
-                let inst = func.insts[iid.index()];
-                inst.op == op && func.value_type(inst.result) == Some(TypeId::V128_I8)
-            })
-        })
-    }
-
-    #[test]
-    fn byte_reductions_ptr_step_delimiter_switch_diamond_to_header() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let buf: Vec<u8> = (0usize..1024)
-            .map(|i| match i % 7 {
-                0 => b',',
-                2 => b':',
-                5 => b'\n',
-                _ => b'a' + (i % 26) as u8,
-            })
-            .collect();
-        let (module, driver) = build_ptr_step_switch_diamond_to_header_module(
-            target,
-            buf,
-            &[(b',', false), (b':', false), (b'\n', false)],
-            1,
-            1,
-            ICmpPred::Eq,
-            true,
-        );
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let interp_cfg = InterpConfig {
-            step_fuel: 500_000,
-            max_call_depth: 64,
-        };
-
-        let mut last_after = None;
-        for len in [0i64, 1, 15, 16, 63, 64, 65, 255, 256, 300, 1024] {
-            let after = diff_check_pass(
-                &module,
-                &ByteReductionsPass,
-                driver,
-                &[InterpValue::i64(len)],
-                cfg.clone(),
-                interp_cfg,
-            )
-            .unwrap();
-            wz_ir::verify_module(&after).unwrap();
-            last_after = Some(after);
-        }
-        let after = last_after.unwrap();
-        let kfn = after
-            .functions
-            .iter()
-            .find(|f| f.name == "wz_delimiters_ir")
-            .unwrap();
-        assert!(has_vec_udot(kfn), "expected VecUDot drain in wz_delimiters_ir");
-        assert!(
-            has_vec_i8_op(kfn, Opcode::Sub),
-            "predicate accumulation must use V128_I8 Sub(acc, mask)"
-        );
-        assert!(
-            !has_vec_i8_op(kfn, Opcode::And),
-            "predicate accumulation must not emit V128_I8 And(mask, ones_vec)"
-        );
-    }
-
-    #[test]
-    fn byte_reductions_vec_sub_multi_chunk_exact_on_aarch64() {
-        // Exercises > 255 iterations (20,500 matching bytes) on ARM64 NEON `Sub(acc, mask)` + `VecUDot`.
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let buf = vec![b','; 20_500];
-        let (module, driver) = build_ptr_step_switch_diamond_to_header_module(
-            target,
-            buf,
-            &[(b',', false), (b':', false), (b'\n', false)],
-            1,
-            1,
-            ICmpPred::Ne,
-            false,
-        );
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let interp_cfg = InterpConfig {
-            step_fuel: 2_000_000,
-            max_call_depth: 64,
-        };
-        let after = diff_check_pass(
-            &module,
-            &ByteReductionsPass,
-            driver,
-            &[InterpValue::i64(20_500)],
-            cfg,
-            interp_cfg,
-        )
-        .unwrap();
-        wz_ir::verify_module(&after).unwrap();
-        let kfn = after
-            .functions
-            .iter()
-            .find(|f| f.name == "wz_delimiters_ir")
-            .unwrap();
-        assert!(has_vec_udot(kfn));
-        assert!(has_vec_i8_op(kfn, Opcode::Sub));
-        assert!(!has_vec_i8_op(kfn, Opcode::And));
-    }
-
-    #[test]
-    fn byte_reductions_ptr_step_diamond_with_latch_and_single_block() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let buf: Vec<u8> = (0usize..150)
-            .map(|i| match i % 5 {
-                0 => b',',
-                3 => b':',
-                _ => b'x',
-            })
-            .collect();
-
-        // 1. 4-block `DiamondWithLatch` with `PtrStep` + `ICmp::Ult` + `Branch(Or-chain)`.
-        {
-            let mut mb = ModuleBuilder::new(target);
-            let data_id = mb.add_data("d4_buf", 1, DataSection::Rodata, buf.clone());
-            let kernel = mb.declare_function(
-                "d4_ptr_step",
-                vec![TypeId::PTR, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            {
-                let mut fb = mb.build_function(kernel);
-                let ptr_start = fb.param(0);
-                let len = fb.param(1);
-                let ph = fb.create_block();
-                let hdr = fb.create_block();
-                let body = fb.create_block();
-                let inc_bb = fb.create_block();
-                let latch = fb.create_block();
-                let exit_bb = fb.create_block();
-
-                fb.switch_to_block(ph);
-                let zero = fb.const_zero(TypeId::I64);
-                let one = fb.const_int(TypeId::I64, 1);
-                let c_comma = fb.const_int(TypeId::I8, u128::from(b','));
-                let c_colon = fb.const_int(TypeId::I8, u128::from(b':'));
-                let ptr_end = fb.ptr_offset(ptr_start, len);
-                fb.jump(hdr);
-
-                fb.switch_to_block(hdr);
-                let (p_id, p_phi) = fb.phi(TypeId::PTR, &[(ph, ptr_start)]);
-                let (a_id, a_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-                let cont = fb.icmp(ICmpPred::Ult, p_phi, ptr_end);
-                fb.branch(cont, body, exit_bb);
-
-                fb.switch_to_block(body);
-                let b = fb.load(p_phi, TypeId::I8, 1);
-                let e1 = fb.icmp(ICmpPred::Eq, b, c_comma);
-                let e2 = fb.icmp(ICmpPred::Eq, b, c_colon);
-                let hit = fb.binop(Opcode::Or, InstFlags::NONE, e1, e2);
-                fb.branch(hit, inc_bb, latch);
-
-                fb.switch_to_block(inc_bb);
-                let a_inc = fb.add(a_phi, one);
-                fb.jump(latch);
-
-                fb.switch_to_block(latch);
-                let (_, a_next) = fb.phi(TypeId::I64, &[(body, a_phi), (inc_bb, a_inc)]);
-                let p_next = fb.ptr_offset(p_phi, one);
-                fb.add_phi_incoming(p_id, latch, p_next);
-                fb.add_phi_incoming(a_id, latch, a_next);
-                fb.jump(hdr);
-
-                fb.switch_to_block(exit_bb);
-                fb.ret(&[a_phi]);
-                fb.finish();
-            }
-            let driver = mb.declare_function(
-                "driver_d4",
-                vec![TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            {
-                let mut fb = mb.build_function(driver);
-                let bb0 = fb.create_block();
-                fb.switch_to_block(bb0);
-                let len = fb.param(0);
-                let base = fb.addr_of_data(data_id);
-                let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
-                fb.ret(&[res]);
-                fb.finish();
-            }
-            let module = mb.finish();
-            let mut last = None;
-            for len in [0i64, 1, 15, 16, 63, 64, 65, 150] {
-                let after = diff_check_pass(
-                    &module,
-                    &ByteReductionsPass,
-                    driver,
-                    &[InterpValue::i64(len)],
-                    cfg.clone(),
-                    InterpConfig::default(),
-                )
-                .unwrap();
-                wz_ir::verify_module(&after).unwrap();
-                last = Some(after);
-            }
-            let last_after = last.unwrap();
-            let kfn = last_after.defined_func(kernel).unwrap();
-            assert!(has_vec_udot(kfn), "DiamondWithLatch PtrStep must vectorize");
-        }
-
-        // 2. `SingleBlock` with `PtrStep` testing `ptr_next` via inverted `Uge` exit.
-        {
-            let mut mb = ModuleBuilder::new(target);
-            let data_id = mb.add_data("sb_ptr_buf", 1, DataSection::Rodata, buf);
-            let kernel = mb.declare_function(
-                "sb_ptr_step",
-                vec![TypeId::PTR, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            {
-                let mut fb = mb.build_function(kernel);
-                let ptr_start = fb.param(0);
-                let len = fb.param(1);
-                let ph = fb.create_block();
-                let hdr = fb.create_block();
-                let exit_bb = fb.create_block();
-
-                fb.switch_to_block(ph);
-                let zero = fb.const_zero(TypeId::I64);
-                let one = fb.const_int(TypeId::I64, 1);
-                let c_comma = fb.const_int(TypeId::I8, u128::from(b','));
-                let ptr_end = fb.ptr_offset(ptr_start, len);
-                fb.jump(hdr);
-
-                fb.switch_to_block(hdr);
-                let (p_id, p_phi) = fb.phi(TypeId::PTR, &[(ph, ptr_start)]);
-                let (a_id, a_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
-                let b = fb.load(p_phi, TypeId::I8, 1);
-                let eq = fb.icmp(ICmpPred::Eq, b, c_comma);
-                let inc = fb.cast(Opcode::ZExt, eq, TypeId::I64);
-                let a_next = fb.add(a_phi, inc);
-                let p_next = fb.ptr_offset(p_phi, one);
-                let done = fb.icmp(ICmpPred::Uge, p_next, ptr_end);
-                fb.add_phi_incoming(p_id, hdr, p_next);
-                fb.add_phi_incoming(a_id, hdr, a_next);
-                fb.branch(done, exit_bb, hdr);
-
-                fb.switch_to_block(exit_bb);
-                fb.ret(&[a_next]);
-                fb.finish();
-            }
-            let driver = mb.declare_function(
-                "driver_sb_ptr",
-                vec![TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            {
-                let mut fb = mb.build_function(driver);
-                let bb0 = fb.create_block();
-                fb.switch_to_block(bb0);
-                let len = fb.param(0);
-                let base = fb.addr_of_data(data_id);
-                let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
-                fb.ret(&[res]);
-                fb.finish();
-            }
-            let module = mb.finish();
-            let mut last = None;
-            for len in [1i64, 15, 16, 63, 64, 65, 150] {
-                let after = diff_check_pass(
-                    &module,
-                    &ByteReductionsPass,
-                    driver,
-                    &[InterpValue::i64(len)],
-                    cfg.clone(),
-                    InterpConfig::default(),
-                )
-                .unwrap();
-                wz_ir::verify_module(&after).unwrap();
-                last = Some(after);
-            }
-            let last_after = last.unwrap();
-            let kfn = last_after.defined_func(kernel).unwrap();
-            assert!(has_vec_udot(kfn), "SingleBlock PtrStep must vectorize");
-        }
-    }
-
-    #[test]
-    fn byte_reductions_rejects_invalid_switches_and_ptr_steps() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let buf: Vec<u8> = (0usize..128).map(|i| (i & 0x7F) as u8).collect();
-
-        // 1. > 6 distinct byte cases in Switch.
-        // 2. 3-outcome Switch.
-        // 3. acc incremented by 2 instead of 1.
-        // 4. ptr stepped by 2 instead of 1.
-        // 5. signed pointer compare (Slt).
-        type RejectCase<'a> = (&'a str, &'a [(u8, bool)], u128, u128, ICmpPred, bool);
-        let rejects: &[RejectCase<'_>] = &[
-            (
-                "seven_cases",
-                &[
-                    (1, false),
-                    (2, false),
-                    (3, false),
-                    (4, false),
-                    (5, false),
-                    (6, false),
-                    (7, false),
-                ],
-                1,
-                1,
-                ICmpPred::Ne,
-                false,
-            ),
-            (
-                "three_targets",
-                &[(b',', false), (b':', true)],
-                1,
-                1,
-                ICmpPred::Ne,
-                false,
-            ),
-            (
-                "inc_by_two",
-                &[(b',', false), (b':', false)],
-                2,
-                1,
-                ICmpPred::Ne,
-                false,
-            ),
-            (
-                "ptr_step_two",
-                &[(b',', false), (b':', false)],
-                1,
-                2,
-                ICmpPred::Ult,
-                false,
-            ),
-            (
-                "signed_ptr_cmp",
-                &[(b',', false), (b':', false)],
-                1,
-                1,
-                ICmpPred::Slt,
-                false,
-            ),
-        ];
-
-        for &(label, cases, inc_step, ptr_step, pred, exit_on_true) in rejects {
-            let (module, driver) = build_ptr_step_switch_diamond_to_header_module(
-                target,
-                buf.clone(),
-                cases,
-                inc_step,
-                ptr_step,
-                pred,
-                exit_on_true,
-            );
-            let after = diff_check_pass(
-                &module,
-                &ByteReductionsPass,
-                driver,
-                &[InterpValue::i64(128)],
-                cfg.clone(),
-                InterpConfig::default(),
-            )
-            .unwrap();
-            wz_ir::verify_module(&after).unwrap();
-            let kfn = after
-                .functions
-                .iter()
-                .find(|f| f.name == "wz_delimiters_ir")
-                .unwrap();
-            assert!(!has_vec_udot(kfn), "{label} must NOT vectorize");
-        }
-    }
-
-    #[test]
-    fn byte_reductions_vectorizes_prelowered_bitset_predicate_like_wz_delimiters() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut buf = vec![b'a'; 300];
-        for idx in [0usize, 1, 15, 16, 63, 64, 65, 128, 255, 256, 299] {
-            buf[idx] = match idx % 3 {
-                0 => b'\n',
-                1 => b',',
-                _ => b':',
-            };
-        }
-        // Boundary bytes to confirm zero false positives around `span = 59` and high bytes.
-        buf[5] = 0;
-        buf[6] = 59;
-        buf[7] = 64;
-        buf[8] = 255;
-
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data("delim_buf", 1, DataSection::Rodata, buf);
-        let fid = mb.declare_function(
-            "wz_delimiters_bitset",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let ptr = fb.param(0);
-            let len = fb.param(1);
-            let entry = fb.create_block();
-            let hdr = fb.create_block();
-            let body = fb.create_block();
-            let exit = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let one = fb.const_int(TypeId::I64, 1);
-            let span = fb.const_int(TypeId::I64, 59);
-            let mask = fb.const_int(
-                TypeId::I64,
-                u128::from((1u64 << 10) | (1u64 << 44) | (1u64 << 58)),
-            );
-            fb.jump(hdr);
-
-            fb.switch_to_block(hdr);
-            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(entry, zero)]);
-            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(entry, zero)]);
-            let more = fb.icmp(ICmpPred::Ult, i_phi, len);
-            fb.branch(more, body, exit);
-
-            fb.switch_to_block(body);
-            let p = fb.ptr_offset(ptr, i_phi);
-            let b = fb.load(p, TypeId::I8, 1);
-            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
-            let in_rng = fb.icmp(ICmpPred::Ult, b64, span);
-            let safe_sh = fb.select(in_rng, b64, zero);
-            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, mask, safe_sh);
-            let bit = fb.binop(Opcode::And, InstFlags::NONE, shr, one);
-            let bit_set = fb.icmp(ICmpPred::Ne, bit, zero);
-            let cond = fb.binop(Opcode::And, InstFlags::NONE, in_rng, bit_set);
-            let cond_u64 = fb.cast(Opcode::ZExt, cond, TypeId::I64);
-            let acc_next = fb.add(acc_phi, cond_u64);
-            let i_next = fb.add(i_phi, one);
-            fb.add_phi_incoming(i_phi_id, body, i_next);
-            fb.add_phi_incoming(acc_phi_id, body, acc_next);
-            fb.jump(hdr);
-
-            fb.switch_to_block(exit);
-            fb.ret(&[acc_phi]);
-            fb.finish();
-        }
-        let driver = mb.declare_function("driver", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
-        {
-            let mut fb = mb.build_function(driver);
-            let n = fb.param(0);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let p = fb.addr_of_data(data_id);
-            let res = fb.call(fid, &[p, n], TypeId::I64, None, None).unwrap();
-            fb.ret(&[res]);
-            fb.finish();
-        }
-
-        let module = mb.finish();
-        wz_ir::verify_module(&module).expect("input bitset loop must verify");
-
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        for &n in &[0i64, 1, 15, 16, 63, 64, 65, 255, 256, 300] {
-            let after = diff_check_pass(
-                &module,
-                &ByteReductionsPass,
-                driver,
-                &[InterpValue::i64(n)],
-                cfg.clone(),
-                InterpConfig::default(),
-            )
-            .unwrap();
-            wz_ir::verify_module(&after).unwrap();
-            let kfn = after.defined_func(fid).unwrap();
-            assert!(
-                has_vec_udot(kfn),
-                "prelowered bitset delimiter loop must vectorize to NEON VecUDot"
-            );
-        }
-    }
-}
+#[path = "byte_reductions_ext.rs"]
+mod byte_reductions_ext;

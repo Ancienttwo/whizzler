@@ -965,7 +965,7 @@ pub(crate) fn resolve_immutable_rodata_slice<'m>(
 ) -> Option<&'m [u8]> {
     if !matches!(
         module.target.arch,
-        wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+        wz_target::Arch::AArch64 | wz_target::Arch::X86_64 | wz_target::Arch::Wasm32
     ) {
         return None;
     }
@@ -1032,7 +1032,7 @@ pub(crate) fn match_immutable_rodata_identity_byte_load(
 ) -> Option<ValueId> {
     if !matches!(
         module.target.arch,
-        wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+        wz_target::Arch::AArch64 | wz_target::Arch::X86_64 | wz_target::Arch::Wasm32
     ) {
         return None;
     }

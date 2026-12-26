@@ -14,7 +14,8 @@ use crate::eh_frame::{
 use crate::fold::PreparedModule;
 use crate::macho_writer::{
     MachoRelocTarget, MachoSectionId, MachoSymScope, MachoSymbolId, MachoWriter, NamePrefix,
-    StdSection, macho_subtractor64, macho_unsigned64, macho_unwind_got_pcrel32, map_macho_reloc,
+    StdSection, add_macho_symbol_reloc, macho_subtractor64, macho_unsigned64,
+    macho_unwind_got_pcrel32,
 };
 use crate::model::{
     DebugFormat, Linkage, ObjSymbolId, ObjectError, ObjectOptions, SectionKind, SymbolDecl,
@@ -29,12 +30,19 @@ const fn pack_macho_version(ver: (u16, u8, u8)) -> u32 {
     ((ver.0 as u32) << 16) | ((ver.1 as u32) << 8) | (ver.2 as u32)
 }
 
-/// Emits a complete Mach-O 64-bit relocatable object file for `target`.
-pub(crate) fn emit_macho<'a>(
+pub(crate) fn emit_macho<'a>(target: &TargetSpec, module: &'a PreparedModule<'a>, options: &ObjectOptions) -> Result<Vec<u8>, ObjectError> {
+    build_macho_writer(target, module, options)?.write()
+}
+
+pub(crate) fn emit_macho_to<'a, W: std::io::Write>(target: &TargetSpec, module: &'a PreparedModule<'a>, options: &ObjectOptions, sink: W) -> Result<(), ObjectError> {
+    build_macho_writer(target, module, options)?.write_to(sink)
+}
+
+fn build_macho_writer<'a>(
     target: &TargetSpec,
     module: &'a PreparedModule<'a>,
     options: &ObjectOptions,
-) -> Result<Vec<u8>, ObjectError> {
+) -> Result<MachoWriter, ObjectError> {
     let arch = target.arch;
     let minos = options
         .macho_min_os
@@ -295,37 +303,25 @@ pub(crate) fn emit_macho<'a>(
     }
 
     // 4. Attach relocations for functions and data.
-    for func in module.functions.iter() {
-        if func.relocs.is_empty() {
-            continue;
-        }
+    for func in module.functions.iter().filter(|f| !f.relocs.is_empty()) {
         let &(sec_id, base_off, _) = func_placements.get(&func.symbol.id).ok_or_else(|| {
             ObjectError::EmitError(format!("missing function placement {:?}", func.symbol.id))
         })?;
+        let owner_sym = resolve_sym(&sym_map, func.symbol.id)?;
         for reloc in &func.relocs {
             let target_sym = resolve_sym(&sym_map, reloc.symbol)?;
-            let spec = map_macho_reloc(func.symbol.id, arch, reloc.kind, reloc.addend)?;
-            let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
-                ObjectError::EmitError("Mach-O function relocation offset overflow".into())
-            })?;
-            writer.add_relocation(sec_id, abs_off, MachoRelocTarget::Symbol(target_sym), spec)?;
+            add_macho_symbol_reloc(&mut writer, sec_id, base_off, (func.symbol.id, owner_sym), target_sym, reloc)?;
         }
     }
 
-    for data in module.data.iter() {
-        if data.relocs.is_empty() {
-            continue;
-        }
+    for data in module.data.iter().filter(|d| !d.relocs.is_empty()) {
         let &(sec_id, base_off, _) = data_placements.get(&data.symbol.id).ok_or_else(|| {
             ObjectError::EmitError(format!("missing data placement {:?}", data.symbol.id))
         })?;
+        let owner_sym = resolve_sym(&sym_map, data.symbol.id)?;
         for reloc in &data.relocs {
             let target_sym = resolve_sym(&sym_map, reloc.symbol)?;
-            let spec = map_macho_reloc(data.symbol.id, arch, reloc.kind, reloc.addend)?;
-            let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
-                ObjectError::EmitError("Mach-O data relocation offset overflow".into())
-            })?;
-            writer.add_relocation(sec_id, abs_off, MachoRelocTarget::Symbol(target_sym), spec)?;
+            add_macho_symbol_reloc(&mut writer, sec_id, base_off, (data.symbol.id, owner_sym), target_sym, reloc)?;
         }
     }
 
@@ -390,7 +386,7 @@ pub(crate) fn emit_macho<'a>(
         writer.append_section_data(wzir_sec, wzir, 1)?;
     }
 
-    writer.write()
+    Ok(writer)
 }
 
 fn emit_macho_unwind(
@@ -403,6 +399,7 @@ fn emit_macho_unwind(
     let (dwarf_mode, mode_mask) = match arch {
         Arch::AArch64 => (UNWIND_ARM64_MODE_DWARF, UNWIND_ARM64_MODE_MASK),
         Arch::X86_64 => (UNWIND_X86_64_MODE_DWARF, UNWIND_X86_64_MODE_MASK),
+        Arch::Wasm32 => return Err(ObjectError::EmitError("Mach-O unwind unsupported for wasm32".into())),
     };
     let unsigned64 = macho_unsigned64(arch, 0);
     let sub64 = macho_subtractor64(arch);

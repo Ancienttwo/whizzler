@@ -210,6 +210,263 @@ pub fn os_field(value: &OsStr) -> &[u8] {
     value.as_encoded_bytes()
 }
 
+/// One parsed field row from a `.keylog` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeylogField {
+    pub label: String,
+    pub value_hex: String,
+    pub display: String,
+}
+
+/// Parsed contents of a `<crate>-<key16>.keylog` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeylogFile {
+    pub krate: String,
+    pub key: String,
+    pub tag: String,
+    pub fields: Vec<KeylogField>,
+}
+
+/// Root-cause category assigned to a keylog mismatch (`--explain-misses` / `depot explain`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyDiffCategory {
+    MovedToolchain,
+    RustcUpgrade,
+    Rustflags,
+    DepChanged,
+    SourceEdit,
+    EnvChanged,
+    ConfigChanged,
+    Other,
+}
+
+impl KeyDiffCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MovedToolchain => "moved-toolchain",
+            Self::RustcUpgrade => "rustc-upgrade",
+            Self::Rustflags => "rustflags",
+            Self::DepChanged => "dep-changed",
+            Self::SourceEdit => "source-edit",
+            Self::EnvChanged => "env-changed",
+            Self::ConfigChanged => "config-changed",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// One field difference between two key logs for the same crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyFieldDiff {
+    pub category: KeyDiffCategory,
+    pub label: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// Structured comparison of two key logs for a crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyDiffReport {
+    pub krate: String,
+    pub before_key: String,
+    pub after_key: String,
+    pub primary_reason: KeyDiffCategory,
+    pub categories: Vec<KeyDiffCategory>,
+    pub diffs: Vec<KeyFieldDiff>,
+}
+
+/// Parses a `.keylog` file written by [`write_keylog`].
+pub fn parse_keylog(krate: &str, text: &str) -> Option<KeylogFile> {
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    let key = first.strip_prefix("key\t")?.trim().to_string();
+    let second = lines.next()?;
+    let tag = second.strip_prefix("tag\t")?.trim().to_string();
+    let mut fields = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let label = parts.next()?.to_string();
+        let value_hex = parts.next()?.to_string();
+        let display = parts.next().unwrap_or("").to_string();
+        fields.push(KeylogField { label, value_hex, display });
+    }
+    Some(KeylogFile { krate: krate.to_string(), key, tag, fields })
+}
+
+fn looks_like_rustflag_arg(display: &str) -> bool {
+    display.starts_with("-C")
+        || display.starts_with("--cfg")
+        || display.starts_with("-Z")
+        || display.starts_with("-W")
+        || display.starts_with("-A")
+        || display.starts_with("-D")
+        || display.starts_with("-F")
+        || display.starts_with("--cap-lints")
+        || display.starts_with("--remap-path-prefix")
+}
+
+fn looks_like_source_arg(display: &str) -> bool {
+    display.ends_with(".rs") || display.contains("/src/") || display.contains("\\src\\")
+}
+
+fn looks_like_toolchain_path(display: &str) -> bool {
+    display.contains("/toolchains/")
+        || display.contains("\\toolchains\\")
+        || display.contains("rustup")
+        || display.contains("sysroot")
+        || display.contains("rustc")
+}
+
+/// Classifies a single keylog field mismatch into a root-cause category.
+fn classify_field_diff(label: &str, before: Option<&str>, after: Option<&str>) -> KeyDiffCategory {
+    match label {
+        "rustc" => {
+            // Distinguish `moved-toolchain` (path-only difference in legacy/k1 logs or sysroot)
+            // from an actual `rustc-upgrade` (version/binary digest change).
+            match (before, after) {
+                (Some(b), Some(a)) if looks_like_toolchain_path(b) && looks_like_toolchain_path(a) => {
+                    KeyDiffCategory::MovedToolchain
+                }
+                _ => KeyDiffCategory::RustcUpgrade,
+            }
+        }
+        "clippy-driver" | "clippy-stamp" => KeyDiffCategory::RustcUpgrade,
+        "extern" | "extern-leaf" | "extern-unit" | "extern-sha" | "search-archives" | "search-tree" => {
+            KeyDiffCategory::DepChanged
+        }
+        "input" | "hash" => KeyDiffCategory::SourceEdit,
+        "injected" | "arg-file" | "arg-file-sha" | "explicit-linker" => KeyDiffCategory::Rustflags,
+        "engine" | "tag" | "clippy-config" => KeyDiffCategory::ConfigChanged,
+        "env" | "value" | "build-output" | "out-dir-tree" => KeyDiffCategory::EnvChanged,
+        "arg" => {
+            let sample = after.or(before).unwrap_or("");
+            if looks_like_toolchain_path(sample) {
+                KeyDiffCategory::MovedToolchain
+            } else if looks_like_source_arg(sample) {
+                KeyDiffCategory::SourceEdit
+            } else if looks_like_rustflag_arg(sample) {
+                KeyDiffCategory::Rustflags
+            } else {
+                KeyDiffCategory::ConfigChanged
+            }
+        }
+        "search" | "cwd" => {
+            let sample = after.or(before).unwrap_or("");
+            if looks_like_toolchain_path(sample) {
+                KeyDiffCategory::MovedToolchain
+            } else {
+                KeyDiffCategory::ConfigChanged
+            }
+        }
+        _ => KeyDiffCategory::Other,
+    }
+}
+
+/// Diffs two key logs field-by-field and computes the root-cause miss explanation.
+pub fn diff_keylogs(before: &KeylogFile, after: &KeylogFile) -> KeyDiffReport {
+    let mut diffs = Vec::new();
+    let max_len = before.fields.len().max(after.fields.len());
+    // Group occurrences by label so reordering or insertions still produce clean field diffs.
+    let mut before_by_label: std::collections::BTreeMap<&str, Vec<&KeylogField>> = std::collections::BTreeMap::new();
+    let mut after_by_label: std::collections::BTreeMap<&str, Vec<&KeylogField>> = std::collections::BTreeMap::new();
+    for f in &before.fields {
+        before_by_label.entry(f.label.as_str()).or_default().push(f);
+    }
+    for f in &after.fields {
+        after_by_label.entry(f.label.as_str()).or_default().push(f);
+    }
+    let mut labels: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    labels.extend(before_by_label.keys().copied());
+    labels.extend(after_by_label.keys().copied());
+
+    for label in labels {
+        let b_list = before_by_label.get(label).map(Vec::as_slice).unwrap_or(&[]);
+        let a_list = after_by_label.get(label).map(Vec::as_slice).unwrap_or(&[]);
+        let b_vals: Vec<(&str, &str)> = b_list.iter().map(|f| (f.value_hex.as_str(), f.display.as_str())).collect();
+        let a_vals: Vec<(&str, &str)> = a_list.iter().map(|f| (f.value_hex.as_str(), f.display.as_str())).collect();
+        if b_vals == a_vals {
+            continue;
+        }
+        let pair_len = b_list.len().max(a_list.len()).min(max_len.max(1));
+        for i in 0..pair_len {
+            let b_item = b_list.get(i);
+            let a_item = a_list.get(i);
+            if b_item.map(|x| x.value_hex.as_str()) == a_item.map(|x| x.value_hex.as_str()) {
+                continue;
+            }
+            let b_disp = b_item.map(|x| x.display.as_str());
+            let a_disp = a_item.map(|x| x.display.as_str());
+            let category = classify_field_diff(label, b_disp, a_disp);
+            diffs.push(KeyFieldDiff {
+                category,
+                label: label.to_string(),
+                before: b_disp.map(str::to_string),
+                after: a_disp.map(str::to_string),
+            });
+        }
+    }
+
+    // Detect moved-toolchain when `rustc` key stayed equal (path-free k2) or changed alongside
+    // a sysroot/toolchain path shift, while keeping `rustc-upgrade` for genuine rustc changes.
+    let mut categories: Vec<KeyDiffCategory> = diffs.iter().map(|d| d.category).collect();
+    categories.sort();
+    categories.dedup();
+    let primary_reason = categories.first().copied().unwrap_or(KeyDiffCategory::Other);
+    KeyDiffReport {
+        krate: after.krate.clone(),
+        before_key: before.key.clone(),
+        after_key: after.key.clone(),
+        primary_reason,
+        categories,
+        diffs,
+    }
+}
+
+/// Reads `<crate>-<16hex>.keylog` files from `dir`, returning the newest file per crate.
+pub fn load_keylogs_from_dir(dir: &Path) -> std::collections::BTreeMap<String, KeylogFile> {
+    let mut out: std::collections::BTreeMap<String, (std::time::SystemTime, KeylogFile)> =
+        std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return std::collections::BTreeMap::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(stem) = name.strip_suffix(".keylog") else { continue };
+        let Some((krate, _hex)) = stem.rsplit_once('-') else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Some(parsed) = parse_keylog(krate, &text) else { continue };
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let replace = out.get(krate).is_none_or(|(prev, _)| mtime >= *prev);
+        if replace {
+            out.insert(krate.to_string(), (mtime, parsed));
+        }
+    }
+    out.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
+/// Compares all matching crates between `before_dir` and `after_dir`, returning one
+/// [`KeyDiffReport`] for every crate whose primary key changed.
+pub fn diff_keylog_dirs(before_dir: &Path, after_dir: &Path) -> Vec<KeyDiffReport> {
+    let before = load_keylogs_from_dir(before_dir);
+    let after = load_keylogs_from_dir(after_dir);
+    let mut reports = Vec::new();
+    for (krate, after_log) in &after {
+        if let Some(before_log) = before.get(krate)
+            && before_log.key != after_log.key
+        {
+            reports.push(diff_keylogs(before_log, after_log));
+        }
+    }
+    reports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +562,64 @@ mod tests {
         assert_ne!(wholelib_name("whizzler:a", Path::new("/w")), wholelib_name("whizzler:b", Path::new("/w")));
         assert_ne!(wholelib_name("whizzler:a", Path::new("/w")), wholelib_name("whizzler:a", Path::new("/v")));
         assert_eq!(fusion_id("r", "e").len(), 64);
+    }
+
+    #[test]
+    fn keylog_diff_classifies_toolchain_rustflags_deps_and_sources() {
+        let make = |fields: &[(&str, &str)]| {
+            let mut k = Keyer::new(UNIT_TAG, true);
+            for (label, val) in fields {
+                k.field(label, val);
+            }
+            let (hex, lines) = k.finish();
+            let mut text = format!("key\t{hex}\n");
+            for l in lines {
+                text.push_str(&l);
+                text.push('\n');
+            }
+            parse_keylog("demo", &text).unwrap()
+        };
+
+        let base = make(&[
+            ("rustc", "aaaa1111"),
+            ("arg", "-Copt-level=0"),
+            ("extern-sha", "1111"),
+            ("input", "src/lib.rs"),
+        ]);
+        let upgraded = make(&[
+            ("rustc", "bbbb2222"),
+            ("arg", "-Copt-level=0"),
+            ("extern-sha", "1111"),
+            ("input", "src/lib.rs"),
+        ]);
+        assert_eq!(diff_keylogs(&base, &upgraded).primary_reason, KeyDiffCategory::RustcUpgrade);
+
+        let moved_a = make(&[("arg", "--sysroot=/opt/rustup/toolchains/stable")]);
+        let moved_b = make(&[("arg", "--sysroot=/opt/rustup/toolchains/1.100.1")]);
+        assert_eq!(diff_keylogs(&moved_a, &moved_b).primary_reason, KeyDiffCategory::MovedToolchain);
+
+        let flags = make(&[
+            ("rustc", "aaaa1111"),
+            ("arg", "-Copt-level=3"),
+            ("extern-sha", "1111"),
+            ("input", "src/lib.rs"),
+        ]);
+        assert_eq!(diff_keylogs(&base, &flags).primary_reason, KeyDiffCategory::Rustflags);
+
+        let dep = make(&[
+            ("rustc", "aaaa1111"),
+            ("arg", "-Copt-level=0"),
+            ("extern-sha", "2222"),
+            ("input", "src/lib.rs"),
+        ]);
+        assert_eq!(diff_keylogs(&base, &dep).primary_reason, KeyDiffCategory::DepChanged);
+
+        let src = make(&[
+            ("rustc", "aaaa1111"),
+            ("arg", "-Copt-level=0"),
+            ("extern-sha", "1111"),
+            ("input", "src/other.rs"),
+        ]);
+        assert_eq!(diff_keylogs(&base, &src).primary_reason, KeyDiffCategory::SourceEdit);
     }
 }

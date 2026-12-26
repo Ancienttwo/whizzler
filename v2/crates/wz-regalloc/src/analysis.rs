@@ -80,6 +80,7 @@ pub(crate) struct VInfo {
     /// Loop-depth weight of `hint` (0 if `hint.is_none()`).
     pub hint_weight: u64,
     pub remat: Option<RematKind>,
+    pub cheap_recompute: bool,
 }
 
 pub(crate) struct Analysis {
@@ -93,6 +94,8 @@ pub(crate) struct Analysis {
     pub reservations: Vec<Reservation>,
     /// Instructions with a clobber set or flagged `is_call`, ascending.
     pub calls: Vec<u32>,
+    /// Exact `(inst, mask)` for instructions carrying an `Operand::CallClobberSet`, ascending.
+    pub call_clobbers: Vec<(u32, crate::types::PRegSet)>,
     /// Coalesced tied pairs `(input, def)`.
     pub tied_pairs: Vec<(VReg, VReg, u32)>,
     pub preds: Vec<Vec<u32>>,
@@ -104,6 +107,12 @@ pub(crate) struct Analysis {
     pub live_phis: Vec<Vec<VReg>>,
     /// Copy hints `(dst, src, inst)`.
     pub moves: Vec<(VReg, VReg, u32)>,
+    /// Zero-extending copy hints `(dst, src, inst)`.
+    pub zext_moves: Vec<(VReg, VReg, u32)>,
+    /// Per-block occurrence divisor for switch/dispatch-loop arms (`1` outside dispatch arms).
+    pub dispatch_arm_div: Vec<u64>,
+    /// `true` for loop blocks with `>= 4` successors (switch/dispatch loop headers).
+    pub is_dispatch_header: Vec<bool>,
 }
 
 impl Analysis {
@@ -258,6 +267,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
                 class: Some(f.vreg_class(VReg(v as u32))),
                 ranges,
                 remat: f.remat(VReg(v as u32)),
+                cheap_recompute: f.is_cheap_recompute(VReg(v as u32)),
                 ..Default::default()
             }
         })
@@ -266,6 +276,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
     // ---- Forward pass: occurrences, required ranges, hints, reservations, calls. ----
     let mut reservations = Vec::new();
     let mut calls = Vec::new();
+    let mut call_clobbers = Vec::new();
     for i in 0..ni as u32 {
         let bi = block_of_inst[i as usize] as usize;
         let w = depth_weight(depth[bi]);
@@ -312,8 +323,10 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
                 }
             }
         }
+        let mut inst_clobber_mask = crate::types::PRegSet::empty();
         for op in ops {
             if let Operand::CallClobberSet(mask) = *op {
+                inst_clobber_mask = inst_clobber_mask.union(mask);
                 for p in mask.iter() {
                     if info.class_of[p.index()].is_none() || fixed_def_regs.contains(p) {
                         continue;
@@ -325,6 +338,9 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
                     });
                 }
             }
+        }
+        if !inst_clobber_mask.is_empty() {
+            call_clobbers.push((i, inst_clobber_mask));
         }
         if is_call {
             calls.push(i);
@@ -383,6 +399,46 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
     let moves = (0..ni as u32)
         .filter_map(|i| f.is_move(Inst(i)).map(|(d, s)| (d, s, i)))
         .collect();
+    let zext_moves = (0..ni as u32)
+        .filter_map(|i| f.is_zext_move(Inst(i)).map(|(d, s)| (d, s, i)))
+        .collect();
+
+    // Identify wide switch/dispatch loops (`depth > 0 && succs.len() >= 4`) and mark
+    // single-predecessor arm subtrees so live-through dispatch state outranks per-arm temps.
+    let mut is_dispatch_header = vec![false; nb];
+    let mut dispatch_arm_div = vec![1u64; nb];
+    for bi in 0..nb {
+        if depth[bi] > 0 && succs[bi].len() >= 4 {
+            is_dispatch_header[bi] = true;
+            let div = (succs[bi].len() as u64).min(16);
+            let mut stack: Vec<usize> = Vec::new();
+            for &s in &succs[bi] {
+                let si = s as usize;
+                if si != bi
+                    && depth[si] == depth[bi]
+                    && preds[si].len() == 1
+                    && dispatch_arm_div[si] < div
+                {
+                    dispatch_arm_div[si] = div;
+                    stack.push(si);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                for &ns in &succs[cur] {
+                    let ni_b = ns as usize;
+                    if ni_b != bi
+                        && !is_dispatch_header[ni_b]
+                        && depth[ni_b] == depth[bi]
+                        && preds[ni_b].len() == 1
+                        && dispatch_arm_div[ni_b] < div
+                    {
+                        dispatch_arm_div[ni_b] = div;
+                        stack.push(ni_b);
+                    }
+                }
+            }
+        }
+    }
 
     Ok(Analysis {
         block_insts,
@@ -394,12 +450,16 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
         vregs,
         reservations,
         calls,
+        call_clobbers,
         tied_pairs,
         preds,
         succs,
         phi_edges,
         live_phis,
         moves,
+        zext_moves,
+        dispatch_arm_div,
+        is_dispatch_header,
     })
 }
 

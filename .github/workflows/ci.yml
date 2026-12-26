@@ -13,6 +13,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   WHIZZLER_NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+  # Supported shared-core thin-adapter toolchain matrix (TS-1603):
+  # each toolchain builds a thin adapter against the single shared libwhizzler_core.
+  WHIZZLER_ADAPTER_TOOLCHAINS: "1.99.1 1.100.1 1.101.0 nightly-2026-11-13"
+  WHIZZLER_CORE_ABI_VERSION: "1"
 
 jobs:
   release-packager:
@@ -66,6 +70,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Run multi-toolchain shared-core driver tests (TS-1603)
+        run: cargo test -p whizzler-conductor --test wave5_multistable_driver --locked
+
       - name: Run workspace clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -77,16 +84,19 @@ jobs:
         include:
           - runs_on: [self-hosted, Linux, X64, whizzler]
             target: x86_64-unknown-linux-gnu
+            core_lib: libwhizzler_core.so
             dylib: librustc_codegen_whizzler_v2.so
             daemon: whizzlerd-v2
             whizzler: whizzler
           - runs_on: [self-hosted, macOS, ARM64, whizzler]
             target: aarch64-apple-darwin
+            core_lib: libwhizzler_core.dylib
             dylib: librustc_codegen_whizzler_v2.dylib
             daemon: whizzlerd-v2
             whizzler: whizzler
           - runs_on: [self-hosted, Windows, X64, whizzler]
             target: x86_64-pc-windows-msvc
+            core_lib: whizzler_core.dll
             dylib: rustc_codegen_whizzler_v2.dll
             daemon: whizzlerd-v2.exe
             whizzler: whizzler.exe
@@ -110,8 +120,38 @@ jobs:
             . -> target
             v2/crates/wz-mir -> v2/crates/wz-mir/target
 
+      - name: Build shared compiler core (wz-core)
+        run: cargo +nightly-2026-11-13 build --release -p wz-core --locked
+
       - name: Build wz-mir plugin and whizzlerd-v2 daemon
         run: cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+
+      - name: Stage libwhizzler_core beside wz-mir artifacts (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p v2/crates/wz-mir/target/release v2/crates/wz-mir/target/debug
+          rm -f "v2/crates/wz-mir/target/release/${{ matrix.core_lib }}" "v2/crates/wz-mir/target/debug/${{ matrix.core_lib }}"
+          cp "target/release/${{ matrix.core_lib }}" "v2/crates/wz-mir/target/release/${{ matrix.core_lib }}"
+          cp "target/release/${{ matrix.core_lib }}" "v2/crates/wz-mir/target/debug/${{ matrix.core_lib }}"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            codesign -s - --force \
+              "target/release/${{ matrix.core_lib }}" \
+              "v2/crates/wz-mir/target/release/${{ matrix.core_lib }}" \
+              "v2/crates/wz-mir/target/debug/${{ matrix.core_lib }}" \
+              "v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
+              "v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
+          fi
+
+      - name: Stage whizzler_core beside wz-mir artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "v2\crates\wz-mir\target\release", "v2\crates\wz-mir\target\debug" | Out-Null
+          Copy-Item -Force "target\release\${{ matrix.core_lib }}" "v2\crates\wz-mir\target\release\${{ matrix.core_lib }}"
+          Copy-Item -Force "target\release\${{ matrix.core_lib }}" "v2\crates\wz-mir\target\debug\${{ matrix.core_lib }}"
 
       - name: Run wz-mir and whizzlerd-v2 tests
         run: >
@@ -153,6 +193,7 @@ jobs:
             --whizzlerd "$PWD/v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
           test -f "$WHIZZLER_HOME/bin/${{ matrix.daemon }}"
           test -f "$WHIZZLER_HOME/backend/${{ matrix.dylib }}"
+          test -f "$WHIZZLER_HOME/backend/${{ matrix.core_lib }}"
           "$WHIZZLER_HOME/bin/${{ matrix.whizzler }}" checkup --format json
 
       - name: Smoke-test kit deploy and daemon trial launch (Windows)
@@ -167,6 +208,7 @@ jobs:
             --whizzlerd "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
           if (-not (Test-Path "$env:WHIZZLER_HOME\bin\${{ matrix.daemon }}")) { throw "missing daemon" }
           if (-not (Test-Path "$env:WHIZZLER_HOME\backend\${{ matrix.dylib }}")) { throw "missing plugin" }
+          if (-not (Test-Path "$env:WHIZZLER_HOME\backend\${{ matrix.core_lib }}")) { throw "missing core lib" }
           & "$env:WHIZZLER_HOME\bin\${{ matrix.whizzler }}" checkup --format json
 
       - name: Run LLVM differential parity gate (Unix)

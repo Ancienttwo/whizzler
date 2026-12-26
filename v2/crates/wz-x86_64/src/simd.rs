@@ -22,8 +22,10 @@ pub struct CpuidSnapshot {
     pub leaf1_edx: u32,
     /// `CPUID(EAX=7, ECX=0).EBX` (`BMI1`, `AVX2`, `BMI2`, `AVX512F/DQ/BW/VL`).
     pub leaf7_ebx: u32,
-    /// `CPUID(EAX=7, ECX=0).ECX` (`AVX512VBMI`, `AVX512VPOPCNTDQ`).
+    /// `CPUID(EAX=7, ECX=0).ECX` (`AVX512VBMI`, `AVX512_VBMI2`, `AVX512_VNNI`, `AVX512VPOPCNTDQ`).
     pub leaf7_ecx: u32,
+    /// `CPUID(EAX=7, ECX=1).EAX` (`AVX-VNNI` = bit 4, `AVX512_BF16` = bit 5).
+    pub leaf7_sub1_eax: u32,
     /// `CPUID(EAX=0x8000_0001).ECX` (`LZCNT` = bit 5).
     pub leaf8000_0001_ecx: u32,
     /// Extended Control Register 0 (`XGETBV(ECX=0)` -> `EDX:EAX`).
@@ -56,6 +58,7 @@ pub const fn evaluate_cpuid_xcr0(snap: CpuidSnapshot) -> X86_64Features {
     let avx2 = avx && ((snap.leaf7_ebx & (1 << 5)) != 0);
     let fma = avx && ((snap.leaf1_ecx & (1 << 12)) != 0);
     let f16c = avx && ((snap.leaf1_ecx & (1 << 29)) != 0);
+    let avx_vnni = avx2 && ((snap.leaf7_sub1_eax & (1 << 4)) != 0);
 
     // Step 3: OS opmask + ZMM_Hi256 + Hi16_ZMM context saving via XCR0 & 0xE6 == 0xE6.
     let os_avx512 = osxsave && ((snap.xcr0 & XCR0_AVX512_MASK) == XCR0_AVX512_MASK);
@@ -64,7 +67,10 @@ pub const fn evaluate_cpuid_xcr0(snap: CpuidSnapshot) -> X86_64Features {
     let avx512bw = avx512f && ((snap.leaf7_ebx & (1 << 30)) != 0);
     let avx512vl = avx512f && ((snap.leaf7_ebx & (1 << 31)) != 0);
     let avx512vbmi = avx512f && ((snap.leaf7_ecx & (1 << 1)) != 0);
+    let avx512_vbmi2 = avx512f && ((snap.leaf7_ecx & (1 << 6)) != 0);
+    let avx512_vnni = avx512f && ((snap.leaf7_ecx & (1 << 11)) != 0);
     let avx512vpopcntdq = avx512f && ((snap.leaf7_ecx & (1 << 14)) != 0);
+    let avx512_bf16 = avx512f && ((snap.leaf7_sub1_eax & (1 << 5)) != 0);
 
     X86_64Features {
         sse3,
@@ -85,6 +91,10 @@ pub const fn evaluate_cpuid_xcr0(snap: CpuidSnapshot) -> X86_64Features {
         avx512vl,
         avx512vbmi,
         avx512vpopcntdq,
+        avx_vnni,
+        avx512_vnni,
+        avx512_bf16,
+        avx512_vbmi2,
         xsave_xgetbv: os_avx,
     }
 }
@@ -1800,13 +1810,15 @@ mod tests {
             leaf1_ecx: full_hw_leaf1_ecx,
             leaf1_edx: 1 << 26,
             leaf7_ebx: full_hw_leaf7_ebx,
-            leaf7_ecx: full_hw_leaf7_ecx,
+            leaf7_ecx: full_hw_leaf7_ecx | (1 << 6) | (1 << 11),
+            leaf7_sub1_eax: (1 << 4) | (1 << 5),
             leaf8000_0001_ecx: full_hw_ext_ecx,
             xcr0: 0x06,
         };
         let f_avx2 = evaluate_cpuid_xcr0(snap_avx2_only);
         assert!(f_avx2.supports_avx());
         assert!(f_avx2.supports_avx2());
+        assert!(f_avx2.supports_avx_vnni());
         assert!(f_avx2.fma && f_avx2.f16c && f_avx2.bmi1 && f_avx2.bmi2 && f_avx2.lzcnt);
         assert!(!f_avx2.avx512f);
         assert!(!f_avx2.avx512bw);
@@ -1814,6 +1826,7 @@ mod tests {
         assert!(!f_avx2.avx512vl);
         assert!(!f_avx2.avx512vbmi);
         assert!(!f_avx2.avx512vpopcntdq);
+        assert!(!f_avx2.avx512_vnni && !f_avx2.avx512_bf16 && !f_avx2.avx512_vbmi2);
         assert!(!f_avx2.supports_avx512());
         assert_eq!(legalize_vector_width(SimdWidth::V512, f_avx2), (VecWidth::V256, 2));
 
@@ -1849,6 +1862,10 @@ mod tests {
         let f_full = evaluate_cpuid_xcr0(snap_full);
         assert!(f_full.supports_avx512_full());
         assert!(f_full.avx512dq && f_full.avx512vbmi && f_full.avx512vpopcntdq);
+        assert!(f_full.supports_avx_vnni());
+        assert!(f_full.supports_avx512_vnni());
+        assert!(f_full.supports_avx512_bf16());
+        assert!(f_full.supports_avx512_vbmi2());
         assert_eq!(legalize_vector_width(SimdWidth::V512, f_full), (VecWidth::V512, 1));
     }
 }

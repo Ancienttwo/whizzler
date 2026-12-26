@@ -728,8 +728,8 @@ pub fn build_with_opt_and_scratch(
                 let ai = alt as usize;
                 ai == cur_b
                     || ai == s
-                    || (!is_direct_backedge_or_latch[ai]
-                        && !(blocks_ref[ai].preds.len() == 1
+                    || !(is_direct_backedge_or_latch[ai]
+                        || (blocks_ref[ai].preds.len() == 1
                             && blocks_ref[ai].succs.len() == 1
                             && blocks_ref[ai].succs[0] == s as u32
                             && ir_is_small[ai]
@@ -833,8 +833,8 @@ pub fn build_with_opt_and_scratch(
             .filter(|&s| {
                 let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
                 w > 0
-                    || (!is_deferred_merge(s, cur, &scratch.placed)
-                        && !(has_ready_warm_non_exit && is_ret_exit(s)))
+                    || !(is_deferred_merge(s, cur, &scratch.placed)
+                        || (has_ready_warm_non_exit && is_ret_exit(s)))
             });
 
         let chosen = if let Some(s) = next_on_trace {

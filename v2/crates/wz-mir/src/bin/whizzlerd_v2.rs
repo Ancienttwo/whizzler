@@ -2129,21 +2129,19 @@ impl Callbacks for DaemonCallbacks<'_> {
                 if !self.speculative_pruning
                     && tcx.sess.opts.incremental.is_some()
                     && tcx.sess.dcx().has_errors_or_delayed_bugs().is_none()
-                    && let Some(incr_sess) = tcx.incr_comp_session
+                    && let Some(working_dir) =
+                        rustc_codegen_whizzler_v2::rustc_compat::tcx_incr_comp_working_dir(tcx)
+                    && let Some(name) = working_dir.file_name().and_then(|n| n.to_str())
+                    && let Some(prefix) = name.strip_suffix("working")
+                    && prefix.ends_with('-')
+                    && let Some(parent) = working_dir.parent()
                 {
-                    let working_dir = incr_sess.new_session_directory.to_path_buf();
-                    if let Some(name) = working_dir.file_name().and_then(|n| n.to_str())
-                        && let Some(prefix) = name.strip_suffix("working")
-                        && prefix.ends_with('-')
-                        && let Some(parent) = working_dir.parent()
-                    {
-                        let stable_id = tcx.stable_crate_id(LOCAL_CRATE);
-                        let finalized_dir = parent.join(format!(
-                            "{prefix}{}",
-                            stable_id.as_u64().to_base_fixed_len(CASE_INSENSITIVE)
-                        ));
-                        self.pending_incr_finalize = Some((working_dir, finalized_dir));
-                    }
+                    let stable_id = tcx.stable_crate_id(LOCAL_CRATE);
+                    let finalized_dir = parent.join(format!(
+                        "{prefix}{}",
+                        stable_id.as_u64().to_base_fixed_len(CASE_INSENSITIVE)
+                    ));
+                    self.pending_incr_finalize = Some((working_dir, finalized_dir));
                 }
                 Compilation::Stop
             }
@@ -2968,7 +2966,7 @@ fn execute_compile_request(
 
         let _post_codegen_guard = PostCodegenHookGuard::new();
         let exit_status = rustc_driver::catch_with_exit_code(|| {
-            rustc_driver::compiler_entrypoint(run_args, &mut callbacks);
+            rustc_codegen_whizzler_v2::rustc_compat::run_rustc_driver_with_callbacks(run_args, &mut callbacks);
         });
         drop(_post_codegen_guard);
         let exit_code: i32 = if exit_status == std::process::ExitCode::SUCCESS {
@@ -5795,7 +5793,8 @@ mod tests {
         let retryable = [
             DeltaFallbackReason::NewMonoItem("fn added".into()),
             DeltaFallbackReason::InlineFanoutExceeded("too many callers".into()),
-            DeltaFallbackReason::SymbolNotPatchable(wz_patcher::SymbolVerifyReport {
+            DeltaFallbackReason::SymbolNotPatchable(
+                rustc_codegen_whizzler_v2::delta_compile::SymbolVerifyReport {
                 has_slack_segment: false,
                 slack_capacity: 0,
                 present: Vec::new(),

@@ -11,9 +11,11 @@ use rustc_codegen_ssa::common::{
 };
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::mir::place::PlaceRef;
+#[cfg(wz_rustc_1_100_plus)]
+use rustc_codegen_ssa::traits::ReturnSlot;
 use rustc_codegen_ssa::traits::{
     BackendTypes, BaseTypeCodegenMethods, BuilderMethods, ConstCodegenMethods,
-    LayoutTypeCodegenMethods, OverflowOp, ReturnSlot, StaticBuilderMethods,
+    LayoutTypeCodegenMethods, OverflowOp, StaticBuilderMethods,
 };
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
@@ -39,7 +41,8 @@ use crate::repr::{
     WzFunclet, WzType, WzValue,
 };
 use crate::rustc_compat::{
-    atomic_order_from_rustc, atomic_rmw_op_from_rustc, fcmp_pred_from_rustc, icmp_pred_from_rustc,
+    atomic_order_from_rustc, atomic_rmw_op_from_rustc, fcmp_pred_from_rustc,
+    icmp_pred_from_rustc, layout_align,
 };
 
 #[path = "builder_call_helpers.rs"]
@@ -1335,8 +1338,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             return val;
         }
         // Handle SoftVec <-> SoftVec or NativeVec <-> SoftVec or NativeVec <-> NativeVec casts.
-        if let Some((_, src_len)) = self.cx.vector_element_type_and_length(src_ty)
-            && let Some((dst_elem_ty, dst_len)) = self.cx.vector_element_type_and_length(dest_ty)
+        if let Some((_, src_len)) = self.cx.vector_elem_and_len(src_ty)
+            && let Some((dst_elem_ty, dst_len)) = self.cx.vector_elem_and_len(dest_ty)
             && src_len == dst_len
         {
             return self.emit_vec_lane_cast(op, val, dest_ty, dst_elem_ty, src_len);
@@ -1547,7 +1550,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         &mut self,
         llty: WzFnSig,
         fn_val: WzValue,
-        return_slot: ReturnSlot<WzValue>,
+        return_slot: Option<WzValue>,
         args: &[WzValue],
         invoke_targets: Option<(WzBasicBlock, WzBasicBlock)>,
         is_tail: bool,
@@ -1587,7 +1590,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             && !is_tail
             && invoke_targets.is_none()
             && synthetic_sret_info.is_none()
-            && !matches!(return_slot, ReturnSlot::Indirect(_))
+            && return_slot.is_none()
             && args.len() == 1
             && let Some(inst) = callee_instance
             && let Some(splat) = self.try_lower_aarch64_vdup_n_call(inst, args[0], logical_ret_ty)
@@ -1609,7 +1612,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         if let Some((buf, _)) = synthetic_sret_buf {
             ir_args.push(self.materialize_ir(buf));
         }
-        if let ReturnSlot::Indirect(sret_ptr) = return_slot {
+        if let Some(sret_ptr) = return_slot {
             ir_args.push(self.materialize_ir(sret_ptr));
         }
 
@@ -2293,10 +2296,11 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.record_inst_dbg_loc_in(&mut st, inst);
     }
 
+    #[cfg(wz_rustc_1_100_plus)]
     fn invoke(
         &mut self,
         llty: Self::FunctionSignature,
-        _fn_attrs: Option<&CodegenFnAttrs>,
+        fn_attrs: Option<&CodegenFnAttrs>,
         fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         llfn: Self::Value,
         return_slot: ReturnSlot<Self::Value>,
@@ -2306,41 +2310,27 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         funclet: Option<&Self::Funclet>,
         instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
-        // `rustc_codegen_ssa` passes `caller_attrs` in `_fn_attrs`, never callee attrs;
-        // inspect `fn_abi.can_unwind` and the callee `instance`'s `NEVER_UNWIND` flag instead.
-        let cannot_unwind = fn_abi.is_some_and(|abi| !abi.can_unwind)
-            || instance.is_some_and(|inst| {
-                self.tcx().def_kind(inst.def_id()).has_codegen_attrs()
-                    && self
-                        .tcx()
-                        .codegen_instance_attrs(inst.def)
-                        .flags
-                        .contains(CodegenFnAttrFlags::NEVER_UNWIND)
-            });
-        if cannot_unwind {
-            let ret = self.emit_call_or_invoke(
-                llty,
-                llfn,
-                return_slot,
-                args,
-                None,
-                false,
-                funclet,
-                instance,
-            );
-            self.br(then);
-            return ret;
-        }
-        self.emit_call_or_invoke(
-            llty,
-            llfn,
-            return_slot,
-            args,
-            Some((then, catch)),
-            false,
-            funclet,
-            instance,
-        )
+        let sret = match return_slot {
+            ReturnSlot::Indirect(p) => Some(p),
+            ReturnSlot::Direct => None,
+        };
+        self.invoke_inner(llty, fn_attrs, fn_abi, llfn, sret, args, then, catch, funclet, instance)
+    }
+
+    #[cfg(not(wz_rustc_1_100_plus))]
+    fn invoke(
+        &mut self,
+        llty: Self::FunctionSignature,
+        fn_attrs: Option<&CodegenFnAttrs>,
+        fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
+        llfn: Self::Value,
+        args: &[Self::Value],
+        then: Self::BasicBlock,
+        catch: Self::BasicBlock,
+        funclet: Option<&Self::Funclet>,
+        instance: Option<Instance<'tcx>>,
+    ) -> Self::Value {
+        self.invoke_inner(llty, fn_attrs, fn_abi, llfn, None, args, then, catch, funclet, instance)
     }
 
     fn unreachable(&mut self) {
@@ -2618,7 +2608,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     }
 
     fn alloca_with_ty(&mut self, layout: TyAndLayout<'tcx>) -> Self::Value {
-        self.alloca(layout.size, layout.align)
+        self.alloca(layout.size, layout_align(layout.align))
     }
 
     fn load(&mut self, ty: Self::Type, ptr: Self::Value, align: Align) -> Self::Value {
@@ -2629,6 +2619,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.load_with_flags(ty, ptr, align, InstFlags::VOLATILE)
     }
 
+    #[cfg(wz_rustc_1_100_plus)]
     fn atomic_load(
         &mut self,
         ty: Self::Type,
@@ -2637,25 +2628,18 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         _volatile: bool,
         size: Size,
     ) -> Self::Value {
-        let ir_ty = ty.as_ir().unwrap_or(TypeId::I64);
-        let ptr_v = self.materialize_ir(ptr);
-        let align = (size.bytes() as u32).max(1).next_power_of_two();
-        let ord = match atomic_order_from_rustc(order) {
-            AtomicOrder::Relaxed => AtomicOrder::Relaxed,
-            AtomicOrder::Acquire | AtomicOrder::AcqRel | AtomicOrder::Release => {
-                AtomicOrder::Acquire
-            }
-            AtomicOrder::SeqCst => AtomicOrder::SeqCst,
-        };
-        let (_, res) = self.emit_val(
-            Opcode::AtomicLoad,
-            InstFlags::NONE,
-            ir_ty,
-            ValueFlags::NONE,
-            &[ptr_v.raw(), align],
-            ord as u16,
-        );
-        self.ssa(res, ir_ty)
+        self.atomic_load_inner(ty, ptr, order, size)
+    }
+
+    #[cfg(not(wz_rustc_1_100_plus))]
+    fn atomic_load(
+        &mut self,
+        ty: Self::Type,
+        ptr: Self::Value,
+        order: AtomicOrdering,
+        size: Size,
+    ) -> Self::Value {
+        self.atomic_load_inner(ty, ptr, order, size)
     }
 
     fn load_operand(
@@ -2755,7 +2739,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.cond_br(cond, body_bb, exit_bb);
 
         self.switch_to_block(body_bb);
-        let elem_ptr = self.inbounds_gep(stride, dest.val.llval, cur);
+        let elem_ptr = self.gep_stride(stride, dest.val.llval, cur);
         let elem_align = dest.val.align.restrict_for_offset(stride);
         let elem_place = PlaceRef::new_sized_aligned(elem_ptr, elem.layout, elem_align);
         elem.val.store(self, elem_place);
@@ -2779,6 +2763,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         }
     }
 
+    #[cfg(wz_rustc_1_101_plus)]
     fn store_with_flags(
         &mut self,
         val: Self::Value,
@@ -2796,6 +2781,32 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.store_value_with_flags(val, ptr, align, ir_flags);
     }
 
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn store(&mut self, val: Self::Value, ptr: Self::Value, align: Align) -> Self::Value {
+        self.store_value_with_flags(val, ptr, align, InstFlags::NONE);
+        WzValue::Zst
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn store_with_flags(
+        &mut self,
+        val: Self::Value,
+        ptr: Self::Value,
+        align: Align,
+        flags: MemFlags,
+    ) -> Self::Value {
+        let mut ir_flags = InstFlags::NONE;
+        if flags.contains(MemFlags::VOLATILE) {
+            ir_flags = ir_flags.union(InstFlags::VOLATILE);
+        }
+        if flags.contains(MemFlags::NONTEMPORAL) {
+            ir_flags = ir_flags.union(InstFlags::NONTEMPORAL);
+        }
+        self.store_value_with_flags(val, ptr, align, ir_flags);
+        WzValue::Zst
+    }
+
+    #[cfg(wz_rustc_1_100_plus)]
     fn atomic_store(
         &mut self,
         val: Self::Value,
@@ -2804,124 +2815,38 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         _volatile: bool,
         size: Size,
     ) {
-        let v = self.materialize_ir(val);
-        let p = self.materialize_ir(ptr);
-        let align = (size.bytes() as u32).max(1).next_power_of_two();
-        let ord = match atomic_order_from_rustc(order) {
-            AtomicOrder::Relaxed => AtomicOrder::Relaxed,
-            AtomicOrder::Release | AtomicOrder::AcqRel | AtomicOrder::Acquire => {
-                AtomicOrder::Release
-            }
-            AtomicOrder::SeqCst => AtomicOrder::SeqCst,
-        };
-        self.emit_void(
-            Opcode::AtomicStore,
-            InstFlags::NONE,
-            &[p.raw(), v.raw(), align],
-            ord as u16,
-        );
+        self.atomic_store_inner(val, ptr, order, size);
     }
 
+    #[cfg(not(wz_rustc_1_100_plus))]
+    fn atomic_store(
+        &mut self,
+        val: Self::Value,
+        ptr: Self::Value,
+        order: AtomicOrdering,
+        size: Size,
+    ) {
+        self.atomic_store_inner(val, ptr, order, size);
+    }
+
+    #[cfg(wz_rustc_1_101_plus)]
     fn gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
-        let mut st = self.cx.state.borrow_mut();
-        let base = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
-            Some(v) => v,
-            None => {
-                drop(st);
-                let v = self.materialize_ir(ptr);
-                st = self.cx.state.borrow_mut();
-                v
-            }
-        };
-        let idx_raw = match Self::try_materialize_simple_in(&mut st, self.func, index) {
-            Some(v) => v,
-            None => {
-                drop(st);
-                let v = self.materialize_ir(index);
-                st = self.cx.state.borrow_mut();
-                v
-            }
-        };
-        let idx_ty = st
-            .module
-            .defined_func(self.func)
-            .and_then(|f| f.value_type(idx_raw))
-            .unwrap_or(TypeId::INVALID);
-        let idx64 = match idx_ty.int_bits() {
-            Some(64) => idx_raw,
-            Some(w) if w < 64 => {
-                self.emit_val_in(
-                    &mut st,
-                    Opcode::SExt,
-                    InstFlags::NONE,
-                    TypeId::I64,
-                    ValueFlags::NONE,
-                    &[idx_raw.raw()],
-                    0,
-                )
-                .1
-            }
-            Some(_) => {
-                self.emit_val_in(
-                    &mut st,
-                    Opcode::Trunc,
-                    InstFlags::NONE,
-                    TypeId::I64,
-                    ValueFlags::NONE,
-                    &[idx_raw.raw()],
-                    0,
-                )
-                .1
-            }
-            None => self.coerce_ir_value_in(&mut st, idx_raw, TypeId::I64),
-        };
-        let stride_bytes = stride.bytes();
-        if stride_bytes == 0 {
-            return self.ssa(base, TypeId::PTR);
-        }
-        let byte_off = if stride_bytes == 1 {
-            idx64
-        } else if stride_bytes.is_power_of_two() {
-            let shift = st.materialize_hoisted_const(
-                self.func,
-                HoistedConstKey::Int(TypeId::I64, u128::from(stride_bytes.trailing_zeros())),
-            );
-            self.emit_val_in(
-                &mut st,
-                Opcode::Shl,
-                InstFlags::NONE,
-                TypeId::I64,
-                ValueFlags::NONE,
-                &[idx64.raw(), shift.raw()],
-                0,
-            )
-            .1
-        } else {
-            let s = st.materialize_hoisted_const(
-                self.func,
-                HoistedConstKey::Int(TypeId::I64, u128::from(stride_bytes)),
-            );
-            self.emit_val_in(
-                &mut st,
-                Opcode::Mul,
-                InstFlags::NONE,
-                TypeId::I64,
-                ValueFlags::NONE,
-                &[idx64.raw(), s.raw()],
-                0,
-            )
-            .1
-        };
-        let (_, res) = self.emit_val_in(
-            &mut st,
-            Opcode::PtrOffset,
-            InstFlags::NONE,
-            TypeId::PTR,
-            ValueFlags::NONE,
-            &[base.raw(), byte_off.raw()],
-            0,
-        );
-        self.ssa(res, TypeId::PTR)
+        self.gep_stride(stride, ptr, index)
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn gep(&mut self, ty: Self::Type, ptr: Self::Value, indices: &[Self::Value]) -> Self::Value {
+        self.gep_ty_indices(ty, ptr, indices)
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn inbounds_gep(
+        &mut self,
+        ty: Self::Type,
+        ptr: Self::Value,
+        indices: &[Self::Value],
+    ) -> Self::Value {
+        self.gep_ty_indices(ty, ptr, indices)
     }
 
     fn trunc(&mut self, val: Self::Value, dest_ty: Self::Type) -> Self::Value {
@@ -3134,8 +3059,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             let count = le.len() as u64;
             let elem_bits = self
                 .cx
-                .vector_element_type_and_length(ty)
-                .and_then(|(e, _)| self.cx.int_width(e))
+                .vector_elem_and_len(ty)
+                .and_then(|(e, _)| e.as_ir().and_then(|ir| ir.int_bits()).map(u64::from))
                 .unwrap_or(32);
             let mask_elem = match elem_bits {
                 8 => TypeId::I8,
@@ -3211,7 +3136,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                         payload: Box::new((bytes, len as u8)),
                     });
                 }
-                if let Some((elem_ty, count)) = self.cx.vector_element_type_and_length(lhs_ty) {
+                if let Some((elem_ty, count)) = self.cx.vector_elem_and_len(lhs_ty) {
                     let mask_elem = match elem_ty.as_ir().and_then(TypeId::float_bits) {
                         Some(16) => TypeId::I16,
                         Some(32) => TypeId::I32,
@@ -3223,7 +3148,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                     } else {
                         self.cx.const_null(WzType::Ir(mask_elem))
                     };
-                    return self.vector_splat(count, lane_val);
+                    return self.vector_splat_u64(count, lane_val);
                 }
                 return self.cx.const_bool(const_val);
             }
@@ -3235,7 +3160,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             let count = le.len() as u64;
             let mask_elem = match self
                 .cx
-                .vector_element_type_and_length(ty)
+                .vector_elem_and_len(ty)
                 .and_then(|(e, _)| e.as_ir())
                 .and_then(TypeId::float_bits)
             {
@@ -3393,7 +3318,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     ) -> Self::Value {
         let cond_ty = self.cx.val_ty(cond);
         // Vector select (`select <N x mask>, then_vec, else_vec`)
-        if self.cx.vector_element_type_and_length(cond_ty).is_some() {
+        if self.cx.vector_elem_and_len(cond_ty).is_some() {
             let tv_ty = self.cx.val_ty(then_val);
             if let (WzType::Ir(c_ir), WzType::Ir(t_ir)) = (cond_ty, tv_ty)
                 && c_ir.is_vec()
@@ -3413,7 +3338,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 );
                 return self.ssa(r, t_ir);
             }
-            if let Some((_, lanes)) = self.cx.vector_element_type_and_length(tv_ty) {
+            if let Some((_, lanes)) = self.cx.vector_elem_and_len(tv_ty) {
                 let mut out = Vec::with_capacity(lanes as usize);
                 for i in 0..lanes {
                     let idx = self.cx.const_u32(i as u32);
@@ -3991,6 +3916,87 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 let load_align = Align::from_bytes(u64::from(al.clamp(1, 8))).unwrap_or(Align::ONE);
                 self.load(ty, chosen_ptr, load_align)
             }
+            // WebAssembly basic C ABI (`wasm32`): `va_list` is a 32-bit linear-memory
+            // pointer (`char*`) to naturally aligned variadic slots (minimum 4-byte step).
+            (Arch::Wasm32, _) | (_, Os::Wasi | Os::Unknown) => {
+                let cur_ptr = self
+                    .emit_val(
+                        Opcode::Load,
+                        InstFlags::NONE,
+                        TypeId::PTR,
+                        ValueFlags::NONE,
+                        &[list_ptr.raw(), 4],
+                        0,
+                    )
+                    .1;
+                let slot_align = u64::from(al.max(4));
+                let aligned_ptr = if slot_align > 4 {
+                    let cur_int = self
+                        .emit_val(
+                            Opcode::PtrToInt,
+                            InstFlags::NONE,
+                            TypeId::I32,
+                            ValueFlags::NONE,
+                            &[cur_ptr.raw()],
+                            0,
+                        )
+                        .1;
+                    let mask_m1 = self.hoist_const_int(TypeId::I32, slot_align - 1);
+                    let mask_neg = self.hoist_const_int(TypeId::I32, u64::from(!(slot_align as u32 - 1)));
+                    let added = self
+                        .emit_val(
+                            Opcode::Add,
+                            InstFlags::NONE,
+                            TypeId::I32,
+                            ValueFlags::NONE,
+                            &[cur_int.raw(), mask_m1.raw()],
+                            0,
+                        )
+                        .1;
+                    let aligned_int = self
+                        .emit_val(
+                            Opcode::And,
+                            InstFlags::NONE,
+                            TypeId::I32,
+                            ValueFlags::NONE,
+                            &[added.raw(), mask_neg.raw()],
+                            0,
+                        )
+                        .1;
+                    self.emit_val(
+                        Opcode::IntToPtr,
+                        InstFlags::NONE,
+                        TypeId::PTR,
+                        ValueFlags::NONE,
+                        &[aligned_int.raw()],
+                        0,
+                    )
+                    .1
+                } else {
+                    cur_ptr
+                };
+                let step = align_up(u64::from(sz), 4);
+                let step_v = self.hoist_const_int(TypeId::I32, step);
+                let next_ptr = self
+                    .emit_val(
+                        Opcode::PtrOffset,
+                        InstFlags::NONE,
+                        TypeId::PTR,
+                        ValueFlags::NONE,
+                        &[aligned_ptr.raw(), step_v.raw()],
+                        0,
+                    )
+                    .1;
+                self.emit_void(
+                    Opcode::Store,
+                    InstFlags::NONE,
+                    &[list_ptr.raw(), next_ptr.raw(), 4],
+                    0,
+                );
+                let ptr_val = self.ssa(aligned_ptr, TypeId::PTR);
+                let load_align = Align::from_bytes(u64::from(al.clamp(1, 8))).unwrap_or(Align::ONE);
+                self.load(ty, ptr_val, load_align)
+            }
         }
     }
 
@@ -4006,14 +4012,14 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             // Dynamic index on SoftVec: spill to stack and load at `idx * elem_size`.
             let elem_ty = self
                 .cx
-                .vector_element_type(vec_ty)
+                .vector_elem_ty(vec_ty)
                 .unwrap_or(WzType::Ir(TypeId::I32));
             let (sz, al) = self.cx.state.borrow().type_size_align(vec_ty);
             let align = Align::from_bytes(u64::from(al)).unwrap_or(Align::EIGHT);
             let tmp = self.alloca(Size::from_bytes(sz.max(1)), align);
             self.store(vec, tmp, align);
             let (esz, eal) = self.cx.state.borrow().type_size_align(elem_ty);
-            let eptr = self.inbounds_gep(Size::from_bytes(esz), tmp, idx);
+            let eptr = self.gep_stride(Size::from_bytes(esz), tmp, idx);
             return self.load(
                 elem_ty,
                 eptr,
@@ -4044,7 +4050,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             let tmp = self.alloca(Size::from_bytes(sz), align);
             self.store(vec, tmp, align);
             let esz = u64::from(lane_ty.bytes());
-            let eptr = self.inbounds_gep(Size::from_bytes(esz), tmp, idx);
+            let eptr = self.gep_stride(Size::from_bytes(esz), tmp, idx);
             return self.load(
                 WzType::Ir(lane_ty.scalar_type()),
                 eptr,
@@ -4054,26 +4060,14 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         vec
     }
 
+    #[cfg(wz_rustc_1_101_plus)]
     fn vector_splat(&mut self, num_elts: u64, elt: Self::Value) -> Self::Value {
-        let elt_ty = self.cx.val_ty(elt);
-        let elem_ir = elt_ty.as_ir().unwrap_or(TypeId::I32);
-        let vec_ty = self.cx.vector_type(elem_ir, num_elts);
-        if let WzType::Ir(ir_vec) = vec_ty
-            && ir_vec.is_vec()
-        {
-            let s = self.materialize_ir(elt);
-            let (_, r) = self.emit_val(
-                Opcode::VecSplat,
-                InstFlags::NONE,
-                ir_vec,
-                ValueFlags::NONE,
-                &[s.raw()],
-                0,
-            );
-            return self.ssa(r, ir_vec);
-        }
-        let elems = vec![elt; num_elts as usize];
-        self.cx.state.borrow_mut().intern_agg_val(vec_ty, elems)
+        self.vector_splat_u64(num_elts, elt)
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn vector_splat(&mut self, num_elts: usize, elt: Self::Value) -> Self::Value {
+        self.vector_splat_u64(num_elts as u64, elt)
     }
 
     fn extract_value(&mut self, agg_val: Self::Value, idx: u64) -> Self::Value {
@@ -4468,6 +4462,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         }
     }
 
+    #[cfg(wz_rustc_1_100_plus)]
     fn call(
         &mut self,
         llty: Self::FunctionSignature,
@@ -4479,18 +4474,28 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
-        self.emit_call_or_invoke(
-            llty,
-            fn_val,
-            return_slot,
-            args,
-            None,
-            false,
-            funclet,
-            callee_instance,
-        )
+        let sret = match return_slot {
+            ReturnSlot::Indirect(p) => Some(p),
+            ReturnSlot::Direct => None,
+        };
+        self.emit_call_or_invoke(llty, fn_val, sret, args, None, false, funclet, callee_instance)
     }
 
+    #[cfg(not(wz_rustc_1_100_plus))]
+    fn call(
+        &mut self,
+        llty: Self::FunctionSignature,
+        _caller_attrs: Option<&CodegenFnAttrs>,
+        _fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
+        fn_val: Self::Value,
+        args: &[Self::Value],
+        funclet: Option<&Self::Funclet>,
+        callee_instance: Option<Instance<'tcx>>,
+    ) -> Self::Value {
+        self.emit_call_or_invoke(llty, fn_val, None, args, None, false, funclet, callee_instance)
+    }
+
+    #[cfg(wz_rustc_1_100_plus)]
     fn tail_call(
         &mut self,
         llty: Self::FunctionSignature,
@@ -4502,615 +4507,29 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
     ) {
-        self.emit_call_or_invoke(
-            llty,
-            llfn,
-            return_slot,
-            args,
-            None,
-            true,
-            funclet,
-            callee_instance,
-        );
+        let sret = match return_slot {
+            ReturnSlot::Indirect(p) => Some(p),
+            ReturnSlot::Direct => None,
+        };
+        self.emit_call_or_invoke(llty, llfn, sret, args, None, true, funclet, callee_instance);
+    }
+
+    #[cfg(not(wz_rustc_1_100_plus))]
+    fn tail_call(
+        &mut self,
+        llty: Self::FunctionSignature,
+        _caller_attrs: Option<&CodegenFnAttrs>,
+        _fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+        llfn: Self::Value,
+        args: &[Self::Value],
+        funclet: Option<&Self::Funclet>,
+        callee_instance: Option<Instance<'tcx>>,
+    ) {
+        self.emit_call_or_invoke(llty, llfn, None, args, None, true, funclet, callee_instance);
     }
 
     fn apply_attrs_to_cleanup_callsite(&mut self, _llret: Self::Value) {}
 }
 
-impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
-    fn try_lower_aarch64_vdup_n_call(
-        &mut self,
-        inst: Instance<'tcx>,
-        scalar_arg: WzValue,
-        logical_ret_ty: WzType,
-    ) -> Option<WzValue> {
-        let def_id = inst.def_id();
-        let tcx = self.tcx();
-        if !matches!(
-            tcx.def_kind(def_id),
-            rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
-        ) {
-            return None;
-        }
-        let item_name = tcx.item_name(def_id);
-        let name = item_name.as_str();
-        let is_q = match name {
-            "vdup_n_s8" | "vdup_n_u8" | "vdup_n_s16" | "vdup_n_u16" | "vdup_n_s32"
-            | "vdup_n_u32" => false,
-            "vdupq_n_s8" | "vdupq_n_u8" | "vdupq_n_s16" | "vdupq_n_u16" | "vdupq_n_s32"
-            | "vdupq_n_u32" | "vdupq_n_s64" | "vdupq_n_u64" => true,
-            _ => return None,
-        };
-        if tcx.crate_name(def_id.krate).as_str() != "core"
-            || !rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(def_id))
-                .contains("::neon::")
-        {
-            return None;
-        }
-        if is_q {
-            let WzType::Ir(vty) = logical_ret_ty else {
-                return None;
-            };
-            let (width, lane, _) = vty.vec_info()?;
-            if width != wz_ir::VecWidth::V128 {
-                return None;
-            }
-            let elem = match lane {
-                wz_ir::LaneType::I8 => TypeId::I8,
-                wz_ir::LaneType::I16 => TypeId::I16,
-                wz_ir::LaneType::I32 => TypeId::I32,
-                wz_ir::LaneType::I64 => TypeId::I64,
-                _ => return None,
-            };
-            let s = self.ensure_scalar(scalar_arg, elem);
-            let v = self.emit_inst(Opcode::VecSplat, vty, &[s.raw()], 0, InstFlags::NONE);
-            return Some(self.ssa(v, vty));
-        }
-        let WzType::Agg(agg_id) = logical_ret_ty else {
-            return None;
-        };
-        let (elem, count) = match self.cx.state.borrow().agg_types.get(agg_id.0 as usize) {
-            Some(&AggTypeDef::SoftVec { elem, count })
-                if matches!(elem, TypeId::I8 | TypeId::I16 | TypeId::I32)
-                    && elem.byte_size(8).map(|b| u64::from(b) * count) == Some(8) =>
-            {
-                (elem, count as usize)
-            }
-            _ => return None,
-        };
-        let elem_val = if matches!(scalar_arg, WzValue::Const(_))
-            && self.cx.val_ty(scalar_arg) == WzType::Ir(elem)
-        {
-            scalar_arg
-        } else {
-            let s = self.ensure_scalar(scalar_arg, elem);
-            self.ssa(s, elem)
-        };
-        let elems = vec![elem_val; count];
-        Some(
-            self.cx
-                .state
-                .borrow_mut()
-                .intern_agg_val(logical_ret_ty, elems),
-        )
-    }
-
-    fn load_with_flags(
-        &mut self,
-        ty: WzType,
-        ptr: WzValue,
-        align: Align,
-        flags: InstFlags,
-    ) -> WzValue {
-        match ty {
-            WzType::Void => WzValue::Zst,
-            WzType::Ir(ir_ty) if ir_ty.is_memory_type() => {
-                let mut st = self.cx.state.borrow_mut();
-                let p = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
-                    Some(v) => v,
-                    None => {
-                        drop(st);
-                        let v = self.materialize_ir(ptr);
-                        st = self.cx.state.borrow_mut();
-                        v
-                    }
-                };
-                let al = to_ir_align(align).bytes();
-                let (_, res) = self.emit_val_in(
-                    &mut st,
-                    Opcode::Load,
-                    flags,
-                    ir_ty,
-                    ValueFlags::NONE,
-                    &[p.raw(), al],
-                    0,
-                );
-                self.ssa(res, ir_ty)
-            }
-            WzType::Ir(pair_ty) if pair_ty.is_pair() => {
-                let (t0, t1) = pair_ty.pair_elements().unwrap();
-                let (s0, _) = self.cx.state.borrow().type_size_align(WzType::Ir(t0));
-                let (_, a1) = self.cx.state.borrow().type_size_align(WzType::Ir(t1));
-                let off1 = align_up(s0, u64::from(a1));
-                let v0 = self.load_with_flags(WzType::Ir(t0), ptr, align, flags);
-                let p1 = self.inbounds_ptradd(ptr, self.cx.const_usize(off1));
-                let al1 = align.restrict_for_offset(Size::from_bytes(off1));
-                let v1 = self.load_with_flags(WzType::Ir(t1), p1, al1, flags);
-                self.cx.state.borrow_mut().intern_agg_val(ty, vec![v0, v1])
-            }
-            WzType::Ir(multi_ty) if multi_ty.is_multi() => {
-                let (elem, count) = multi_ty.multi_elements().unwrap();
-                let (se, ae) = self.cx.state.borrow().type_size_align(WzType::Ir(elem));
-                let stride = align_up(se, u64::from(ae));
-                let mut elems = Vec::with_capacity(usize::from(count));
-                for idx in 0..u64::from(count) {
-                    let off = idx * stride;
-                    let ep = if off == 0 {
-                        ptr
-                    } else {
-                        self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                    };
-                    let eal = align.restrict_for_offset(Size::from_bytes(off));
-                    elems.push(self.load_with_flags(WzType::Ir(elem), ep, eal, flags));
-                }
-                self.cx.state.borrow_mut().intern_agg_val(ty, elems)
-            }
-            WzType::Agg(id) => {
-                let def = self.cx.state.borrow().agg_types[id.0 as usize].clone();
-                match def {
-                    AggTypeDef::Struct { fields, .. } => {
-                        let mut elems = Vec::with_capacity(fields.len());
-                        for (off, ft) in fields {
-                            let fp = if off == 0 {
-                                ptr
-                            } else {
-                                self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                            };
-                            let fal = align.restrict_for_offset(Size::from_bytes(off));
-                            elems.push(self.load_with_flags(ft, fp, fal, flags));
-                        }
-                        self.cx.state.borrow_mut().intern_agg_val(ty, elems)
-                    }
-                    AggTypeDef::Array { elem, count } => {
-                        let (esz, eal) = self.cx.state.borrow().type_size_align(elem);
-                        let stride = align_up(esz, u64::from(eal));
-                        let mut elems = Vec::with_capacity(count as usize);
-                        for i in 0..count {
-                            let off = i * stride;
-                            let fp = if off == 0 {
-                                ptr
-                            } else {
-                                self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                            };
-                            let fal = align.restrict_for_offset(Size::from_bytes(off));
-                            elems.push(self.load_with_flags(elem, fp, fal, flags));
-                        }
-                        self.cx.state.borrow_mut().intern_agg_val(ty, elems)
-                    }
-                    AggTypeDef::SoftVec { elem, count } => {
-                        let esz = elem
-                            .byte_size(self.cx.target.pointer_bytes() as u32)
-                            .unwrap_or(1) as u64;
-                        let mut elems = Vec::with_capacity(count as usize);
-                        for i in 0..count {
-                            let off = i * esz;
-                            let fp = if off == 0 {
-                                ptr
-                            } else {
-                                self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                            };
-                            let fal = align.restrict_for_offset(Size::from_bytes(off));
-                            elems.push(self.load_with_flags(WzType::Ir(elem), fp, fal, flags));
-                        }
-                        self.cx.state.borrow_mut().intern_agg_val(ty, elems)
-                    }
-                    AggTypeDef::Opaque { size: 0, .. } => WzValue::Zst,
-                    AggTypeDef::Opaque { size, .. } => {
-                        // Opaque aggregate load: only reached for tiny single-scalar-width casts.
-                        let scalar = match size {
-                            1 => TypeId::I8,
-                            2 => TypeId::I16,
-                            4 => TypeId::I32,
-                            8 => TypeId::I64,
-                            16 => TypeId::I128,
-                            _ => return WzValue::Zst,
-                        };
-                        self.load_with_flags(WzType::Ir(scalar), ptr, align, flags)
-                    }
-                }
-            }
-            WzType::Ir(_) => WzValue::Zst,
-        }
-    }
-
-    fn store_value_with_flags(
-        &mut self,
-        val: WzValue,
-        ptr: WzValue,
-        align: Align,
-        flags: InstFlags,
-    ) {
-        if val == WzValue::Zst {
-            return;
-        }
-        // Storing an all-`undef`/`poison` value leaves the destination bytes
-        // unspecified, which is exactly what not storing does, so a non-volatile
-        // store of such a value (e.g. the unused payload byte of `Err(E::A)` at
-        // -O0) is elided instead of materializing a use of an undefined value.
-        // This check runs at every recursion level, so pair halves and aggregate
-        // fields that are undef are skipped individually while defined ones are
-        // still written. Volatile stores are kept; atomic stores never reach here.
-        let val_ty = {
-            let mut st = self.cx.state.borrow_mut();
-            if !flags.contains(InstFlags::VOLATILE)
-                && Self::is_undef_or_poison_value_in(&st, self.func, val)
-            {
-                return;
-            }
-            let val_ty = st.val_ty_in(val);
-            if let WzType::Ir(ir_ty) = val_ty
-                && ir_ty.is_memory_type()
-            {
-                let p = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
-                    Some(v) => v,
-                    None => {
-                        drop(st);
-                        let v = self.materialize_ir(ptr);
-                        st = self.cx.state.borrow_mut();
-                        v
-                    }
-                };
-                let v = match Self::try_materialize_simple_in(&mut st, self.func, val) {
-                    Some(v) => v,
-                    None => {
-                        drop(st);
-                        let v = self.materialize_ir(val);
-                        st = self.cx.state.borrow_mut();
-                        v
-                    }
-                };
-                let v = self.coerce_ir_value_in(&mut st, v, ir_ty);
-                let al = to_ir_align(align).bytes();
-                self.emit_void_in(&mut st, Opcode::Store, flags, &[p.raw(), v.raw(), al], 0);
-                return;
-            }
-            val_ty
-        };
-        match val_ty {
-            WzType::Void => {}
-            WzType::Ir(ir_ty) if ir_ty.is_memory_type() => unreachable!(),
-            WzType::Ir(pair_ty) if pair_ty.is_pair() => {
-                let (t0, t1) = pair_ty.pair_elements().unwrap();
-                let (s0, _) = self.cx.state.borrow().type_size_align(WzType::Ir(t0));
-                let (_, a1) = self.cx.state.borrow().type_size_align(WzType::Ir(t1));
-                let off1 = align_up(s0, u64::from(a1));
-                let e0 = self.extract_value(val, 0);
-                let e1 = self.extract_value(val, 1);
-                self.store_value_with_flags(e0, ptr, align, flags);
-                let p1 = self.inbounds_ptradd(ptr, self.cx.const_usize(off1));
-                let al1 = align.restrict_for_offset(Size::from_bytes(off1));
-                self.store_value_with_flags(e1, p1, al1, flags);
-            }
-            WzType::Ir(multi_ty) if multi_ty.is_multi() => {
-                let (elem, count) = multi_ty.multi_elements().unwrap();
-                let (se, ae) = self.cx.state.borrow().type_size_align(WzType::Ir(elem));
-                let stride = align_up(se, u64::from(ae));
-                for idx in 0..u64::from(count) {
-                    let off = idx * stride;
-                    let ep = if off == 0 {
-                        ptr
-                    } else {
-                        self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                    };
-                    let eal = align.restrict_for_offset(Size::from_bytes(off));
-                    let e = self.extract_value(val, idx);
-                    self.store_value_with_flags(e, ep, eal, flags);
-                }
-            }
-            WzType::Agg(id) => {
-                if let WzValue::Ssa { val: vid, .. } = val
-                    && self.is_packed_64bit_soft_vec(val_ty)
-                    && self.ir_value_type(vid) == TypeId::I64
-                {
-                    let p = self.materialize_ir(ptr);
-                    let al = to_ir_align(align).bytes();
-                    self.emit_void(Opcode::Store, flags, &[p.raw(), vid.raw(), al], 0);
-                    return;
-                }
-                let def = self.cx.state.borrow().agg_types[id.0 as usize].clone();
-                if let Some((_, elems)) = self.unpack_agg_elements(val) {
-                    match def {
-                        AggTypeDef::Struct { fields, .. } => {
-                            for ((off, _), elem) in fields.into_iter().zip(elems) {
-                                let fp = if off == 0 {
-                                    ptr
-                                } else {
-                                    self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                                };
-                                let fal = align.restrict_for_offset(Size::from_bytes(off));
-                                self.store_value_with_flags(elem, fp, fal, flags);
-                            }
-                        }
-                        AggTypeDef::Array { elem, .. } => {
-                            let (esz, eal) = self.cx.state.borrow().type_size_align(elem);
-                            let stride = align_up(esz, u64::from(eal));
-                            for (i, ev) in elems.into_iter().enumerate() {
-                                let off = (i as u64) * stride;
-                                let fp = if off == 0 {
-                                    ptr
-                                } else {
-                                    self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                                };
-                                let fal = align.restrict_for_offset(Size::from_bytes(off));
-                                self.store_value_with_flags(ev, fp, fal, flags);
-                            }
-                        }
-                        AggTypeDef::SoftVec { elem, .. } => {
-                            let esz = elem
-                                .byte_size(self.cx.target.pointer_bytes() as u32)
-                                .unwrap_or(1) as u64;
-                            for (i, ev) in elems.into_iter().enumerate() {
-                                let off = (i as u64) * esz;
-                                let fp = if off == 0 {
-                                    ptr
-                                } else {
-                                    self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                                };
-                                let fal = align.restrict_for_offset(Size::from_bytes(off));
-                                self.store_value_with_flags(ev, fp, fal, flags);
-                            }
-                        }
-                        AggTypeDef::Opaque { .. } => {}
-                    }
-                    return;
-                }
-                if let AggTypeDef::Opaque { size, .. } = def
-                    && size > 0
-                {
-                    if let WzValue::Const(cid) = val
-                        && matches!(
-                            self.cx.state.borrow().consts[cid.0 as usize],
-                            ConstDef::Zero(_)
-                        )
-                    {
-                        let z = self.cx.const_u8(0);
-                        let len = self.cx.const_usize(size);
-                        let mflags = if flags.contains(InstFlags::VOLATILE) {
-                            MemFlags::VOLATILE
-                        } else {
-                            MemFlags::empty()
-                        };
-                        self.memset(ptr, z, len, align, mflags);
-                    } else if let WzValue::Ssa { val: vid, .. } = val {
-                        let ir_ty = self.ir_value_type(vid);
-                        if ir_ty.is_memory_type() {
-                            let p = self.materialize_ir(ptr);
-                            let al = to_ir_align(align).bytes();
-                            self.emit_void(Opcode::Store, flags, &[p.raw(), vid.raw(), al], 0);
-                        }
-                    }
-                }
-            }
-            WzType::Ir(_) => {}
-        }
-    }
-
-    /// Returns `true` when `ty` is a 64-bit byte-addressed `SoftVec` (`8x8`, `4x16`,
-    /// `2x32`, or `1x64` integer/float lanes) that can live packed in `TypeId::I64`.
-    fn is_packed_64bit_soft_vec(&self, ty: WzType) -> bool {
-        let WzType::Agg(id) = ty else {
-            return false;
-        };
-        let st = self.cx.state.borrow();
-        let Some(AggTypeDef::SoftVec { elem, count }) = st.agg_types.get(id.0 as usize) else {
-            return false;
-        };
-        let ptr_bits = self.cx.target.pointer_bits() as u32;
-        (elem.is_int() || elem.is_float())
-            && elem
-                .bit_width(ptr_bits)
-                .is_some_and(|eb| eb >= 8 && u64::from(eb).saturating_mul(*count) == 64)
-    }
-
-    /// Packs any `WzValue` (including `SoftVec` / `Agg` / `ConstDef::SoftVec`) into a single
-    /// native `wz-ir` scalar value of type `dst_ty` (e.g. `I8..I128` for direct ABI returns).
-    pub fn pack_value_to_ir(&mut self, v: WzValue, dst_ty: TypeId) -> ValueId {
-        if v == WzValue::Zst {
-            return self.hoist_const_zero(dst_ty);
-        }
-        if let WzValue::Ssa { .. } = v {
-            let raw = self.materialize_abi_ir(v);
-            return self.coerce_ir_value(raw, dst_ty);
-        }
-        let val_ty = self.cx.val_ty(v);
-        let WzType::Agg(agg_id) = val_ty else {
-            let raw = self.materialize_abi_ir(v);
-            return self.coerce_ir_value(raw, dst_ty);
-        };
-
-        let agg_def = self.cx.state.borrow().agg_types[agg_id.0 as usize].clone();
-        let ptr_bits = self.cx.target.pointer_bits() as u32;
-        if let AggTypeDef::SoftVec { elem, count } = agg_def
-            && dst_ty.is_int()
-            && (elem.is_int() || elem.is_float())
-            && let (Some(eb), Some(db)) = (elem.bit_width(ptr_bits), dst_ty.int_bits())
-            && let Some(lane_int_ty) = int_ty_for_bits(eb)
-            && count.saturating_mul(u64::from(eb)) <= u64::from(db)
-            && let Some((_, elems)) = self.unpack_agg_elements(v)
-            && elems.len() == count as usize
-        {
-            if elems.is_empty() {
-                return self.hoist_const_zero(dst_ty);
-            }
-            let mut acc: Option<ValueId> = None;
-            for (i, e) in elems.into_iter().enumerate() {
-                let raw_e = self.materialize_ir(e);
-                let coerced_e = self.coerce_ir_value(raw_e, elem);
-                let lane_int = if elem.is_float() {
-                    self.emit_inst(
-                        Opcode::Bitcast,
-                        lane_int_ty,
-                        &[coerced_e.raw()],
-                        0,
-                        InstFlags::NONE,
-                    )
-                } else {
-                    coerced_e
-                };
-                let lane_wide = self.coerce_int_width(lane_int, lane_int_ty, dst_ty, false);
-                let shifted = if i == 0 {
-                    lane_wide
-                } else {
-                    let sh = self.hoist_const_int(dst_ty, (i as u64) * u64::from(eb));
-                    self.emit_inst(
-                        Opcode::Shl,
-                        dst_ty,
-                        &[lane_wide.raw(), sh.raw()],
-                        0,
-                        InstFlags::NONE,
-                    )
-                };
-                acc = Some(match acc {
-                    None => shifted,
-                    Some(prev) => self.emit_inst(
-                        Opcode::Or,
-                        dst_ty,
-                        &[prev.raw(), shifted.raw()],
-                        0,
-                        InstFlags::NONE,
-                    ),
-                });
-            }
-            return acc.unwrap_or_else(|| self.hoist_const_zero(dst_ty));
-        }
-
-        // General stack-slot fallback (handles PTR lanes, Struct, Array, or non-int dst_ty).
-        let (src_sz, src_al) = self.cx.state.borrow().type_size_align(val_ty);
-        let (dst_sz, dst_al) = self.cx.state.borrow().type_size_align(WzType::Ir(dst_ty));
-        let sz = src_sz.max(dst_sz).max(1);
-        let al = Align::from_bytes(u64::from(src_al.max(dst_al))).unwrap_or(Align::EIGHT);
-        let slot = self.alloca(Size::from_bytes(sz), al);
-        if src_sz < dst_sz {
-            let ptr_v = self.materialize_ir(slot);
-            let zero_b = self.hoist_const_int(TypeId::I8, 0);
-            let len_v = self.hoist_const_int(TypeId::I64, sz);
-            self.emit_void(
-                Opcode::Memset,
-                InstFlags::NONE,
-                &[ptr_v.raw(), zero_b.raw(), len_v.raw(), al.bytes() as u32],
-                0,
-            );
-        }
-        self.store_value_with_flags(v, slot, al, InstFlags::NONE);
-        let loaded = self.load_with_flags(WzType::Ir(dst_ty), slot, al, InstFlags::NONE);
-        self.materialize_ir(loaded)
-    }
-
-    /// Unpacks a packed direct-return IR scalar (`I8..I128`, etc.) back into a `SoftVec` /
-    /// aggregate `WzValue::Agg` matching `target_ty`.
-    pub fn unpack_ir_to_agg(&mut self, vid: ValueId, target_ty: WzType) -> WzValue {
-        let WzType::Agg(agg_id) = target_ty else {
-            return self.ssa(vid, self.ir_value_type(vid));
-        };
-        let src_ty = self.ir_value_type(vid);
-        let agg_def = self.cx.state.borrow().agg_types[agg_id.0 as usize].clone();
-        let ptr_bits = self.cx.target.pointer_bits() as u32;
-
-        match agg_def {
-            AggTypeDef::SoftVec { elem, count } => {
-                if src_ty.is_int()
-                    && (elem.is_int() || elem.is_float())
-                    && let (Some(eb), Some(sb)) = (elem.bit_width(ptr_bits), src_ty.int_bits())
-                    && let Some(lane_int_ty) = int_ty_for_bits(eb)
-                    && count.saturating_mul(u64::from(eb)) <= u64::from(sb)
-                {
-                    let mut lanes = Vec::with_capacity(count as usize);
-                    for i in 0..count {
-                        let shifted = if i == 0 {
-                            vid
-                        } else {
-                            let sh = self.hoist_const_int(src_ty, i * u64::from(eb));
-                            self.emit_inst(
-                                Opcode::LShr,
-                                src_ty,
-                                &[vid.raw(), sh.raw()],
-                                0,
-                                InstFlags::NONE,
-                            )
-                        };
-                        let lane_int = if lane_int_ty == src_ty {
-                            shifted
-                        } else {
-                            self.emit_inst(
-                                Opcode::Trunc,
-                                lane_int_ty,
-                                &[shifted.raw()],
-                                0,
-                                InstFlags::NONE,
-                            )
-                        };
-                        let lane_val = if elem.is_float() {
-                            self.emit_inst(
-                                Opcode::Bitcast,
-                                elem,
-                                &[lane_int.raw()],
-                                0,
-                                InstFlags::NONE,
-                            )
-                        } else {
-                            lane_int
-                        };
-                        lanes.push(self.ssa(lane_val, elem));
-                    }
-                    return self.cx.state.borrow_mut().intern_agg_val(target_ty, lanes);
-                }
-
-                let (src_sz, src_al) = self.cx.state.borrow().type_size_align(WzType::Ir(src_ty));
-                let (dst_sz, dst_al) = self.cx.state.borrow().type_size_align(target_ty);
-                let sz = src_sz.max(dst_sz).max(1);
-                let al = Align::from_bytes(u64::from(src_al.max(dst_al))).unwrap_or(Align::EIGHT);
-                let slot = self.alloca(Size::from_bytes(sz), al);
-                if src_sz < dst_sz {
-                    let ptr_v = self.materialize_ir(slot);
-                    let zero_b = self.hoist_const_int(TypeId::I8, 0);
-                    let len_v = self.hoist_const_int(TypeId::I64, sz);
-                    self.emit_void(
-                        Opcode::Memset,
-                        InstFlags::NONE,
-                        &[ptr_v.raw(), zero_b.raw(), len_v.raw(), al.bytes() as u32],
-                        0,
-                    );
-                }
-                let src_val = self.ssa(vid, src_ty);
-                self.store_value_with_flags(src_val, slot, al, InstFlags::NONE);
-                self.load_with_flags(target_ty, slot, al, InstFlags::NONE)
-            }
-            AggTypeDef::Struct { .. } | AggTypeDef::Array { .. } => {
-                let (src_sz, src_al) = self.cx.state.borrow().type_size_align(WzType::Ir(src_ty));
-                let (dst_sz, dst_al) = self.cx.state.borrow().type_size_align(target_ty);
-                let sz = src_sz.max(dst_sz).max(1);
-                let al = Align::from_bytes(u64::from(src_al.max(dst_al))).unwrap_or(Align::EIGHT);
-                let slot = self.alloca(Size::from_bytes(sz), al);
-                if src_sz < dst_sz {
-                    let ptr_v = self.materialize_ir(slot);
-                    let zero_b = self.hoist_const_int(TypeId::I8, 0);
-                    let len_v = self.hoist_const_int(TypeId::I64, sz);
-                    self.emit_void(
-                        Opcode::Memset,
-                        InstFlags::NONE,
-                        &[ptr_v.raw(), zero_b.raw(), len_v.raw(), al.bytes() as u32],
-                        0,
-                    );
-                }
-                let src_val = self.ssa(vid, src_ty);
-                self.store_value_with_flags(src_val, slot, al, InstFlags::NONE);
-                self.load_with_flags(target_ty, slot, al, InstFlags::NONE)
-            }
-            AggTypeDef::Opaque { .. } => WzValue::Ssa {
-                func: self.func,
-                val: vid,
-                ty: target_ty,
-            },
-        }
-    }
-}
+#[path = "builder_ops.rs"]
+mod ops;

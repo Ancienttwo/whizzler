@@ -103,12 +103,17 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     if bare_rustc && env(names::CARGO).is_some() && reads_as_rustc(&argv[2..]) {
         return Role::RustcWrapper;
     }
-    // Cargo's target-info probe (`rustc - --crate-name ___ --print=…`) runs without
-    // `CARGO` set; its shape alone marks it as a compiler call.
-    if bare_rustc && is_target_info_probe(&argv[2..]) {
+    // Cargo's version (`rustc -vV`) and target-info (`rustc - --crate-name ___ --print=…`)
+    // probes run without `CARGO` set on stable Cargo; their shape alone marks a compiler call.
+    if bare_rustc && (is_version_probe(&argv[2..]) || is_target_info_probe(&argv[2..])) {
         return Role::RustcWrapper;
     }
     Role::UserCommand
+}
+
+/// Cargo's version probe (`rustc -vV`). `cargo rustc -vV` is never valid Cargo syntax.
+fn is_version_probe(rest: &[OsString]) -> bool {
+    rest.len() == 1 && rest[0] == "-vV"
 }
 
 /// The arguments hold both `--crate-name ___` and a `--print` form (before `--`).
@@ -271,7 +276,7 @@ mod tests {
         let none = with_env(&[]);
         let by_hand = vec![OsString::from("w"), real.clone().into_os_string(), OsString::from("-vV")];
         assert_eq!(classify_role(&by_hand, &none), Role::RustcWrapper);
-        assert_eq!(classify_role(&argv(&["w", "rustc", "-vV"]), &none), Role::UserCommand, "a bare word is `whizzler rustc`");
+        assert_eq!(classify_role(&argv(&["w", "rustc", "--lib"]), &none), Role::UserCommand, "a bare word is `whizzler rustc`");
         assert_eq!(classify_role(&argv(&["w", "/no/such/rustc", "-vV"]), &none), Role::UserCommand);
         let _ = std::fs::remove_dir_all(&tc);
         // A user workspace wrapper first: `<wrapper> <rustc> args…`.
@@ -290,7 +295,7 @@ mod tests {
         // or inside a whizzler session.
         assert_eq!(classify_role(&argv(&["w", "rustc", "--lib", "--", "-vV"]), &cargo), Role::UserCommand);
         assert_eq!(classify_role(&argv(&["w", "rustc"]), &cargo), Role::UserCommand);
-        assert_eq!(classify_role(&argv(&["w", "rustc", "-vV"]), &with_env(&[])), Role::UserCommand);
+        assert_eq!(classify_role(&argv(&["w", "rustc", "--crate-name", "a", "src/lib.rs"]), &with_env(&[])), Role::UserCommand);
         let session = with_env(&[("CARGO", "/tc/bin/cargo"), ("__WHIZZLER_SESSION", "s")]);
         assert_eq!(classify_role(&argv(&["w", "rustc", "-vV"]), &session), Role::UserCommand);
     }
@@ -298,6 +303,9 @@ mod tests {
     #[test]
     fn routing_target_info_probe_is_the_wrapper_even_without_cargo() {
         let none = with_env(&[]);
+        assert_eq!(classify_role(&argv(&["w", "rustc", "-vV"]), &none), Role::RustcWrapper);
+        assert_eq!(classify_role(&argv(&["w", "rustc", "--", "-vV"]), &none), Role::UserCommand);
+        assert_eq!(classify_role(&argv(&["w", "rustc", "-vV"]), &with_env(&[("__WHIZZLER_SESSION", "s")])), Role::UserCommand);
         let probe = ["w", "rustc", "-", "--crate-name", "___", "--print=file-names", "--crate-type", "bin"];
         assert_eq!(classify_role(&argv(&probe), &none), Role::RustcWrapper);
         assert_eq!(classify_role(&argv(&["w", "rustc", "-", "--crate-name=___", "--print", "cfg"]), &none), Role::RustcWrapper);

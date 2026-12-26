@@ -39,6 +39,11 @@ pub struct Knobs {
     pub pin_cargo: Option<PathBuf>,
     pub pin_rustc: Option<PathBuf>,
     pub fast_install_off: bool,
+    pub linker: Option<String>,
+    pub dev_dylib: Option<bool>,
+    pub pgo: Option<String>,
+    pub pgo_profile: Option<PathBuf>,
+    pub pgo_out: Option<PathBuf>,
     pub explain: bool,
     pub keylog_dir: Option<PathBuf>,
     pub reprobe: bool,
@@ -82,6 +87,14 @@ impl Knobs {
             pin_cargo: path(names::PIN_CARGO),
             pin_rustc: path(names::PIN_RUSTC),
             fast_install_off: on(names::FAST_INSTALL_OFF),
+            linker: text(names::LINKER),
+            dev_dylib: env
+                .get(names::DEV_DYLIB)
+                .filter(|v| !v.is_empty())
+                .map(|v| flag_is_on(Some(v))),
+            pgo: text(names::PGO),
+            pgo_profile: path(names::PGO_PROFILE),
+            pgo_out: path(names::PGO_OUT),
             explain: on(names::EXPLAIN),
             keylog_dir: path(names::KEYLOG_DIR),
             reprobe: on(names::REPROBE),

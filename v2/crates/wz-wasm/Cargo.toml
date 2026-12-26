@@ -1,0 +1,13 @@
+[package]
+name = "wz-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Clean-room WebAssembly (wasm32-wasip1 / wasm32-unknown-unknown) codegen backend and Linking v2 relocatable object writer for Whizzler v2"
+
+[dependencies]
+rustc-hash.workspace = true
+wz-ir.workspace = true
+wz-target.workspace = true

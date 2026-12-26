@@ -52,6 +52,11 @@ pub(crate) fn redirect_for_with_ld64(
     if splice_off {
         return None;
     }
+    if env.text(names::FAST_LINKER).is_some_and(|v| matches!(v, "lld" | "lld-link" | "wild" | "mold"))
+        || env.text(names::LINKER).is_some_and(|v| v.trim().eq_ignore_ascii_case("lld"))
+    {
+        return None;
+    }
     let self_exe = std::env::current_exe().and_then(std::fs::canonicalize).ok()?;
     if shape.host.contains("-apple-")
         && let Some(ld) = direct_ld64

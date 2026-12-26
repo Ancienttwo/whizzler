@@ -258,6 +258,31 @@ impl<'a> FunctionBuilder<'a> {
         self.func.set_param_deref(param_idx, bytes, align);
     }
 
+    /// Sets the PGO entry execution count (`Some(0)` is distinct from `None`).
+    pub fn set_pgo_entry_count(&mut self, count: Option<u64>) {
+        self.func.pgo_entry_count = count;
+    }
+
+    /// Sets the PGO execution count for `bb` (retaining explicit `0` counts).
+    pub fn set_pgo_block_count(&mut self, bb: BlockId, count: u64) {
+        self.func.set_pgo_block_count(bb, count);
+    }
+
+    /// Sets the PGO execution count for edge `(src, dst)` (retaining explicit `0` counts).
+    pub fn set_pgo_edge_count(&mut self, src: BlockId, dst: BlockId, count: u64) {
+        self.func.set_pgo_edge_count(src, dst, count);
+    }
+
+    /// Sets the PGO structural CFG hash.
+    pub fn set_pgo_cfg_hash(&mut self, hash: u64) {
+        self.func.pgo_cfg_hash = hash;
+    }
+
+    /// Attaches a source line location to `bb` for Auto-FDO mapping.
+    pub fn set_block_loc(&mut self, bb: BlockId, line: u32) {
+        self.func.set_block_loc(bb, line);
+    }
+
     /// Recomputes cached CFG edges and finishes building this function.
     pub fn finish(self) {
         self.func.recompute_cfg();
@@ -1283,6 +1308,13 @@ impl<'a> FunctionBuilder<'a> {
             InstFlags::NONE
         };
         self.emit_void(Opcode::Fence, flags, &[], order as u16)
+    }
+
+    /// Emits `Prefetch(ptr, write, locality)` (`aux = rw | (locality << 1)`).
+    pub fn prefetch(&mut self, ptr: ValueId, write: bool, locality: u8) -> InstId {
+        let rw = u16::from(write);
+        let loc = u16::from(locality.min(3));
+        self.emit_void(Opcode::Prefetch, InstFlags::NONE, &[ptr.raw()], rw | (loc << 1))
     }
 
     // -----------------------------------------------------------------------

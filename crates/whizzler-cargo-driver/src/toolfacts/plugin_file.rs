@@ -25,6 +25,14 @@ const DRIVER_OVERLAP_BYTES: usize = 128;
 pub const BACKEND_DIR: &str = "backend";
 /// The label of the default slot `backend/<PLUGIN>`.
 pub const DEFAULT_SLOT: &str = "default";
+/// Shared core manifest filename under `backend/`.
+pub const CORE_MANIFEST_LEAF: &str = "core.manifest.json";
+/// Per-slot adapter ABI metadata filename alongside an adapter plugin.
+pub const ADAPTER_MANIFEST_LEAF: &str = "adapter.manifest.json";
+/// Multi-toolchain adapter catalog filename under `backend/`.
+pub const ADAPTERS_MANIFEST_LEAF: &str = "adapters.json";
+/// Default shared core ABI version when not overridden by a manifest.
+pub const DEFAULT_CORE_ABI_VERSION: u32 = 1;
 
 /// `librustc_codegen_whizzler_v2.{dylib,so}` / `rustc_codegen_whizzler_v2.dll`.
 pub fn v2_dylib_leaf() -> &'static str {
@@ -35,6 +43,198 @@ pub fn v2_dylib_leaf() -> &'static str {
     } else {
         "librustc_codegen_whizzler_v2.so"
     }
+}
+
+/// Canonical shared core library filename: `libwhizzler_core.{dylib,so}` / `whizzler_core.dll`.
+pub fn core_lib_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libwhizzler_core.dylib"
+    } else if cfg!(windows) {
+        "whizzler_core.dll"
+    } else {
+        "libwhizzler_core.so"
+    }
+}
+
+/// Canonical shared core library path: `<home>/backend/libwhizzler_core.{dylib,so}` or
+/// `<home>/backend/whizzler_core.dll`.
+pub fn core_lib_path(home: &Path) -> PathBuf {
+    home.join(BACKEND_DIR).join(core_lib_name())
+}
+
+/// Canonical shared core manifest path: `<home>/backend/core.manifest.json`.
+pub fn core_manifest_path(home: &Path) -> PathBuf {
+    home.join(BACKEND_DIR).join(CORE_MANIFEST_LEAF)
+}
+
+/// Canonical adapters catalog path: `<home>/backend/adapters.json`.
+pub fn adapters_manifest_path(home: &Path) -> PathBuf {
+    home.join(BACKEND_DIR).join(ADAPTERS_MANIFEST_LEAF)
+}
+
+/// Per-adapter ABI manifest beside `plugin`: `<plugin_dir>/adapter.manifest.json`.
+pub fn adapter_manifest_beside(plugin: &Path) -> PathBuf {
+    plugin.parent().unwrap_or_else(|| Path::new(".")).join(ADAPTER_MANIFEST_LEAF)
+}
+
+/// Finds the shared `libwhizzler_core` library paired with `plugin`, checking
+/// `<plugin_dir>/<core>`, `<plugin_dir>/../<core>`, and (when `plugin` lives under
+/// `home`) `<home>/backend/<core>`. Returns `None` during single-plugin transitions
+/// where no shared core library is installed.
+pub fn core_lib_for_plugin(plugin: &Path, home: &Path) -> Option<PathBuf> {
+    let leaf = core_lib_name();
+    if let Some(dir) = plugin.parent() {
+        let beside = dir.join(leaf);
+        if beside.is_file() {
+            return Some(beside);
+        }
+        if let Some(parent) = dir.parent() {
+            let up = parent.join(leaf);
+            if up.is_file() {
+                return Some(up);
+            }
+        }
+    }
+    if plugin.starts_with(home) {
+        let in_home = core_lib_path(home);
+        if in_home.is_file() {
+            return Some(in_home);
+        }
+    }
+    None
+}
+
+/// Metadata written to `<home>/backend/core.manifest.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreManifest {
+    pub core_abi_version: u32,
+    pub core_blake3: String,
+}
+
+impl CoreManifest {
+    pub fn parse(text: &str) -> Option<CoreManifest> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let core_abi_version = u32::try_from(value.get("core_abi_version")?.as_u64()?).ok()?;
+        let core_blake3 = value.get("core_blake3")?.as_str()?.trim().to_ascii_lowercase();
+        if !is_hex_64(&core_blake3) {
+            return None;
+        }
+        Some(CoreManifest { core_abi_version, core_blake3 })
+    }
+
+    pub fn render(&self) -> String {
+        let value = serde_json::json!({
+            "core_abi_version": self.core_abi_version,
+            "core_blake3": self.core_blake3,
+        });
+        format!("{}\n", serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()))
+    }
+}
+
+/// Reads `<home>/backend/core.manifest.json`.
+pub fn read_core_manifest(home: &Path) -> Option<CoreManifest> {
+    let text = std::fs::read_to_string(core_manifest_path(home)).ok()?;
+    CoreManifest::parse(&text)
+}
+
+/// Atomically writes `<home>/backend/core.manifest.json`.
+pub fn write_core_manifest(home: &Path, manifest: &CoreManifest) -> io::Result<()> {
+    whizzler_depot::swap_in_owner_file(&core_manifest_path(home), manifest.render().as_bytes())
+}
+
+/// Per-adapter ABI metadata stored beside an adapter plugin (`adapter.manifest.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterManifest {
+    pub core_abi_version: u32,
+    pub toolchain: Option<String>,
+    pub driver_tag: Option<String>,
+}
+
+impl AdapterManifest {
+    pub fn parse(text: &str) -> Option<AdapterManifest> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let core_abi_version = u32::try_from(value.get("core_abi_version")?.as_u64()?).ok()?;
+        let toolchain = value
+            .get("toolchain")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let driver_tag = value
+            .get("driver_tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(AdapterManifest { core_abi_version, toolchain, driver_tag })
+    }
+
+    pub fn render(&self) -> String {
+        let mut map = serde_json::Map::new();
+        map.insert("core_abi_version".into(), serde_json::json!(self.core_abi_version));
+        if let Some(tc) = &self.toolchain {
+            map.insert("toolchain".into(), serde_json::json!(tc));
+        }
+        if let Some(tag) = &self.driver_tag {
+            map.insert("driver_tag".into(), serde_json::json!(tag));
+        }
+        format!("{}\n", serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string()))
+    }
+}
+
+/// Reads `<plugin_dir>/adapter.manifest.json`.
+pub fn read_adapter_manifest(plugin: &Path) -> Option<AdapterManifest> {
+    let text = std::fs::read_to_string(adapter_manifest_beside(plugin)).ok()?;
+    AdapterManifest::parse(&text)
+}
+
+/// Atomically writes `<plugin_dir>/adapter.manifest.json`.
+pub fn write_adapter_manifest(plugin: &Path, manifest: &AdapterManifest) -> io::Result<()> {
+    whizzler_depot::swap_in_owner_file(&adapter_manifest_beside(plugin), manifest.render().as_bytes())
+}
+
+fn is_hex_64(word: &str) -> bool {
+    word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Canonical per-slot daemon path: `<home>/backend/<slot>/whizzlerd-v2[.exe]` for named
+/// slots, or `<home>/bin/whizzlerd-v2[.exe]` for [`DEFAULT_SLOT`].
+pub fn slot_whizzlerd_path(home: &Path, slot: &str) -> PathBuf {
+    let leaf = crate::toolfacts::run::exe_leaf("whizzlerd-v2");
+    if slot == DEFAULT_SLOT {
+        home.join("bin").join(leaf)
+    } else {
+        home.join(BACKEND_DIR).join(slot).join(leaf)
+    }
+}
+
+/// Resolves the daemon binary for `slot`: `<home>/backend/<slot>/whizzlerd-v2[.exe]`
+/// first (when `slot` is a named slot), falling back to `<home>/bin/whizzlerd-v2[.exe]`.
+pub fn seek_whizzlerd_for_slot(home: &Path, slot: Option<&str>) -> Option<PathBuf> {
+    if let Some(name) = slot
+        && name != DEFAULT_SLOT
+    {
+        let per_slot = slot_whizzlerd_path(home, name);
+        if per_slot.is_file() {
+            return Some(per_slot);
+        }
+    }
+    let fallback = home.join("bin").join(crate::toolfacts::run::exe_leaf("whizzlerd-v2"));
+    fallback.is_file().then_some(fallback)
+}
+
+/// Resolves the daemon binary matching a discovered `plugin`: checks `<plugin_dir>/whizzlerd-v2[.exe]`
+/// first (covering `backend/<toolchain-tag>/whizzlerd-v2`), then falls back to `<home>/bin/whizzlerd-v2[.exe]`.
+pub fn seek_whizzlerd_for_plugin(home: &Path, plugin: &Path) -> Option<PathBuf> {
+    let leaf = crate::toolfacts::run::exe_leaf("whizzlerd-v2");
+    if let Some(dir) = plugin.parent() {
+        let beside = dir.join(&leaf);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    let fallback = home.join("bin").join(leaf);
+    fallback.is_file().then_some(fallback)
 }
 
 /// `<plugin with its extension replaced by .rustc-version>`.
@@ -404,6 +604,119 @@ pub(crate) fn search_paths(explicit: Option<&Path>, self_exe: &Path, home: &Path
         searched.push(home.join(BACKEND_DIR).join("*").join(leaf));
     }
     PluginSearch { found: None, searched }
+}
+
+/// Multi-slot plugin discovery: inspects ALL candidates (explicit override, beside-binary,
+/// sibling-lib, default `backend/`, and every `backend/<toolchain-tag>/` slot) and selects
+/// the slot whose `driver_tag_of(plugin)` matches `sysroot_drivers`, rather than stopping at
+/// the first alphabetically sorted slot.
+pub fn seek_plugin_for_sysroot(
+    explicit: Option<&Path>,
+    self_exe: &Path,
+    home: &Path,
+    sysroot_drivers: &[String],
+    pick: Option<&crate::toolchain::ToolchainPick>,
+) -> PluginSearch {
+    let mut searched = Vec::new();
+    if let Some(path) = explicit {
+        searched.push(path.to_path_buf());
+        let found = path.is_file().then(|| (path.to_path_buf(), EngineOrigin::Explicit));
+        return PluginSearch { found, searched };
+    }
+    let leaf = v2_dylib_leaf();
+    let mut candidates: Vec<(PathBuf, EngineOrigin)> = Vec::new();
+    if let Some(dir) = self_exe.parent() {
+        let beside = dir.join(leaf);
+        searched.push(beside.clone());
+        if beside.is_file() {
+            candidates.push((beside, EngineOrigin::BesideBinary));
+        }
+        if let Some(prefix) = dir.parent() {
+            let sibling_lib = prefix.join("lib").join(leaf);
+            searched.push(sibling_lib.clone());
+            if sibling_lib.is_file() {
+                candidates.push((sibling_lib, EngineOrigin::SiblingLib));
+            }
+        }
+    }
+    let home_default = home.join(BACKEND_DIR).join(leaf);
+    searched.push(home_default.clone());
+    if home_default.is_file() {
+        candidates.push((home_default, EngineOrigin::HomeDefault));
+    }
+    let named = named_slots_for(home, leaf);
+    if named.is_empty() {
+        searched.push(home.join(BACKEND_DIR).join("*").join(leaf));
+    } else {
+        for (slot, path) in named {
+            searched.push(path.clone());
+            if path.is_file() {
+                candidates.push((path, EngineOrigin::HomeSlot(slot)));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return PluginSearch { found: None, searched };
+    }
+
+    if !sysroot_drivers.is_empty() {
+        // Primary match: exact `rustc_driver-<hash>` match across all slots.
+        let mut untagged: Vec<(PathBuf, EngineOrigin)> = Vec::new();
+        for (path, origin) in candidates {
+            match driver_tag_of(&path) {
+                Some(tag) => {
+                    if sysroot_drivers.iter().any(|d| d == &tag) {
+                        return PluginSearch { found: Some((path, origin)), searched };
+                    }
+                }
+                None => untagged.push((path, origin)),
+            }
+        }
+        // Secondary fallback: synthetic/untagged plugins whose marker (if any) agrees with `pick`.
+        for (path, origin) in untagged {
+            let agrees = match (read_vv_marker(&path), pick) {
+                (Some(marker), Some(p)) => marker_agrees_with_pick(&marker, p),
+                (None, _) => true,
+                (Some(_), None) => true,
+            };
+            if agrees {
+                return PluginSearch { found: Some((path, origin)), searched };
+            }
+        }
+        return PluginSearch { found: None, searched };
+    }
+
+    // Empty `sysroot_drivers`: match by toolchain name/marker when `pick` is provided,
+    // otherwise keep §3.4 order.
+    if let Some(p) = pick
+        && let Some(hit) = candidates.iter().find(|(path, origin)| candidate_matches_pick(path, origin, p))
+    {
+        return PluginSearch { found: Some(hit.clone()), searched };
+    }
+    PluginSearch { found: candidates.into_iter().next(), searched }
+}
+
+fn marker_agrees_with_pick(marker: &VersionMarker, pick: &crate::toolchain::ToolchainPick) -> bool {
+    match (&marker.commit_hash, &pick.commit) {
+        (Some(theirs), Some(ours)) => theirs == ours,
+        _ => marker.release.as_deref().is_none_or(|release| release == pick.release),
+    }
+}
+
+fn candidate_matches_pick(path: &Path, origin: &EngineOrigin, pick: &crate::toolchain::ToolchainPick) -> bool {
+    if let EngineOrigin::HomeSlot(slot) = origin
+        && (pick.name.as_deref().is_some_and(|n| n == slot || n.starts_with(&format!("{slot}-")))
+            || pick.release == *slot)
+    {
+        return true;
+    }
+    if let Some(marker) = read_vv_marker(path)
+        && (pick.name.as_deref().is_some_and(|n| n == marker.toolchain || n.starts_with(&format!("{}-", marker.toolchain)))
+            || marker_agrees_with_pick(&marker, pick))
+    {
+        return true;
+    }
+    false
 }
 
 /// Every installed plugin slot: `("default", backend/<PLUGIN>)` then `(<slot>, backend/<slot>/<PLUGIN>)`,

@@ -26,9 +26,9 @@ use crate::enc::regs::{
 use crate::regs::{SCRATCH_GPR_EMIT, SCRATCH_VEC_IDX, gpr_of, preg_class, vec_reg_of};
 use crate::vcode::{
     AluOp, AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp,
-    AsmVecBinOp, AsmVecRegRef, AsmVecTernImmOp, AsmVecTernOp, AsmZeroOp, Bmi1Op, Bmi2Op,
-    InlineAsmData, MBlock, MKind, ScalarCvtKind, ScalarFpOp, Switch128Data, SwitchJumpTableData,
-    TlsModel, UnaryOp, VAddr, VCode,
+    AsmVecBinOp, AsmVecRegRef, AsmVecTernImmOp, AsmVecTernOp, AsmZeroOp, BitMemOp, Bmi1Op,
+    Bmi2Op, InlineAsmData, MBlock, MKind, ScalarCvtKind, ScalarFpOp, Switch128Data,
+    SwitchJumpTableData, TlsModel, UnaryOp, VAddr, VCode,
 };
 
 use super::{
@@ -169,6 +169,7 @@ pub(super) fn emit_scalar_inst(
         // --- Scalar Floating-Point & Conversions ---
         MKind::ScalarFp { op, double } => emit_scalar_fp(asm, ctx, inst, *op, *double),
         MKind::ScalarCvt { kind } => emit_scalar_cvt(asm, ctx, inst, *kind),
+        MKind::FRemPow2 { double, exp_k } => emit_frem_pow2(asm, ctx, inst, *double, *exp_k),
         MKind::FpToInt128 { double, signed } => emit_fp_to_int_128(asm, *double, *signed),
         MKind::Int128ToFp { double, signed } => emit_int_128_to_fp(asm, *double, *signed),
 
@@ -178,6 +179,22 @@ pub(super) fn emit_scalar_inst(
         MKind::IncMem { size, addr } => {
             let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
             asm.inc_rm(*size, GprRm::Mem(mem))?;
+            Ok(())
+        }
+        MKind::BitMem {
+            op,
+            size,
+            addr,
+            bit_imm,
+        } => {
+            let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
+            match op {
+                BitMemOp::Set => asm.bts_ri(*size, GprRm::Mem(mem), *bit_imm)?,
+                BitMemOp::Reset => asm.btr_ri(*size, GprRm::Mem(mem), *bit_imm)?,
+                BitMemOp::Complement => {
+                    asm.btc_ri_prefixed(*size, GprRm::Mem(mem), *bit_imm, false, None)?
+                }
+            }
             Ok(())
         }
         MKind::LockRmw {
@@ -199,6 +216,11 @@ pub(super) fn emit_scalar_inst(
             if *order == AtomicOrder::SeqCst {
                 asm.mfence();
             }
+            Ok(())
+        }
+        MKind::Prefetch { rw_loc } => {
+            let base = use_gpr(ctx, inst, 0)?;
+            asm.prefetch(*rw_loc, Mem::base(base, 0))?;
             Ok(())
         }
         MKind::LeaSlot { slot, addend } => {
@@ -447,6 +469,14 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecSDot { .. }
         | MKind::VecMaddWD { .. }
         | MKind::VecSadZero { .. }
+        | MKind::VecSadAbsDiff { .. }
+        | MKind::VecAvg { .. }
+        | MKind::VecCvtI32ToF64 { .. }
+        | MKind::VecGatherD32 { .. }
+        | MKind::VecLzcnt { .. }
+        | MKind::VecCompressStore { .. }
+        | MKind::VecF32ToU8Sat { .. }
+        | MKind::VecBf16Dot { .. }
         | MKind::VecSelect { .. }
         | MKind::VecLoad { .. }
         | MKind::VecStore { .. }
@@ -1245,6 +1275,11 @@ fn emit_bmi1(
             let src = use_gpr(ctx, inst, 0)?;
             asm.tzcnt(size, dst, GprRm::Reg(src))?;
         }
+        Bmi1Op::Bextr => {
+            let src = use_gpr(ctx, inst, 0)?;
+            let ctrl = use_gpr(ctx, inst, 1)?;
+            asm.bextr(size, dst, GprRm::Reg(src), ctrl)?;
+        }
     }
     Ok(())
 }
@@ -1321,6 +1356,11 @@ fn emit_bmi2(
             let src = use_gpr(ctx, inst, 0)?;
             let mask = use_gpr(ctx, inst, 1)?;
             asm.pext(size, dst, src, GprRm::Reg(mask))?;
+        }
+        Bmi2Op::Rorx { imm } => {
+            let dst = def_gpr(ctx, inst, 0)?;
+            let src = use_gpr(ctx, inst, 0)?;
+            asm.rorx(size, dst, GprRm::Reg(src), imm)?;
         }
     }
     Ok(())
@@ -1454,69 +1494,106 @@ fn emit_scalar_fp(
             }
         }
         ScalarFpOp::Min | ScalarFpOp::Max => {
-            // Exact IEEE-754 `minNum` / `maxNum` (`wz-ir` FMin/FMax semantics):
-            // - If one operand is NaN, return the other (non-NaN) operand.
-            // - On `(-0.0, +0.0)` / `(+0.0, -0.0)`: FMin returns `-0.0` (`a | b`),
-            //   FMax returns `+0.0` (`a & b`).
-            // - Otherwise return `a < b ? a : b` (FMin) or `a > b ? a : b` (FMax).
+            // Branchless bit-exact IEEE-754 `minNum` / `maxNum` (`wz-ir` FMin/FMax semantics):
+            // - If one operand is NaN (qNaN or sNaN), return the non-NaN operand.
+            // - If both are NaN, return the exact NaN (never `+inf` from `qNaN & sNaN`!).
+            // - On `(-0.0, +0.0)` / `(+0.0, -0.0)`: FMin returns `-0.0`, FMax returns `+0.0`.
             let (lhs, _) = use_vec(ctx, inst, 0)?;
             let (rhs, _) = use_vec(ctx, inst, 1)?;
+            let (t1, _) = def_vec(ctx, inst, 1)?;
+            let (t2, _) = def_vec(ctx, inst, 2)?;
+            let scratch = VecReg::new(SCRATCH_VEC_IDX);
             let is_min = op == ScalarFpOp::Min;
-            let lbl_nan = asm.create_label();
-            let lbl_ret_a = asm.create_label();
-            let lbl_ret_b = asm.create_label();
-            let lbl_done = asm.create_label();
 
-            if double {
-                asm.ucomisd(lhs, VecRm::Reg(rhs))?;
-            } else {
-                asm.ucomiss(lhs, VecRm::Reg(rhs))?;
-            }
-            asm.jcc_label(Cc::P, lbl_nan);
-            if is_min {
-                asm.jcc_label(Cc::A, lbl_ret_b);
-                asm.jcc_label(Cc::B, lbl_ret_a);
-            } else {
-                asm.jcc_label(Cc::B, lbl_ret_b);
-                asm.jcc_label(Cc::A, lbl_ret_a);
-            }
-            // Equal (including ±0.0): `or` yields `-0.0` for FMin, `and` yields `+0.0` for FMax.
-            let other = if dst == rhs {
-                lhs
-            } else {
-                if dst != lhs {
-                    emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, lhs)?;
+            if ctx.cfg.features.supports_avx() {
+                if double {
+                    asm.vcmpsd(t1, lhs, VecRm::Reg(lhs), 3)?;
+                    asm.vblendvpd(VecWidth::V128, dst, lhs, VecRm::Reg(rhs), t1)?;
+                    asm.vcmpsd(t1, rhs, VecRm::Reg(rhs), 3)?;
+                    asm.vblendvpd(VecWidth::V128, t2, rhs, VecRm::Reg(dst), t1)?;
+                    if is_min {
+                        asm.vminsd(t1, dst, VecRm::Reg(t2))?;
+                        asm.vminsd(dst, t2, VecRm::Reg(dst))?;
+                        asm.vorps(VecWidth::V128, dst, dst, VecRm::Reg(t1))?;
+                    } else {
+                        asm.vmaxsd(t1, dst, VecRm::Reg(t2))?;
+                        asm.vmaxsd(dst, t2, VecRm::Reg(dst))?;
+                        asm.vandps(VecWidth::V128, dst, dst, VecRm::Reg(t1))?;
+                    }
+                } else {
+                    asm.vcmpss(t1, lhs, VecRm::Reg(lhs), 3)?;
+                    asm.vblendvps(VecWidth::V128, dst, lhs, VecRm::Reg(rhs), t1)?;
+                    asm.vcmpss(t1, rhs, VecRm::Reg(rhs), 3)?;
+                    asm.vblendvps(VecWidth::V128, t2, rhs, VecRm::Reg(dst), t1)?;
+                    if is_min {
+                        asm.vminss(t1, dst, VecRm::Reg(t2))?;
+                        asm.vminss(dst, t2, VecRm::Reg(dst))?;
+                        asm.vorps(VecWidth::V128, dst, dst, VecRm::Reg(t1))?;
+                    } else {
+                        asm.vmaxss(t1, dst, VecRm::Reg(t2))?;
+                        asm.vmaxss(dst, t2, VecRm::Reg(dst))?;
+                        asm.vandps(VecWidth::V128, dst, dst, VecRm::Reg(t1))?;
+                    }
                 }
-                rhs
-            };
-            match (is_min, double) {
-                (true, true) => asm.orpd(dst, VecRm::Reg(other))?,
-                (true, false) => asm.orps(dst, VecRm::Reg(other))?,
-                (false, true) => asm.andpd(dst, VecRm::Reg(other))?,
-                (false, false) => asm.andps(dst, VecRm::Reg(other))?,
-            }
-            asm.jmp_label(lbl_done);
+            } else if double {
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, lhs)?;
+                asm.cmpsd(t1, VecRm::Reg(lhs), 3)?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t2, t1)?;
+                asm.andpd(t2, VecRm::Reg(rhs))?;
+                asm.andnpd(t1, VecRm::Reg(lhs))?;
+                asm.orpd(t1, VecRm::Reg(t2))?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, t1)?;
 
-            asm.bind_label(lbl_nan);
-            if double {
-                asm.ucomisd(lhs, VecRm::Reg(lhs))?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, rhs)?;
+                asm.cmpsd(t1, VecRm::Reg(rhs), 3)?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, scratch, t1)?;
+                asm.andpd(scratch, VecRm::Reg(dst))?;
+                asm.andnpd(t1, VecRm::Reg(rhs))?;
+                asm.orpd(t1, VecRm::Reg(scratch))?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t2, t1)?;
+
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, dst)?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, scratch, t2)?;
+                if is_min {
+                    asm.minsd(t1, VecRm::Reg(t2))?;
+                    asm.minsd(scratch, VecRm::Reg(dst))?;
+                    asm.orpd(t1, VecRm::Reg(scratch))?;
+                } else {
+                    asm.maxsd(t1, VecRm::Reg(t2))?;
+                    asm.maxsd(scratch, VecRm::Reg(dst))?;
+                    asm.andpd(t1, VecRm::Reg(scratch))?;
+                }
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, t1)?;
             } else {
-                asm.ucomiss(lhs, VecRm::Reg(lhs))?;
-            }
-            asm.jcc_label(Cc::P, lbl_ret_b);
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, lhs)?;
+                asm.cmpss(t1, VecRm::Reg(lhs), 3)?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t2, t1)?;
+                asm.andps(t2, VecRm::Reg(rhs))?;
+                asm.andnps(t1, VecRm::Reg(lhs))?;
+                asm.orps(t1, VecRm::Reg(t2))?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, t1)?;
 
-            asm.bind_label(lbl_ret_a);
-            if dst != lhs {
-                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, lhs)?;
-            }
-            asm.jmp_label(lbl_done);
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, rhs)?;
+                asm.cmpss(t1, VecRm::Reg(rhs), 3)?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, scratch, t1)?;
+                asm.andps(scratch, VecRm::Reg(dst))?;
+                asm.andnps(t1, VecRm::Reg(rhs))?;
+                asm.orps(t1, VecRm::Reg(scratch))?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t2, t1)?;
 
-            asm.bind_label(lbl_ret_b);
-            if dst != rhs {
-                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, rhs)?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, dst)?;
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, scratch, t2)?;
+                if is_min {
+                    asm.minss(t1, VecRm::Reg(t2))?;
+                    asm.minss(scratch, VecRm::Reg(dst))?;
+                    asm.orps(t1, VecRm::Reg(scratch))?;
+                } else {
+                    asm.maxss(t1, VecRm::Reg(t2))?;
+                    asm.maxss(scratch, VecRm::Reg(dst))?;
+                    asm.andps(t1, VecRm::Reg(scratch))?;
+                }
+                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, t1)?;
             }
-
-            asm.bind_label(lbl_done);
         }
         ScalarFpOp::Sqrt => {
             let (src, _) = use_vec(ctx, inst, 0)?;
@@ -1691,6 +1768,173 @@ fn emit_scalar_cvt(
             let dst = def_gpr(ctx, inst, 0)?;
             asm.movq_from_xmm(GprRm::Reg(dst), src)?;
         }
+        ScalarCvtKind::F16ToF32 => {
+            if !(ctx.cfg.features.f16c && ctx.cfg.features.supports_avx()) {
+                return Err(CodegenError::new(
+                    "wz-x86_64: F16ToF32 requires F16C + AVX".to_owned(),
+                ));
+            }
+            let src = use_gpr(ctx, inst, 0)?;
+            let (dst, _) = def_vec(ctx, inst, 0)?;
+            let scratch = VecReg::new(SCRATCH_VEC_IDX);
+            asm.movd_to_xmm(scratch, GprRm::Reg(src))?;
+            asm.vcvtph2ps(VecWidth::V128, dst, VecRm::Reg(scratch))?;
+        }
+        ScalarCvtKind::F32ToF16 => {
+            if !(ctx.cfg.features.f16c && ctx.cfg.features.supports_avx()) {
+                return Err(CodegenError::new(
+                    "wz-x86_64: F32ToF16 requires F16C + AVX".to_owned(),
+                ));
+            }
+            let (src, _) = use_vec(ctx, inst, 0)?;
+            let dst = def_gpr(ctx, inst, 0)?;
+            let scratch = VecReg::new(SCRATCH_VEC_IDX);
+            // imm8 = 0 -> IEEE-754 Round to Nearest Even (RNE).
+            asm.vcvtps2ph(VecWidth::V128, VecRm::Reg(scratch), src, 0)?;
+            asm.movd_from_xmm(GprRm::Reg(dst), scratch)?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits exact inline IEEE-754 `frem(x, ±2^exp_k)` using SSE4.1 `roundss`/`roundsd` (TRUNC),
+/// preserving NaN/inf/overflow/subnormal/`±0` sign parity without calling `fmod`/`fmodf`.
+fn emit_frem_pow2(
+    asm: &mut Assembler,
+    ctx: &EmitCtx<'_>,
+    inst: Inst,
+    double: bool,
+    exp_k: i32,
+) -> Result<(), CodegenError> {
+    if !ctx.cfg.features.sse41 {
+        return Err(CodegenError::new(
+            "wz-x86_64: FRemPow2 requires SSE4.1 (roundss/roundsd)".to_owned(),
+        ));
+    }
+    let (x, _) = use_vec(ctx, inst, 0)?;
+    let (dst, _) = def_vec(ctx, inst, 0)?;
+    let (t1, _) = def_vec(ctx, inst, 1)?;
+    let (t2, _) = def_vec(ctx, inst, 2)?;
+
+    let lbl_nan = asm.create_label();
+    let lbl_ret_x = asm.create_label();
+    let lbl_signed_zero = asm.create_label();
+    let lbl_done = asm.create_label();
+
+    if double {
+        let p_bits = 2.0f64.powi(exp_k).to_bits();
+        let inv_p_bits = 2.0f64.powi(-exp_k).to_bits();
+        let max_exact_bits = 2.0f64.powi(exp_k + 52).to_bits();
+        let inf_bits = f64::INFINITY.to_bits();
+
+        let mut abs_mask = vec![0u8; 16];
+        abs_mask[..8].copy_from_slice(&0x7FFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+        let lbl_abs = asm.add_const_pool(16, abs_mask);
+
+        let mut sign_mask = vec![0u8; 16];
+        sign_mask[..8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+        let lbl_sign = asm.add_const_pool(16, sign_mask);
+
+        let lbl_inf = asm.add_const_pool(8, inf_bits.to_le_bytes().to_vec());
+        let lbl_p = asm.add_const_pool(8, p_bits.to_le_bytes().to_vec());
+        let lbl_inv_p = asm.add_const_pool(8, inv_p_bits.to_le_bytes().to_vec());
+        let lbl_max_exact = asm.add_const_pool(8, max_exact_bits.to_le_bytes().to_vec());
+
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, x)?;
+        asm.andpd(t1, VecRm::Mem(Mem::rip_label(lbl_abs)))?;
+
+        asm.ucomisd(t1, VecRm::Mem(Mem::rip_label(lbl_inf)))?;
+        asm.jcc_label(Cc::P, lbl_nan);
+        asm.jcc_label(Cc::Ae, lbl_nan);
+
+        asm.ucomisd(t1, VecRm::Mem(Mem::rip_label(lbl_p)))?;
+        asm.jcc_label(Cc::B, lbl_ret_x);
+
+        asm.ucomisd(t1, VecRm::Mem(Mem::rip_label(lbl_max_exact)))?;
+        asm.jcc_label(Cc::Ae, lbl_signed_zero);
+
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, t2, x)?;
+        asm.mulsd(t2, VecRm::Mem(Mem::rip_label(lbl_inv_p)))?;
+        asm.roundsd(t2, VecRm::Reg(t2), 0x0B)?;
+        asm.mulsd(t2, VecRm::Mem(Mem::rip_label(lbl_p)))?;
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.subsd(dst, VecRm::Reg(t2))?;
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, x)?;
+        asm.andpd(t1, VecRm::Mem(Mem::rip_label(lbl_sign)))?;
+        asm.orpd(dst, VecRm::Reg(t1))?;
+        asm.jmp_label(lbl_done);
+
+        asm.bind_label(lbl_nan);
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.subsd(dst, VecRm::Reg(x))?;
+        asm.jmp_label(lbl_done);
+
+        asm.bind_label(lbl_ret_x);
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.jmp_label(lbl_done);
+
+        asm.bind_label(lbl_signed_zero);
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.andpd(dst, VecRm::Mem(Mem::rip_label(lbl_sign)))?;
+
+        asm.bind_label(lbl_done);
+    } else {
+        let p_bits = 2.0f32.powi(exp_k).to_bits();
+        let inv_p_bits = 2.0f32.powi(-exp_k).to_bits();
+        let max_exact_bits = 2.0f32.powi(exp_k + 23).to_bits();
+        let inf_bits = f32::INFINITY.to_bits();
+
+        let mut abs_mask = vec![0u8; 16];
+        abs_mask[..4].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        let lbl_abs = asm.add_const_pool(16, abs_mask);
+
+        let mut sign_mask = vec![0u8; 16];
+        sign_mask[..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        let lbl_sign = asm.add_const_pool(16, sign_mask);
+
+        let lbl_inf = asm.add_const_pool(4, inf_bits.to_le_bytes().to_vec());
+        let lbl_p = asm.add_const_pool(4, p_bits.to_le_bytes().to_vec());
+        let lbl_inv_p = asm.add_const_pool(4, inv_p_bits.to_le_bytes().to_vec());
+        let lbl_max_exact = asm.add_const_pool(4, max_exact_bits.to_le_bytes().to_vec());
+
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, x)?;
+        asm.andps(t1, VecRm::Mem(Mem::rip_label(lbl_abs)))?;
+
+        asm.ucomiss(t1, VecRm::Mem(Mem::rip_label(lbl_inf)))?;
+        asm.jcc_label(Cc::P, lbl_nan);
+        asm.jcc_label(Cc::Ae, lbl_nan);
+
+        asm.ucomiss(t1, VecRm::Mem(Mem::rip_label(lbl_p)))?;
+        asm.jcc_label(Cc::B, lbl_ret_x);
+
+        asm.ucomiss(t1, VecRm::Mem(Mem::rip_label(lbl_max_exact)))?;
+        asm.jcc_label(Cc::Ae, lbl_signed_zero);
+
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, t2, x)?;
+        asm.mulss(t2, VecRm::Mem(Mem::rip_label(lbl_inv_p)))?;
+        asm.roundss(t2, VecRm::Reg(t2), 0x0B)?;
+        asm.mulss(t2, VecRm::Mem(Mem::rip_label(lbl_p)))?;
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.subss(dst, VecRm::Reg(t2))?;
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, t1, x)?;
+        asm.andps(t1, VecRm::Mem(Mem::rip_label(lbl_sign)))?;
+        asm.orps(dst, VecRm::Reg(t1))?;
+        asm.jmp_label(lbl_done);
+
+        asm.bind_label(lbl_nan);
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.subss(dst, VecRm::Reg(x))?;
+        asm.jmp_label(lbl_done);
+
+        asm.bind_label(lbl_ret_x);
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.jmp_label(lbl_done);
+
+        asm.bind_label(lbl_signed_zero);
+        emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, x)?;
+        asm.andps(dst, VecRm::Mem(Mem::rip_label(lbl_sign)))?;
+
+        asm.bind_label(lbl_done);
     }
     Ok(())
 }
@@ -3426,794 +3670,6 @@ fn emit_tls_addr(
     }
 }
 
-fn resolve_asm_reg(ctx: &EmitCtx<'_>, inst: Inst, r: AsmRegRef) -> Result<Gpr, CodegenError> {
-    match r {
-        AsmRegRef::Op(op_idx) => gpr_op(ctx.alloc, inst, usize::from(op_idx)),
-        AsmRegRef::Fixed(g) => Ok(g),
-    }
-}
-
-fn resolve_asm_vec_reg(
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    r: AsmVecRegRef,
-) -> Result<VecReg, CodegenError> {
-    match r {
-        AsmVecRegRef::Op(op_idx) => Ok(vec_op(ctx.alloc, inst, usize::from(op_idx))?.0),
-        AsmVecRegRef::Fixed(v) => Ok(v),
-    }
-}
-
-fn resolve_asm_gpr_rm(
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    op: AsmOperand,
-) -> Result<GprRm, CodegenError> {
-    match op {
-        AsmOperand::Reg { reg, .. } => Ok(GprRm::Reg(resolve_asm_reg(ctx, inst, reg)?)),
-        AsmOperand::MemBaseDisp { base, disp, .. } => {
-            Ok(GprRm::Mem(Mem::base(resolve_asm_reg(ctx, inst, base)?, disp)))
-        }
-        _ => Err(CodegenError::unsupported(
-            "inline asm scalar instruction expected GPR or memory operand",
-        )),
-    }
-}
-
-fn resolve_asm_vec_rm(
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    op: AsmOperand,
-) -> Result<VecRm, CodegenError> {
-    match op {
-        AsmOperand::VecReg { reg, .. } => Ok(VecRm::Reg(resolve_asm_vec_reg(ctx, inst, reg)?)),
-        AsmOperand::MemBaseDisp { base, disp, .. } => {
-            Ok(VecRm::Mem(Mem::base(resolve_asm_reg(ctx, inst, base)?, disp)))
-        }
-        _ => Err(CodegenError::unsupported(
-            "inline asm vector instruction expected vector register or memory operand",
-        )),
-    }
-}
-
-fn emit_inline_asm(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    data: &InlineAsmData,
-) -> Result<(), CodegenError> {
-    for ai in &data.insts {
-        match ai {
-            AsmInst::Zero(op) => match op {
-                AsmZeroOp::Nop => asm.nop_len(1),
-                AsmZeroOp::Pause => asm.pause(),
-                AsmZeroOp::Mfence => asm.mfence(),
-                AsmZeroOp::Lfence => asm.lfence(),
-                AsmZeroOp::Sfence => asm.sfence(),
-                AsmZeroOp::Ud2 => asm.ud2(),
-                AsmZeroOp::Int3 => asm.int3(),
-                AsmZeroOp::Cpuid => asm.cpuid(),
-                AsmZeroOp::Rdtsc => asm.rdtsc(),
-                AsmZeroOp::Rdtscp => asm.rdtscp(),
-                AsmZeroOp::Xgetbv => asm.xgetbv(),
-                AsmZeroOp::Cld => asm.cld(),
-                AsmZeroOp::Std => asm.std_flag(),
-                AsmZeroOp::Vzeroupper => asm.vzeroupper(),
-            },
-            AsmInst::Int(imm) => asm.int_imm(*imm),
-            AsmInst::PushImm(imm) => asm.push_imm32(*imm),
-            AsmInst::Unary {
-                op,
-                prefixes,
-                dst,
-                size,
-            } => {
-                let rm = resolve_asm_gpr_rm(ctx, inst, *dst)?;
-                let lock = prefixes.lock;
-                let hle = prefixes.hle_byte();
-                match op {
-                    AsmUnOp::Inc => asm.inc_rm_prefixed(*size, rm, lock, hle)?,
-                    AsmUnOp::Dec => asm.dec_rm_prefixed(*size, rm, lock, hle)?,
-                    AsmUnOp::Neg => asm.neg_prefixed(*size, rm, lock, hle)?,
-                    AsmUnOp::Not => asm.not_prefixed(*size, rm, lock, hle)?,
-                    AsmUnOp::Div | AsmUnOp::Idiv | AsmUnOp::Mul | AsmUnOp::Imul
-                    | AsmUnOp::Bswap | AsmUnOp::Push | AsmUnOp::Pop => {
-                        if !prefixes.is_empty() {
-                            return Err(CodegenError::unsupported(
-                                "inline asm prefix on non-lockable unary instruction",
-                            ));
-                        }
-                        match op {
-                            AsmUnOp::Div => asm.div_r(*size, rm)?,
-                            AsmUnOp::Idiv => asm.idiv_r(*size, rm)?,
-                            AsmUnOp::Mul => asm.mul_r(*size, rm)?,
-                            AsmUnOp::Imul => asm.imul_r(*size, rm)?,
-                            AsmUnOp::Bswap => {
-                                let GprRm::Reg(d) = rm else {
-                                    return Err(CodegenError::unsupported(
-                                        "inline asm bswap requires register operand",
-                                    ));
-                                };
-                                asm.bswap(*size, d)?;
-                            }
-                            AsmUnOp::Push => {
-                                let GprRm::Reg(d) = rm else {
-                                    return Err(CodegenError::unsupported(
-                                        "inline asm push requires register operand",
-                                    ));
-                                };
-                                asm.push(d);
-                            }
-                            AsmUnOp::Pop => {
-                                let GprRm::Reg(d) = rm else {
-                                    return Err(CodegenError::unsupported(
-                                        "inline asm pop requires register operand",
-                                    ));
-                                };
-                                asm.pop(d);
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                }
-            }
-            AsmInst::Imul3 {
-                size,
-                dst,
-                src,
-                imm,
-            } => {
-                let d = resolve_asm_reg(ctx, inst, *dst)?;
-                let s = resolve_asm_reg(ctx, inst, *src)?;
-                asm.imul_rri(*size, d, GprRm::Reg(s), *imm)?;
-            }
-            AsmInst::Binary {
-                op,
-                prefixes,
-                size,
-                dst,
-                src,
-            } => {
-                emit_inline_asm_binary(asm, ctx, inst, *op, *prefixes, *size, *dst, *src)?;
-            }
-            AsmInst::VecBinary {
-                op,
-                width,
-                dst,
-                src,
-            } => {
-                emit_inline_asm_vec_binary(asm, ctx, inst, *op, *width, *dst, *src)?;
-            }
-            AsmInst::VecTernary {
-                op,
-                width,
-                dst,
-                src1,
-                src2,
-            } => {
-                emit_inline_asm_vec_ternary(asm, ctx, inst, *op, *width, *dst, *src1, *src2)?;
-            }
-            AsmInst::VecBinaryImm {
-                op,
-                dst,
-                src,
-                imm,
-                ..
-            } => {
-                let d = resolve_asm_vec_reg(ctx, inst, *dst)?;
-                let rm = resolve_asm_vec_rm(ctx, inst, *src)?;
-                match op {
-                    AsmVecBinImmOp::Pclmulqdq => asm.pclmulqdq(d, rm, *imm)?,
-                    AsmVecBinImmOp::Sha1rnds4 => asm.sha1rnds4(d, rm, *imm)?,
-                    AsmVecBinImmOp::Cmpps => asm.cmpps(d, rm, *imm)?,
-                }
-            }
-            AsmInst::VecTernaryImm {
-                op,
-                width,
-                dst,
-                src1,
-                src2,
-                imm,
-            } => {
-                let d = resolve_asm_vec_reg(ctx, inst, *dst)?;
-                let s1 = resolve_asm_vec_reg(ctx, inst, *src1)?;
-                let s2 = resolve_asm_vec_rm(ctx, inst, *src2)?;
-                match op {
-                    AsmVecTernImmOp::Vpclmulqdq => asm.vpclmulqdq(*width, d, s1, s2, *imm)?,
-                }
-            }
-            AsmInst::VecQuaternary {
-                opcode,
-                width,
-                dst,
-                src1,
-                src2,
-                src3,
-            } => {
-                let d = resolve_asm_vec_reg(ctx, inst, *dst)?;
-                let s1 = resolve_asm_vec_reg(ctx, inst, *src1)?;
-                let s2 = resolve_asm_vec_reg(ctx, inst, *src2)?;
-                let s3 = resolve_asm_vec_reg(ctx, inst, *src3)?;
-                asm.vex_fma4_reg(*width, *opcode, d, s1, s2, s3)?;
-            }
-            AsmInst::Ext(ext) => {
-                let mut rg = |r| resolve_asm_reg(ctx, inst, r);
-                let mut rv = |v| resolve_asm_vec_reg(ctx, inst, v);
-                crate::isel::asm_x86_ext::emit_ext_asm(asm, &mut rg, &mut rv, ext)?;
-            }
-        }
-    }
-    if data.noreturn {
-        asm.ud2();
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_inline_asm_binary(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    op: AsmBinOp,
-    prefixes: AsmPrefixes,
-    size: GprSize,
-    dst: AsmOperand,
-    src: AsmOperand,
-) -> Result<(), CodegenError> {
-    let lock = prefixes.lock;
-    let hle = prefixes.hle_byte();
-    let to_i32 = |v: i64| -> Result<i32, CodegenError> {
-        i32::try_from(v).map_err(|_| {
-            CodegenError::unsupported(&format!("inline asm immediate {v} out of i32 range"))
-        })
-    };
-
-    match op {
-        AsmBinOp::Mov => match (dst, src) {
-            (AsmOperand::Reg { reg: d, .. }, AsmOperand::Reg { reg: s, .. }) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let sg = resolve_asm_reg(ctx, inst, s)?;
-                asm.mov_rr(size, dg, sg)?;
-            }
-            (AsmOperand::Reg { reg: d, .. }, AsmOperand::Imm(v)) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                match size {
-                    GprSize::B64 => {
-                        if let Ok(imm32) = i32::try_from(v) {
-                            asm.mov_ri32(GprSize::B64, dg, imm32);
-                        } else {
-                            asm.mov_ri64(dg, v as u64);
-                        }
-                    }
-                    GprSize::B32 => {
-                        if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&v) {
-                            return Err(CodegenError::unsupported(&format!(
-                                "inline asm 32-bit mov immediate {v} out of range"
-                            )));
-                        }
-                        asm.mov_ri32(GprSize::B32, dg, v as i32);
-                    }
-                    GprSize::B16 => {
-                        if !(i64::from(i16::MIN)..=i64::from(u16::MAX)).contains(&v) {
-                            return Err(CodegenError::unsupported(&format!(
-                                "inline asm 16-bit mov immediate {v} out of range"
-                            )));
-                        }
-                        asm.mov_ri32(GprSize::B16, dg, v as i32);
-                    }
-                    GprSize::B8 => {
-                        if !(i64::from(i8::MIN)..=i64::from(u8::MAX)).contains(&v) {
-                            return Err(CodegenError::unsupported(&format!(
-                                "inline asm 8-bit mov immediate {v} out of range"
-                            )));
-                        }
-                        asm.mov_ri32(GprSize::B8, dg, v as i32);
-                    }
-                }
-            }
-            (
-                AsmOperand::Reg { reg: d, .. },
-                AsmOperand::MemBaseDisp { base, disp, .. },
-            ) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let bg = resolve_asm_reg(ctx, inst, base)?;
-                asm.mov_rm(size, dg, Mem::base(bg, disp))?;
-            }
-            (
-                AsmOperand::MemBaseDisp { base, disp, .. },
-                AsmOperand::Reg { reg: s, .. },
-            ) => {
-                let bg = resolve_asm_reg(ctx, inst, base)?;
-                let sg = resolve_asm_reg(ctx, inst, s)?;
-                asm.mov_mr(size, Mem::base(bg, disp), sg)?;
-            }
-            (AsmOperand::MemBaseDisp { base, disp, .. }, AsmOperand::Imm(v)) => {
-                let bg = resolve_asm_reg(ctx, inst, base)?;
-                asm.mov_mi(size, Mem::base(bg, disp), to_i32(v)?)?;
-            }
-            _ => {
-                return Err(CodegenError::unsupported(
-                    "inline asm mov operand combination",
-                ));
-            }
-        },
-        AsmBinOp::Add
-        | AsmBinOp::Sub
-        | AsmBinOp::And
-        | AsmBinOp::Or
-        | AsmBinOp::Xor
-        | AsmBinOp::Cmp => {
-            let eop = match op {
-                AsmBinOp::Add => EncAluOp::Add,
-                AsmBinOp::Sub => EncAluOp::Sub,
-                AsmBinOp::And => EncAluOp::And,
-                AsmBinOp::Or => EncAluOp::Or,
-                AsmBinOp::Xor => EncAluOp::Xor,
-                AsmBinOp::Cmp => EncAluOp::Cmp,
-                _ => unreachable!(),
-            };
-            match (dst, src) {
-                (AsmOperand::Reg { reg: d, .. }, AsmOperand::Reg { reg: s, .. }) => {
-                    let dg = resolve_asm_reg(ctx, inst, d)?;
-                    let sg = resolve_asm_reg(ctx, inst, s)?;
-                    asm.alu_rr(eop, size, dg, sg)?;
-                }
-                (AsmOperand::Reg { reg: d, .. }, AsmOperand::Imm(v)) => {
-                    let dg = resolve_asm_reg(ctx, inst, d)?;
-                    asm.alu_ri(eop, size, GprRm::Reg(dg), to_i32(v)?)?;
-                }
-                (
-                    AsmOperand::Reg { reg: d, .. },
-                    AsmOperand::MemBaseDisp { base, disp, .. },
-                ) => {
-                    let dg = resolve_asm_reg(ctx, inst, d)?;
-                    let bg = resolve_asm_reg(ctx, inst, base)?;
-                    asm.alu_rm(eop, size, dg, Mem::base(bg, disp))?;
-                }
-                (
-                    AsmOperand::MemBaseDisp { base, disp, .. },
-                    AsmOperand::Reg { reg: s, .. },
-                ) => {
-                    if op == AsmBinOp::Cmp && !prefixes.is_empty() {
-                        return Err(CodegenError::unsupported(
-                            "inline asm prefix on `cmp` instruction",
-                        ));
-                    }
-                    let bg = resolve_asm_reg(ctx, inst, base)?;
-                    let sg = resolve_asm_reg(ctx, inst, s)?;
-                    asm.alu_mr_prefixed(eop, size, Mem::base(bg, disp), sg, lock, hle)?;
-                }
-                (AsmOperand::MemBaseDisp { base, disp, .. }, AsmOperand::Imm(v)) => {
-                    if op == AsmBinOp::Cmp && !prefixes.is_empty() {
-                        return Err(CodegenError::unsupported(
-                            "inline asm prefix on `cmp` instruction",
-                        ));
-                    }
-                    let bg = resolve_asm_reg(ctx, inst, base)?;
-                    asm.alu_ri_prefixed(
-                        eop,
-                        size,
-                        GprRm::Mem(Mem::base(bg, disp)),
-                        to_i32(v)?,
-                        lock,
-                        hle,
-                    )?;
-                }
-                _ => {
-                    return Err(CodegenError::unsupported(
-                        "inline asm ALU operand combination",
-                    ));
-                }
-            }
-        }
-        AsmBinOp::Test => match (dst, src) {
-            (AsmOperand::Reg { reg: d, .. }, AsmOperand::Reg { reg: s, .. }) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let sg = resolve_asm_reg(ctx, inst, s)?;
-                asm.test_rr(size, dg, sg)?;
-            }
-            (AsmOperand::Reg { reg: d, .. }, AsmOperand::Imm(v)) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                asm.test_ri(size, GprRm::Reg(dg), to_i32(v)?)?;
-            }
-            _ => {
-                return Err(CodegenError::unsupported(
-                    "inline asm test operand combination",
-                ));
-            }
-        },
-        AsmBinOp::Shl | AsmBinOp::Shr | AsmBinOp::Sar | AsmBinOp::Rol | AsmBinOp::Ror => {
-            let sop = match op {
-                AsmBinOp::Shl => ShiftOp::Shl,
-                AsmBinOp::Shr => ShiftOp::Shr,
-                AsmBinOp::Sar => ShiftOp::Sar,
-                AsmBinOp::Rol => ShiftOp::Rol,
-                AsmBinOp::Ror => ShiftOp::Ror,
-                _ => unreachable!(),
-            };
-            match (dst, src) {
-                (AsmOperand::Reg { reg: d, .. }, AsmOperand::Imm(v)) => {
-                    let dg = resolve_asm_reg(ctx, inst, d)?;
-                    let count = u8::try_from(v).map_err(|_| {
-                        CodegenError::unsupported(&format!(
-                            "inline asm shift immediate {v} out of u8 range"
-                        ))
-                    })?;
-                    asm.shift_imm(sop, size, GprRm::Reg(dg), count)?;
-                }
-                (AsmOperand::Reg { reg: d, .. }, AsmOperand::Reg { reg: s, .. }) => {
-                    let dg = resolve_asm_reg(ctx, inst, d)?;
-                    let sg = resolve_asm_reg(ctx, inst, s)?;
-                    if sg != Gpr::Rcx {
-                        return Err(CodegenError::unsupported(
-                            "inline asm variable shift requires cl/rcx count",
-                        ));
-                    }
-                    asm.shift_cl(sop, size, GprRm::Reg(dg))?;
-                }
-                _ => {
-                    return Err(CodegenError::unsupported(
-                        "inline asm shift operand combination",
-                    ));
-                }
-            }
-        }
-        AsmBinOp::Imul => match (dst, src) {
-            (AsmOperand::Reg { reg: d, .. }, AsmOperand::Reg { reg: s, .. }) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let sg = resolve_asm_reg(ctx, inst, s)?;
-                asm.imul_rr(size, dg, GprRm::Reg(sg))?;
-            }
-            (AsmOperand::Reg { reg: d, .. }, AsmOperand::Imm(v)) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                asm.imul_rri(size, dg, GprRm::Reg(dg), to_i32(v)?)?;
-            }
-            (
-                AsmOperand::Reg { reg: d, .. },
-                AsmOperand::MemBaseDisp { base, disp, .. },
-            ) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let bg = resolve_asm_reg(ctx, inst, base)?;
-                asm.imul_rr(size, dg, GprRm::Mem(Mem::base(bg, disp)))?;
-            }
-            _ => {
-                return Err(CodegenError::unsupported(
-                    "inline asm imul operand combination",
-                ));
-            }
-        },
-        AsmBinOp::Bts | AsmBinOp::Btr | AsmBinOp::Btc => {
-            let rm = resolve_asm_gpr_rm(ctx, inst, dst)?;
-            match src {
-                AsmOperand::Reg { reg: s, .. } => {
-                    let sg = resolve_asm_reg(ctx, inst, s)?;
-                    match op {
-                        AsmBinOp::Bts => asm.bts_rr_prefixed(size, rm, sg, lock, hle)?,
-                        AsmBinOp::Btr => asm.btr_rr_prefixed(size, rm, sg, lock, hle)?,
-                        AsmBinOp::Btc => asm.btc_rr_prefixed(size, rm, sg, lock, hle)?,
-                        _ => unreachable!(),
-                    }
-                }
-                AsmOperand::Imm(v) => {
-                    let imm = u8::try_from(v).map_err(|_| {
-                        CodegenError::unsupported(&format!(
-                            "inline asm bit-test immediate {v} out of u8 range"
-                        ))
-                    })?;
-                    match op {
-                        AsmBinOp::Bts => asm.bts_ri_prefixed(size, rm, imm, lock, hle)?,
-                        AsmBinOp::Btr => asm.btr_ri_prefixed(size, rm, imm, lock, hle)?,
-                        AsmBinOp::Btc => asm.btc_ri_prefixed(size, rm, imm, lock, hle)?,
-                        _ => unreachable!(),
-                    }
-                }
-                _ => {
-                    return Err(CodegenError::unsupported(
-                        "inline asm bts/btr/btc operand combination",
-                    ));
-                }
-            }
-        }
-        AsmBinOp::Xchg => match (dst, src) {
-            (AsmOperand::Reg { reg: d, .. }, AsmOperand::Reg { reg: s, .. }) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let sg = resolve_asm_reg(ctx, inst, s)?;
-                asm.xchg_rm_prefixed(size, dg, GprRm::Reg(sg), lock, hle)?;
-            }
-            (
-                AsmOperand::MemBaseDisp { base, disp, .. },
-                AsmOperand::Reg { reg: s, .. },
-            ) => {
-                let bg = resolve_asm_reg(ctx, inst, base)?;
-                let sg = resolve_asm_reg(ctx, inst, s)?;
-                asm.xchg_rm_prefixed(size, sg, GprRm::Mem(Mem::base(bg, disp)), lock, hle)?;
-            }
-            (
-                AsmOperand::Reg { reg: d, .. },
-                AsmOperand::MemBaseDisp { base, disp, .. },
-            ) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let bg = resolve_asm_reg(ctx, inst, base)?;
-                asm.xchg_rm_prefixed(size, dg, GprRm::Mem(Mem::base(bg, disp)), lock, hle)?;
-            }
-            _ => {
-                return Err(CodegenError::unsupported(
-                    "inline asm xchg operand combination",
-                ));
-            }
-        },
-        AsmBinOp::Xadd | AsmBinOp::Cmpxchg => {
-            let AsmOperand::Reg { reg: s, .. } = src else {
-                return Err(CodegenError::unsupported(
-                    "inline asm xadd/cmpxchg source must be a register",
-                ));
-            };
-            let rm = resolve_asm_gpr_rm(ctx, inst, dst)?;
-            let sg = resolve_asm_reg(ctx, inst, s)?;
-            if op == AsmBinOp::Xadd {
-                asm.xadd_prefixed(size, rm, sg, lock, hle)?;
-            } else {
-                asm.cmpxchg_prefixed(size, rm, sg, lock, hle)?;
-            }
-        }
-        AsmBinOp::Popcnt | AsmBinOp::Lzcnt | AsmBinOp::Tzcnt | AsmBinOp::Bsf | AsmBinOp::Bsr => {
-            let (dg, rm) = match (dst, src) {
-                (AsmOperand::Reg { reg: d, .. }, AsmOperand::Reg { reg: s, .. }) => {
-                    (resolve_asm_reg(ctx, inst, d)?, GprRm::Reg(resolve_asm_reg(ctx, inst, s)?))
-                }
-                (
-                    AsmOperand::Reg { reg: d, .. },
-                    AsmOperand::MemBaseDisp { base, disp, .. },
-                ) => (
-                    resolve_asm_reg(ctx, inst, d)?,
-                    GprRm::Mem(Mem::base(resolve_asm_reg(ctx, inst, base)?, disp)),
-                ),
-                _ => {
-                    return Err(CodegenError::unsupported(
-                        "inline asm bit-op operand combination",
-                    ));
-                }
-            };
-            match op {
-                AsmBinOp::Popcnt => asm.popcnt(size, dg, rm)?,
-                AsmBinOp::Lzcnt => asm.lzcnt(size, dg, rm)?,
-                AsmBinOp::Tzcnt => asm.tzcnt(size, dg, rm)?,
-                AsmBinOp::Bsf => asm.bsf(size, dg, rm)?,
-                AsmBinOp::Bsr => asm.bsr(size, dg, rm)?,
-                _ => unreachable!(),
-            }
-        }
-        AsmBinOp::Lea => match (dst, src) {
-            (
-                AsmOperand::Reg { reg: d, .. },
-                AsmOperand::MemBaseDisp { base, disp, .. },
-            ) => {
-                let dg = resolve_asm_reg(ctx, inst, d)?;
-                let bg = resolve_asm_reg(ctx, inst, base)?;
-                asm.lea(size, dg, Mem::base(bg, disp))?;
-            }
-            _ => {
-                return Err(CodegenError::unsupported(
-                    "inline asm lea requires reg, [base + disp]",
-                ));
-            }
-        },
-    }
-    Ok(())
-}
-
-fn emit_inline_asm_vec_binary(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    op: AsmVecBinOp,
-    width: VecWidth,
-    dst: AsmOperand,
-    src: AsmOperand,
-) -> Result<(), CodegenError> {
-    match op {
-        AsmVecBinOp::Pmovmskb => {
-            let (AsmOperand::Reg { reg: dg, .. }, AsmOperand::VecReg { reg: sv, .. }) = (dst, src)
-            else {
-                return Err(CodegenError::unsupported(
-                    "inline asm pmovmskb operand combination",
-                ));
-            };
-            asm.pmovmskb(
-                resolve_asm_reg(ctx, inst, dg)?,
-                resolve_asm_vec_reg(ctx, inst, sv)?,
-            )?;
-        }
-        AsmVecBinOp::Vpmovmskb => {
-            let (AsmOperand::Reg { reg: dg, .. }, AsmOperand::VecReg { reg: sv, .. }) = (dst, src)
-            else {
-                return Err(CodegenError::unsupported(
-                    "inline asm vpmovmskb operand combination",
-                ));
-            };
-            asm.vpmovmskb(
-                width,
-                resolve_asm_reg(ctx, inst, dg)?,
-                resolve_asm_vec_reg(ctx, inst, sv)?,
-            )?;
-        }
-        AsmVecBinOp::Movdqa
-        | AsmVecBinOp::Movdqu
-        | AsmVecBinOp::Movaps
-        | AsmVecBinOp::Movups
-        | AsmVecBinOp::Movsd
-        | AsmVecBinOp::Movss
-        | AsmVecBinOp::Vmovdqa
-        | AsmVecBinOp::Vmovdqu
-        | AsmVecBinOp::Vmovaps
-        | AsmVecBinOp::Vmovups => match (dst, src) {
-            (AsmOperand::VecReg { reg: dv, .. }, src_op) => {
-                let d = resolve_asm_vec_reg(ctx, inst, dv)?;
-                let rm = resolve_asm_vec_rm(ctx, inst, src_op)?;
-                match op {
-                    AsmVecBinOp::Movdqa => asm.movdqa_rm(d, rm)?,
-                    AsmVecBinOp::Movdqu => asm.movdqu_rm(d, rm)?,
-                    AsmVecBinOp::Movaps => asm.movaps_rm(d, rm)?,
-                    AsmVecBinOp::Movups => asm.movups_rm(d, rm)?,
-                    AsmVecBinOp::Movsd => asm.movsd_rm(d, rm)?,
-                    AsmVecBinOp::Movss => asm.movss_rm(d, rm)?,
-                    AsmVecBinOp::Vmovdqa => asm.vmovdqa_rm(width, d, rm)?,
-                    AsmVecBinOp::Vmovdqu => asm.vmovdqu_rm(width, d, rm)?,
-                    AsmVecBinOp::Vmovaps => asm.vmovaps_rm(width, d, rm)?,
-                    AsmVecBinOp::Vmovups => asm.vmovups_rm(width, d, rm)?,
-                    _ => unreachable!(),
-                }
-            }
-            (AsmOperand::MemBaseDisp { base, disp, .. }, AsmOperand::VecReg { reg: sv, .. }) => {
-                let mem = Mem::base(resolve_asm_reg(ctx, inst, base)?, disp);
-                let s = resolve_asm_vec_reg(ctx, inst, sv)?;
-                match op {
-                    AsmVecBinOp::Movdqa => asm.movdqa_mr(mem, s)?,
-                    AsmVecBinOp::Movdqu => asm.movdqu_mr(mem, s)?,
-                    AsmVecBinOp::Movaps => asm.movaps_mr(mem, s)?,
-                    AsmVecBinOp::Movups => asm.movups_mr(mem, s)?,
-                    AsmVecBinOp::Movsd => asm.movsd_mr(mem, s)?,
-                    AsmVecBinOp::Movss => asm.movss_mr(mem, s)?,
-                    AsmVecBinOp::Vmovdqa => asm.vmovdqa_mr(width, mem, s)?,
-                    AsmVecBinOp::Vmovdqu => asm.vmovdqu_mr(width, mem, s)?,
-                    AsmVecBinOp::Vmovaps => asm.vmovaps_mr(width, mem, s)?,
-                    AsmVecBinOp::Vmovups => asm.vmovups_mr(width, mem, s)?,
-                    _ => unreachable!(),
-                }
-            }
-            _ => {
-                return Err(CodegenError::unsupported(
-                    "inline asm vector move operand combination",
-                ));
-            }
-        },
-        _ => {
-            let AsmOperand::VecReg { reg: dv, .. } = dst else {
-                return Err(CodegenError::unsupported(
-                    "inline asm SSE vector op requires xmm destination",
-                ));
-            };
-            let d = resolve_asm_vec_reg(ctx, inst, dv)?;
-            let rm = resolve_asm_vec_rm(ctx, inst, src)?;
-            match op {
-                AsmVecBinOp::Pcmpeqb => asm.pcmpeqb(d, rm)?,
-                AsmVecBinOp::Pcmpeqw => asm.pcmpeqw(d, rm)?,
-                AsmVecBinOp::Pcmpeqd => asm.pcmpeqd(d, rm)?,
-                AsmVecBinOp::Pcmpeqq => asm.pcmpeqq(d, rm)?,
-                AsmVecBinOp::Pxor => asm.pxor(d, rm)?,
-                AsmVecBinOp::Por => asm.por(d, rm)?,
-                AsmVecBinOp::Pand => asm.pand(d, rm)?,
-                AsmVecBinOp::Pandn => asm.pandn(d, rm)?,
-                AsmVecBinOp::Paddb => asm.paddb(d, rm)?,
-                AsmVecBinOp::Paddw => asm.paddw(d, rm)?,
-                AsmVecBinOp::Paddd => asm.paddd(d, rm)?,
-                AsmVecBinOp::Paddq => asm.paddq(d, rm)?,
-                AsmVecBinOp::Psubb => asm.psubb(d, rm)?,
-                AsmVecBinOp::Psubw => asm.psubw(d, rm)?,
-                AsmVecBinOp::Psubd => asm.psubd(d, rm)?,
-                AsmVecBinOp::Psubq => asm.psubq(d, rm)?,
-                AsmVecBinOp::Pmulhuw => asm.pmulhuw(d, rm)?,
-                AsmVecBinOp::Pmulhw => asm.pmulhw(d, rm)?,
-                AsmVecBinOp::Pmaddwd => asm.pmaddwd(d, rm)?,
-                AsmVecBinOp::Pmaddubsw => asm.pmaddubsw(d, rm)?,
-                AsmVecBinOp::Psadbw => asm.psadbw(d, rm)?,
-                AsmVecBinOp::Packsswb => asm.packsswb(d, rm)?,
-                AsmVecBinOp::Packuswb => asm.packuswb(d, rm)?,
-                AsmVecBinOp::Packssdw => asm.packssdw(d, rm)?,
-                AsmVecBinOp::Packusdw => asm.packusdw(d, rm)?,
-                AsmVecBinOp::Pshufb => asm.pshufb(d, rm)?,
-                AsmVecBinOp::Sha1nexte => asm.sha1nexte(d, rm)?,
-                AsmVecBinOp::Sha1msg1 => asm.sha1msg1(d, rm)?,
-                AsmVecBinOp::Sha1msg2 => asm.sha1msg2(d, rm)?,
-                AsmVecBinOp::Sha256msg1 => asm.sha256msg1(d, rm)?,
-                AsmVecBinOp::Sha256msg2 => asm.sha256msg2(d, rm)?,
-                AsmVecBinOp::Sha256rnds2 => asm.sha256rnds2(d, rm)?,
-                AsmVecBinOp::Addss => asm.addss(d, rm)?,
-                AsmVecBinOp::Addsd => asm.addsd(d, rm)?,
-                AsmVecBinOp::Subss => asm.subss(d, rm)?,
-                AsmVecBinOp::Subsd => asm.subsd(d, rm)?,
-                AsmVecBinOp::Mulss => asm.mulss(d, rm)?,
-                AsmVecBinOp::Mulsd => asm.mulsd(d, rm)?,
-                AsmVecBinOp::Divss => asm.divss(d, rm)?,
-                AsmVecBinOp::Divsd => asm.divsd(d, rm)?,
-                AsmVecBinOp::Sqrtss => asm.sqrtss(d, rm)?,
-                AsmVecBinOp::Sqrtsd => asm.sqrtsd(d, rm)?,
-                AsmVecBinOp::Minss => asm.minss(d, rm)?,
-                AsmVecBinOp::Minsd => asm.minsd(d, rm)?,
-                AsmVecBinOp::Maxss => asm.maxss(d, rm)?,
-                AsmVecBinOp::Maxsd => asm.maxsd(d, rm)?,
-                AsmVecBinOp::Ucomiss => asm.ucomiss(d, rm)?,
-                AsmVecBinOp::Ucomisd => asm.ucomisd(d, rm)?,
-                AsmVecBinOp::Minps => asm.minps(d, rm)?,
-                AsmVecBinOp::Maxps => asm.maxps(d, rm)?,
-                AsmVecBinOp::Cvtps2dq => asm.cvtps2dq(d, rm)?,
-                AsmVecBinOp::Phminposuw => asm.phminposuw(d, rm)?,
-                AsmVecBinOp::Pmulhrsw => asm.pmulhrsw(d, rm)?,
-                AsmVecBinOp::Vcvtps2dq => asm.vcvtps2dq(width, d, rm)?,
-                _ => unreachable!(),
-            }
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_inline_asm_vec_ternary(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    op: AsmVecTernOp,
-    width: VecWidth,
-    dst: AsmVecRegRef,
-    src1: AsmVecRegRef,
-    src2: AsmOperand,
-) -> Result<(), CodegenError> {
-    let d = resolve_asm_vec_reg(ctx, inst, dst)?;
-    let s1 = resolve_asm_vec_reg(ctx, inst, src1)?;
-    let s2 = resolve_asm_vec_rm(ctx, inst, src2)?;
-    match op {
-        AsmVecTernOp::Vpcmpeqb => asm.vpcmpeqb(width, d, s1, s2)?,
-        AsmVecTernOp::Vpcmpeqw => asm.vpcmpeqw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpcmpeqd => asm.vpcmpeqd(width, d, s1, s2)?,
-        AsmVecTernOp::Vpcmpeqq => asm.vpcmpeqq(width, d, s1, s2)?,
-        AsmVecTernOp::Vpxor => asm.vpxor(width, d, s1, s2)?,
-        AsmVecTernOp::Vpor => asm.vpor(width, d, s1, s2)?,
-        AsmVecTernOp::Vpand => asm.vpand(width, d, s1, s2)?,
-        AsmVecTernOp::Vpandn => asm.vpandn(width, d, s1, s2)?,
-        AsmVecTernOp::Vpaddb => asm.vpaddb(width, d, s1, s2)?,
-        AsmVecTernOp::Vpaddw => asm.vpaddw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpaddd => asm.vpaddd(width, d, s1, s2)?,
-        AsmVecTernOp::Vpaddq => asm.vpaddq(width, d, s1, s2)?,
-        AsmVecTernOp::Vpsubb => asm.vpsubb(width, d, s1, s2)?,
-        AsmVecTernOp::Vpsubw => asm.vpsubw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpsubd => asm.vpsubd(width, d, s1, s2)?,
-        AsmVecTernOp::Vpsubq => asm.vpsubq(width, d, s1, s2)?,
-        AsmVecTernOp::Vpmulh { unsigned: true } => asm.vpmulhuw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpmulh { unsigned: false } => asm.vpmulhw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpmadd { ub_sw: false } => asm.vpmaddwd(width, d, s1, s2)?,
-        AsmVecTernOp::Vpmadd { ub_sw: true } => asm.vpmaddubsw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpsadbw => asm.vpsadbw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpack { signed: true, to_byte: true } => asm.vpacksswb(width, d, s1, s2)?,
-        AsmVecTernOp::Vpack { signed: false, to_byte: true } => asm.vpackuswb(width, d, s1, s2)?,
-        AsmVecTernOp::Vpack { signed: true, to_byte: false } => asm.vpackssdw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpack { signed: false, to_byte: false } => asm.vpackusdw(width, d, s1, s2)?,
-        AsmVecTernOp::Vperm { float: false } => asm.vpermd(d, s1, s2)?,
-        AsmVecTernOp::Vperm { float: true } => asm.vpermps(d, s1, s2)?,
-        AsmVecTernOp::Vminps => asm.vminps(width, d, s1, s2)?,
-        AsmVecTernOp::Vmaxps => asm.vmaxps(width, d, s1, s2)?,
-        AsmVecTernOp::Vpmulhrsw => asm.vpmulhrsw(width, d, s1, s2)?,
-        AsmVecTernOp::Vpermi2 { word: false } => {
-            asm.evex_vpermi2b(crate::enc::EvexConfig::new(width), d, s1, s2)?;
-        }
-        AsmVecTernOp::Vpermi2 { word: true } => {
-            asm.evex_vpermi2w(crate::enc::EvexConfig::new(width), d, s1, s2)?;
-        }
-        AsmVecTernOp::Vpshufb => asm.vpshufb(width, d, s1, s2)?,
-        AsmVecTernOp::Fma3 { opcode, double, scalar } => {
-            let eff_w = if scalar { VecWidth::V128 } else { width };
-            asm.vex_fma3(eff_w, opcode, double, d, s1, s2)?;
-        }
-    }
-    Ok(())
-}
+#[path = "inline_asm.rs"]
+mod inline_asm;
+use inline_asm::emit_inline_asm;

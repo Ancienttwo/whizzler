@@ -3,13 +3,15 @@
 
 use std::path::Path;
 
-use super::engine::{driver_fit, seek};
+use super::engine::{check_core_abi, driver_fit, seek};
 use super::pick::{resolve, toolchain_file_near, Remember};
 use super::ToolchainPick;
 use crate::chores::version::BuildStamp;
 use crate::envplan::user_child_env;
 use crate::seams::{Ctx, ToolchainView};
-use crate::toolfacts::plugin_file::{driver_tag_of, read_vv_marker, sysroot_driver_tags, VersionMarker};
+use crate::toolfacts::plugin_file::{
+    driver_tag_of, read_vv_marker, seek_plugin_for_sysroot, sysroot_driver_tags, VersionMarker,
+};
 use crate::voice::lines;
 
 const UNRESOLVED: &str = "unresolved";
@@ -17,40 +19,63 @@ const NOTHING_TO_MATCH: &str = "no plugin to match";
 
 pub(super) fn survey(ctx: &Ctx) -> Option<ToolchainView> {
     let env = user_child_env();
-    let (plugin, _) = seek(ctx, false);
-    let marker = plugin.as_deref().and_then(read_vv_marker);
-    let skew = marker.as_ref().and_then(|m| skew_note(m, &BuildStamp::of_this_build(&ctx.self_exe).toolchains));
-    let view = match resolve(ctx, &env, plugin.as_deref(), Remember::No) {
+    let (initial_plugin, _) = seek(ctx, false);
+    let view = match resolve(ctx, &env, initial_plugin.as_deref(), Remember::No) {
         Ok(pick) => {
-            let plugin_match = match plugin.as_deref() {
-                Some(path) => match_note(path, marker.as_ref(), &pick),
+            let sysroot_drivers = sysroot_driver_tags(&pick.sysroot);
+            let explicit = ctx.knobs.plugin.as_ref().or(ctx.knobs.v2_plugin.as_ref()).map(|p| ctx.cwd.join(p));
+            let matched = seek_plugin_for_sysroot(
+                explicit.as_deref(),
+                &ctx.self_exe,
+                &ctx.home,
+                &sysroot_drivers,
+                Some(&pick),
+            )
+            .found
+            .map(|(path, _)| path)
+            .or(initial_plugin);
+            let marker = matched.as_deref().and_then(read_vv_marker);
+            let skew = marker.as_ref().and_then(|m| skew_note(m, &BuildStamp::of_this_build(&ctx.self_exe).toolchains));
+            let plugin_match = match matched.as_deref() {
+                Some(path) => match_note(path, &ctx.home, &sysroot_drivers, marker.as_ref(), &pick),
                 None => Ok(NOTHING_TO_MATCH.to_string()),
             };
             ToolchainView {
                 active: pick.display_name(),
                 source: pick.source.clone(),
                 toolchain_file: pick.toolchain_file.clone(),
-                plugin,
+                plugin: matched,
                 plugin_match,
                 skew,
             }
         }
-        Err(said) => ToolchainView {
-            active: UNRESOLVED.to_string(),
-            source: said.text.clone(),
-            toolchain_file: toolchain_file_near(&ctx.cwd).map(|(path, _)| path),
-            plugin,
-            plugin_match: Err(said.text),
-            skew,
-        },
+        Err(said) => {
+            let marker = initial_plugin.as_deref().and_then(read_vv_marker);
+            let skew = marker.as_ref().and_then(|m| skew_note(m, &BuildStamp::of_this_build(&ctx.self_exe).toolchains));
+            ToolchainView {
+                active: UNRESOLVED.to_string(),
+                source: said.text.clone(),
+                toolchain_file: toolchain_file_near(&ctx.cwd).map(|(path, _)| path),
+                plugin: initial_plugin,
+                plugin_match: Err(said.text),
+                skew,
+            }
+        }
     };
     Some(view)
 }
 
-fn match_note(plugin: &Path, marker: Option<&VersionMarker>, pick: &ToolchainPick) -> Result<String, String> {
+fn match_note(
+    plugin: &Path,
+    home: &Path,
+    sysroot_drivers: &[String],
+    marker: Option<&VersionMarker>,
+    pick: &ToolchainPick,
+) -> Result<String, String> {
+    check_core_abi(plugin, home)?;
     let linked_driver = driver_tag_of(plugin);
     let active = pick.display_name();
-    match driver_fit(linked_driver.as_deref(), &sysroot_driver_tags(&pick.sysroot), marker, pick) {
+    match driver_fit(linked_driver.as_deref(), sysroot_drivers, marker, pick) {
         Ok(()) => {
             let built_for = marker.map(|m| m.toolchain.clone()).or(linked_driver).unwrap_or_else(|| "the plugin".to_string());
             Ok(format!("{built_for} matches {active}"))

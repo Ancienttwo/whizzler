@@ -369,7 +369,7 @@ fn build_abbrev() -> Vec<u8> {
         &mut out,
         ABBREV_SUBPROGRAM_EXTERNAL_NO_FB,
         DW_TAG_SUBPROGRAM,
-        DW_CHILDREN_YES,
+        DW_CHILDREN_NO,
         &[
             (DW_AT_LOW_PC, DW_FORM_ADDR),
             (DW_AT_HIGH_PC, DW_FORM_DATA4),
@@ -384,7 +384,7 @@ fn build_abbrev() -> Vec<u8> {
         &mut out,
         ABBREV_SUBPROGRAM_LOCAL_NO_FB,
         DW_TAG_SUBPROGRAM,
-        DW_CHILDREN_YES,
+        DW_CHILDREN_NO,
         &[
             (DW_AT_LOW_PC, DW_FORM_ADDR),
             (DW_AT_HIGH_PC, DW_FORM_DATA4),
@@ -1199,7 +1199,9 @@ fn build_info<'a>(
             bytes.extend_from_slice(&0u32.to_le_bytes());
         }
 
-        bytes.push(0); // end subprogram children
+        if has_local_vars {
+            bytes.push(0); // end subprogram children
+        }
     }
 
     bytes.push(0); // end CU children
@@ -1247,6 +1249,7 @@ fn encode_location_expr(arch: Arch, loc: &DebugLocation) -> Vec<u8> {
             expr.push(match arch {
                 Arch::X86_64 => DW_OP_BREG7,
                 Arch::AArch64 => DW_OP_BREG31,
+                Arch::Wasm32 => unreachable!("wasm32 does not emit native DWARF in wz-obj"),
             });
             write_sleb128(&mut expr, i64::from(offset));
         }
@@ -1646,7 +1649,7 @@ mod tests {
                 DwarfVersion::V5 => 12usize,
             };
             let mut depth = 0usize;
-            let mut subprograms: Vec<(u64, Option<Vec<u8>>)> = Vec::new();
+            let mut subprograms: Vec<(u64, bool, Option<Vec<u8>>)> = Vec::new();
             while pos < info_bytes.len() {
                 let code = read_uleb128(info_bytes, &mut pos);
                 if code == 0 {
@@ -1686,7 +1689,7 @@ mod tests {
                     }
                 }
                 if tag == DW_TAG_SUBPROGRAM {
-                    subprograms.push((code, frame_base));
+                    subprograms.push((code, has_children, frame_base));
                 }
                 if has_children {
                     depth += 1;
@@ -1697,10 +1700,18 @@ mod tests {
             assert_eq!(
                 subprograms,
                 vec![
-                    (ABBREV_SUBPROGRAM_EXTERNAL, Some(vec![DW_OP_CALL_FRAME_CFA])),
-                    (ABBREV_SUBPROGRAM_LOCAL, Some(vec![DW_OP_CALL_FRAME_CFA])),
-                    (ABBREV_SUBPROGRAM_EXTERNAL_NO_FB, None),
-                    (ABBREV_SUBPROGRAM_LOCAL_NO_FB, None),
+                    (
+                        ABBREV_SUBPROGRAM_EXTERNAL,
+                        true,
+                        Some(vec![DW_OP_CALL_FRAME_CFA]),
+                    ),
+                    (
+                        ABBREV_SUBPROGRAM_LOCAL,
+                        true,
+                        Some(vec![DW_OP_CALL_FRAME_CFA]),
+                    ),
+                    (ABBREV_SUBPROGRAM_EXTERNAL_NO_FB, false, None),
+                    (ABBREV_SUBPROGRAM_LOCAL_NO_FB, false, None),
                 ]
             );
         }

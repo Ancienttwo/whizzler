@@ -39,6 +39,24 @@ pub struct AssembledCode {
     pub label_offsets: Vec<u32>,
 }
 
+/// PC-relative fixup referencing an externalized constant pool entry (`pool_idx`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ExternalConstPoolFixup {
+    pub offset: u32,
+    pub pool_idx: u32,
+    pub addend: i32,
+    pub imm_bytes: u8,
+}
+
+/// Finalized machine code with constant pool entries separated out of `.text` so the
+/// module compiler can deduplicate and emit them into `.rodata` / literal sections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssembledCodeSplit {
+    pub code: AssembledCode,
+    pub const_pool: Vec<ConstantPoolEntry>,
+    pub const_pool_fixups: Vec<ExternalConstPoolFixup>,
+}
+
 /// Stateful x86-64 function assembler built on top of [`Encoder`].
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {
@@ -341,6 +359,26 @@ impl Assembler {
     /// and PIC jump tables, patches all local fixups, and translates symbol fixups
     /// into target-accurate `wz_obj::Relocation` records.
     pub fn finish(self, format: ObjectFormat) -> Result<AssembledCode, EncodeError> {
+        Ok(self.finish_impl(format, false, false)?.code)
+    }
+
+    /// Finalizes machine code with constant pools separated out of `.text` into
+    /// [`AssembledCodeSplit::const_pool`] + [`AssembledCodeSplit::const_pool_fixups`],
+    /// and uses 1-byte alignment when `opt_size` is set.
+    pub fn finish_split(
+        self,
+        format: ObjectFormat,
+        opt_size: bool,
+    ) -> Result<AssembledCodeSplit, EncodeError> {
+        self.finish_impl(format, true, opt_size)
+    }
+
+    fn finish_impl(
+        self,
+        format: ObjectFormat,
+        external_const_pool: bool,
+        opt_size: bool,
+    ) -> Result<AssembledCodeSplit, EncodeError> {
         if let Some(err) = self.deferred_err {
             return Err(err);
         }
@@ -619,18 +657,26 @@ impl Assembler {
             }
         }
 
-        // Emit deduplicated aligned constant pool after the function body.
-        for cp in &self.const_pool {
-            let align = cp.align as usize;
-            let rem = code.len() & (align - 1);
-            if rem != 0 {
-                code.resize(code.len() + (align - rem), 0x00);
+        // Map each constant pool label to its pool index when externalizing to `.rodata`.
+        let mut const_pool_label_idx: Vec<Option<u32>> = vec![None; label_count];
+        if external_const_pool {
+            for (idx, cp) in self.const_pool.iter().enumerate() {
+                const_pool_label_idx[cp.label.0 as usize] = Some(idx as u32);
             }
-            label_offsets[cp.label.0 as usize] = code.len() as u32;
-            code.extend_from_slice(&cp.bytes);
+        } else {
+            // Emit deduplicated aligned constant pool after the function body.
+            for cp in &self.const_pool {
+                let align = cp.align as usize;
+                let rem = code.len() & (align - 1);
+                if rem != 0 {
+                    code.resize(code.len() + (align - rem), 0x00);
+                }
+                label_offsets[cp.label.0 as usize] = code.len() as u32;
+                code.extend_from_slice(&cp.bytes);
+            }
         }
 
-        // Emit 4-byte aligned PIC 32-bit relative jump tables after the constant pool.
+        // Emit 4-byte aligned PIC 32-bit relative jump tables after the function body.
         for jt in &self.jump_tables {
             let rem = code.len() & 3;
             if rem != 0 {
@@ -649,6 +695,7 @@ impl Assembler {
 
         // Patch all local fixups and convert symbol fixups into `wz_obj::Relocation`.
         let mut relocs = Vec::new();
+        let mut const_pool_fixups = Vec::new();
         for fixup in resolved_fixups {
             match fixup {
                 ResolvedFixup::Rel8 { offset, label } => {
@@ -672,13 +719,22 @@ impl Assembler {
                     addend,
                     imm_bytes,
                 } => {
-                    let target_off = label_offsets[label.0 as usize];
-                    let next_pc = i64::from(offset) + 4 + i64::from(imm_bytes);
-                    let disp = i64::from(target_off) - next_pc + i64::from(addend);
-                    let disp32 = i32::try_from(disp)
-                        .map_err(|_| EncodeError::DisplacementOverflow { label, disp })?;
-                    let pos = offset as usize;
-                    code[pos..pos + 4].copy_from_slice(&disp32.to_le_bytes());
+                    if let Some(pool_idx) = const_pool_label_idx[label.0 as usize] {
+                        const_pool_fixups.push(ExternalConstPoolFixup {
+                            offset,
+                            pool_idx,
+                            addend,
+                            imm_bytes,
+                        });
+                    } else {
+                        let target_off = label_offsets[label.0 as usize];
+                        let next_pc = i64::from(offset) + 4 + i64::from(imm_bytes);
+                        let disp = i64::from(target_off) - next_pc + i64::from(addend);
+                        let disp32 = i32::try_from(disp)
+                            .map_err(|_| EncodeError::DisplacementOverflow { label, disp })?;
+                        let pos = offset as usize;
+                        code[pos..pos + 4].copy_from_slice(&disp32.to_le_bytes());
+                    }
                 }
                 ResolvedFixup::Sym(fixup) => {
                     relocs.push(translate_sym_reloc(format, fixup)?);
@@ -686,21 +742,56 @@ impl Assembler {
             }
         }
 
-        let max_const_pool_align = self
-            .const_pool
-            .iter()
-            .map(|cp| cp.align)
-            .max()
-            .unwrap_or(16)
-            .max(16);
+        let align = if external_const_pool {
+            if opt_size {
+                1
+            } else {
+                16
+            }
+        } else {
+            self.const_pool
+                .iter()
+                .map(|cp| cp.align)
+                .max()
+                .unwrap_or(16)
+                .max(16)
+        };
 
-        Ok(AssembledCode {
-            bytes: code,
-            relocs,
-            align: max_const_pool_align,
-            label_offsets,
+        let out_pool = if external_const_pool {
+            self.const_pool
+        } else {
+            Vec::new()
+        };
+
+        Ok(AssembledCodeSplit {
+            code: AssembledCode {
+                bytes: code,
+                relocs,
+                align,
+                label_offsets,
+            },
+            const_pool: out_pool,
+            const_pool_fixups,
         })
     }
+}
+
+/// Translates an externalized constant pool PC-relative fixup against its assigned object symbol.
+pub(crate) fn translate_const_pool_reloc(
+    format: ObjectFormat,
+    fixup: ExternalConstPoolFixup,
+    sym: SymRef,
+) -> Result<Relocation, EncodeError> {
+    translate_sym_reloc(
+        format,
+        RelocFixup {
+            offset: fixup.offset,
+            sym,
+            reloc: SymReloc::PcRel,
+            addend: i64::from(fixup.addend),
+            imm_bytes: fixup.imm_bytes,
+        },
+    )
 }
 
 struct RelaxableJump {

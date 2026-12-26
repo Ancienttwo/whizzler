@@ -15,7 +15,11 @@ use crate::poolmap::{HAIL_TIMEOUT, dismiss_crew};
 use crate::seams::{Ctx, RunCode};
 use crate::surface::parse::Matches;
 use crate::toolfacts::host_triple;
-use crate::toolfacts::plugin_file::{BACKEND_DIR, vv_marker_beside};
+use crate::toolfacts::plugin_file::{
+    BACKEND_DIR, CoreManifest, DEFAULT_CORE_ABI_VERSION, adapters_manifest_path, core_lib_path,
+    home_plugin_slots, read_core_manifest, seek_whizzlerd_for_plugin, vv_marker_beside,
+    write_core_manifest,
+};
 use crate::toolfacts::run::{exe_leaf, find_program, run_bounded};
 use crate::toolfacts::rustup::{RUSTUP_ASK_SPAN, compiler_banner};
 use crate::toolfacts::write_vv_marker;
@@ -102,7 +106,7 @@ fn digest_of(path: &Path) -> io::Result<String> {
     Ok(sink.0.hex())
 }
 
-fn find_system_tool(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_system_tool(name: &str) -> Option<PathBuf> {
     if let Some(found) = find_program(name) {
         return Some(found);
     }
@@ -145,8 +149,20 @@ fn curl_release_listing(url: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|_| format!("{url} did not return text"))
 }
 
-fn download_release_part(url: &str, dest: &Path, limits: TransferLimits) -> Result<(), String> {
+pub(crate) fn download_release_part(url: &str, dest: &Path, limits: TransferLimits) -> Result<(), String> {
+    download_release_part_capped(url, dest, limits, None)
+}
+
+pub(crate) fn download_release_part_capped(
+    url: &str,
+    dest: &Path,
+    limits: TransferLimits,
+    max_bytes: Option<u64>,
+) -> Result<(), String> {
     let mut cmd = bounded_curl(limits)?;
+    if let Some(cap) = max_bytes {
+        cmd.arg("--max-filesize").arg(cap.to_string());
+    }
     cmd.arg("-o").arg(dest).arg(url);
     let complaint = match run_bounded(&mut cmd, limits.total + Duration::from_secs(5)) {
         Ok(out) if out.status.success() => return Ok(()),
@@ -201,7 +217,9 @@ impl Drop for Scratch {
     }
 }
 
-/// Every file of the unpacked release, relative to its top (`bin/…`, `backend/…`, `manifest.json`, `LICENSE`).
+/// Every file of the unpacked release, relative to its top (`bin/…`, `backend/…` including
+/// `backend/libwhizzler_core.*`, `backend/core.manifest.json`, `backend/adapters.json`,
+/// and per-slot adapters `backend/<tc>/…`, plus `manifest.json` and `LICENSE`).
 fn release_files(top: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![PathBuf::new()];
@@ -391,9 +409,19 @@ pub fn upgrade_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     if let Err(why) = swap_release(&top, &files, &ctx.home) {
         return ctx.voice.failure(&lines::upgrade_failed(&why, &stamp.version));
     }
+    let _ = resign_and_refresh_core(&ctx.home);
     if let Some(daemon) = seek_installed_whizzlerd(&ctx.home) {
         adhoc_resign(&daemon);
     }
+    for (_, plugin) in home_plugin_slots(&ctx.home) {
+        adhoc_resign(&plugin);
+        if let Some(slot_daemon) = seek_whizzlerd_for_plugin(&ctx.home, &plugin)
+            && slot_daemon.parent() == plugin.parent()
+        {
+            adhoc_resign(&slot_daemon);
+        }
+    }
+    sync_adapters_catalog_from_manifest(&ctx.home);
     write_missing_markers(&ctx.home, toolchains.first().map(String::as_str));
 
     halted += dismiss_crew(&ctx.home, HAIL_TIMEOUT);
@@ -417,9 +445,51 @@ fn sweep_stale_rollbacks(home: &Path) {
     }
 }
 
+/// Ad-hoc re-signs `backend/libwhizzler_core.*` (macOS) and refreshes
+/// `backend/core.manifest.json` with the post-resign BLAKE3 digest while preserving
+/// `core_abi_version`, so `whizzler kit` and `engine_id` always match on-disk bytes.
+pub fn resign_and_refresh_core(home: &Path) -> io::Result<bool> {
+    let core_lib = core_lib_path(home);
+    if !core_lib.is_file() {
+        return Ok(false);
+    }
+    adhoc_resign(&core_lib);
+    let core_abi_version = read_core_manifest(home).map_or(DEFAULT_CORE_ABI_VERSION, |m| m.core_abi_version);
+    let mut file = std::fs::File::open(&core_lib)?;
+    let mut hasher = wz_runtime::hash::Blake3Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let manifest = CoreManifest {
+        core_abi_version,
+        core_blake3: hasher.finalize_hex(),
+    };
+    write_core_manifest(home, &manifest)?;
+    Ok(true)
+}
+
+/// Materializes `backend/adapters.json` from `<home>/manifest.json` if the release
+/// manifest declares `"adapters"` and no explicit `backend/adapters.json` was unpacked.
+fn sync_adapters_catalog_from_manifest(home: &Path) {
+    let dest = adapters_manifest_path(home);
+    if dest.is_file() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(home.join("manifest.json")) else { return };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    if val.get("adapters").and_then(|v| v.as_object()).is_some_and(|m| !m.is_empty()) {
+        let _ = whizzler_depot::swap_in_owner_file(&dest, text.as_bytes());
+    }
+}
+
 /// Writes `.rustc-version` markers for plugins the archive shipped without one.
 fn write_missing_markers(home: &Path, default_toolchain: Option<&str>) {
-    for (slot, plugin) in crate::toolfacts::plugin_file::home_plugin_slots(home) {
+    for (slot, plugin) in home_plugin_slots(home) {
         if vv_marker_beside(&plugin).exists() {
             continue;
         }
@@ -536,6 +606,10 @@ mod tests {
             &[
                 ("bin/whizzler", b"bin"),
                 ("backend/plugin.so", b"so"),
+                ("backend/libwhizzler_core.so", b"core"),
+                ("backend/core.manifest.json", b"{}"),
+                ("backend/adapters.json", b"{}"),
+                ("backend/1.100.1/librustc_codegen_whizzler_v2.so", b"slot"),
                 ("manifest.json", b"{}"),
                 ("LICENSE", b"Apache-2.0"),
                 ("README.md", b"ignore"),
@@ -548,6 +622,10 @@ mod tests {
             files,
             vec![
                 PathBuf::from("LICENSE"),
+                PathBuf::from("backend/1.100.1/librustc_codegen_whizzler_v2.so"),
+                PathBuf::from("backend/adapters.json"),
+                PathBuf::from("backend/core.manifest.json"),
+                PathBuf::from("backend/libwhizzler_core.so"),
                 PathBuf::from("backend/plugin.so"),
                 PathBuf::from("bin/whizzler"),
                 PathBuf::from("manifest.json"),

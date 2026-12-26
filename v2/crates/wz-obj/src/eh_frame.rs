@@ -264,6 +264,7 @@ fn emit_cie(
     let ra_reg = match arch {
         Arch::X86_64 => 16,
         Arch::AArch64 => 30,
+        Arch::Wasm32 => unreachable!("wasm32 does not emit .eh_frame"),
     };
     write_uleb128(bytes, ra_reg);
 
@@ -315,10 +316,12 @@ fn emit_cie(
             // DW_CFA_def_cfa(sp=31, 0)
             encode_cfi_op(bytes, &CfiOp::DefCfa { reg: 31, offset: 0 });
         }
+        Arch::Wasm32 => unreachable!("wasm32 does not emit .eh_frame"),
     }
 
-    // Pad total CIE record size to 8-byte alignment with DW_CFA_nop.
-    pad_to_align(bytes, 8, DW_CFA_NOP);
+    // Pad CIE record size with DW_CFA_nop: 8B on Mach-O (`ld64`), 4B on ELF.
+    let align = if format == ObjectFormat::MachO { 8 } else { 4 };
+    pad_to_align(bytes, align, DW_CFA_NOP);
     let body_len = (bytes.len() - body_start) as u32;
     bytes[length_pos..length_pos + 4].copy_from_slice(&body_len.to_le_bytes());
 }
@@ -402,7 +405,8 @@ fn emit_fde(
         encode_cfi_op(bytes, op);
     }
 
-    pad_to_align(bytes, 8, DW_CFA_NOP);
+    let align = if format == ObjectFormat::MachO { 8 } else { 4 };
+    pad_to_align(bytes, align, DW_CFA_NOP);
     let body_len = (bytes.len() - body_start) as u32;
     bytes[length_pos..length_pos + 4].copy_from_slice(&body_len.to_le_bytes());
 }

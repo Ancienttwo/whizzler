@@ -1,0 +1,29 @@
+[package]
+name = "wz-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Shared clean-room Whizzler v2 compiler core library (libwhizzler_core) with stable C ABI"
+
+[lib]
+name = "whizzler_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blake3 = { workspace = true }
+rustc-hash = { workspace = true }
+serde_json = { workspace = true }
+wz-arm64 = { path = "../wz-arm64" }
+wz-ir = { workspace = true }
+wz-obj = { workspace = true }
+wz-opt = { workspace = true }
+wz-patcher = { workspace = true }
+wz-runtime = { workspace = true }
+wz-target = { workspace = true }
+wz-wasm = { workspace = true }
+wz-x86_64 = { path = "../wz-x86_64" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

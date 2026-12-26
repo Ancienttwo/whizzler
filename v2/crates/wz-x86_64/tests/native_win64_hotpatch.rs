@@ -121,6 +121,7 @@ fn compile_coff(ir: &Module, patchable_min_prefix: usize) -> Vec<u8> {
             verbatim_name: false,
         });
     }
+    obj.data.extend(compiled.const_pools.iter().cloned());
     write_object(&ir.target, &obj, &ObjectOptions::default()).expect("write_object COFF")
 }
 

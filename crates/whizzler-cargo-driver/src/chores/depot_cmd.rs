@@ -183,7 +183,8 @@ pub fn depot_trim(ctx: &Ctx, m: &Matches) -> RunCode {
     let unused_for = m.text("--unused-for").and_then(age_from_text);
     let shrink_to = m.text("--shrink-to").and_then(size_from_text);
     let everything = m.has("--all");
-    let plan = TrimPlan { unused_for, shrink_to, everything, grace: TRIM_GRACE };
+    let dry_run = m.has("--dry-run");
+    let plan = TrimPlan { unused_for, shrink_to, everything, grace: TRIM_GRACE, dry_run };
     let choice = locate_root(&ctx.cwd);
     let depot = Depot::at(&choice.path);
     let outcome = match depot.trim(&plan) {
@@ -194,7 +195,13 @@ pub fn depot_trim(ctx: &Ctx, m: &Matches) -> RunCode {
     // `cache/` is trimmed by age and by --all, never for --shrink-to (D4.4).
     let cache_dir = ctx.home.join(HOME_CACHE_DIR);
     let cache = if unused_for.is_some() || everything {
-        sweep_home_cache(&cache_dir, if everything { None } else { unused_for }, TRIM_GRACE, SystemTime::now())
+        sweep_home_cache_mode(
+            &cache_dir,
+            if everything { None } else { unused_for },
+            TRIM_GRACE,
+            SystemTime::now(),
+            dry_run,
+        )
     } else {
         CacheSweep::default()
     };
@@ -209,17 +216,27 @@ pub fn depot_trim(ctx: &Ctx, m: &Matches) -> RunCode {
             let entries = report.units_removed + report.objects_removed + report.notes_removed + cache.removed.files;
             let bytes = report.bytes_freed + cache.removed.bytes;
             let kept = report.grace_spared + cache.grace_kept;
-            crate::voice::put_line(&lines::trim_summary(entries, &iec_size(bytes), &choice.path, kept));
+            let summary = lines::trim_summary(entries, &iec_size(bytes), &choice.path, kept);
+            if dry_run {
+                crate::voice::put_line(&format!("dry-run: would {}", summary.replacen("trimmed ", "trim ", 1)));
+            } else {
+                crate::voice::put_line(&summary);
+            }
         }
         None => {
             crate::voice::put_line(&lines::no_depot(&choice.path));
             if cache.removed.files > 0 || cache.grace_kept > 0 {
-                crate::voice::put_line(&lines::trim_summary(
+                let summary = lines::trim_summary(
                     cache.removed.files,
                     &iec_size(cache.removed.bytes),
                     &cache_dir,
                     cache.grace_kept,
-                ));
+                );
+                if dry_run {
+                    crate::voice::put_line(&format!("dry-run: would {}", summary.replacen("trimmed ", "trim ", 1)));
+                } else {
+                    crate::voice::put_line(&summary);
+                }
             }
         }
     }
@@ -245,18 +262,35 @@ pub struct CacheSweep {
 /// anything younger than `grace`; then removes directories left empty. A symlink,
 /// the cache dir itself included, is never followed or removed; it is reported.
 pub fn sweep_home_cache(cache: &Path, unused_for: Option<Duration>, grace: Duration, now: SystemTime) -> CacheSweep {
+    sweep_home_cache_mode(cache, unused_for, grace, now, false)
+}
+
+pub fn sweep_home_cache_mode(
+    cache: &Path,
+    unused_for: Option<Duration>,
+    grace: Duration,
+    now: SystemTime,
+    dry_run: bool,
+) -> CacheSweep {
     let mut sweep = CacheSweep::default();
     match std::fs::symlink_metadata(cache) {
         Ok(meta) if meta.file_type().is_symlink() => sweep.symlinks.push(cache.to_path_buf()),
         Ok(meta) if meta.is_dir() => {
-            sweep_dir(cache, unused_for, grace, now, &mut sweep);
+            sweep_dir(cache, unused_for, grace, now, dry_run, &mut sweep);
         }
         _ => {}
     }
     sweep
 }
 
-fn sweep_dir(dir: &Path, unused_for: Option<Duration>, grace: Duration, now: SystemTime, sweep: &mut CacheSweep) -> bool {
+fn sweep_dir(
+    dir: &Path,
+    unused_for: Option<Duration>,
+    grace: Duration,
+    now: SystemTime,
+    dry_run: bool,
+    sweep: &mut CacheSweep,
+) -> bool {
     // Re-check right before reading: the directory must still be a real directory.
     if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return false;
@@ -275,8 +309,10 @@ fn sweep_dir(dir: &Path, unused_for: Option<Duration>, grace: Duration, now: Sys
             continue;
         }
         if meta.is_dir() {
-            if sweep_dir(&path, unused_for, grace, now, sweep) {
-                let _ = std::fs::remove_dir(&path);
+            if sweep_dir(&path, unused_for, grace, now, dry_run, sweep) {
+                if !dry_run {
+                    let _ = std::fs::remove_dir(&path);
+                }
             } else {
                 emptied = false;
             }
@@ -287,7 +323,7 @@ fn sweep_dir(dir: &Path, unused_for: Option<Duration>, grace: Duration, now: Sys
         if selected && age < grace {
             sweep.grace_kept += 1;
             emptied = false;
-        } else if selected && std::fs::remove_file(&path).is_ok() {
+        } else if selected && (dry_run || std::fs::remove_file(&path).is_ok()) {
             sweep.removed.files += 1;
             sweep.removed.bytes += meta.len();
         } else {
@@ -334,6 +370,247 @@ pub fn depot_audit(ctx: &Ctx, m: &Matches) -> RunCode {
     crate::voice::put_line(&lines::audit_moves(report.quarantined, report.vanished, report.not_moved));
     crate::voice::put_line(&lines::audit_result(checked, bad, report_only));
     RunCode::failed_if(bad > 0)
+}
+
+// ---- doctor ------------------------------------------------------------------------------
+
+pub fn depot_doctor(ctx: &Ctx, m: &Matches) -> RunCode {
+    let format = text_or_json(m);
+    let choice = locate_root(&ctx.cwd);
+    let report = match Depot::at(&choice.path).doctor(&ctx.cwd, TALLY_BUDGET) {
+        Ok(Survey::NoDepot) => {
+            match format {
+                ReportFormat::Json => print_json(&serde_json::json!({
+                    "root": choice.path.to_string_lossy(),
+                    "state": "missing",
+                    "healthy": true,
+                    "orphan_worktrees": 0,
+                    "recommendations": [],
+                })),
+                _ => crate::voice::put_line(&lines::no_depot(&choice.path)),
+            }
+            return RunCode::OK;
+        }
+        Ok(Survey::Found(report)) => report,
+        Err(e) => return depot_error(ctx, "doctor", e),
+    };
+    let healthy = report.healthy();
+    match format {
+        ReportFormat::Json => {
+            let doc = serde_json::json!({
+                "root": report.root.to_string_lossy(),
+                "healthy": healthy,
+                "clones": clones_word(report.clones_supported),
+                "footprint": {
+                    "on_disk_bytes": report.footprint.on_disk,
+                    "apparent_bytes": report.footprint.apparent,
+                    "shared_bytes": report.footprint.shared,
+                    "files": report.footprint.files,
+                },
+                "disk": {
+                    "volume_total_bytes": report.disk.volume_total_bytes,
+                    "volume_available_bytes": report.disk.volume_available_bytes,
+                    "depot_on_disk_bytes": report.disk.depot_on_disk_bytes,
+                },
+                "audit": {
+                    "problems": report.audit.problems.len(),
+                    "units_corrupt": report.audit.units.corrupt,
+                    "casts_corrupt": report.audit.casts.corrupt,
+                    "yields_corrupt": report.audit.yields.corrupt,
+                    "objects_corrupt": report.audit.objects.corrupt,
+                    "cc_units_corrupt": report.audit.cc_units.corrupt,
+                    "cc_objects_corrupt": report.audit.cc_objects.corrupt,
+                },
+                "sickbay_items": report.tally.sickbay_items,
+                "orphan_worktrees": {
+                    "prunable": report.orphan_worktrees.total_prunable(),
+                    "depot_notes": report.orphan_worktrees.depot_note_paths.len(),
+                    "git_worktrees": report.orphan_worktrees.git_admin_dirs.len(),
+                    "reclaimable_bytes": report.orphan_worktrees.reclaimable_bytes,
+                },
+                "recommendations": report.recommendations,
+            });
+            print_json(&doc);
+        }
+        _ => {
+            let row = |label: &str, value: String| format!("{label:<14} {value}\n");
+            let mut out = String::new();
+            out += &row("root", report.root.display().to_string());
+            out += &row(
+                "health",
+                if healthy {
+                    "ok (0 corrupt items)".to_string()
+                } else {
+                    format!("{} corrupt item(s) found", report.audit.problems.len())
+                },
+            );
+            out += &row(
+                "footprint",
+                format!(
+                    "{} on disk ({} apparent, {} shared across {} files)",
+                    iec_size(report.footprint.on_disk),
+                    iec_size(report.footprint.apparent),
+                    iec_size(report.footprint.shared),
+                    report.footprint.files
+                ),
+            );
+            out += &row("clones", clones_word(report.clones_supported).to_string());
+            let disk_text = match (report.disk.volume_available_bytes, report.disk.volume_total_bytes) {
+                (Some(avail), Some(total)) => format!("{} free of {}", iec_size(avail), iec_size(total)),
+                _ => "unknown".to_string(),
+            };
+            out += &row("disk", disk_text);
+            out += &row("sickbay", format!("{} item(s)", report.tally.sickbay_items));
+            out += &row(
+                "worktrees",
+                format!(
+                    "{} prunable orphan(s) ({} depot note(s), {} git worktree(s))",
+                    report.orphan_worktrees.total_prunable(),
+                    report.orphan_worktrees.depot_note_paths.len(),
+                    report.orphan_worktrees.git_admin_dirs.len(),
+                ),
+            );
+            if !report.recommendations.is_empty() {
+                out.push_str("\nRecommendations:\n");
+                for rec in &report.recommendations {
+                    out.push_str(&format!("  - {rec}\n"));
+                }
+            }
+            crate::voice::put_out(&out);
+        }
+    }
+    RunCode::failed_if(!healthy)
+}
+
+// ---- explain -----------------------------------------------------------------------------
+
+pub fn depot_explain(ctx: &Ctx, m: &Matches) -> RunCode {
+    let format = text_or_json(m);
+    let reports: Vec<crate::keys::KeyDiffReport> = if let (Some(before), Some(after)) = (m.value("--before"), m.value("--after")) {
+        let before_path = whizzler_depot::absolutise_cli_path(before, &ctx.cwd);
+        let after_path = whizzler_depot::absolutise_cli_path(after, &ctx.cwd);
+        let Ok(before_text) = std::fs::read_to_string(&before_path) else {
+            return ctx.voice.failure(&lines::depot_failed("explain", &format!("cannot read {}", before_path.display())));
+        };
+        let Ok(after_text) = std::fs::read_to_string(&after_path) else {
+            return ctx.voice.failure(&lines::depot_failed("explain", &format!("cannot read {}", after_path.display())));
+        };
+        let krate = after_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.rsplit_once('-').map(|(k, _)| k))
+            .unwrap_or("unit");
+        let (Some(b), Some(a)) = (crate::keys::parse_keylog(krate, &before_text), crate::keys::parse_keylog(krate, &after_text)) else {
+            return ctx.voice.failure(&lines::depot_failed("explain", "invalid .keylog file format"));
+        };
+        if b.key == a.key {
+            Vec::new()
+        } else {
+            vec![crate::keys::diff_keylogs(&b, &a)]
+        }
+    } else {
+        let base_dir = m
+            .value("--dir")
+            .map(|d| whizzler_depot::absolutise_cli_path(d, &ctx.cwd))
+            .or_else(|| ctx.knobs.keylog_dir.clone())
+            .unwrap_or_else(|| {
+                let debug_logs = ctx.cwd.join("target/debug/.wz-keylogs");
+                if debug_logs.is_dir() {
+                    debug_logs
+                } else {
+                    ctx.cwd.join("target/release/.wz-keylogs")
+                }
+            });
+        let prev = base_dir.join("previous");
+        let curr = base_dir.join("current");
+        if prev.is_dir() && curr.is_dir() {
+            crate::keys::diff_keylog_dirs(&prev, &curr)
+        } else {
+            diff_same_dir_keylogs(&base_dir)
+        }
+    };
+
+    match format {
+        ReportFormat::Json => {
+            let items: Vec<serde_json::Value> = reports
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "crate": r.krate,
+                        "reason": r.primary_reason.as_str(),
+                        "categories": r.categories.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                        "before_key": r.before_key,
+                        "after_key": r.after_key,
+                        "diffs": r.diffs.iter().map(|d| serde_json::json!({
+                            "category": d.category.as_str(),
+                            "field": d.label,
+                            "before": d.before,
+                            "after": d.after,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            print_json(&serde_json::json!({ "misses": items }));
+        }
+        _ => {
+            if reports.is_empty() {
+                crate::voice::put_line("no keylog differences found (run a build with `--explain-misses` or `WHIZZLER_KEYLOG_DIR`)");
+            } else {
+                for r in &reports {
+                    let cats: Vec<&str> = r.categories.iter().map(|c| c.as_str()).collect();
+                    crate::voice::put_line(&format!(
+                        "{}: {} ({} field diff(s))",
+                        r.krate,
+                        cats.join(", "),
+                        r.diffs.len()
+                    ));
+                    for d in r.diffs.iter().take(5) {
+                        crate::voice::put_line(&format!(
+                            "  [{}] {}: {} -> {}",
+                            d.category.as_str(),
+                            d.label,
+                            d.before.as_deref().unwrap_or("<none>"),
+                            d.after.as_deref().unwrap_or("<none>"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    RunCode::OK
+}
+
+/// When a flat `WHIZZLER_KEYLOG_DIR` holds multiple `.keylog` files for the same crate
+/// (different key hashes), diffs the two most recently modified logs per crate.
+fn diff_same_dir_keylogs(dir: &Path) -> Vec<crate::keys::KeyDiffReport> {
+    let mut by_crate: std::collections::BTreeMap<String, Vec<(SystemTime, crate::keys::KeylogFile)>> =
+        std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(stem) = name.strip_suffix(".keylog") else { continue };
+        let Some((krate, _hex)) = stem.rsplit_once('-') else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Some(parsed) = crate::keys::parse_keylog(krate, &text) else { continue };
+        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        by_crate.entry(krate.to_string()).or_default().push((mtime, parsed));
+    }
+    let mut out = Vec::new();
+    for (_krate, mut logs) in by_crate {
+        if logs.len() < 2 {
+            continue;
+        }
+        logs.sort_by_key(|(t, _)| *t);
+        let after = &logs[logs.len() - 1].1;
+        let before = &logs[logs.len() - 2].1;
+        if before.key != after.key {
+            out.push(crate::keys::diff_keylogs(before, after));
+        }
+    }
+    out
 }
 
 // ---- share ----------------------------------------------------------------------------------

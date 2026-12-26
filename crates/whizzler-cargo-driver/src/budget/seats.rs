@@ -36,6 +36,229 @@ const SET_FILE_SUFFIX: &str = ".seats";
 const UNIT_FILE_SUFFIX: &str = ".u";
 /// Seat counts above this are treated as this (bounds the lock-file scan).
 pub const SEAT_LIMIT_COUNT: u32 = 1024;
+/// Conservative per-seat RAM reservation (768 MiB) used to avoid OOM thrashing when
+/// many heavy Rust crates compile concurrently.
+pub const DEFAULT_SEAT_MEMORY_BYTES: u64 = 768 * 1024 * 1024;
+/// Minimum host RAM headroom left free for the OS/desktop (512 MiB).
+const MEMORY_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Live host RAM snapshot used by joint CPU+RAM seat scheduling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemorySnapshot {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Reason a build or wrapper waited for a concurrency seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatWaitReason {
+    Cpu,
+    Memory,
+}
+
+impl SeatWaitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+        }
+    }
+}
+
+/// Computes the memory-safe seat count for `cpu_seats` given `available_bytes` and a
+/// per-seat RAM reservation. Always preserves at least 1 seat so forward progress never
+/// deadlocks, returning `(effective_seats, memory_constrained)`.
+pub fn memory_capped_seats(cpu_seats: u32, available_bytes: u64, per_seat_bytes: u64) -> (u32, bool) {
+    let cpu = cpu_seats.max(1);
+    if per_seat_bytes == 0 {
+        return (cpu, false);
+    }
+    let usable = available_bytes.saturating_sub(MEMORY_HEADROOM_BYTES);
+    let ram_seats = u32::try_from((usable / per_seat_bytes).max(1)).unwrap_or(u32::MAX);
+    if ram_seats < cpu {
+        (ram_seats.max(1), true)
+    } else {
+        (cpu, false)
+    }
+}
+
+/// Parses Linux `/proc/meminfo` text into a [`MemorySnapshot`].
+pub fn parse_linux_meminfo(text: &str) -> Option<MemorySnapshot> {
+    let mut total_kib: Option<u64> = None;
+    let mut avail_kib: Option<u64> = None;
+    let mut free_kib = 0u64;
+    let mut buffers_kib = 0u64;
+    let mut cached_kib = 0u64;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else { continue };
+        match key {
+            "MemTotal:" => total_kib = Some(val),
+            "MemAvailable:" => avail_kib = Some(val),
+            "MemFree:" => free_kib = val,
+            "Buffers:" => buffers_kib = val,
+            "Cached:" => cached_kib = val,
+            _ => {}
+        }
+    }
+    let total = total_kib?.saturating_mul(1024);
+    let avail = avail_kib
+        .unwrap_or_else(|| free_kib.saturating_add(buffers_kib).saturating_add(cached_kib))
+        .saturating_mul(1024)
+        .min(total);
+    Some(MemorySnapshot { total_bytes: total, available_bytes: avail })
+}
+
+/// Probes live total and available host RAM in-process:
+/// - macOS: `sysctlbyname("hw.memsize")` + Mach `host_statistics64`
+/// - Linux: `/proc/meminfo`
+/// - Windows: `GlobalMemoryStatusEx`
+pub fn probe_host_memory() -> Option<MemorySnapshot> {
+    #[cfg(target_os = "macos")]
+    {
+        probe_macos_memory()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_linux_meminfo(&text)
+    }
+    #[cfg(windows)]
+    {
+        probe_windows_memory()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_memory() -> Option<MemorySnapshot> {
+    let mut total_bytes: u64 = 0;
+    let mut total_len = std::mem::size_of::<u64>();
+    let key = c"hw.memsize";
+    // SAFETY: valid NUL-terminated sysctl name and writable u64 buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            key.as_ptr(),
+            std::ptr::addr_of_mut!(total_bytes).cast::<libc::c_void>(),
+            &mut total_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || total_bytes == 0 {
+        return None;
+    }
+
+    // Query Mach VM statistics (`HOST_VM_INFO64 = 4`, `HOST_VM_INFO64_COUNT = 38`).
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+    const HOST_VM_INFO64: i32 = 4;
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics64(host_priv: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+    }
+
+    // SAFETY: `sysconf(_SC_PAGESIZE)` returns the kernel page size.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_bytes = u64::try_from(page_size).ok().filter(|p| *p > 0).unwrap_or(16384);
+    let mut vm = VmStatistics64::default();
+    let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `vm` has exact layout/count for `HOST_VM_INFO64`.
+    let kr = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            std::ptr::addr_of_mut!(vm).cast::<i32>(),
+            &mut count,
+        )
+    };
+    let available_bytes = if kr == 0 {
+        // Account for reclaimable APFS/Mach file-backed buffer cache (`external_page_count`)
+        // alongside `free` + `inactive` + `purgeable` + `speculative` so warm macOS caches
+        // never falsely throttle normal release or dev builds.
+        let vm_reclaimable = u64::from(vm.free_count)
+            .saturating_add(u64::from(vm.inactive_count))
+            .saturating_add(u64::from(vm.purgeable_count))
+            .saturating_add(u64::from(vm.speculative_count));
+        let file_reclaimable = u64::from(vm.free_count)
+            .saturating_add(u64::from(vm.external_page_count))
+            .saturating_add(u64::from(vm.purgeable_count))
+            .saturating_add(u64::from(vm.speculative_count));
+        vm_reclaimable.max(file_reclaimable).saturating_mul(page_bytes).min(total_bytes)
+    } else {
+        total_bytes / 2
+    };
+    Some(MemorySnapshot { total_bytes, available_bytes })
+}
+
+#[cfg(windows)]
+fn probe_windows_memory() -> Option<MemorySnapshot> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `status.length` is initialized to the exact struct size per Win32 docs.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.total_phys == 0 {
+        return None;
+    }
+    Some(MemorySnapshot {
+        total_bytes: status.total_phys,
+        available_bytes: status.avail_phys.min(status.total_phys),
+    })
+}
 /// The door is tried this many times, 2 ms apart, before the bookkeeping is skipped.
 const DOOR_TRIES_COUNT: u32 = 25;
 /// Stale set and waitlist files examined per board open.
@@ -60,6 +283,7 @@ pub struct SeatBoard {
     jobs: u32,
     active_builds: usize,
     frontend_pinned: bool,
+    memory_constrained: bool,
     set_file: PathBuf,
     waitlist_entry: PathBuf,
 }
@@ -96,7 +320,12 @@ impl SeatBoard {
         whizzler_depot::mint_owner_dirs(&dir.join(UNITS_LEAF)).ok()?;
         whizzler_depot::mint_owner_dirs(&dir.join(WAITLIST_LEAF)).ok()?;
         let build = crate::session::mint_token_hex();
-        let seats = plan.seats.clamp(1, SEAT_LIMIT_COUNT);
+        let cpu_seats = plan.seats.clamp(1, SEAT_LIMIT_COUNT);
+        let (seats, memory_constrained) = match probe_host_memory() {
+            Some(mem) => memory_capped_seats(cpu_seats, mem.available_bytes, DEFAULT_SEAT_MEMORY_BYTES),
+            None => (cpu_seats, false),
+        };
+        let seats = seats.clamp(1, SEAT_LIMIT_COUNT);
         let set_file = dir.join(SETS_LEAF).join(format!("{build}{SET_FILE_SUFFIX}"));
         let waitlist_entry = dir.join(WAITLIST_LEAF).join(&build);
         let line = format!("{seats}\t{}\n", std::process::id());
@@ -108,6 +337,7 @@ impl SeatBoard {
             jobs: plan.jobs.max(1),
             active_builds: 1,
             frontend_pinned: knobs.cpu_frontend.is_some_and(|n| n > 0),
+            memory_constrained,
             set_file,
             waitlist_entry,
         };
@@ -115,6 +345,20 @@ impl SeatBoard {
             .tidy_behind_the_door()
             .unwrap_or_else(|| Self::active_build_count(home).max(1));
         Some(board)
+    }
+
+    /// True when the board's effective seat count was scaled down by host RAM budget.
+    pub fn is_memory_constrained(&self) -> bool {
+        self.memory_constrained
+    }
+
+    /// The primary wait reason recorded when all seats are busy.
+    pub fn wait_reason(&self) -> SeatWaitReason {
+        if self.memory_constrained {
+            SeatWaitReason::Memory
+        } else {
+            SeatWaitReason::Cpu
+        }
     }
 
     /// Registers one active compile unit under `<coord_dir>/units/` without acquiring any
@@ -433,8 +677,14 @@ pub fn take_seat(env: &ConductorEnv, wait_limit: Duration) -> Option<SeatHold> {
         if listed.is_none()
             && let Some(build) = build
         {
+            let reason = match probe_host_memory() {
+                Some(mem) if memory_capped_seats(count, mem.available_bytes, DEFAULT_SEAT_MEMORY_BYTES).1 => {
+                    SeatWaitReason::Memory
+                }
+                _ => SeatWaitReason::Cpu,
+            };
             let entry = dir.join(WAITLIST_LEAF).join(build);
-            if whizzler_depot::swap_in_owner_note(&entry, b"").is_ok() {
+            if whizzler_depot::swap_in_owner_note(&entry, format!("{}\n", reason.as_str()).as_bytes()).is_ok() {
                 listed = Some(entry);
             }
         }
@@ -832,5 +1082,42 @@ mod tests {
         assert_eq!(remaining_u, 0, "all thread guards cleaned up on drop");
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn memory_capped_seats_and_host_memory_probe_scale_safely() {
+        let gib = 1024 * 1024 * 1024u64;
+        // (3 GiB - MEMORY_HEADROOM_BYTES) / 512 MiB seats.
+        let per_seat = 512 * 1024 * 1024u64;
+        let expected = ((3 * gib - MEMORY_HEADROOM_BYTES) / per_seat) as u32;
+        let (capped, constrained) = memory_capped_seats(16, 3 * gib, per_seat);
+        assert_eq!(capped, expected);
+        assert!(constrained);
+
+        // Plenty of available RAM keeps full CPU seats without memory wait.
+        let (uncapped, not_constrained) = memory_capped_seats(12, 48 * gib, 512 * 1024 * 1024);
+        assert_eq!(uncapped, 12);
+        assert!(!not_constrained);
+
+        // Floor is always at least 1 seat even under extreme pressure.
+        let (floor, floor_constrained) = memory_capped_seats(8, 64 * 1024, 512 * 1024 * 1024);
+        assert_eq!(floor, 1);
+        assert!(floor_constrained);
+        assert_eq!(SeatWaitReason::Memory.as_str(), "memory");
+        assert_eq!(SeatWaitReason::Cpu.as_str(), "cpu");
+
+        let parsed = parse_linux_meminfo(
+            "MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB\n",
+        )
+        .expect("linux meminfo parses");
+        assert_eq!(parsed.total_bytes, 16_384_000 * 1024);
+        assert_eq!(parsed.available_bytes, 8_192_000 * 1024);
+
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            let host = probe_host_memory().expect("host memory probe returns live snapshot");
+            assert!(host.total_bytes > 0);
+            assert!(host.available_bytes <= host.total_bytes);
+        }
     }
 }

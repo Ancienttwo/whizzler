@@ -438,7 +438,7 @@ fn source_stamp_and_macro_digest(
     meta: &std::fs::Metadata,
     modified: SystemTime,
 ) -> Option<(SourceStamp, Option<u64>)> {
-    if !path.extension().is_some_and(|e| e == "rs") {
+    if path.extension().is_none_or(|e| e != "rs") {
         let stamp = source_stamp_from_meta(path, meta, modified, None)?;
         return Some((stamp, None));
     }
@@ -1718,7 +1718,7 @@ fn validate_hot_state(
         return Err(PreflightStop::Unchanged);
     }
     let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
-    let mut can_refresh = !(!is_test_build && selects_harnesses(&plan.cargo_words));
+    let mut can_refresh = is_test_build || !selects_harnesses(&plan.cargo_words);
     let mut verified_open: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for at in &changed {
         let path = &state.sources[*at].0;

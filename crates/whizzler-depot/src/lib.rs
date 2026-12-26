@@ -13,6 +13,7 @@ mod latch;
 mod layout;
 mod ledger;
 mod notices;
+mod pgo;
 mod pinbook;
 mod relay;
 mod restock;
@@ -47,6 +48,7 @@ pub use ledger::{
     INLINE_RAW_LIMIT_BYTES, UNIT_RECORD_LIMIT_BYTES,
 };
 pub use notices::{route_notices, warn_legacy_settings_once, EXDEV_TAG};
+pub use pgo::{PgoEntry, PGO_EXT, PGO_INDEX_LEAF};
 pub use pinbook::{
     absolutise_cli_path, absolutise_under_home, expand_pin_value, load_pins_lenient, load_pins_strict, pin_book_path,
     save_pins, PinBook, PIN_BOOK_FILE, PIN_BOOK_LIMIT_BYTES,
@@ -57,8 +59,8 @@ pub use relay::{
 pub use restock::{PendingPlacement, Placed};
 pub use upkeep::measure_footprint;
 pub use upkeep::{
-    AreaCheck, AuditMode, AuditProblem, AuditReason, AuditReport, AuditResult, Count, Footprint, Survey, Tally,
-    TrimPlan, TrimReport,
+    AreaCheck, AuditMode, AuditProblem, AuditReason, AuditReport, AuditResult, Count, DiskBudget, DoctorReport,
+    Footprint, OrphanWorktreeSummary, Survey, Tally, TrimPlan, TrimReport,
 };
 pub use whereabouts::{
     claim_root, handed_root, home_base, home_base_with, home_depot_path, legacy_settings_file, locate_root,

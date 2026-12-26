@@ -102,6 +102,7 @@ pub enum Bmi1Op {
     Blsr,
     Blsmsk,
     Tzcnt,
+    Bextr,
 }
 
 /// BMI2 flag-preserving bit-manipulation and wide-multiply operations (`07-wz-x86_64.md` §3.1).
@@ -114,6 +115,15 @@ pub enum Bmi2Op {
     Bzhi,
     Pdep,
     Pext,
+    Rorx { imm: u8 },
+}
+
+/// Single-bit read-modify-write memory operation (`bts`/`btr`/`btc`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum BitMemOp {
+    Set,
+    Reset,
+    Complement,
 }
 
 /// Scalar SSE/AVX floating-point arithmetic operations.
@@ -152,6 +162,8 @@ pub enum ScalarCvtKind {
     GprToXmm64,
     XmmToGpr32,
     XmmToGpr64,
+    F16ToF32,
+    F32ToF16,
 }
 
 /// Packed SIMD vector arithmetic & bitwise operations.
@@ -644,6 +656,10 @@ pub enum MKind {
     ScalarFp { op: ScalarFpOp, double: bool },
     /// Scalar FP/int/bitcast conversion.
     ScalarCvt { kind: ScalarCvtKind },
+    /// Exact inline `frem(x, ±2^exp_k)` via SSE4.1 `roundss`/`roundsd`, preserving
+    /// IEEE-754 inf/NaN/overflow/subnormal/`±0` sign parity without calling `fmod`/`fmodf`.
+    /// Operands: `[use_any(x), early_clobber(dst), early_clobber(tmp1), early_clobber(tmp2)]`.
+    FRemPow2 { double: bool, exp_k: i32 },
     /// Inline IEEE-754 float (`f32`/`f64`) -> 128-bit integer (`i128`/`u128`) conversion
     /// with full NaN/saturation handling (zero external symbol calls).
     /// Operands: fixed use `(raw_bits=r8)`, fixed defs `(out_lo=rax, out_hi=rdx)`,
@@ -666,6 +682,13 @@ pub enum MKind {
     Store { size: GprSize, addr: VAddr },
     /// Ordinary (unlocked) load, wrapping increment and store at one address.
     IncMem { size: GprSize, addr: VAddr },
+    /// Ordinary (unlocked) full-width single-bit memory update (`bts`/`btr`/`btc [addr], imm`).
+    BitMem {
+        op: BitMemOp,
+        size: GprSize,
+        addr: VAddr,
+        bit_imm: u8,
+    },
     /// Atomic `lock` read-modify-write (`xchg`, `lock xadd`, or `lock cmpxchg` loop).
     LockRmw {
         op: AtomicRmwOp,
@@ -687,6 +710,9 @@ pub enum MKind {
     LockStore16B { addr: VAddr },
     /// Memory barrier (`mfence` for `SeqCst`; compiler barrier for weaker x86-64 TSO orderings).
     Fence { order: AtomicOrder },
+    /// Non-trapping hardware cache prefetch (`rw_loc = rw | (locality << 1)`).
+    /// Operand: `[use ptr]`.
+    Prefetch { rw_loc: u8 },
     /// Compute stack-slot address (`lea dst, [rbp/rsp + slot_off + addend]`).
     LeaSlot { slot: u32, addend: i32 },
     /// Compute external/object symbol address (`lea dst, [rip + sym]` or GOT load).
@@ -808,6 +834,29 @@ pub enum MKind {
     /// Horizontal unsigned 8-byte-group sum of `u8` lanes into `u64` lanes
     /// (`psadbw(x, 0)` + optional `paddq`).
     VecSadZero { width: VecWidth, accumulate: bool },
+    /// Generalized horizontal sum of absolute differences `|a - b|` of unsigned 8-bit lanes
+    /// into 64-bit lanes (`psadbw`/`vpsadbw`/`evex_vpsadbw`, supporting `V128`/`V256`/`V512`).
+    VecSadAbsDiff { width: VecWidth, accumulate: bool },
+    /// Packed unsigned rounding average `(a + b + 1) >> 1` (`pavgb`/`pavgw`/`vpavgb`/`vpavgw`/`evex_vpavgb`/`evex_vpavgw`).
+    VecAvg { width: VecWidth, lane: LaneType },
+    /// Packed signed `i32` -> `f64` widening conversion (`cvtdq2pd`/`vcvtdq2pd`/`evex_vcvtdq2pd`).
+    VecCvtI32ToF64 { width: VecWidth },
+    /// Native AVX2 `vpgatherdd dst, [base + vidx*scale + disp], mask`.
+    /// Operands: `[use_any(base_gpr), use_any(vidx_vec), use_any(mask_in_vec), early_clobber(dst_vec), early_clobber(mask_clobber_vec)]`.
+    VecGatherD32 {
+        width: VecWidth,
+        scale: Scale,
+        disp: i32,
+    },
+    /// AVX-512CD per-lane leading zero count (`vplzcntd`/`vplzcntq`).
+    VecLzcnt { width: VecWidth, lane: LaneType },
+    /// AVX-512F masked compress store (`vpcompressd`/`vpcompressq [ptr]{k}, src`).
+    /// Operands: `[use_any(ptr_gpr), use_any(mask_k), use_any(src_vec)]`.
+    VecCompressStore { width: VecWidth, lane: LaneType },
+    /// Saturating `f32` -> `u8` vector pack (`maxps(0) + minps(255) + cvtps2dq + packusdw + packuswb`).
+    VecF32ToU8Sat { width: VecWidth },
+    /// AVX-512 BF16 dot product (`vdpbf16ps dst, src1, src2`).
+    VecBf16Dot { width: VecWidth },
     /// Vector lane/bit select (per-bit `vpand`/`vpandn`/`vpor`, MSB lane sign broadcast, or EVEX `{k}` blend).
     VecSelect {
         width: VecWidth,
@@ -961,6 +1010,20 @@ pub struct RematTables {
     pub syms: Vec<(SymRef, SymReloc, i64)>,
 }
 
+/// Post-allocation `lea` rematerialization descriptor for an index-shift or
+/// base+scaled-index address (`dst = [base? + index * scale + disp]`).
+///
+/// Used safely during emission to replace `Reload` edits with a 1-cycle `lea`
+/// whenever the source `index` (and optional `base`) remain live and unclobbered
+/// in physical GPRs, while keeping `wz-regalloc`'s `AllocOutput` 100% verifiable.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct LeaRematDesc {
+    pub base: Option<VReg>,
+    pub index: VReg,
+    pub scale: Scale,
+    pub disp: i32,
+}
+
 /// Complete virtual-register x86-64 machine function implementing [`wz_regalloc::MachineFunc`].
 #[derive(Clone, Debug, Default)]
 pub struct VCode {
@@ -970,6 +1033,8 @@ pub struct VCode {
     pub classes: Vec<RegClass>,
     pub remat: Vec<Option<RematKind>>,
     pub remat_tables: RematTables,
+    /// Per-vreg optional index-shift `lea` post-alloc rematerialization metadata.
+    pub lea_remat: Vec<Option<LeaRematDesc>>,
     /// Whether any instruction in this function touches 256-bit `ymm` or 512-bit `zmm` state
     /// (controls `vzeroupper` transition hygiene).
     pub uses_wide_avx: bool,
@@ -1000,12 +1065,18 @@ impl VCode {
         let id = self.classes.len() as u32;
         self.classes.push(class);
         self.remat.push(None);
+        self.lea_remat.push(None);
         VReg(id)
     }
 
     /// Marks `vreg` as rematerializable via `kind`.
     pub fn set_remat(&mut self, vreg: VReg, kind: RematKind) {
         self.remat[vreg.index()] = Some(kind);
+    }
+
+    /// Records post-alloc index-shift `lea` rematerialization metadata for `vreg`.
+    pub fn set_lea_remat(&mut self, vreg: VReg, desc: LeaRematDesc) {
+        self.lea_remat[vreg.index()] = Some(desc);
     }
 
     /// Allocates a fresh `EFLAGS.CF` flag token for multi-limb carry chains.
@@ -1199,6 +1270,7 @@ impl VCode {
                                     }
                                     Operand::Def(v, _) => {
                                         self.remat[v.index()] = None;
+                                        self.lea_remat[v.index()] = None;
                                     }
                                     _ => {}
                                 }
@@ -1405,6 +1477,17 @@ impl MachineFunc for VCode {
         self.insts[inst.index()].is_move
     }
 
+    fn is_zext_move(&self, inst: Inst) -> Option<(VReg, VReg)> {
+        let mi = &self.insts[inst.index()];
+        if let MKind::MovExtend { signed: false, .. } = mi.kind {
+            let ops = self.inst_ops(inst);
+            if let [Operand::Use(src, _), Operand::Def(dst, _)] = ops {
+                return Some((*dst, *src));
+            }
+        }
+        None
+    }
+
     fn loop_depth(&self, block: Block) -> u32 {
         let b = &self.blocks[block.index()];
         if b.cold { 0 } else { b.loop_depth }
@@ -1416,6 +1499,10 @@ impl MachineFunc for VCode {
 
     fn remat(&self, vreg: VReg) -> Option<RematKind> {
         self.remat[vreg.index()]
+    }
+
+    fn is_cheap_recompute(&self, vreg: VReg) -> bool {
+        self.lea_remat.get(vreg.index()).is_some_and(Option::is_some)
     }
 }
 
@@ -1447,6 +1534,12 @@ pub const fn def_any(v: VReg) -> Operand {
 #[inline]
 pub const fn def_tied(v: VReg, idx: usize) -> Operand {
     Operand::Def(v, Constraint::Tied(idx))
+}
+
+/// Convenience constructor for an unconstrained `EarlyClobber` operand (disjoint from all uses).
+#[inline]
+pub const fn early_clobber_any(v: VReg) -> Operand {
+    Operand::EarlyClobber(v, Constraint::AnyReg)
 }
 
 #[cfg(test)]

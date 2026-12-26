@@ -19,13 +19,13 @@ pub mod verify;
 /// directly from `wz-target` (single source of truth; zero duplicate enums).
 pub use wz_target::{
     Abi, Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, Os, SimdWidth, TargetSpec,
-    X86_64Features,
+    WasmFeatures, X86_64Features,
 };
 
 pub use builder::{FunctionBuilder, ModuleBuilder};
 pub use codec::{
     CodecError, WZIR_HEADER_PREFIX, WZIR_MAGIC, WZIR_VERSION_MAJOR, WZIR_VERSION_MINOR,
-    decode_module, encode_module,
+    decode_module, encode_module, scaled_decode_budget,
 };
 pub use func::{
     Block, BlockInstIter, Function, FunctionMeta, Linkage, Region, RegionKind, StackSlot,

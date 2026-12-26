@@ -54,6 +54,26 @@ fn serialize_module(
         ObjectFormat::Elf => elf::emit_elf(target, &prepared, options),
         ObjectFormat::MachO => macho::emit_macho(target, &prepared, options),
         ObjectFormat::Coff => coff::emit_coff(target, &prepared, options),
+        ObjectFormat::Wasm => Err(ObjectError::EmitError(
+            "ObjectFormat::Wasm is emitted by `wz-wasm`, not `wz-obj`".into(),
+        )),
+    }
+}
+
+fn serialize_module_to<W: std::io::Write + std::io::Seek>(
+    target: &TargetSpec,
+    module: &ObjectModule,
+    options: &ObjectOptions,
+    sink: W,
+) -> Result<(), ObjectError> {
+    let prepared = fold::prepare_module(target, module, options);
+    match target.object_format() {
+        ObjectFormat::Elf => elf::emit_elf_to(target, &prepared, options, sink),
+        ObjectFormat::MachO => macho::emit_macho_to(target, &prepared, options, sink),
+        ObjectFormat::Coff => coff::emit_coff_to(target, &prepared, options, sink),
+        ObjectFormat::Wasm => Err(ObjectError::EmitError(
+            "ObjectFormat::Wasm is emitted by `wz-wasm`, not `wz-obj`".into(),
+        )),
     }
 }
 
@@ -69,6 +89,18 @@ pub fn write_object(
     serialize_module(target, module, options)
 }
 
+/// Validates `module` and streams the relocatable object directly into `sink`
+/// (e.g. a `BufWriter<File>`) without allocating a contiguous full-object `Vec<u8>`.
+pub fn write_object_to<W: std::io::Write + std::io::Seek>(
+    target: &TargetSpec,
+    module: &ObjectModule,
+    options: &ObjectOptions,
+    sink: W,
+) -> Result<(), ObjectError> {
+    validate::validate_module(target, module, options)?;
+    serialize_module_to(target, module, options, sink)
+}
+
 /// Fast-path object emission for trusted compiler backends (e.g. `-O0` CGU emission):
 /// runs full validation in debug builds or when `WHIZZLER_VERIFY_OBJ` is truthy
 /// (`1`/`true`/`yes`/`on`), and skips validation in release builds otherwise.
@@ -77,6 +109,17 @@ pub fn write_object_unchecked(module: &ObjectModule) -> Result<Vec<u8>, ObjectEr
         validate::validate_module(&module.target, module, &module.options)?;
     }
     serialize_module(&module.target, module, &module.options)
+}
+
+/// Fast-path streaming counterpart to [`write_object_unchecked`], writing directly into `sink`.
+pub fn write_object_unchecked_to<W: std::io::Write + std::io::Seek>(
+    module: &ObjectModule,
+    sink: W,
+) -> Result<(), ObjectError> {
+    if cfg!(debug_assertions) || verify_obj_env_truthy() {
+        validate::validate_module(&module.target, module, &module.options)?;
+    }
+    serialize_module_to(&module.target, module, &module.options, sink)
 }
 
 /// Convenience wrapper invoking [`write_object`] with `module.target` and
@@ -282,6 +325,7 @@ mod tests {
                         other => panic!("{triple}: unexpected flags {other:?}"),
                     }
                 }
+                ObjectFormat::Wasm => unreachable!("wasm32 is not in this test matrix"),
             }
         }
     }
@@ -495,6 +539,123 @@ mod tests {
                 !info.is_deferred,
                 "{format:?}: SymbolKind::File __wz_deferred_* must not set is_deferred"
             );
+        }
+    }
+
+    #[test]
+    fn write_object_to_matches_write_object_and_supports_pcrel32_rodata_all_formats() {
+        use object::{Object as _, ObjectSection as _};
+        for triple in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let target = TargetSpec::parse(triple).unwrap();
+            let mut m = ObjectModule::new(target);
+            m.functions.push(DefinedFunction {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(1),
+                    name: "f_entry".to_owned(),
+                    linkage: Linkage::Global,
+                    visibility: Visibility::Default,
+                    kind: SymbolKind::Function,
+                    weak_import: false,
+                    verbatim_name: false,
+                },
+                cold: false,
+                bytes: vec![0x00, 0x00, 0x00, 0x00],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: if target.object_format() != ObjectFormat::Coff {
+                    Some(UnwindRecord::DwarfCfi {
+                        cfi_ops: vec![CfiOp::AdvanceLoc(4)],
+                        lsda: None,
+                        personality: None,
+                    })
+                } else {
+                    None
+                },
+                address_significant: true,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            m.data.push(DataObject {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(2),
+                    name: "str_pool".to_owned(),
+                    linkage: Linkage::Local,
+                    visibility: Visibility::Default,
+                    kind: SymbolKind::Data,
+                    weak_import: false,
+                    verbatim_name: false,
+                },
+                section: SectionKind::Rodata,
+                bytes: b"hello\0world\0".to_vec(),
+                zero_fill_len: 0,
+                align: 4,
+                relocs: Vec::new(),
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+            });
+            m.data.push(DataObject {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(3),
+                    name: "switch_offsets".to_owned(),
+                    linkage: Linkage::Local,
+                    visibility: Visibility::Default,
+                    kind: SymbolKind::Data,
+                    weak_import: false,
+                    verbatim_name: false,
+                },
+                section: SectionKind::Rodata,
+                bytes: vec![0u8; 8],
+                zero_fill_len: 0,
+                align: 4,
+                relocs: vec![
+                    Relocation {
+                        offset: 0,
+                        symbol: ObjSymbolId(2),
+                        kind: RelocKind::PcRel32,
+                        addend: 0,
+                    },
+                    Relocation {
+                        offset: 4,
+                        symbol: ObjSymbolId(2),
+                        kind: RelocKind::PcRel32,
+                        addend: 6,
+                    },
+                ],
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+            });
+            let opts = ObjectOptions {
+                unwind_info: target.object_format() != ObjectFormat::Coff,
+                ..ObjectOptions::default()
+            };
+            let buf_bytes = write_object(&target, &m, &opts).unwrap_or_else(|e| panic!("{triple}: {e}"));
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            write_object_to(&target, &m, &opts, &mut cursor)
+                .unwrap_or_else(|e| panic!("{triple} stream: {e}"));
+            assert_eq!(
+                cursor.into_inner(),
+                buf_bytes,
+                "{triple}: write_object_to must be bit-identical to write_object"
+            );
+
+            let parsed = object::File::parse(buf_bytes.as_slice()).unwrap();
+            if target.object_format() == ObjectFormat::Elf {
+                let eh = parsed
+                    .section_by_name(".eh_frame")
+                    .expect("ELF .eh_frame section present");
+                assert_eq!(eh.align(), 4, "{triple}: ELF .eh_frame alignment must be 4B");
+            }
         }
     }
 }

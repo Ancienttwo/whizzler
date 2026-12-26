@@ -35,6 +35,11 @@ pub const COLD_INCREMENTAL: &str = "WHIZZLER_COLD_INCREMENTAL";
 pub const PIN_CARGO: &str = "WHIZZLER_PIN_CARGO";
 pub const PIN_RUSTC: &str = "WHIZZLER_PIN_RUSTC";
 pub const FAST_INSTALL_OFF: &str = "WHIZZLER_FAST_INSTALL_OFF";
+pub const LINKER: &str = "WHIZZLER_LINKER";
+pub const DEV_DYLIB: &str = "WHIZZLER_DEV_DYLIB";
+pub const PGO: &str = "WHIZZLER_PGO";
+pub const PGO_PROFILE: &str = "WHIZZLER_PGO_PROFILE";
+pub const PGO_OUT: &str = "WHIZZLER_PGO_OUT";
 pub const EXPLAIN: &str = "WHIZZLER_EXPLAIN";
 pub const KEYLOG_DIR: &str = "WHIZZLER_KEYLOG_DIR";
 pub const REPROBE: &str = "WHIZZLER_REPROBE";
@@ -105,6 +110,10 @@ pub const BACKEND_BLAKE3: &str = "__WHIZZLER_BACKEND_BLAKE3";
 pub const MACOS_LINKER: &str = "__WHIZZLER_MACOS_LINKER";
 /// Cached resolved macOS Xcode/CLT `ld` (`ld64`) path for direct linking without clang driver overhead.
 pub const MACOS_LD: &str = "__WHIZZLER_MACOS_LD";
+/// Resolved fast linker policy/tool handed from frontdesk to `rustcwrap` (`auto|ld64|wild|mold|lld|system` or resolved path).
+pub const FAST_LINKER: &str = "__WHIZZLER_FAST_LINKER";
+/// Set to `1` when fail-closed auto dev-dylib eligibility is enabled for third-party `-O0` registry crates.
+pub const DEV_DYLIB_ACTIVE: &str = "__WHIZZLER_DEV_DYLIB_ACTIVE";
 pub const GEN_EH: &str = "__WHIZZLER_GEN_EH";
 pub const GEN_EH_MSVC: &str = "__WHIZZLER_GEN_EH_MSVC";
 pub const GEN_FOREIGN: &str = "__WHIZZLER_GEN_FOREIGN";
@@ -291,6 +300,11 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(PIN_CARGO, "resolved", "The cargo executable to run"),
     knob(PIN_RUSTC, "resolved", "The rustc executable to pin as RUSTC"),
     knob(FAST_INSTALL_OFF, "off", "Send install --path through Cargo every time"),
+    knob(LINKER, "auto", "Fast linker policy override: auto, ld64, wild, mold, lld or system"),
+    knob(DEV_DYLIB, "off", "Fail-closed auto dev-dylib linking for third-party -O0 crates (0 disables)"),
+    knob(PGO, "off", "Profile-guided optimization mode (off, record, sample, use, auto)"),
+    knob(PGO_PROFILE, "unset", "Path to a .wzpgo v1 profile file for PGO use mode"),
+    knob(PGO_OUT, "unset", "Output file or directory for recorded .wzpgo profile shards"),
     knob(EXPLAIN, "off", "Print routing decisions per unit"),
     knob(KEYLOG_DIR, "unset", "Directory for one key log per unit"),
     knob(REPROBE, "off", "Always run rustc probes fresh"),

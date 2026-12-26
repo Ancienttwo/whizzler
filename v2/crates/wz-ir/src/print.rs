@@ -5,7 +5,7 @@
 
 use core::fmt::Write;
 
-use wz_target::{Arm64Features, CallingConv, CpuFeatures, OptLevel, X86_64Features};
+use wz_target::{Arm64Features, CallingConv, CpuFeatures, OptLevel, WasmFeatures, X86_64Features};
 
 use crate::func::{Function, RegionKind};
 use crate::ids::{BlockId, DataId, FuncId, SlotId, ValueId};
@@ -119,6 +119,7 @@ fn cc_name(cc: CallingConv) -> &'static str {
         CallingConv::PreserveMost => "preserve_most",
         CallingConv::PreserveAll => "preserve_all",
         CallingConv::Naked => "naked",
+        CallingConv::Wasm => "wasm",
     }
 }
 
@@ -171,6 +172,10 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             avx512vl,
             avx512vbmi,
             avx512vpopcntdq,
+            avx_vnni,
+            avx512_vnni,
+            avx512_bf16,
+            avx512_vbmi2,
             xsave_xgetbv,
         }) => {
             push("sse3", sse3);
@@ -191,7 +196,30 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             push("avx512vl", avx512vl);
             push("avx512vbmi", avx512vbmi);
             push("avx512vpopcntdq", avx512vpopcntdq);
+            push("avx_vnni", avx_vnni);
+            push("avx512_vnni", avx512_vnni);
+            push("avx512_bf16", avx512_bf16);
+            push("avx512_vbmi2", avx512_vbmi2);
             push("xsave_xgetbv", xsave_xgetbv);
+        }
+        CpuFeatures::Wasm32(WasmFeatures {
+            simd128,
+            bulk_memory,
+            sign_ext,
+            nontrapping_fptoint,
+            mutable_globals,
+            multivalue,
+            reference_types,
+            tail_call,
+        }) => {
+            push("simd128", simd128);
+            push("bulk_memory", bulk_memory);
+            push("sign_ext", sign_ext);
+            push("nontrapping_fptoint", nontrapping_fptoint);
+            push("mutable_globals", mutable_globals);
+            push("multivalue", multivalue);
+            push("reference_types", reference_types);
+            push("tail_call", tail_call);
         }
     }
     w.push(']');
@@ -331,8 +359,10 @@ fn write_module(w: &mut String, module: &Module) -> core::fmt::Result {
                     } else {
                         write!(w, " - {}", rel.addend.unsigned_abs())?;
                     }
-                    if rel.kind == DataRelocKind::ImgRel32 {
-                        w.push_str(" @imgrel32");
+                    match rel.kind {
+                        DataRelocKind::AbsPtr => {}
+                        DataRelocKind::ImgRel32 => w.push_str(" @imgrel32"),
+                        DataRelocKind::PcRel32 => w.push_str(" @pcrel32"),
                     }
                 }
                 w.push(']');
@@ -515,6 +545,23 @@ fn write_function(w: &mut String, module: &Module, func: &Function) -> core::fmt
     // Optional parameter dereferenceability metadata
     for &(param_idx, bytes, align) in &func.param_deref {
         writeln!(w, "  param_deref {param_idx}: {bytes}, {align}")?;
+    }
+
+    // Optional PGO profile metadata
+    if let Some(entry) = func.pgo_entry_count {
+        writeln!(w, "  pgo_entry {entry}")?;
+    }
+    if func.pgo_cfg_hash != 0 {
+        writeln!(w, "  pgo_cfg_hash {}", func.pgo_cfg_hash)?;
+    }
+    for &(bb, count) in &func.pgo_block_counts {
+        writeln!(w, "  pgo_block {bb}: {count}")?;
+    }
+    for &(src, dst, count) in &func.pgo_edge_counts {
+        writeln!(w, "  pgo_edge {src} -> {dst}: {count}")?;
+    }
+    for &(bb, line) in &func.locs {
+        writeln!(w, "  loc {bb}: {line}")?;
     }
 
     // Basic blocks
@@ -1196,6 +1243,11 @@ fn write_inst(w: &mut String, module: &Module, func: &Function, inst: &Inst) -> 
             if inst.flags.contains(InstFlags::SINGLE_THREAD) {
                 w.push_str(" single_thread");
             }
+        }
+        Opcode::Prefetch => {
+            let rw = if (inst.aux & 1) != 0 { "write" } else { "read" };
+            let loc = (inst.aux >> 1) & 3;
+            write!(w, "prefetch.{rw} {}, {loc}", ValueId::new(ops[0]))?;
         }
 
         // Remaining SIMD ops

@@ -7,7 +7,7 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/WhizzleWhizzle/whizzler"
 homepage = "https://whizzle.io/whizzler"
-description = "Clean-room Whizzler v2 rustc MIR codegen backend and resident compilation daemon"
+description = "Thin multi-toolchain Whizzler v2 rustc MIR codegen adapter and resident compilation daemon"
 
 [package.metadata.rust-analyzer]
 rustc_private = true
@@ -24,20 +24,20 @@ path = "src/bin/whizzlerd_v2.rs"
 blake3 = "1.8"
 rustc-hash = "2.1"
 serde_json = "1"
-wz-arm64 = { path = "../wz-arm64" }
 wz-ir = { path = "../wz-ir" }
-wz-obj = { path = "../wz-obj" }
-wz-opt = { path = "../wz-opt" }
-wz-patcher = { path = "../wz-patcher" }
 wz-runtime = { path = "../wz-runtime" }
 wz-target = { path = "../wz-target" }
-wz-x86_64 = { path = "../wz-x86_64" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libmimalloc-sys = { version = "0.1.49", features = ["override", "extended"] }
+
+[dev-dependencies]
+wz-obj = { path = "../wz-obj" }
+wz-opt = { path = "../wz-opt" }
+wz-patcher = { path = "../wz-patcher" }
 
 [profile.dev]
 opt-level = 1

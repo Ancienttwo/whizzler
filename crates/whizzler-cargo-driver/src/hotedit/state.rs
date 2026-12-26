@@ -367,6 +367,51 @@ impl HotState {
     }
 }
 
+/// Adopts an ancestor-seeded `hot-state.json` after a dirty-worktree `cast` seed so
+/// `hotedit` can immediately fast-patch a body-only edit without spawning Cargo.
+///
+/// Updates `state.shape` to `new_shape` while preserving the ancestor `SourceStamp`s of
+/// every tracked source file; returns `true` only when every dirty path in `dirty_paths`
+/// corresponds to a tracked `.rs` source in `state.sources` (and none touch `state.pinned`),
+/// leaving Cargo to handle manifest/lockfile/non-source edits safely.
+pub fn adopt_ancestor_hot_state(
+    shelf: &Path,
+    checkout_top: &Path,
+    new_shape: &str,
+    dirty_paths: &[String],
+) -> bool {
+    let canonical_or_same = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    let Some(mut state) = HotState::read(&delta_dir) else {
+        return false;
+    };
+    let all_tracked_rs = !dirty_paths.is_empty()
+        && dirty_paths.iter().all(|rel| {
+            if !rel.ends_with(".rs") {
+                return false;
+            }
+            let abs = checkout_top.join(rel);
+            let canon = canonical_or_same(&abs);
+            let in_pinned = state.pinned.iter().any(|(p, _)| *p == abs || canonical_or_same(p) == canon);
+            let in_sources = state.sources.iter().any(|(p, _)| *p == abs || canonical_or_same(p) == canon);
+            !in_pinned && in_sources
+        });
+    if !all_tracked_rs {
+        // Fail closed: remove restored `hot-state.json` so `hotedit` cannot see a stale
+        // ancestor state and falsely short-circuit a dirty worktree as `unchanged_clean`.
+        let _ = std::fs::remove_file(hot_state_file(&delta_dir));
+        return false;
+    }
+    if state.shape != new_shape {
+        state.shape = new_shape.to_string();
+        if state.write(&delta_dir).is_err() {
+            let _ = std::fs::remove_file(hot_state_file(&delta_dir));
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

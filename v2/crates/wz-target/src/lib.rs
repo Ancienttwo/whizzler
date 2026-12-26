@@ -8,13 +8,15 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// Supported 64-bit target CPU architectures.
+/// Supported target CPU architectures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Arch {
     /// 64-bit ARM (AArch64 / ARMv8-A and newer).
     AArch64,
     /// 64-bit x86 (AMD64 / Intel 64).
     X86_64,
+    /// 32-bit WebAssembly (`wasm32`).
+    Wasm32,
 }
 
 impl Arch {
@@ -23,6 +25,7 @@ impl Arch {
         match self {
             Self::AArch64 => "aarch64",
             Self::X86_64 => "x86_64",
+            Self::Wasm32 => "wasm32",
         }
     }
 
@@ -30,6 +33,7 @@ impl Arch {
     pub const fn pointer_bytes(self) -> usize {
         match self {
             Self::AArch64 | Self::X86_64 => 8,
+            Self::Wasm32 => 4,
         }
     }
 
@@ -43,6 +47,7 @@ impl Arch {
         match s {
             "aarch64" => Ok(Self::AArch64),
             "x86_64" => Ok(Self::X86_64),
+            "wasm32" => Ok(Self::Wasm32),
             other => Err(TargetParseError::UnknownArch(other.to_owned())),
         }
     }
@@ -71,6 +76,10 @@ pub enum Os {
     Linux,
     /// Microsoft Windows (`windows`).
     Windows,
+    /// WebAssembly System Interface (`wasi`).
+    Wasi,
+    /// Freestanding / unknown OS (e.g. `wasm32-unknown-unknown`).
+    Unknown,
 }
 
 impl Os {
@@ -80,6 +89,8 @@ impl Os {
             Self::MacOs => "darwin",
             Self::Linux => "linux",
             Self::Windows => "windows",
+            Self::Wasi => "wasi",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -87,7 +98,7 @@ impl Os {
     pub const fn canonical_vendor(self) -> &'static str {
         match self {
             Self::MacOs => "apple",
-            Self::Linux => "unknown",
+            Self::Linux | Self::Wasi | Self::Unknown => "unknown",
             Self::Windows => "pc",
         }
     }
@@ -110,6 +121,8 @@ pub enum Abi {
     Musl,
     /// Microsoft Visual C++ ABI (`msvc`).
     Msvc,
+    /// WASI Preview 1 ABI (`wasip1`).
+    WasiP1,
 }
 
 impl Abi {
@@ -120,6 +133,7 @@ impl Abi {
             Self::Gnu => "gnu",
             Self::Musl => "musl",
             Self::Msvc => "msvc",
+            Self::WasiP1 => "wasip1",
         }
     }
 }
@@ -139,6 +153,8 @@ pub enum ObjectFormat {
     Elf,
     /// Windows PE/COFF object format.
     Coff,
+    /// WebAssembly relocatable object format (`tool-conventions` Linking v2).
+    Wasm,
 }
 
 impl ObjectFormat {
@@ -148,6 +164,7 @@ impl ObjectFormat {
             Self::MachO => "mach-o",
             Self::Elf => "elf",
             Self::Coff => "coff",
+            Self::Wasm => "wasm",
         }
     }
 }
@@ -185,6 +202,8 @@ pub enum CallingConv {
     PreserveAll,
     /// Naked function with no compiler-generated prologue or epilogue.
     Naked,
+    /// WebAssembly C/basic ABI calling convention.
+    Wasm,
 }
 
 impl CallingConv {
@@ -203,6 +222,7 @@ impl CallingConv {
             Self::PreserveMost => "preserve-most",
             Self::PreserveAll => "preserve-all",
             Self::Naked => "naked",
+            Self::Wasm => "wasm",
         }
     }
 
@@ -567,6 +587,14 @@ pub struct X86_64Features {
     pub avx512vbmi: bool,
     /// AVX-512 Vector Population Count (`VPOPCNTD` / `VPOPCNTQ`).
     pub avx512vpopcntdq: bool,
+    /// AVX-VNNI (VEX-encoded 128/256-bit `VPDPBUSD`, `VPDPWSSD`).
+    pub avx_vnni: bool,
+    /// AVX-512 Vector Neural Network Instructions (`VPDPBUSD`, `VPDPWSSD`).
+    pub avx512_vnni: bool,
+    /// AVX-512 BFloat16 dot product and conversions (`VDPBF16PS`, `VCVTNEPS2BF16`).
+    pub avx512_bf16: bool,
+    /// AVX-512 Vector Byte Manipulation Instructions 2 (`VPCOMPRESSB/W`, `VPSHLD/VPSHRD`).
+    pub avx512_vbmi2: bool,
     /// OS-enabled `XSAVE`/`OSXSAVE` and `XGETBV` extended register save-state support.
     ///
     /// Required to gate dynamic AVX/AVX2 (`YMM`) and AVX-512 (`ZMM`/opmask) execution.
@@ -595,6 +623,10 @@ impl X86_64Features {
             avx512vl: false,
             avx512vbmi: false,
             avx512vpopcntdq: false,
+            avx_vnni: false,
+            avx512_vnni: false,
+            avx512_bf16: false,
+            avx512_vbmi2: false,
             xsave_xgetbv: false,
         }
     }
@@ -669,6 +701,10 @@ impl X86_64Features {
             avx512vl,
             avx512vbmi,
             avx512vpopcntdq,
+            avx_vnni,
+            avx512_vnni,
+            avx512_bf16,
+            avx512_vbmi2,
             xsave_xgetbv,
         } = *self;
         (!sse3 || superset.sse3)
@@ -689,6 +725,10 @@ impl X86_64Features {
             && (!avx512vl || superset.avx512vl)
             && (!avx512vbmi || superset.avx512vbmi)
             && (!avx512vpopcntdq || superset.avx512vpopcntdq)
+            && (!avx_vnni || superset.avx_vnni)
+            && (!avx512_vnni || superset.avx512_vnni)
+            && (!avx512_bf16 || superset.avx512_bf16)
+            && (!avx512_vbmi2 || superset.avx512_vbmi2)
             && (!xsave_xgetbv || superset.xsave_xgetbv)
     }
 
@@ -713,6 +753,10 @@ impl X86_64Features {
             avx512vl,
             avx512vbmi,
             avx512vpopcntdq,
+            avx_vnni,
+            avx512_vnni,
+            avx512_bf16,
+            avx512_vbmi2,
             xsave_xgetbv,
         } = *self;
         Self {
@@ -734,6 +778,10 @@ impl X86_64Features {
             avx512vl: avx512vl || other.avx512vl,
             avx512vbmi: avx512vbmi || other.avx512vbmi,
             avx512vpopcntdq: avx512vpopcntdq || other.avx512vpopcntdq,
+            avx_vnni: avx_vnni || other.avx_vnni,
+            avx512_vnni: avx512_vnni || other.avx512_vnni,
+            avx512_bf16: avx512_bf16 || other.avx512_bf16,
+            avx512_vbmi2: avx512_vbmi2 || other.avx512_vbmi2,
             xsave_xgetbv: xsave_xgetbv || other.xsave_xgetbv,
         }
     }
@@ -759,6 +807,10 @@ impl X86_64Features {
             avx512vl,
             avx512vbmi,
             avx512vpopcntdq,
+            avx_vnni,
+            avx512_vnni,
+            avx512_bf16,
+            avx512_vbmi2,
             xsave_xgetbv,
         } = *self;
         Self {
@@ -780,6 +832,10 @@ impl X86_64Features {
             avx512vl: avx512vl && other.avx512vl,
             avx512vbmi: avx512vbmi && other.avx512vbmi,
             avx512vpopcntdq: avx512vpopcntdq && other.avx512vpopcntdq,
+            avx_vnni: avx_vnni && other.avx_vnni,
+            avx512_vnni: avx512_vnni && other.avx512_vnni,
+            avx512_bf16: avx512_bf16 && other.avx512_bf16,
+            avx512_vbmi2: avx512_vbmi2 && other.avx512_vbmi2,
             xsave_xgetbv: xsave_xgetbv && other.xsave_xgetbv,
         }
     }
@@ -807,6 +863,26 @@ impl X86_64Features {
     /// Returns `true` if core AVX-512 (`F`, `BW`, `VL`) is supported by both CPU and OS save-state.
     pub const fn supports_avx512_full(self) -> bool {
         self.xsave_xgetbv && self.avx512f && self.avx512bw && self.avx512vl
+    }
+
+    /// Returns `true` if VEX AVX-VNNI is supported by both CPU and OS save-state.
+    pub const fn supports_avx_vnni(self) -> bool {
+        self.supports_avx2() && self.avx_vnni
+    }
+
+    /// Returns `true` if EVEX AVX-512 VNNI is supported by both CPU and OS save-state.
+    pub const fn supports_avx512_vnni(self) -> bool {
+        self.supports_avx512() && self.avx512_vnni
+    }
+
+    /// Returns `true` if AVX-512 BF16 is supported by both CPU and OS save-state.
+    pub const fn supports_avx512_bf16(self) -> bool {
+        self.supports_avx512() && self.avx512_bf16
+    }
+
+    /// Returns `true` if AVX-512 VBMI2 is supported by both CPU and OS save-state.
+    pub const fn supports_avx512_vbmi2(self) -> bool {
+        self.supports_avx512() && self.avx512_vbmi2
     }
 
     /// Returns the widest SIMD register tier usable with these features.
@@ -853,12 +929,132 @@ impl X86_64Features {
                 avx512vl: std::arch::is_x86_feature_detected!("avx512vl"),
                 avx512vbmi: std::arch::is_x86_feature_detected!("avx512vbmi"),
                 avx512vpopcntdq: std::arch::is_x86_feature_detected!("avx512vpopcntdq"),
+                avx_vnni: avx2 && std::arch::is_x86_feature_detected!("avxvnni"),
+                avx512_vnni: avx512f && std::arch::is_x86_feature_detected!("avx512vnni"),
+                avx512_bf16: avx512f && std::arch::is_x86_feature_detected!("avx512bf16"),
+                avx512_vbmi2: avx512f && std::arch::is_x86_feature_detected!("avx512vbmi2"),
                 xsave_xgetbv: avx || avx2 || avx512f,
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
             Self::baseline()
+        }
+    }
+}
+
+/// WebAssembly ISA feature flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct WasmFeatures {
+    /// Fixed-width 128-bit SIMD (`v128`).
+    pub simd128: bool,
+    /// Bulk memory operations (`memory.copy`, `memory.fill`, `memory.init`).
+    pub bulk_memory: bool,
+    /// Sign-extension operators (`i32.extend8_s`, `i32.extend16_s`, `i64.extend8_s`, `i64.extend16_s`, `i64.extend32_s`).
+    pub sign_ext: bool,
+    /// Non-trapping float-to-int saturating conversions (`i32.trunc_sat_f32_s`, etc.).
+    pub nontrapping_fptoint: bool,
+    /// Imported/exported mutable globals (required for `env.__stack_pointer`).
+    pub mutable_globals: bool,
+    /// Multi-value function returns and block types.
+    pub multivalue: bool,
+    /// Reference types (`funcref`, `externref`, multiple tables).
+    pub reference_types: bool,
+    /// Proper tail calls (`return_call`, `return_call_indirect`).
+    pub tail_call: bool,
+}
+
+impl WasmFeatures {
+    /// Baseline WebAssembly feature set for modern `wasm32-wasip1` / `wasm32-unknown-unknown`.
+    pub const fn baseline() -> Self {
+        Self {
+            simd128: false,
+            bulk_memory: true,
+            sign_ext: true,
+            nontrapping_fptoint: true,
+            mutable_globals: true,
+            multivalue: true,
+            reference_types: false,
+            tail_call: false,
+        }
+    }
+
+    /// Returns `true` if every feature enabled in `self` is also enabled in `superset`.
+    pub const fn is_subset_of(&self, superset: &Self) -> bool {
+        let Self {
+            simd128,
+            bulk_memory,
+            sign_ext,
+            nontrapping_fptoint,
+            mutable_globals,
+            multivalue,
+            reference_types,
+            tail_call,
+        } = *self;
+        (!simd128 || superset.simd128)
+            && (!bulk_memory || superset.bulk_memory)
+            && (!sign_ext || superset.sign_ext)
+            && (!nontrapping_fptoint || superset.nontrapping_fptoint)
+            && (!mutable_globals || superset.mutable_globals)
+            && (!multivalue || superset.multivalue)
+            && (!reference_types || superset.reference_types)
+            && (!tail_call || superset.tail_call)
+    }
+
+    /// Returns a feature set containing every feature enabled in either `self` or `other`.
+    pub const fn union(&self, other: &Self) -> Self {
+        let Self {
+            simd128,
+            bulk_memory,
+            sign_ext,
+            nontrapping_fptoint,
+            mutable_globals,
+            multivalue,
+            reference_types,
+            tail_call,
+        } = *self;
+        Self {
+            simd128: simd128 || other.simd128,
+            bulk_memory: bulk_memory || other.bulk_memory,
+            sign_ext: sign_ext || other.sign_ext,
+            nontrapping_fptoint: nontrapping_fptoint || other.nontrapping_fptoint,
+            mutable_globals: mutable_globals || other.mutable_globals,
+            multivalue: multivalue || other.multivalue,
+            reference_types: reference_types || other.reference_types,
+            tail_call: tail_call || other.tail_call,
+        }
+    }
+
+    /// Returns a feature set containing only features enabled in both `self` and `other`.
+    pub const fn intersection(&self, other: &Self) -> Self {
+        let Self {
+            simd128,
+            bulk_memory,
+            sign_ext,
+            nontrapping_fptoint,
+            mutable_globals,
+            multivalue,
+            reference_types,
+            tail_call,
+        } = *self;
+        Self {
+            simd128: simd128 && other.simd128,
+            bulk_memory: bulk_memory && other.bulk_memory,
+            sign_ext: sign_ext && other.sign_ext,
+            nontrapping_fptoint: nontrapping_fptoint && other.nontrapping_fptoint,
+            mutable_globals: mutable_globals && other.mutable_globals,
+            multivalue: multivalue && other.multivalue,
+            reference_types: reference_types && other.reference_types,
+            tail_call: tail_call && other.tail_call,
+        }
+    }
+
+    /// Returns the widest SIMD register tier usable with these features.
+    pub const fn max_simd_width(self) -> SimdWidth {
+        if self.simd128 {
+            SimdWidth::V128
+        } else {
+            SimdWidth::Scalar
         }
     }
 }
@@ -870,6 +1066,8 @@ pub enum CpuFeatures {
     AArch64(Arm64Features),
     /// Feature flags for x86-64 targets.
     X86_64(X86_64Features),
+    /// Feature flags for 32-bit WebAssembly targets.
+    Wasm32(WasmFeatures),
 }
 
 impl CpuFeatures {
@@ -877,8 +1075,9 @@ impl CpuFeatures {
     pub const fn baseline_for(arch: Arch, os: Os) -> Self {
         match (arch, os) {
             (Arch::AArch64, Os::MacOs) => Self::AArch64(Arm64Features::apple_silicon()),
-            (Arch::AArch64, Os::Linux | Os::Windows) => Self::AArch64(Arm64Features::baseline()),
+            (Arch::AArch64, _) => Self::AArch64(Arm64Features::baseline()),
             (Arch::X86_64, _) => Self::X86_64(X86_64Features::baseline()),
+            (Arch::Wasm32, _) => Self::Wasm32(WasmFeatures::baseline()),
         }
     }
 
@@ -887,6 +1086,7 @@ impl CpuFeatures {
         match self {
             Self::AArch64(_) => Arch::AArch64,
             Self::X86_64(_) => Arch::X86_64,
+            Self::Wasm32(_) => Arch::Wasm32,
         }
     }
 
@@ -898,6 +1098,7 @@ impl CpuFeatures {
         match (self, superset) {
             (Self::AArch64(a), Self::AArch64(b)) => a.is_subset_of(b),
             (Self::X86_64(a), Self::X86_64(b)) => a.is_subset_of(b),
+            (Self::Wasm32(a), Self::Wasm32(b)) => a.is_subset_of(b),
             _ => false,
         }
     }
@@ -907,6 +1108,7 @@ impl CpuFeatures {
         match (self, other) {
             (Self::AArch64(a), Self::AArch64(b)) => Some(Self::AArch64(a.union(b))),
             (Self::X86_64(a), Self::X86_64(b)) => Some(Self::X86_64(a.union(b))),
+            (Self::Wasm32(a), Self::Wasm32(b)) => Some(Self::Wasm32(a.union(b))),
             _ => None,
         }
     }
@@ -916,6 +1118,7 @@ impl CpuFeatures {
         match (self, other) {
             (Self::AArch64(a), Self::AArch64(b)) => Some(Self::AArch64(a.intersection(b))),
             (Self::X86_64(a), Self::X86_64(b)) => Some(Self::X86_64(a.intersection(b))),
+            (Self::Wasm32(a), Self::Wasm32(b)) => Some(Self::Wasm32(a.intersection(b))),
             _ => None,
         }
     }
@@ -925,6 +1128,7 @@ impl CpuFeatures {
         match self {
             Self::AArch64(f) => f.max_simd_width(),
             Self::X86_64(f) => f.max_simd_width(),
+            Self::Wasm32(f) => f.max_simd_width(),
         }
     }
 }
@@ -984,12 +1188,15 @@ pub struct TargetSpec {
 impl TargetSpec {
     /// Constructs a validated `TargetSpec` with baseline CPU features for `(arch, os)`.
     pub fn from_parts(arch: Arch, os: Os, abi: Abi) -> Result<Self, TargetParseError> {
-        let valid_abi = match os {
-            Os::MacOs => matches!(abi, Abi::Default),
-            Os::Linux => matches!(abi, Abi::Gnu | Abi::Musl),
-            Os::Windows => matches!(abi, Abi::Msvc | Abi::Gnu),
-        };
-        if !valid_abi {
+        let valid_combo = matches!(
+            (arch, os, abi),
+            (Arch::AArch64 | Arch::X86_64, Os::MacOs, Abi::Default)
+                | (Arch::AArch64 | Arch::X86_64, Os::Linux, Abi::Gnu | Abi::Musl)
+                | (Arch::AArch64 | Arch::X86_64, Os::Windows, Abi::Msvc | Abi::Gnu)
+                | (Arch::Wasm32, Os::Wasi, Abi::WasiP1)
+                | (Arch::Wasm32, Os::Unknown, Abi::Default)
+        );
+        if !valid_combo {
             return Err(TargetParseError::InvalidAbi {
                 abi: abi.as_str().to_owned(),
                 os,
@@ -1018,22 +1225,54 @@ impl TargetSpec {
     /// Parses a canonical Rust target triple (for example `aarch64-apple-darwin`,
     /// `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-pc-windows-msvc`,
     /// `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `x86_64-apple-darwin`,
-    /// `x86_64-pc-windows-msvc`).
+    /// `x86_64-pc-windows-msvc`, `wasm32-wasip1`, `wasm32-unknown-unknown`).
     pub fn parse(triple: &str) -> Result<Self, TargetParseError> {
         let parts: Vec<&str> = triple.split('-').collect();
-        if parts.len() != 3 && parts.len() != 4 {
+        if parts.iter().any(|p| p.is_empty()) {
             return Err(TargetParseError::InvalidFormat(triple.to_owned()));
         }
-        if parts.iter().any(|p| p.is_empty()) {
+
+        // 2-part canonical WASI triple: `wasm32-wasip1`
+        if parts.len() == 2 {
+            let arch = Arch::parse(parts[0])?;
+            if arch == Arch::Wasm32 && parts[1] == "wasip1" {
+                return Self::from_parts(Arch::Wasm32, Os::Wasi, Abi::WasiP1);
+            }
+            return Err(TargetParseError::InvalidFormat(triple.to_owned()));
+        }
+
+        if parts.len() != 3 && parts.len() != 4 {
             return Err(TargetParseError::InvalidFormat(triple.to_owned()));
         }
 
         let arch = Arch::parse(parts[0])?;
         let vendor = parts[1];
+
+        // 3-part Wasm triples: `wasm32-unknown-unknown` and `wasm32-unknown-wasip1`
+        if arch == Arch::Wasm32 && parts.len() == 3 {
+            if vendor != "unknown" {
+                let os = match parts[2] {
+                    "wasip1" | "wasi" => Os::Wasi,
+                    _ => Os::Unknown,
+                };
+                return Err(TargetParseError::InvalidVendor {
+                    vendor: vendor.to_owned(),
+                    os,
+                });
+            }
+            return match parts[2] {
+                "unknown" => Self::from_parts(Arch::Wasm32, Os::Unknown, Abi::Default),
+                "wasip1" => Self::from_parts(Arch::Wasm32, Os::Wasi, Abi::WasiP1),
+                other => Err(TargetParseError::UnknownOs(other.to_owned())),
+            };
+        }
+
         let os = match parts[2] {
             "darwin" => Os::MacOs,
             "linux" => Os::Linux,
             "windows" => Os::Windows,
+            "wasi" => Os::Wasi,
+            "unknown" => Os::Unknown,
             other => return Err(TargetParseError::UnknownOs(other.to_owned())),
         };
 
@@ -1081,6 +1320,26 @@ impl TargetSpec {
                     os,
                 });
             }
+            (Os::Wasi, Some("wasip1")) => Abi::WasiP1,
+            (Os::Wasi, Some(other)) => {
+                return Err(TargetParseError::InvalidAbi {
+                    abi: other.to_owned(),
+                    os,
+                });
+            }
+            (Os::Wasi, None) => {
+                return Err(TargetParseError::InvalidAbi {
+                    abi: String::new(),
+                    os,
+                });
+            }
+            (Os::Unknown, None) => Abi::Default,
+            (Os::Unknown, Some(extra)) => {
+                return Err(TargetParseError::InvalidAbi {
+                    abi: extra.to_owned(),
+                    os,
+                });
+            }
         };
 
         Self::from_parts(arch, os, abi)
@@ -1122,6 +1381,7 @@ impl TargetSpec {
             Os::MacOs => ObjectFormat::MachO,
             Os::Linux => ObjectFormat::Elf,
             Os::Windows => ObjectFormat::Coff,
+            Os::Wasi | Os::Unknown => ObjectFormat::Wasm,
         }
     }
 
@@ -1129,18 +1389,19 @@ impl TargetSpec {
     pub const fn default_c_call_conv(&self) -> CallingConv {
         match (self.arch, self.os) {
             (Arch::AArch64, Os::MacOs) => CallingConv::AppleAapcs64,
-            (Arch::AArch64, Os::Linux | Os::Windows) => CallingConv::Aapcs64,
+            (Arch::AArch64, _) => CallingConv::Aapcs64,
             (Arch::X86_64, Os::Windows) => CallingConv::Win64,
-            (Arch::X86_64, Os::Linux | Os::MacOs) => CallingConv::SysV64,
+            (Arch::X86_64, _) => CallingConv::SysV64,
+            (Arch::Wasm32, _) => CallingConv::Wasm,
         }
     }
 
-    /// Returns the pointer width in bytes (`8` for all supported 64-bit targets).
+    /// Returns the pointer width in bytes (`8` for 64-bit targets, `4` for `wasm32`).
     pub const fn pointer_bytes(&self) -> usize {
         self.arch.pointer_bytes()
     }
 
-    /// Returns the pointer width in bits (`64` for all supported 64-bit targets).
+    /// Returns the pointer width in bits (`64` for 64-bit targets, `32` for `wasm32`).
     pub const fn pointer_bits(&self) -> usize {
         self.arch.pointer_bits()
     }
@@ -1148,7 +1409,7 @@ impl TargetSpec {
     /// Returns the required stack pointer alignment in bytes at call boundaries (`16`).
     pub const fn stack_alignment(&self) -> usize {
         match self.arch {
-            Arch::AArch64 | Arch::X86_64 => 16,
+            Arch::AArch64 | Arch::X86_64 | Arch::Wasm32 => 16,
         }
     }
 
@@ -1179,11 +1440,11 @@ impl TargetSpec {
         matches!(self.os, Os::Linux | Os::MacOs)
     }
 
-    /// Returns the leading linker symbol prefix (`"_"` on Mach-O, `""` on ELF and 64-bit COFF).
+    /// Returns the leading linker symbol prefix (`"_"` on Mach-O, `""` on ELF, COFF, and Wasm).
     pub const fn symbol_prefix(&self) -> &'static str {
         match self.object_format() {
             ObjectFormat::MachO => "_",
-            ObjectFormat::Elf | ObjectFormat::Coff => "",
+            ObjectFormat::Elf | ObjectFormat::Coff | ObjectFormat::Wasm => "",
         }
     }
 
@@ -1195,6 +1456,9 @@ impl TargetSpec {
 
 impl fmt::Display for TargetSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.arch == Arch::Wasm32 && self.os == Os::Wasi && self.abi == Abi::WasiP1 {
+            return f.write_str("wasm32-wasip1");
+        }
         let vendor = self.os.canonical_vendor();
         match self.abi {
             Abi::Default => write!(f, "{}-{}-{}", self.arch, vendor, self.os),
@@ -1212,508 +1476,4 @@ impl FromStr for TargetSpec {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const CANONICAL_TRIPLES: [&str; 8] = [
-        "aarch64-apple-darwin",
-        "aarch64-unknown-linux-gnu",
-        "aarch64-unknown-linux-musl",
-        "aarch64-pc-windows-msvc",
-        "x86_64-unknown-linux-gnu",
-        "x86_64-unknown-linux-musl",
-        "x86_64-apple-darwin",
-        "x86_64-pc-windows-msvc",
-    ];
-
-    #[test]
-    fn canonical_triple_round_trips() {
-        for triple in CANONICAL_TRIPLES {
-            let parsed = TargetSpec::parse(triple)
-                .unwrap_or_else(|err| panic!("failed to parse {triple}: {err}"));
-            assert_eq!(parsed.to_string(), triple);
-            let via_from_str: TargetSpec = triple.parse().expect("FromStr should match parse");
-            assert_eq!(via_from_str, parsed);
-        }
-    }
-
-    #[test]
-    fn host_target_round_trips() {
-        let host = TargetSpec::host();
-        let triple = host.to_string();
-        let reparsed = TargetSpec::parse(&triple).expect("host triple should parse");
-        assert_eq!(reparsed, host);
-        assert_eq!(host.pointer_bytes(), 8);
-        assert_eq!(host.stack_alignment(), 16);
-    }
-
-    #[test]
-    fn rejects_invalid_triples() {
-        let invalid = [
-            "",
-            "aarch64",
-            "aarch64-apple",
-            "aarch64-apple-darwin-gnu",
-            "aarch64-unknown-darwin",
-            "aarch64-unknown-linux",
-            "aarch64-unknown-linux-msvc",
-            "aarch64-pc-linux-gnu",
-            "x86_64-pc-windows",
-            "x86_64-pc-windows-musl",
-            "x86_64-unknown-windows-msvc",
-            "riscv64-unknown-linux-gnu",
-            "x86_64-unknown-freebsd-gnu",
-            "x86_64--linux-gnu",
-            "x86_64-unknown-linux-gnu-extra",
-        ];
-        for bad in invalid {
-            assert!(
-                TargetSpec::parse(bad).is_err(),
-                "expected invalid triple {bad:?} to fail"
-            );
-        }
-    }
-
-    #[test]
-    fn abi_object_format_and_unwind_derivation() {
-        let mac_arm = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        assert_eq!(mac_arm.arch, Arch::AArch64);
-        assert_eq!(mac_arm.os, Os::MacOs);
-        assert_eq!(mac_arm.abi, Abi::Default);
-        assert_eq!(mac_arm.object_format(), ObjectFormat::MachO);
-        assert_eq!(mac_arm.default_c_call_conv(), CallingConv::AppleAapcs64);
-        assert_eq!(CallingConv::C.resolve_for(&mac_arm), CallingConv::AppleAapcs64);
-        assert_eq!(mac_arm.pointer_bytes(), 8);
-        assert_eq!(mac_arm.stack_alignment(), 16);
-        assert_eq!(mac_arm.red_zone_bytes(), 128);
-        assert!(!mac_arm.uses_seh());
-        assert!(mac_arm.uses_compact_unwind());
-        assert!(mac_arm.uses_eh_frame());
-        assert_eq!(mac_arm.symbol_prefix(), "_");
-
-        let mac_x64 = TargetSpec::parse("x86_64-apple-darwin").unwrap();
-        assert_eq!(mac_x64.object_format(), ObjectFormat::MachO);
-        assert_eq!(mac_x64.default_c_call_conv(), CallingConv::SysV64);
-        assert_eq!(mac_x64.symbol_prefix(), "_");
-        assert!(mac_x64.uses_compact_unwind());
-        assert!(mac_x64.uses_eh_frame());
-        assert!(!mac_x64.uses_seh());
-
-        let linux_x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        assert_eq!(linux_x64.object_format(), ObjectFormat::Elf);
-        assert_eq!(linux_x64.default_c_call_conv(), CallingConv::SysV64);
-        assert_eq!(linux_x64.red_zone_bytes(), 128);
-        assert!(!linux_x64.uses_seh());
-        assert!(!linux_x64.uses_compact_unwind());
-        assert!(linux_x64.uses_eh_frame());
-        assert_eq!(linux_x64.symbol_prefix(), "");
-
-        let linux_arm_musl = TargetSpec::parse("aarch64-unknown-linux-musl").unwrap();
-        assert_eq!(linux_arm_musl.abi, Abi::Musl);
-        assert_eq!(linux_arm_musl.object_format(), ObjectFormat::Elf);
-        assert_eq!(linux_arm_musl.default_c_call_conv(), CallingConv::Aapcs64);
-        assert_eq!(linux_arm_musl.red_zone_bytes(), 0);
-        assert!(linux_arm_musl.uses_eh_frame());
-        assert!(!linux_arm_musl.uses_compact_unwind());
-        assert!(!linux_arm_musl.uses_seh());
-        assert_eq!(linux_arm_musl.symbol_prefix(), "");
-
-        let win_x64 = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
-        assert_eq!(win_x64.object_format(), ObjectFormat::Coff);
-        assert_eq!(win_x64.default_c_call_conv(), CallingConv::Win64);
-        assert_eq!(win_x64.red_zone_bytes(), 0);
-        assert!(win_x64.uses_seh());
-        assert!(!win_x64.uses_compact_unwind());
-        assert!(!win_x64.uses_eh_frame());
-        assert_eq!(win_x64.symbol_prefix(), "");
-
-        let win_arm = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
-        assert_eq!(win_arm.object_format(), ObjectFormat::Coff);
-        assert_eq!(win_arm.default_c_call_conv(), CallingConv::Aapcs64);
-        assert!(win_arm.uses_seh());
-        assert!(!win_arm.uses_compact_unwind());
-        assert!(!win_arm.uses_eh_frame());
-        assert_eq!(win_arm.symbol_prefix(), "");
-    }
-
-    #[test]
-    fn opt_level_flags_and_parsing() {
-        let levels = [
-            (OptLevel::None, "-O0", "0", false, false, false),
-            (OptLevel::Less, "-O1", "1", false, false, false),
-            (OptLevel::Default, "-O2", "2", false, true, false),
-            (OptLevel::Aggressive, "-O3", "3", false, true, true),
-            (OptLevel::Size, "-Os", "s", true, false, false),
-            (OptLevel::MinSize, "-Oz", "z", true, false, false),
-        ];
-
-        for (level, flag, rustc_val, for_size, wide_vec, spec_unroll) in levels {
-            assert_eq!(level.to_string(), flag);
-            assert_eq!(level.rustc_flag(), rustc_val);
-            assert_eq!(level.optimize_for_size(), for_size);
-            assert_eq!(level.allows_wide_vectorization(), wide_vec);
-            assert_eq!(level.allows_speculative_unrolling(), spec_unroll);
-            assert_eq!(OptLevel::parse(flag).unwrap(), level);
-            assert_eq!(OptLevel::parse(rustc_val).unwrap(), level);
-            assert_eq!(flag.parse::<OptLevel>().unwrap(), level);
-        }
-
-        assert_eq!(OptLevel::parse("none").unwrap(), OptLevel::None);
-        assert_eq!(OptLevel::parse("O2").unwrap(), OptLevel::Default);
-        assert_eq!(OptLevel::parse("-Os").unwrap(), OptLevel::Size);
-        assert_eq!(OptLevel::parse("min-size").unwrap(), OptLevel::MinSize);
-        assert!(OptLevel::parse("-O4").is_err());
-        assert!(OptLevel::parse("fast").is_err());
-        assert!(OptLevel::parse("").is_err());
-    }
-
-    #[test]
-    fn simd_width_ordering_and_sizes() {
-        assert!(SimdWidth::Scalar < SimdWidth::V128);
-        assert!(SimdWidth::V128 < SimdWidth::V256);
-        assert!(SimdWidth::V256 < SimdWidth::V512);
-
-        assert_eq!(SimdWidth::Scalar.bytes(), 0);
-        assert_eq!(SimdWidth::Scalar.bits(), 0);
-        assert_eq!(SimdWidth::V128.bytes(), 16);
-        assert_eq!(SimdWidth::V128.bits(), 128);
-        assert_eq!(SimdWidth::V256.bytes(), 32);
-        assert_eq!(SimdWidth::V256.bits(), 256);
-        assert_eq!(SimdWidth::V512.bytes(), 64);
-        assert_eq!(SimdWidth::V512.bits(), 512);
-    }
-
-    #[test]
-    fn cpu_features_and_xsave_gating() {
-        // Arm64 baselines
-        let arm_baseline = Arm64Features::baseline();
-        assert!(arm_baseline.neon);
-        assert!(!arm_baseline.lse);
-        assert_eq!(arm_baseline.max_simd_width(), SimdWidth::V128);
-
-        let arm_no_neon = Arm64Features::default();
-        assert_eq!(arm_no_neon.max_simd_width(), SimdWidth::Scalar);
-
-        let mac_arm = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        assert_eq!(
-            mac_arm.features,
-            CpuFeatures::AArch64(Arm64Features::apple_silicon())
-        );
-        assert_eq!(mac_arm.max_simd_width(), SimdWidth::V128);
-
-        // x86-64 baseline (SSE2 architectural)
-        let x64_base = X86_64Features::baseline();
-        assert_eq!(x64_base.max_simd_width(), SimdWidth::V128);
-        assert!(!x64_base.supports_avx2());
-        assert!(!x64_base.supports_avx512());
-
-        // AVX2 / AVX-512 WITHOUT xsave_xgetbv must stay gated at V128
-        let ungated = X86_64Features {
-            avx: true,
-            avx2: true,
-            avx512f: true,
-            avx512bw: true,
-            avx512vl: true,
-            xsave_xgetbv: false,
-            ..X86_64Features::baseline()
-        };
-        assert!(!ungated.supports_avx());
-        assert!(!ungated.supports_avx2());
-        assert!(!ungated.supports_avx512());
-        assert_eq!(ungated.max_simd_width(), SimdWidth::V128);
-
-        // AVX2 WITH xsave_xgetbv -> V256
-        let v3 = X86_64Features::x86_64_v3();
-        assert!(v3.supports_avx2());
-        assert!(!v3.supports_avx512());
-        assert_eq!(v3.max_simd_width(), SimdWidth::V256);
-
-        // AVX-512 WITH xsave_xgetbv -> V512
-        let v4 = X86_64Features::x86_64_v4();
-        assert!(v4.supports_avx512());
-        assert!(v4.supports_avx512_full());
-        assert_eq!(v4.max_simd_width(), SimdWidth::V512);
-
-        // Mismatched feature arch must be rejected
-        let linux_x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        assert!(
-            linux_x64
-                .with_features(CpuFeatures::AArch64(Arm64Features::baseline()))
-                .is_err()
-        );
-        let linux_x64_v3 = linux_x64
-            .with_features(CpuFeatures::X86_64(X86_64Features::x86_64_v3()))
-            .unwrap();
-        assert_eq!(linux_x64_v3.max_simd_width(), SimdWidth::V256);
-    }
-
-    #[test]
-    fn calling_conv_variants_display_debug_and_resolution() {
-        let linux_x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let win_x64 = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
-        let linux_arm = TargetSpec::parse("aarch64-unknown-linux-gnu").unwrap();
-        let mac_arm = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-
-        let all_variants = [
-            (CallingConv::C, "c", "C"),
-            (CallingConv::Rust, "rust", "Rust"),
-            (CallingConv::SysV64, "sysv64", "SysV64"),
-            (CallingConv::Win64, "win64", "Win64"),
-            (CallingConv::Aapcs64, "aapcs64", "Aapcs64"),
-            (CallingConv::AppleAapcs64, "apple-aapcs64", "AppleAapcs64"),
-            (CallingConv::Fast, "fast", "Fast"),
-            (CallingConv::Tail, "tail", "Tail"),
-            (CallingConv::Cold, "cold", "Cold"),
-            (CallingConv::PreserveMost, "preserve-most", "PreserveMost"),
-            (CallingConv::PreserveAll, "preserve-all", "PreserveAll"),
-            (CallingConv::Naked, "naked", "Naked"),
-        ];
-
-        for (cc, expected_display, expected_debug) in all_variants {
-            assert_eq!(cc.as_str(), expected_display);
-            assert_eq!(cc.to_string(), expected_display);
-            assert_eq!(format!("{cc:?}"), expected_debug);
-            if cc != CallingConv::C {
-                assert_eq!(cc.resolve_for(&linux_x64), cc);
-                assert_eq!(cc.resolve_for(&win_x64), cc);
-                assert_eq!(cc.resolve_for(&linux_arm), cc);
-                assert_eq!(cc.resolve_for(&mac_arm), cc);
-            }
-        }
-
-        assert_eq!(CallingConv::C.resolve_for(&linux_x64), CallingConv::SysV64);
-        assert_eq!(CallingConv::C.resolve_for(&win_x64), CallingConv::Win64);
-        assert_eq!(CallingConv::C.resolve_for(&linux_arm), CallingConv::Aapcs64);
-        assert_eq!(
-            CallingConv::C.resolve_for(&mac_arm),
-            CallingConv::AppleAapcs64
-        );
-    }
-
-    #[test]
-    fn arm64_features_rcpc_and_set_algebra() {
-        let empty = Arm64Features::default();
-        let base = Arm64Features::baseline();
-        let apple = Arm64Features::apple_silicon();
-
-        assert!(!empty.rcpc);
-        assert!(!base.rcpc);
-        assert!(apple.rcpc);
-        assert!(apple.neon && apple.dotprod && apple.lse && apple.fp16 && apple.crc && apple.sha2);
-
-        // Monotonicity & reflexivity
-        assert!(empty.is_subset_of(&empty));
-        assert!(empty.is_subset_of(&base));
-        assert!(base.is_subset_of(&base));
-        assert!(base.is_subset_of(&apple));
-        assert!(apple.is_subset_of(&apple));
-        assert!(!base.is_subset_of(&empty));
-        assert!(!apple.is_subset_of(&base));
-
-        // Every single Arm64 flag is checked by is_subset_of / union / intersection
-        let single_flags = [
-            Arm64Features { neon: true, ..empty },
-            Arm64Features { dotprod: true, ..empty },
-            Arm64Features { lse: true, ..empty },
-            Arm64Features { fp16: true, ..empty },
-            Arm64Features { crc: true, ..empty },
-            Arm64Features { sha2: true, ..empty },
-            Arm64Features { rcpc: true, ..empty },
-        ];
-        let mut combined = empty;
-        for flag in single_flags {
-            assert!(!flag.is_subset_of(&empty));
-            assert!(flag.is_subset_of(&apple));
-            assert_eq!(flag.intersection(&empty), empty);
-            assert_eq!(flag.union(&empty), flag);
-            assert_eq!(empty.union(&flag), flag);
-            assert_eq!(flag.intersection(&apple), flag);
-            combined = combined.union(&flag);
-        }
-        assert_eq!(combined, apple);
-
-        // Disjoint union & intersection
-        let a = Arm64Features {
-            neon: true,
-            lse: true,
-            rcpc: true,
-            ..empty
-        };
-        let b = Arm64Features {
-            neon: true,
-            crc: true,
-            sha2: true,
-            ..empty
-        };
-        assert!(!a.is_subset_of(&b));
-        assert!(!b.is_subset_of(&a));
-        let u = a.union(&b);
-        let inter = a.intersection(&b);
-        assert_eq!(u, b.union(&a));
-        assert_eq!(inter, b.intersection(&a));
-        assert_eq!(
-            inter,
-            Arm64Features {
-                neon: true,
-                ..empty
-            }
-        );
-        assert!(a.is_subset_of(&u));
-        assert!(b.is_subset_of(&u));
-        assert!(inter.is_subset_of(&a));
-        assert!(inter.is_subset_of(&b));
-
-        // Host probing succeeds cleanly
-        let host_arm = Arm64Features::detect_host();
-        assert!(host_arm.is_subset_of(&host_arm));
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        {
-            assert!(Arm64Features::apple_silicon().is_subset_of(&host_arm));
-        }
-    }
-
-    #[test]
-    fn x86_64_feature_levels_and_set_algebra() {
-        let v1 = X86_64Features::baseline();
-        let v2 = X86_64Features::x86_64_v2();
-        let v3 = X86_64Features::x86_64_v3();
-        let v4 = X86_64Features::x86_64_v4();
-
-        // v1: all flags false
-        assert_eq!(v1, X86_64Features::default());
-
-        // v2: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT
-        assert!(v2.sse3 && v2.ssse3 && v2.sse41 && v2.sse42 && v2.popcnt);
-        assert!(!v2.f16c && !v2.avx && !v2.avx2 && !v2.bmi1 && !v2.xsave_xgetbv);
-
-        // v3: v2 + BMI1, BMI2, LZCNT, F16C, AVX, AVX2, FMA, XSAVE/XGETBV
-        assert!(v3.sse3 && v3.ssse3 && v3.sse41 && v3.sse42 && v3.popcnt);
-        assert!(v3.bmi1 && v3.bmi2 && v3.lzcnt && v3.f16c && v3.avx && v3.avx2 && v3.fma);
-        assert!(v3.xsave_xgetbv);
-        assert!(!v3.avx512f && !v3.avx512bw && !v3.avx512dq && !v3.avx512vl);
-        assert!(!v3.avx512vbmi && !v3.avx512vpopcntdq);
-
-        // v4: v3 + AVX512F, AVX512BW, AVX512DQ, AVX512VL (not VBMI / VPOPCNTDQ)
-        assert!(v4.avx512f && v4.avx512bw && v4.avx512dq && v4.avx512vl);
-        assert!(!v4.avx512vbmi && !v4.avx512vpopcntdq);
-
-        // Strict inclusion chain: v1 < v2 < v3 < v4
-        assert!(v1.is_subset_of(&v2));
-        assert!(v2.is_subset_of(&v3));
-        assert!(v3.is_subset_of(&v4));
-        assert!(v1.is_subset_of(&v4));
-        assert!(!v2.is_subset_of(&v1));
-        assert!(!v3.is_subset_of(&v2));
-        assert!(!v4.is_subset_of(&v3));
-        assert_eq!(v2.union(&v3), v3);
-        assert_eq!(v2.intersection(&v3), v2);
-        assert_eq!(v3.union(&v4), v4);
-        assert_eq!(v3.intersection(&v4), v3);
-
-        // Every individual x86-64 flag is tracked accurately by is_subset_of / union / intersection
-        let all_single_flags = [
-            X86_64Features { sse3: true, ..v1 },
-            X86_64Features { ssse3: true, ..v1 },
-            X86_64Features { sse41: true, ..v1 },
-            X86_64Features { sse42: true, ..v1 },
-            X86_64Features { popcnt: true, ..v1 },
-            X86_64Features { bmi1: true, ..v1 },
-            X86_64Features { bmi2: true, ..v1 },
-            X86_64Features { lzcnt: true, ..v1 },
-            X86_64Features { f16c: true, ..v1 },
-            X86_64Features { avx: true, ..v1 },
-            X86_64Features { avx2: true, ..v1 },
-            X86_64Features { fma: true, ..v1 },
-            X86_64Features { avx512f: true, ..v1 },
-            X86_64Features { avx512bw: true, ..v1 },
-            X86_64Features { avx512dq: true, ..v1 },
-            X86_64Features { avx512vl: true, ..v1 },
-            X86_64Features { avx512vbmi: true, ..v1 },
-            X86_64Features { avx512vpopcntdq: true, ..v1 },
-            X86_64Features { xsave_xgetbv: true, ..v1 },
-        ];
-        let mut all_enabled = v1;
-        for flag in all_single_flags {
-            assert!(!flag.is_subset_of(&v1));
-            assert_eq!(flag.intersection(&v1), v1);
-            assert_eq!(flag.union(&v1), flag);
-            all_enabled = all_enabled.union(&flag);
-        }
-        assert!(v4.is_subset_of(&all_enabled));
-        assert!(!all_enabled.is_subset_of(&v4));
-        assert_eq!(all_enabled.intersection(&v4), v4);
-        assert!(all_enabled.avx512vbmi && all_enabled.avx512vpopcntdq);
-
-        // Partial overlap
-        let with_vbmi = X86_64Features {
-            avx512vbmi: true,
-            ..v4
-        };
-        let with_vpopcnt = X86_64Features {
-            avx512vpopcntdq: true,
-            ..v4
-        };
-        assert!(!with_vbmi.is_subset_of(&with_vpopcnt));
-        assert!(!with_vpopcnt.is_subset_of(&with_vbmi));
-        assert_eq!(with_vbmi.intersection(&with_vpopcnt), v4);
-        assert_eq!(with_vbmi.union(&with_vpopcnt), all_enabled);
-
-        // Host probing succeeds cleanly
-        let host_x64 = X86_64Features::detect_host();
-        assert!(host_x64.is_subset_of(&host_x64));
-    }
-
-    #[test]
-    fn cpu_features_set_operations_and_arch_mismatch() {
-        let arm_base = CpuFeatures::AArch64(Arm64Features::baseline());
-        let arm_apple = CpuFeatures::AArch64(Arm64Features::apple_silicon());
-        let x64_v2 = CpuFeatures::X86_64(X86_64Features::x86_64_v2());
-        let x64_v4 = CpuFeatures::X86_64(X86_64Features::x86_64_v4());
-
-        // Same-arch AArch64
-        assert!(arm_base.is_subset_of(&arm_apple));
-        assert!(!arm_apple.is_subset_of(&arm_base));
-        assert_eq!(arm_base.union(&arm_apple), Some(arm_apple));
-        assert_eq!(arm_base.intersection(&arm_apple), Some(arm_base));
-
-        // Same-arch x86-64
-        assert!(x64_v2.is_subset_of(&x64_v4));
-        assert!(!x64_v4.is_subset_of(&x64_v2));
-        assert_eq!(x64_v2.union(&x64_v4), Some(x64_v4));
-        assert_eq!(x64_v2.intersection(&x64_v4), Some(x64_v2));
-
-        // Mismatched architectures: is_subset_of -> false, union/intersection -> None
-        assert!(!arm_base.is_subset_of(&x64_v4));
-        assert!(!x64_v2.is_subset_of(&arm_apple));
-        assert_eq!(arm_base.union(&x64_v2), None);
-        assert_eq!(x64_v4.union(&arm_apple), None);
-        assert_eq!(arm_base.intersection(&x64_v4), None);
-        assert_eq!(x64_v2.intersection(&arm_base), None);
-
-        // Even empty default feature sets of different architectures are incompatible
-        let arm_empty = CpuFeatures::AArch64(Arm64Features::default());
-        let x64_empty = CpuFeatures::X86_64(X86_64Features::default());
-        assert!(!arm_empty.is_subset_of(&x64_empty));
-        assert!(!x64_empty.is_subset_of(&arm_empty));
-        assert_eq!(arm_empty.union(&x64_empty), None);
-        assert_eq!(arm_empty.intersection(&x64_empty), None);
-    }
-
-    #[test]
-    fn x86_64_sse41_ssse3_tier2_preset() {
-        let base = X86_64Features::baseline();
-        let t2 = X86_64Features::sse41_ssse3();
-        let v2 = X86_64Features::x86_64_v2();
-        let v3 = X86_64Features::x86_64_v3();
-
-        assert!(!base.supports_sse41_ssse3());
-        assert!(t2.supports_sse41_ssse3());
-        assert!(t2.sse3 && t2.ssse3 && t2.sse41);
-        assert!(!t2.sse42 && !t2.popcnt && !t2.avx && !t2.avx2 && !t2.xsave_xgetbv);
-        assert_eq!(t2.max_simd_width(), SimdWidth::V128);
-        assert!(base.is_subset_of(&t2));
-        assert!(t2.is_subset_of(&v2));
-        assert!(t2.is_subset_of(&v3));
-        assert!(!v2.is_subset_of(&t2));
-    }
-}
+mod tests;

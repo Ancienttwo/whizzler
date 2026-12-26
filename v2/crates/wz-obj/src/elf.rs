@@ -128,6 +128,29 @@ pub(crate) fn emit_elf(
     module: &PreparedModule<'_>,
     options: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
+    let mut out = Vec::new();
+    emit_elf_into(target, module, options, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn emit_elf_to<W: std::io::Write + std::io::Seek>(
+    target: &TargetSpec,
+    module: &PreparedModule<'_>,
+    options: &ObjectOptions,
+    sink: W,
+) -> Result<(), ObjectError> {
+    let mut sb = object::write::StreamingBuffer::new(sink);
+    emit_elf_into(target, module, options, &mut sb)?;
+    sb.result()
+        .map_err(|e| ObjectError::EmitError(format!("ELF stream write failed: {e}")))
+}
+
+fn emit_elf_into<B: object::write::WritableBuffer>(
+    target: &TargetSpec,
+    module: &PreparedModule<'_>,
+    options: &ObjectOptions,
+    out: &mut B,
+) -> Result<(), ObjectError> {
     let arch = target.arch;
     let mut sections: Vec<ElfSection> = Vec::new();
     let mut symbols: Vec<ElfSymbol> = Vec::new();
@@ -448,6 +471,11 @@ pub(crate) fn emit_elf(
         let pcrel32_type = match arch {
             Arch::AArch64 => elf::R_AARCH64_PREL32,
             Arch::X86_64 => elf::R_X86_64_PC32,
+            Arch::Wasm32 => {
+                return Err(ObjectError::EmitError(
+                    "ELF unwind emission is unsupported for wasm32".into(),
+                ));
+            }
         };
 
         for func in module.functions.iter() {
@@ -509,10 +537,10 @@ pub(crate) fn emit_elf(
                 b".eh_frame".to_vec(),
                 elf::SHT_PROGBITS,
                 u64::from(elf::SHF_ALLOC),
-                8,
+                4,
                 0,
             );
-            eh_sec.append_bytes(&built_eh.bytes, 8)?;
+            eh_sec.append_bytes(&built_eh.bytes, 4)?;
             for r in built_eh.relocs {
                 let target_sym = match r.target {
                     EhRelocTarget::Symbol(sym_id) => resolve_sym(&sym_id_to_idx, sym_id)?,
@@ -562,6 +590,11 @@ pub(crate) fn emit_elf(
         let (abs64_type, abs32_type) = match arch {
             Arch::AArch64 => (elf::R_AARCH64_ABS64, elf::R_AARCH64_ABS32),
             Arch::X86_64 => (elf::R_X86_64_64, elf::R_X86_64_32),
+            Arch::Wasm32 => {
+                return Err(ObjectError::EmitError(
+                    "ELF DWARF emission is unsupported for wasm32".into(),
+                ));
+            }
         };
         for (dsec, sec_idx) in built_dwarf.sections.into_iter().zip(dwarf_sec_indices) {
             for r in dsec.relocs {
@@ -627,8 +660,7 @@ pub(crate) fn emit_elf(
         })
         .collect();
 
-    let mut out = Vec::new();
-    let mut writer = Writer::new(Endianness::Little, true, &mut out);
+    let mut writer = Writer::new(Endianness::Little, true, out);
     writer.reserve_file_header();
 
     // Reserve COMDAT `.group` sections.
@@ -748,6 +780,11 @@ pub(crate) fn emit_elf(
     let e_machine = match arch {
         Arch::AArch64 => elf::EM_AARCH64,
         Arch::X86_64 => elf::EM_X86_64,
+        Arch::Wasm32 => {
+            return Err(ObjectError::EmitError(
+                "ELF emission is unsupported for wasm32".into(),
+            ));
+        }
     };
     let os_abi = if sections.iter().any(|s| (s.sh_flags & SHF_GNU_RETAIN) != 0) {
         elf::ELFOSABI_GNU
@@ -892,7 +929,7 @@ pub(crate) fn emit_elf(
     writer.write_strtab_section_header();
     writer.write_shstrtab_section_header();
 
-    Ok(out)
+    Ok(())
 }
 
 fn push_defined_symbol(

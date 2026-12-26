@@ -363,6 +363,16 @@ pub struct Function {
     pub value_ranges: Vec<(ValueId, ValueRange)>,
     /// Optional parameter dereferenceability metadata `(param_idx, deref_bytes, deref_align)`.
     pub param_deref: Vec<(u32, u32, u32)>,
+    /// Optional PGO function entry execution count (`None` = unprofiled, `Some(0)` = profiled-zero).
+    pub pgo_entry_count: Option<u64>,
+    /// Sorted/deduped PGO basic-block counts `(block, count)` (retains explicit `0` counts).
+    pub pgo_block_counts: Vec<(BlockId, u64)>,
+    /// Sorted/deduped PGO CFG edge counts `(src, dst, count)` (retains explicit `0` counts).
+    pub pgo_edge_counts: Vec<(BlockId, BlockId, u64)>,
+    /// Structural PGO CFG hash associated with the attached profile (`0` if unprofiled).
+    pub pgo_cfg_hash: u64,
+    /// Optional sorted/deduped per-block source line locations `(block, source_line)` for Auto-FDO.
+    pub locs: Vec<(BlockId, u32)>,
 }
 
 impl Function {
@@ -408,6 +418,11 @@ impl Function {
             branch_weights: Vec::new(),
             value_ranges: Vec::new(),
             param_deref: Vec::new(),
+            pgo_entry_count: None,
+            pgo_block_counts: Vec::new(),
+            pgo_edge_counts: Vec::new(),
+            pgo_cfg_hash: 0,
+            locs: Vec::new(),
         }
     }
 
@@ -1007,6 +1022,91 @@ impl Function {
             .find(|&&(idx, _, _)| idx == param_idx)
             .map(|&(_, bytes, align)| (bytes, align))
     }
+
+    /// Returns `true` if any PGO profile metadata is attached to this function.
+    #[inline]
+    pub fn has_pgo_profile(&self) -> bool {
+        self.pgo_entry_count.is_some()
+            || !self.pgo_block_counts.is_empty()
+            || !self.pgo_edge_counts.is_empty()
+            || self.pgo_cfg_hash != 0
+    }
+
+    /// Inserts or updates the PGO execution count for `bb`, keeping `pgo_block_counts` sorted
+    /// and deduplicated and explicitly retaining `0` counts.
+    pub fn set_pgo_block_count(&mut self, bb: BlockId, count: u64) {
+        match self
+            .pgo_block_counts
+            .binary_search_by_key(&bb, |&(id, _)| id)
+        {
+            Ok(idx) => self.pgo_block_counts[idx].1 = count,
+            Err(idx) => self.pgo_block_counts.insert(idx, (bb, count)),
+        }
+    }
+
+    /// Returns the PGO execution count for `bb`, if attached (including explicit `Some(0)`).
+    #[inline]
+    pub fn pgo_block_count(&self, bb: BlockId) -> Option<u64> {
+        self.pgo_block_counts
+            .binary_search_by_key(&bb, |&(id, _)| id)
+            .ok()
+            .map(|idx| self.pgo_block_counts[idx].1)
+            .or_else(|| {
+                self.pgo_block_counts
+                    .iter()
+                    .find(|&&(id, _)| id == bb)
+                    .map(|&(_, c)| c)
+            })
+    }
+
+    /// Inserts or updates the PGO edge count for `(src, dst)`, keeping `pgo_edge_counts` sorted
+    /// and deduplicated and explicitly retaining `0` counts.
+    pub fn set_pgo_edge_count(&mut self, src: BlockId, dst: BlockId, count: u64) {
+        match self
+            .pgo_edge_counts
+            .binary_search_by_key(&(src, dst), |&(s, d, _)| (s, d))
+        {
+            Ok(idx) => self.pgo_edge_counts[idx].2 = count,
+            Err(idx) => self.pgo_edge_counts.insert(idx, (src, dst, count)),
+        }
+    }
+
+    /// Returns the PGO execution count for edge `(src, dst)`, if attached (including `Some(0)`).
+    #[inline]
+    pub fn pgo_edge_count(&self, src: BlockId, dst: BlockId) -> Option<u64> {
+        self.pgo_edge_counts
+            .binary_search_by_key(&(src, dst), |&(s, d, _)| (s, d))
+            .ok()
+            .map(|idx| self.pgo_edge_counts[idx].2)
+            .or_else(|| {
+                self.pgo_edge_counts
+                    .iter()
+                    .find(|&&(s, d, _)| s == src && d == dst)
+                    .map(|&(_, _, c)| c)
+            })
+    }
+
+    /// Attaches or updates the source line location for `bb` (`line == 0` removes any entry).
+    pub fn set_block_loc(&mut self, bb: BlockId, line: u32) {
+        if line == 0 {
+            self.locs.retain(|&(id, _)| id != bb);
+            return;
+        }
+        match self.locs.binary_search_by_key(&bb, |&(id, _)| id) {
+            Ok(idx) => self.locs[idx].1 = line,
+            Err(idx) => self.locs.insert(idx, (bb, line)),
+        }
+    }
+
+    /// Returns the source line location for `bb`, if attached.
+    #[inline]
+    pub fn block_loc(&self, bb: BlockId) -> Option<u32> {
+        self.locs
+            .binary_search_by_key(&bb, |&(id, _)| id)
+            .ok()
+            .map(|idx| self.locs[idx].1)
+            .or_else(|| self.locs.iter().find(|&&(id, _)| id == bb).map(|&(_, l)| l))
+    }
 }
 
 /// Iterator over [`InstId`]s in a basic block.
@@ -1049,6 +1149,11 @@ impl PartialEq for Function {
             || self.branch_weights != other.branch_weights
             || self.value_ranges != other.value_ranges
             || self.param_deref != other.param_deref
+            || self.pgo_entry_count != other.pgo_entry_count
+            || self.pgo_block_counts != other.pgo_block_counts
+            || self.pgo_edge_counts != other.pgo_edge_counts
+            || self.pgo_cfg_hash != other.pgo_cfg_hash
+            || self.locs != other.locs
         {
             return false;
         }
@@ -1459,5 +1564,109 @@ mod tests {
             assert_eq!(func.block_preds(bb), &[bb_entry]);
         }
         verify_module(&module).expect("module must verify after recompute_cfg");
+    }
+
+    #[test]
+    fn pgo_metadata_roundtrips_and_validates() {
+        use crate::{BlockId, decode_module, encode_module, parse_module, print_module};
+
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "pgo_switch",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb0, bb1, bb2, bb3);
+        {
+            let mut fb = mb.build_function(fid);
+            let k = fb.param(0);
+            bb0 = fb.create_block();
+            bb1 = fb.create_block();
+            bb2 = fb.create_block();
+            bb3 = fb.create_block();
+            fb.switch_to_block(bb0);
+            fb.switch(k, bb3, vec![(1, bb1), (2, bb2)]);
+            for (bb, v) in [(bb1, 10u128), (bb2, 20), (bb3, 30)] {
+                fb.switch_to_block(bb);
+                let c = fb.const_int(TypeId::I64, v);
+                fb.ret(&[c]);
+            }
+            fb.set_pgo_entry_count(Some(0));
+            fb.set_pgo_cfg_hash(0x1122_3344_5566_7788);
+            fb.set_pgo_block_count(bb0, 0);
+            fb.set_pgo_block_count(bb1, 0);
+            fb.set_pgo_block_count(bb2, 42);
+            fb.set_pgo_block_count(bb3, 0);
+            fb.set_pgo_edge_count(bb0, bb1, 0);
+            fb.set_pgo_edge_count(bb0, bb2, 42);
+            fb.set_pgo_edge_count(bb0, bb3, 0);
+            fb.finish();
+        }
+        let module = mb.finish();
+        assert!(module.functions[0].has_pgo_profile());
+        assert_eq!(module.functions[0].pgo_entry_count, Some(0));
+        assert_eq!(module.functions[0].pgo_block_count(bb1), Some(0));
+        assert_eq!(module.functions[0].pgo_edge_count(bb0, bb1), Some(0));
+        assert_eq!(module.functions[0].pgo_edge_count(bb0, bb2), Some(42));
+        verify_module(&module).expect("valid PGO module must verify");
+
+        // Text print/parse roundtrip preserves Some(0) and explicit 0 counts.
+        let text = print_module(&module);
+        assert!(text.contains("pgo_entry 0"), "{text}");
+        assert!(text.contains("pgo_edge bb0 -> bb1: 0"), "{text}");
+        let parsed = parse_module(&text).expect("PGO text must parse");
+        assert_eq!(parsed, module);
+        verify_module(&parsed).expect("parsed PGO module must verify");
+
+        // Binary WZIR v2 codec roundtrip preserves exact metadata.
+        let bin = encode_module(&module);
+        let decoded = decode_module(&bin).expect("PGO WZIR decode");
+        assert_eq!(decoded, module);
+        verify_module(&decoded).expect("decoded PGO module must verify");
+
+        // Empty PGO emits zero extra bytes and omits pgo_* text lines.
+        let mut plain = module.clone();
+        plain.functions[0].pgo_entry_count = None;
+        plain.functions[0].pgo_block_counts.clear();
+        plain.functions[0].pgo_edge_counts.clear();
+        plain.functions[0].pgo_cfg_hash = 0;
+        assert!(!plain.functions[0].has_pgo_profile());
+        let plain_text = print_module(&plain);
+        assert!(!plain_text.contains("pgo_entry"));
+        assert!(!plain_text.contains("pgo_cfg_hash"));
+        assert!(!plain_text.contains("pgo_block"));
+        assert!(!plain_text.contains("pgo_edge"));
+        let plain_bin = encode_module(&plain);
+        assert!(plain_bin.len() < bin.len());
+        assert_eq!(decode_module(&plain_bin).unwrap(), plain);
+
+        // OOB BlockId and duplicate keys rejected by verifier AND codec.
+        {
+            let mut bad = module.clone();
+            bad.functions[0].pgo_block_counts.push((BlockId::new(99), 1));
+            assert!(verify_module(&bad).is_err());
+            assert!(decode_module(&encode_module(&bad)).is_err());
+        }
+        {
+            let mut bad = module.clone();
+            bad.functions[0].pgo_block_counts.push((bb1, 5));
+            assert!(verify_module(&bad).is_err());
+            assert!(decode_module(&encode_module(&bad)).is_err());
+        }
+        {
+            let mut bad = module.clone();
+            bad.functions[0]
+                .pgo_edge_counts
+                .push((bb0, BlockId::new(88), 1));
+            assert!(verify_module(&bad).is_err());
+            assert!(decode_module(&encode_module(&bad)).is_err());
+        }
+        {
+            let mut bad = module.clone();
+            bad.functions[0].pgo_edge_counts.push((bb0, bb1, 9));
+            assert!(verify_module(&bad).is_err());
+            assert!(decode_module(&encode_module(&bad)).is_err());
+        }
     }
 }

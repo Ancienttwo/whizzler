@@ -22,8 +22,9 @@ use crate::notices::say_sweep_withheld;
 use crate::hexkey::HexKey;
 use crate::layout::{
     Depot, AREA_BARE, AREA_CASTS, AREA_CAST_COMPANIONS, AREA_DOCK, AREA_FUSION, AREA_LATCHES, AREA_LEDGER, AREA_MONO,
-    AREA_SICKBAY, AREA_SQUEEZED, AREA_VETO, AREA_WHOLELIBS, AREA_WZ, AREA_YIELDS, ROSTER_LEAF,
+    AREA_PGO, AREA_SICKBAY, AREA_SQUEEZED, AREA_VETO, AREA_WHOLELIBS, AREA_WZ, AREA_YIELDS, ROSTER_LEAF,
 };
+use crate::pgo::{parse_pgo_filename, PGO_INDEX_LEAF};
 use crate::yields::codec::{YieldCard, CARD_LEAF, CARD_LIMIT_BYTES};
 
 /// Crash leftovers (temp siblings, marker temps, stale latches) older than this go.
@@ -69,6 +70,8 @@ struct TrimJob<'a> {
     /// Referrer places (ledger, casts, yields) that could not be fully read: while
     /// any exist, no object is deleted for lack of a referrer.
     blind: Vec<Blind>,
+    /// BLAKE3 digests of `.wzpgo` blobs removed during expiry so `ed1/pgo/index.json` stays synced.
+    removed_pgo_digests: HashSet<String>,
 }
 
 impl Depot {
@@ -88,12 +91,13 @@ impl Depot {
             instances,
             plan,
             now: SystemTime::now(),
-            report: TrimReport::default(),
+            report: TrimReport { dry_run: plan.dry_run, ..TrimReport::default() },
             kept: Vec::new(),
             kept_yields: Vec::new(),
             gone: HashSet::new(),
             spared: HashSet::new(),
             blind: Vec::new(),
+            removed_pgo_digests: HashSet::new(),
         };
         job.expire();
         if let Some(target) = plan.shrink_to {
@@ -109,11 +113,14 @@ impl Depot {
     }
 }
 
-/// Removes a file, symlink or directory tree; read-only files are made writable
-/// first off Unix. Returns the allocated bytes freed, or None when it failed.
-fn remove_counted(path: &Path) -> Option<u64> {
+/// Removes a file, symlink or directory tree (unless `dry_run` is true); read-only files
+/// are made writable first off Unix. Returns the allocated bytes freed, or None when it failed.
+fn remove_counted_mode(path: &Path, dry_run: bool) -> Option<u64> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     let freed = if meta.file_type().is_dir() { dir_footprint(path).1 } else { allocated_of(&meta) };
+    if dry_run {
+        return Some(freed);
+    }
     #[cfg(not(unix))]
     if !meta.file_type().is_dir() && meta.permissions().readonly() {
         let mut perms = meta.permissions();
@@ -140,9 +147,10 @@ fn weigh_small(path: &Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
     Ok((bytes.len() as u64 <= cap).then_some(bytes))
 }
 
-/// Removes `path` (a file or a whole tree) and returns the bytes really released:
-/// an inode's allocated size counts only when its last name inside the root goes.
-fn remove_released(path: &Path, names: &mut HashMap<(u64, u64), u32>) -> Option<u64> {
+/// Removes `path` (a file or a whole tree) unless `dry_run` is true, and returns the
+/// bytes really released: an inode's allocated size counts only when its last name inside
+/// the root goes.
+fn remove_released_mode(path: &Path, names: &mut HashMap<(u64, u64), u32>, dry_run: bool) -> Option<u64> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     let mut members = Vec::new();
     if meta.file_type().is_dir() {
@@ -155,7 +163,7 @@ fn remove_released(path: &Path, names: &mut HashMap<(u64, u64), u32>) -> Option<
     } else {
         members.push(meta);
     }
-    remove_counted(path)?;
+    remove_counted_mode(path, dry_run)?;
     let mut released = 0u64;
     for member in members {
         let last = match inode_of(&member).and_then(|id| names.get_mut(&id)) {
@@ -197,13 +205,14 @@ fn note_decodes(entry: &Entry) -> bool {
 }
 
 /// Removes a lock file that nobody holds (non-blocking flock), never a held one.
+/// In `dry_run` mode, checks lockability without unlinking the file.
 #[cfg(unix)]
-fn remove_unheld_latch(path: &Path) -> Option<u64> {
+fn remove_unheld_latch(path: &Path, dry_run: bool) -> Option<u64> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
-        return remove_counted(path);
+        return remove_counted_mode(path, dry_run);
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -221,15 +230,17 @@ fn remove_unheld_latch(path: &Path) -> Option<u64> {
         return None;
     }
     let freed = allocated_of(&now);
-    std::fs::remove_file(path).ok()?;
+    if !dry_run {
+        std::fs::remove_file(path).ok()?;
+    }
     drop(file);
     Some(freed)
 }
 
 #[cfg(not(unix))]
-fn remove_unheld_latch(path: &Path) -> Option<u64> {
+fn remove_unheld_latch(path: &Path, dry_run: bool) -> Option<u64> {
     // A held latch is open with share mode 0, so removal fails while it is held.
-    remove_counted(path)
+    remove_counted_mode(path, dry_run)
 }
 
 impl TrimJob<'_> {
@@ -261,6 +272,10 @@ impl TrimJob<'_> {
 
     /// Removes an empty directory; remembers it so its parent counts as emptied.
     fn drop_empty_dir(&mut self, dir: &Path) {
+        if self.plan.dry_run {
+            self.gone.insert(dir.to_path_buf());
+            return;
+        }
         if std::fs::remove_dir(dir).is_ok() {
             self.gone.insert(dir.to_path_buf());
         }
@@ -271,7 +286,10 @@ impl TrimJob<'_> {
     }
 
     fn drop_path(&mut self, path: &Path) -> bool {
-        match remove_counted(path) {
+        if self.gone.contains(path) {
+            return false;
+        }
+        match remove_counted_mode(path, self.plan.dry_run) {
             Some(freed) => {
                 self.report.bytes_freed += freed;
                 self.gone.insert(path.to_path_buf());
@@ -284,6 +302,12 @@ impl TrimJob<'_> {
     /// Atomically moves an orphaned snapshot entry to a `.wz~trim.*` sibling before
     /// erasing it so a racing `clonefile(2)` never clones a half-deleted directory.
     fn drop_snapshot_dir(&mut self, shard: &Path, stem: &str, path: &Path) -> bool {
+        if self.gone.contains(path) {
+            return false;
+        }
+        if self.plan.dry_run {
+            return self.drop_path(path);
+        }
         let trash = shard.join(format!(
             "{TEMP_PREFIX}trim.{stem}.{}.{}",
             std::process::id(),
@@ -293,7 +317,7 @@ impl TrimJob<'_> {
             return false;
         }
         self.gone.insert(path.to_path_buf());
-        match remove_counted(&trash) {
+        match remove_counted_mode(&trash, false) {
             Some(freed) => {
                 self.report.bytes_freed += freed;
                 self.gone.insert(trash);
@@ -428,6 +452,27 @@ impl TrimJob<'_> {
                     }
                 }
             }
+            if let Some(pgo_dir) = area_dir(&depot, &[AREA_PGO]) {
+                for shard in list_entries(&pgo_dir).unwrap_or_default() {
+                    if !shard.names_plain_dir() {
+                        continue;
+                    }
+                    for entry in list_entries(&shard.path).unwrap_or_default() {
+                        if !entry.meta.is_file() {
+                            continue;
+                        }
+                        let Some(key) = parse_pgo_filename(entry.text()) else {
+                            continue;
+                        };
+                        if self.selected_but_young(&entry.meta) {
+                            self.spare(&entry.path);
+                        } else if self.expired(&entry.meta) && self.drop_path(&entry.path) {
+                            self.report.objects_removed += 1;
+                            self.removed_pgo_digests.insert(key.as_str().to_owned());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -447,6 +492,9 @@ impl TrimJob<'_> {
 
     fn shrink(&mut self, target: u64) {
         let (mut total, mut names) = census_inodes(&self.instances[0].real_root());
+        if self.plan.dry_run {
+            total = total.saturating_sub(self.report.bytes_freed);
+        }
         let sighted = self.blind.is_empty();
         if total <= target {
             return;
@@ -525,10 +573,14 @@ impl TrimJob<'_> {
             if total <= target {
                 break;
             }
-            let Some(freed) = remove_released(&item.path, &mut names) else { continue };
+            if self.gone.contains(&item.path) {
+                continue;
+            }
+            let Some(freed) = remove_released_mode(&item.path, &mut names, self.plan.dry_run) else { continue };
             self.report.bytes_freed += freed;
             total = total.saturating_sub(freed);
             evicted.insert(item.path.clone());
+            self.gone.insert(item.path.clone());
             let released: Vec<(usize, HexKey)> = match item.kind {
                 Evictable::Unit { inst, refs } => {
                     self.report.units_removed += 1;
@@ -550,8 +602,11 @@ impl TrimJob<'_> {
                     // The first form is gone; take the other form too.
                     self.report.objects_removed += 1;
                     for (path, _) in objects.get(&(inst, key)).into_iter().flatten().skip(1) {
-                        if let Some(freed) = remove_released(path, &mut names) {
+                        if !self.gone.contains(path)
+                            && let Some(freed) = remove_released_mode(path, &mut names, self.plan.dry_run)
+                        {
                             self.report.bytes_freed += freed;
+                            self.gone.insert(path.clone());
                             total = total.saturating_sub(freed);
                         }
                     }
@@ -568,12 +623,13 @@ impl TrimJob<'_> {
                     continue;
                 }
                 for (path, meta) in objects.get(&slot).into_iter().flatten() {
-                    if age_of(meta, self.now) < self.plan.grace {
+                    if age_of(meta, self.now) < self.plan.grace || self.gone.contains(path) {
                         continue;
                     }
-                    if let Some(freed) = remove_released(path, &mut names) {
+                    if let Some(freed) = remove_released_mode(path, &mut names, self.plan.dry_run) {
                         self.report.bytes_freed += freed;
                         self.report.objects_removed += 1;
+                        self.gone.insert(path.clone());
                         total = total.saturating_sub(freed);
                     }
                 }
@@ -856,18 +912,20 @@ impl TrimJob<'_> {
                     if entry.names_plain_dir() {
                         for child in list_entries(&entry.path).unwrap_or_default() {
                             if self.old_leftover(&child.meta)
-                                && let Some(freed) = remove_unheld_latch(&child.path)
+                                && let Some(freed) = remove_unheld_latch(&child.path, self.plan.dry_run)
                             {
                                 self.report.bytes_freed += freed;
+                                self.gone.insert(child.path.clone());
                             }
                         }
                         if prune_empty_shards {
                             self.drop_empty_dir(&entry.path);
                         }
                     } else if self.old_leftover(&entry.meta)
-                        && let Some(freed) = remove_unheld_latch(&entry.path)
+                        && let Some(freed) = remove_unheld_latch(&entry.path, self.plan.dry_run)
                     {
                         self.report.bytes_freed += freed;
+                        self.gone.insert(entry.path.clone());
                     }
                 }
             }
@@ -916,6 +974,10 @@ impl TrimJob<'_> {
             }
         }
         let main = self.instances[0].clone();
+        if !self.removed_pgo_digests.is_empty() && !self.plan.dry_run {
+            main.prune_pgo_index_digests(&self.removed_pgo_digests);
+        }
+        self.prune_empty_shards(&main, AREA_PGO);
         if let Some(fusion) = area_dir(&main, &[AREA_FUSION]) {
             for (path, meta) in self.files_below(&fusion) {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -927,8 +989,14 @@ impl TrimJob<'_> {
         }
         if let Some(notes) = area_dir(&main, &[AREA_WZ, AREA_WHOLELIBS]) {
             for entry in list_entries(&notes).unwrap_or_default() {
-                if (!note_decodes(&entry) || self.expired(&entry.meta)) && self.drop_path(&entry.path) {
+                let orphan = self.graced(&entry.meta)
+                    && super::doctor::wholelib_note_checkout(&entry.path)
+                        .is_some_and(|checkout| crate::cast::gitdir::checkout_path_is_orphan(&checkout));
+                if (!note_decodes(&entry) || self.expired(&entry.meta) || orphan) && self.drop_path(&entry.path) {
                     self.report.notes_removed += 1;
+                    if orphan {
+                        self.report.orphan_worktrees_removed += 1;
+                    }
                 }
             }
         }
@@ -992,11 +1060,32 @@ impl TrimJob<'_> {
                     self.drop_path(&entry.path);
                 }
             }
-            let _ = std::fs::remove_dir(&veto);
+            if !self.plan.dry_run {
+                let _ = std::fs::remove_dir(&veto);
+            }
         }
-        for depot in self.instances.clone() {
-            if let Some(ward) = area_dir(&depot, &[AREA_SICKBAY]) {
-                let _ = std::fs::remove_dir(&ward);
+        if let Some(pgo_dir) = area_dir(&main, &[AREA_PGO]) {
+            let entries = list_entries(&pgo_dir).unwrap_or_default();
+            let has_remaining_profiles = entries.iter().any(|e| {
+                e.names_plain_dir()
+                    && list_entries(&e.path)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|child| !self.gone.contains(&child.path))
+            });
+            if !has_remaining_profiles {
+                for entry in entries {
+                    if entry.text() == PGO_INDEX_LEAF && self.graced(&entry.meta) {
+                        self.drop_path(&entry.path);
+                    }
+                }
+            }
+        }
+        if !self.plan.dry_run {
+            for depot in self.instances.clone() {
+                if let Some(ward) = area_dir(&depot, &[AREA_SICKBAY]) {
+                    let _ = std::fs::remove_dir(&ward);
+                }
             }
         }
     }
@@ -1008,14 +1097,14 @@ impl TrimJob<'_> {
         let mut logical = 0u64;
         for depot in &self.instances {
             for file in ledger_files(depot) {
-                if file.entry.meta.is_file() {
+                if file.entry.meta.is_file() && !self.gone.contains(&file.entry.path) {
                     kept_units += 1;
                     logical += file.entry.meta.len();
                 }
             }
             for area in [AREA_BARE, AREA_SQUEEZED] {
                 for keyed in keyed_entries(depot, area) {
-                    if keyed.entry.meta.is_file() {
+                    if keyed.entry.meta.is_file() && !self.gone.contains(&keyed.entry.path) {
                         logical += keyed.entry.meta.len();
                     }
                 }
@@ -1024,13 +1113,13 @@ impl TrimJob<'_> {
                 continue;
             }
             for keyed in keyed_entries(depot, AREA_CASTS) {
-                if keyed.entry.meta.is_file() {
+                if keyed.entry.meta.is_file() && !self.gone.contains(&keyed.entry.path) {
                     kept_units += 1;
                     logical += keyed.entry.meta.len();
                 }
             }
             for keyed in keyed_entries(depot, AREA_YIELDS) {
-                if keyed.entry.names_plain_dir() {
+                if keyed.entry.names_plain_dir() && !self.gone.contains(&keyed.entry.path) {
                     kept_units += 1;
                     logical += dir_footprint(&keyed.entry.path).0;
                 }
@@ -1038,7 +1127,15 @@ impl TrimJob<'_> {
             if let Some(fusion) = area_dir(depot, &[AREA_FUSION]) {
                 for (path, meta) in self.files_below(&fusion) {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if meta.is_file() && is_fusion_object(name) {
+                    if meta.is_file() && is_fusion_object(name) && !self.gone.contains(&path) {
+                        logical += meta.len();
+                    }
+                }
+            }
+            if let Some(pgo_dir) = area_dir(depot, &[AREA_PGO]) {
+                for (path, meta) in self.files_below(&pgo_dir) {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if meta.is_file() && parse_pgo_filename(name).is_some() && !self.gone.contains(&path) {
                         logical += meta.len();
                     }
                 }
@@ -1047,7 +1144,11 @@ impl TrimJob<'_> {
         self.report.units_kept = kept_units;
         self.report.logical_left = logical;
         // A spared path that is gone by now (another phase removed it) is not kept.
-        self.report.grace_spared = self.spared.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).count() as u64;
+        self.report.grace_spared = self
+            .spared
+            .iter()
+            .filter(|p| !self.gone.contains(*p) && std::fs::symlink_metadata(p).is_ok())
+            .count() as u64;
     }
 }
 
@@ -1071,7 +1172,7 @@ mod tests {
     }
 
     fn plan() -> TrimPlan {
-        TrimPlan { unused_for: None, shrink_to: None, everything: false, grace: HOUR }
+        TrimPlan { unused_for: None, shrink_to: None, everything: false, grace: HOUR, dry_run: false }
     }
 
     fn report(depot: &Depot, plan: &TrimPlan) -> TrimReport {
@@ -1294,7 +1395,7 @@ mod tests {
         assert!(held.path().exists(), "a held latch is never removed");
         assert!(held.path().ends_with("ed1/latches/aa/unit-aa-bb"));
         drop(held);
-        let all = TrimPlan { everything: true, grace: Duration::ZERO, shrink_to: Some(0), unused_for: None };
+        let all = TrimPlan { everything: true, grace: Duration::ZERO, shrink_to: Some(0), unused_for: None, dry_run: false };
         report(&depot, &all);
         assert!(!empty_dock_shard.exists(), "--all --grace 0 prunes empty dock shard dirs");
         assert!(!latch_shard.exists(), "--all --grace 0 prunes empty latch shard dirs");
@@ -1311,7 +1412,7 @@ mod tests {
         age(&victim, 30 * DAY);
         std::fs::create_dir_all(depot.base().join("bare")).unwrap();
         std::os::unix::fs::symlink(&outside, depot.base().join("bare").join("abc")).unwrap();
-        let all = TrimPlan { everything: true, grace: Duration::ZERO, shrink_to: Some(0), unused_for: None };
+        let all = TrimPlan { everything: true, grace: Duration::ZERO, shrink_to: Some(0), unused_for: None, dry_run: false };
         report(&depot, &all);
         assert!(victim.exists(), "a symlinked shard is never entered");
         // A symlinked area directory is an error, not an empty area.
@@ -1333,7 +1434,7 @@ mod tests {
         let moved = root.parent().unwrap().join("real-ed1");
         std::fs::rename(depot.base(), &moved).unwrap();
         std::os::unix::fs::symlink(&moved, depot.base()).unwrap();
-        let all = TrimPlan { everything: true, grace: Duration::ZERO, shrink_to: None, unused_for: None };
+        let all = TrimPlan { everything: true, grace: Duration::ZERO, shrink_to: None, unused_for: None, dry_run: false };
         assert!(matches!(depot.trim(&all), Err(DepotError::UnsafePath(_))));
         assert!(matches!(depot.audit(crate::upkeep::AuditMode::Quarantine), Err(DepotError::UnsafePath(_))));
         std::fs::remove_file(depot.base()).unwrap();
@@ -1540,5 +1641,39 @@ mod tests {
         assert!(!bare_old_dir.exists(), "bare snapshot dir older than LEFTOVER_AGE_SECS must be removed");
         assert!(young_temp.exists() && young_legacy.exists(), "young temp entries must not be swept before LEFTOVER_AGE_SECS");
         assert!(!old_temp.exists(), "old temp entries must be cleaned by housekeep");
+    }
+
+    #[test]
+    fn upkeep_trim_dry_run_matches_real_trim_without_deleting_anything() {
+        let (_root, depot) = scratch_depot("upkeep-trim-dry-run");
+        let (old_unit, old_obj) = unit_with_object(&depot, "old-dry", &vec![b'a'; 32 * 1024]);
+        let (new_unit, new_obj) = unit_with_object(&depot, "new-dry", &vec![b'b'; 32 * 1024]);
+        age(&old_unit, 10 * DAY);
+        age(&depot.bare_path(&old_obj), 10 * DAY);
+        age(&new_unit, 2 * HOUR);
+        age(&depot.bare_path(&new_obj), 2 * HOUR);
+
+        let dry_plan = TrimPlan {
+            unused_for: Some(7 * DAY),
+            shrink_to: Some(1),
+            everything: false,
+            grace: HOUR,
+            dry_run: true,
+        };
+        let dry = report(&depot, &dry_plan);
+        assert!(dry.dry_run);
+        assert_eq!(dry.units_removed, 2);
+        assert_eq!(dry.objects_removed, 2);
+        assert!(dry.bytes_freed > 0);
+        // Every single file must still exist on disk after dry-run!
+        assert!(old_unit.exists() && new_unit.exists());
+        assert!(depot.bare_path(&old_obj).exists() && depot.bare_path(&new_obj).exists());
+
+        let real = report(&depot, &TrimPlan { dry_run: false, ..dry_plan });
+        assert!(!real.dry_run);
+        assert_eq!(real.units_removed, dry.units_removed);
+        assert_eq!(real.objects_removed, dry.objects_removed);
+        assert_eq!(real.bytes_freed, dry.bytes_freed);
+        assert!(!old_unit.exists() && !new_unit.exists());
     }
 }

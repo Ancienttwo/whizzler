@@ -26,12 +26,12 @@ use wz_ir::{
     CallingConv, InterpConfig, InterpOutcome, InterpStatus, InterpValue, Interpreter, Linkage,
     Signature, TypeId, verify_module,
 };
-use wz_patcher::BaseBinarySymbols;
 use wz_runtime::rmeta_cache::RmetaCache;
 use wz_target::{Abi, Arch, Os, TargetSpec};
 
 use rustc_codegen_whizzler_v2::delta_compile::{
-    DeltaFallbackReason, verify_delta_module_against_base, verify_delta_module_against_symbols,
+    BaseBinarySymbols, DeltaFallbackReason, verify_delta_module_against_base,
+    verify_delta_module_against_symbols,
 };
 use rustc_codegen_whizzler_v2::lto::{internalize_thin_module, merge_ir_modules};
 use rustc_codegen_whizzler_v2::make_pruning_file_loader;
@@ -772,4 +772,266 @@ fn whizzlerd_v2_windows_loopback_auth_ping_compile_captures_stdio_and_shutdown()
     let status = daemon.0.take().unwrap().wait().expect("wait for daemon exit");
     assert!(status.success(), "whizzlerd-v2 should exit 0 on SHUTDOWN, got {status}");
     assert!(!endpoint_path.exists(), "endpoint file should be cleaned up on shutdown");
+}
+
+#[cfg(unix)]
+#[test]
+fn mir_lowering_blocks_unfreeze_noalias_honors_optimize_attr_prefetch_and_black_box() {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDirGuard(unique_temp_dir("w2a"));
+    let sock_path = tmp.0.join("w2a.sock");
+    let token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    let sysroot = Command::new("rustup")
+        .args(["run", "nightly-2026-11-13", "rustc", "--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .expect("resolve nightly-2026-11-13 sysroot");
+
+    let daemon_exe = env!("CARGO_BIN_EXE_whizzlerd-v2");
+    let mut cmd = Command::new(daemon_exe);
+    cmd.args([
+        "--socket",
+        sock_path.to_str().unwrap(),
+        "--auth-token",
+        token,
+        "--idle-secs",
+        "30",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    let lib_dir = Path::new(&sysroot).join("lib");
+    if lib_dir.is_dir() {
+        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", &lib_dir);
+        cmd.env("LD_LIBRARY_PATH", &lib_dir);
+    }
+    let child = cmd.spawn().expect("spawn whizzlerd-v2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !sock_path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "whizzlerd-v2 failed to create socket"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut daemon = ChildGuard(Some(child));
+
+    let src_path = tmp.0.join("wave2a_probe.rs");
+    let ir_out = tmp.0.join("wave2a_probe.ll");
+    fs::write(
+        &src_path,
+        r#"
+#![feature(core_intrinsics, optimize_attribute)]
+#![allow(internal_features)]
+
+use core::cell::{Cell, UnsafeCell};
+
+#[repr(transparent)]
+pub struct CellWrap<'a>(pub &'a Cell<i32>);
+
+#[unsafe(no_mangle)]
+pub fn cell_pair_alias(a: &Cell<i32>, b: &Cell<i32>) -> i32 {
+    a.set(10);
+    b.set(20);
+    a.get()
+}
+
+#[unsafe(no_mangle)]
+pub fn unsafe_cell_alias(a: &UnsafeCell<i32>, b: &UnsafeCell<i32>) -> i32 {
+    unsafe {
+        *a.get() = 1;
+        *b.get() = 2;
+        *a.get()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn cell_wrap_alias(a: CellWrap<'_>, b: CellWrap<'_>) -> i32 {
+    a.0.set(3);
+    b.0.set(4);
+    a.0.get()
+}
+
+#[unsafe(no_mangle)]
+pub fn freeze_mut_ref(a: &mut i32, b: &mut i32) -> i32 {
+    *a = 5;
+    *b = 6;
+    *a
+}
+
+#[unsafe(no_mangle)]
+#[optimize(speed)]
+pub fn opt_speed_fn(x: i64) -> i64 { x.wrapping_add(1) }
+
+#[unsafe(no_mangle)]
+#[optimize(size)]
+pub fn opt_size_fn(x: i64) -> i64 { x.wrapping_add(2) }
+
+#[unsafe(no_mangle)]
+#[optimize(none)]
+pub fn opt_none_fn(x: i64) -> i64 { x.wrapping_add(3) }
+
+#[unsafe(no_mangle)]
+pub fn prefetch_probe(p: *const u8, w: *mut u8) {
+    core::intrinsics::prefetch_read_data::<u8, 3>(p);
+    core::intrinsics::prefetch_write_data::<u8, 1>(w);
+}
+
+#[unsafe(no_mangle)]
+pub fn black_box_pair(s: &[u8]) -> usize {
+    core::hint::black_box(s).len()
+}
+
+#[unsafe(no_mangle)]
+pub fn black_box_large(arr: [u64; 32]) -> u64 {
+    core::hint::black_box(arr)[0]
+}
+"#,
+    )
+    .unwrap();
+
+    let mut s = UnixStream::connect(&sock_path).unwrap();
+    s.write_all(format!("AUTH {token}\n").as_bytes()).unwrap();
+    let mut reader = BufReader::new(s);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "READY\n");
+
+    let req = serde_json::json!({
+        "args": [
+            "rustc",
+            "--crate-type=lib",
+            "--crate-name=wave2a_probe",
+            "--edition=2024",
+            "-C", "opt-level=2",
+            "-C", "codegen-units=1",
+            "--emit=llvm-ir",
+            "--sysroot",
+            sysroot,
+            src_path.to_str().unwrap(),
+            "-o",
+            ir_out.to_str().unwrap(),
+        ],
+        "cwd": tmp.0.to_str().unwrap(),
+        "env": { "WHIZZLER_V2_EMITTER": "ir-only" },
+        "ram_cache_mb": 8,
+    });
+    reader
+        .get_mut()
+        .write_all(format!("{req}\n").as_bytes())
+        .unwrap();
+    reader.get_mut().flush().unwrap();
+
+    let mut saw_r = None;
+    let mut stderr_capture = Vec::new();
+    while let Some((tag, payload)) = read_be_frame(&mut reader).unwrap() {
+        match tag {
+            b'O' => {}
+            b'E' => stderr_capture.extend_from_slice(&payload),
+            b'R' => {
+                saw_r = Some(serde_json::from_slice::<serde_json::Value>(&payload).unwrap());
+                break;
+            }
+            other => panic!("unexpected frame tag 0x{other:02x}"),
+        }
+    }
+    let r = saw_r.expect("terminal R frame");
+    assert_eq!(
+        r["ok"].as_bool(),
+        Some(true),
+        "compile failed: {r}; stderr={}",
+        String::from_utf8_lossy(&stderr_capture)
+    );
+
+    let ir_text = fs::read_to_string(&ir_out).expect("read emitted wz-ir");
+    let parsed = wz_ir::parse_module(&ir_text).expect("parse emitted wz-ir");
+    let find_fn = |name: &str| {
+        parsed
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function `{name}` in IR:\n{ir_text}"))
+    };
+
+    // 1. `!Freeze` pointer params MUST NOT have `ValueFlags::NO_ALIAS`, while `&mut i32` keeps it.
+    for uname in ["cell_pair_alias", "unsafe_cell_alias", "cell_wrap_alias"] {
+        let f = find_fn(uname);
+        for &pv in &f.params {
+            assert!(
+                !f.values[pv.index()].flags.contains(wz_ir::ValueFlags::NO_ALIAS),
+                "`{uname}` param {pv} must NOT have NO_ALIAS"
+            );
+        }
+    }
+    let freeze_f = find_fn("freeze_mut_ref");
+    assert!(
+        freeze_f
+            .params
+            .iter()
+            .all(|&pv| freeze_f.values[pv.index()].flags.contains(wz_ir::ValueFlags::NO_ALIAS)),
+        "`freeze_mut_ref` &mut i32 params must retain NO_ALIAS"
+    );
+
+    // 2. Real per-function `#[optimize(speed|size|none)]` reflected in `FunctionMeta::opt_level`.
+    assert_eq!(find_fn("opt_speed_fn").meta.opt_level, wz_target::OptLevel::Aggressive);
+    assert_eq!(find_fn("opt_size_fn").meta.opt_level, wz_target::OptLevel::Size);
+    assert_eq!(find_fn("opt_none_fn").meta.opt_level, wz_target::OptLevel::None);
+
+    // 3. `core::intrinsics::prefetch_*` lowered to `Opcode::Prefetch` with exact rw|locality aux.
+    let pf = find_fn("prefetch_probe");
+    let pf_auxes: Vec<u16> = pf
+        .insts
+        .iter()
+        .filter(|i| i.op == wz_ir::Opcode::Prefetch)
+        .map(|i| i.aux)
+        .collect();
+    assert_eq!(pf_auxes, vec![0 | (3 << 1), 1 | (1 << 1)]);
+
+    // 4. `black_box` on `Pair` (`&[u8]`) and large by-value `[u64; 32]` emits opaque `InlineAsm`.
+    let bb_pair = find_fn("black_box_pair");
+    assert!(
+        bb_pair.insts.iter().any(|i| i.op == wz_ir::Opcode::InlineAsm),
+        "black_box on Pair (&[u8]) must emit an opaque InlineAsm barrier, not be a no-op"
+    );
+    let bb_large = find_fn("black_box_large");
+    assert!(
+        bb_large.insts.iter().any(|i| i.op == wz_ir::Opcode::InlineAsm),
+        "black_box on large [u64; 32] must emit an opaque InlineAsm barrier"
+    );
+    // In-place large `black_box` should NOT allocate an extra duplicate 256-byte stack slot.
+    let large_slots = bb_large.slots.iter().filter(|s| s.size >= 256).count();
+    assert!(
+        large_slots <= 1,
+        "large black_box should operate in-place without duplicating 256B stack slot (got {large_slots})"
+    );
+
+    // Shut down daemon cleanly over a fresh authenticated connection.
+    {
+        let mut s = UnixStream::connect(&sock_path).unwrap();
+        s.write_all(format!("AUTH {token}\n").as_bytes()).unwrap();
+        let mut rdr = BufReader::new(s);
+        let mut l = String::new();
+        rdr.read_line(&mut l).unwrap();
+        assert_eq!(l, "READY\n");
+        rdr.get_mut().write_all(b"SHUTDOWN\n").unwrap();
+        l.clear();
+        rdr.read_line(&mut l).unwrap();
+        assert_eq!(l, "READY\n");
+    }
+    let _ = daemon.0.take().unwrap().wait();
 }

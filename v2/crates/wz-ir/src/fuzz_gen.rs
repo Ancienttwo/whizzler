@@ -1033,6 +1033,11 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
         branch_weights: Vec::new(),
         value_ranges: Vec::new(),
         param_deref: func.param_deref.clone(),
+        pgo_entry_count: func.pgo_entry_count,
+        pgo_block_counts: Vec::new(),
+        pgo_edge_counts: Vec::new(),
+        pgo_cfg_hash: func.pgo_cfg_hash,
+        locs: Vec::new(),
     };
 
     for (old_bb_idx, &keep) in keep_blocks.iter().enumerate() {
@@ -1459,6 +1464,7 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
                 | Opcode::Resume
                 | Opcode::CatchPad
                 | Opcode::CleanupPad
+                | Opcode::Prefetch
                 | Opcode::Add
                 | Opcode::Sub
                 | Opcode::Mul

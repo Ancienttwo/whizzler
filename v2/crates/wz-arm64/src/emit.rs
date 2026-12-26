@@ -19,7 +19,7 @@ use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
     LogicImmOp, LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, RelocKind, Shift, Size,
-    SymAccess, SymRef, VArr, VReg, VecBinOp, VecIndexedOp, VecUnOp, fp_imm8_from_f32,
+    SymAccess, SymRef, VArr, VReg, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp, fp_imm8_from_f32,
     fp_imm8_from_f64, materialize_imm64,
 };
 use crate::frame::FrameLayout;
@@ -95,9 +95,9 @@ struct Emitter<'a> {
     last_was_call: bool,
     last_code_block: usize,
     has_jump_table: bool,
-    /// Cached `x17 == sp + base` offset valid within the current basic block until any
-    /// write to `x17` or `sp`, label bind, branch, call, or opaque pseudo/inline-asm sequence.
-    x17_sp_base: Option<i64>,
+    /// Cached `x17 == base_gpr + base_off` valid within the current basic block until any
+    /// write to `x17` or `base_gpr`, label bind, branch, call, or opaque pseudo/inline-asm sequence.
+    x17_base: Option<(Gpr, i64)>,
     /// Per-block GPR immediate cache (`x0..=x30`) for immediate reuse and `xzr` zero stores.
     gpr_imm_cache: [Option<u64>; 31],
     /// Monotonic cursor into `alloc.edits` for `O(1)` sequential `UsePt`/`DefPt` emission.
@@ -570,7 +570,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         last_was_call: false,
         last_code_block: 0,
         has_jump_table: false,
-        x17_sp_base: None,
+        x17_base: None,
         gpr_imm_cache: [None; 31],
         edit_cursor: 0,
         sp_reload_cache: [None; 8],
@@ -806,7 +806,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
             continue;
         }
         e.a.bind(e.labels[b]);
-        e.x17_sp_base = None;
+        e.x17_base = None;
         e.last_trap_imm = None;
         e.last_was_call = false;
         let keep_caches = preserve_cache_into[b]
@@ -1028,7 +1028,7 @@ impl Emitter<'_> {
     // ----------------------------------------------------------------- frame
 
     fn prologue(&mut self, chkstk: SymRef) -> usize {
-        self.x17_sp_base = None;
+        self.x17_base = None;
         self.gpr_imm_cache = [None; 31];
         self.sp_reload_cache = [None; 8];
         if self.layout.frameless {
@@ -1259,7 +1259,7 @@ impl Emitter<'_> {
     /// Tears down the stack frame (if any) without emitting the final `ret`/branch,
     /// returning the slow-path epilogue start label when shrink-wrapping is active.
     fn epilogue_teardown(&mut self, b: usize) -> Option<Label> {
-        self.x17_sp_base = None;
+        self.x17_base = None;
         self.gpr_imm_cache = [None; 31];
         self.sp_reload_cache = [None; 8];
         if let Some(sw) = self.layout.shrink_wrap
@@ -1376,7 +1376,7 @@ impl Emitter<'_> {
         } else {
             let win_pair_order = self.layout.os == Os::Windows;
             if csr == 0 {
-                if !(self.layout.can_elide_epilogue_mov_sp_fp() && !self.has_inline_asm) {
+                if !self.layout.can_elide_epilogue_mov_sp_fp() || self.has_inline_asm {
                     a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
                 }
             } else {
@@ -1432,7 +1432,7 @@ impl Emitter<'_> {
     fn epilogue(&mut self, b: usize) {
         let sw_ep_lbl = self.epilogue_teardown(b);
         self.a.emit(A64Inst::ret());
-        self.x17_sp_base = None;
+        self.x17_base = None;
         self.gpr_imm_cache = [None; 31];
         self.sp_reload_cache = [None; 8];
         if let Some(ep_lbl) = sw_ep_lbl {
@@ -1464,8 +1464,10 @@ impl Emitter<'_> {
         if is_a64_call(&inst) {
             self.record_non_invoke_call();
         }
-        if a64_writes_x17_or_sp(&inst) {
-            self.x17_sp_base = None;
+        if let Some((base_gpr, _)) = self.x17_base
+            && a64_writes_gpr_or_x17(&inst, base_gpr)
+        {
+            self.x17_base = None;
         }
         self.invalidate_gpr_imm_cache(&inst);
         self.invalidate_sp_reload_cache(&inst);
@@ -1698,6 +1700,35 @@ impl Emitter<'_> {
                     self.sp_reload_cache_clear_gpr(rn);
                 }
             }
+            A64Inst::VecLd1r { rt, rn, post, .. } => {
+                self.sp_reload_cache_clear_vec(rt);
+                if post.is_some() {
+                    self.sp_reload_cache_clear_gpr(rn);
+                }
+            }
+            A64Inst::VecLdStStruct {
+                load,
+                rt,
+                n,
+                rn,
+                post,
+                ..
+            } => {
+                if !load && Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                    return;
+                }
+                if load {
+                    for k in 0..n {
+                        self.sp_reload_cache_clear_reg(crate::regs::pv(
+                            ((rt.hw() + u32::from(k)) % 32) as u8,
+                        ));
+                    }
+                }
+                if post.is_some() {
+                    self.sp_reload_cache_clear_gpr(rn);
+                }
+            }
             A64Inst::LoadLiteralFp { rt: rd, .. }
             | A64Inst::FpUnary { rd, .. }
             | A64Inst::FpCvt { rd, .. }
@@ -1720,6 +1751,8 @@ impl Emitter<'_> {
             | A64Inst::VecExt { rd, .. }
             | A64Inst::VecTbl { rd, .. }
             | A64Inst::VecMovi { rd, .. }
+            | A64Inst::VecOrrImm { rd, .. }
+            | A64Inst::VecBicImm { rd, .. }
             | A64Inst::VecFmovImm { rd, .. }
             | A64Inst::Crypto2 { rd, .. }
             | A64Inst::Crypto3 { rd, .. } => self.sp_reload_cache_clear_vec(rd),
@@ -1835,7 +1868,9 @@ impl Emitter<'_> {
                 clear(&mut self.gpr_imm_cache, rt);
                 clear(&mut self.gpr_imm_cache, rt2);
             }
-            A64Inst::VecLdSt1 { rn, post, .. } => {
+            A64Inst::VecLdSt1 { rn, post, .. }
+            | A64Inst::VecLd1r { rn, post, .. }
+            | A64Inst::VecLdStStruct { rn, post, .. } => {
                 if post.is_some() {
                     clear(&mut self.gpr_imm_cache, rn);
                 }
@@ -1869,6 +1904,8 @@ impl Emitter<'_> {
             | A64Inst::VecExt { .. }
             | A64Inst::VecTbl { .. }
             | A64Inst::VecMovi { .. }
+            | A64Inst::VecOrrImm { .. }
+            | A64Inst::VecBicImm { .. }
             | A64Inst::VecFmovImm { .. }
             | A64Inst::Crypto2 { .. }
             | A64Inst::Crypto3 { .. }
@@ -1963,52 +2000,73 @@ impl Emitter<'_> {
     }
 
     /// Addressing base and mode for an access of `bytes` at `base + off` (may set up `x17`
-    /// and cache/reuse `self.x17_sp_base` across a 512B window for large unaligned `sp` offsets).
+    /// and cache/reuse `self.x17_base = Some((base, base_off))` across a 512B unscaled /
+    /// 4095*bytes scaled window for large offsets off `sp` or any general base GPR).
     fn addr(&mut self, base: Gpr, bytes: u32, off: i64) -> (Gpr, AddrMode) {
         let b = i64::from(bytes);
         if off >= 0 && off % b == 0 && off / b <= 4095 {
             (base, AddrMode::Scaled(off as u32))
         } else if (-256..=255).contains(&off) {
             (base, AddrMode::Unscaled(off as i16))
-        } else if base.is_sp() && off >= 0 {
-            if let Some(cached_base) = self.x17_sp_base
+        } else if !base.is_zr() && base != X17 {
+            if let Some((cached_gpr, cached_base)) = self.x17_base
+                && cached_gpr == base
                 && let Some(delta) = off.checked_sub(cached_base)
-                && (-256..=255).contains(&delta)
             {
-                return (X17, AddrMode::Unscaled(delta as i16));
+                if (-256..=255).contains(&delta) {
+                    return (X17, AddrMode::Unscaled(delta as i16));
+                }
+                if delta >= 0 && delta % b == 0 && delta / b <= 4095 {
+                    return (X17, AddrMode::Scaled(delta as u32));
+                }
             }
-            let base_off = off & !0xff;
-            let delta = off - base_off;
-            debug_assert!((0..=255).contains(&delta));
-            let m = base_off as u64;
-            if m < 4096 {
+            let (base_off, mode) = if off % b == 0 {
+                let page_base = off & !0xfff;
+                let delta = off - page_base;
+                if delta >= 0 && delta % b == 0 && delta / b <= 4095 {
+                    (page_base, AddrMode::Scaled(delta as u32))
+                } else {
+                    let bo = off & !0xff;
+                    (bo, AddrMode::Unscaled((off - bo) as i16))
+                }
+            } else {
+                let bo = off & !0xff;
+                (bo, AddrMode::Unscaled((off - bo) as i16))
+            };
+            let abs_off = base_off.unsigned_abs();
+            let op = if base_off >= 0 {
+                AddSubOp::Add
+            } else {
+                AddSubOp::Sub
+            };
+            if abs_off < 4096 {
                 self.a
-                    .emit(A64Inst::add_imm(AddSubOp::Add, Size::X, X17, Gpr::SP, m as u16));
-            } else if m & 0xfff == 0 && (m >> 12) < 4096 {
+                    .emit(A64Inst::add_imm(op, Size::X, X17, base, abs_off as u16));
+            } else if abs_off & 0xfff == 0 && (abs_off >> 12) < 4096 {
                 self.a.emit(A64Inst::AddSubImm {
-                    op: AddSubOp::Add,
+                    op,
                     size: Size::X,
                     rd: X17,
-                    rn: Gpr::SP,
-                    imm12: (m >> 12) as u16,
+                    rn: base,
+                    imm12: (abs_off >> 12) as u16,
                     lsl12: true,
                 });
             } else {
-                self.imm(X17, m);
+                self.imm(X17, base_off as u64);
                 self.a.emit(A64Inst::AddSubExtended {
                     op: AddSubOp::Add,
                     size: Size::X,
                     rd: X17,
-                    rn: Gpr::SP,
+                    rn: base,
                     rm: X17,
                     extend: Extend::Uxtx,
                     amount: 0,
                 });
             }
-            self.x17_sp_base = Some(base_off);
+            self.x17_base = Some((base, base_off));
             self.gpr_imm_cache[X17.index() as usize] = None;
             self.sp_reload_cache_clear_gpr(X17);
-            (X17, AddrMode::Unscaled(delta as i16))
+            (X17, mode)
         } else {
             self.imm(X17, off as u64);
             (
@@ -2112,8 +2170,8 @@ impl Emitter<'_> {
     }
 
     fn sym_addr(&mut self, rd: Gpr, sym: SymRef, addend: i64, got: bool) {
-        if gpr_is_x17_or_sp(rd) {
-            self.x17_sp_base = None;
+        if self.x17_base.is_some_and(|(b, _)| rd == X17 || rd == b) {
+            self.x17_base = None;
         }
         if rd.index() < 31 {
             self.gpr_imm_cache[rd.index() as usize] = None;
@@ -2241,7 +2299,7 @@ impl Emitter<'_> {
         if load {
             self.emit_a64(inst);
         } else {
-            debug_assert!(!is_a64_call(&inst) && !a64_writes_x17_or_sp(&inst));
+            debug_assert!(!is_a64_call(&inst) && !a64_writes_gpr_or_x17(&inst, Gpr::SP));
             self.invalidate_gpr_imm_cache(&inst);
             self.a.emit(inst);
         }
@@ -2367,7 +2425,7 @@ impl Emitter<'_> {
                             mode,
                         },
                     };
-                    debug_assert!(!is_a64_call(&inst) && !a64_writes_x17_or_sp(&inst));
+                    debug_assert!(!is_a64_call(&inst) && !a64_writes_gpr_or_x17(&inst, Gpr::SP));
                     self.invalidate_gpr_imm_cache(&inst);
                     self.a.emit(inst);
                     if let Ok(off32) = i32::try_from(off) {
@@ -2427,6 +2485,26 @@ impl Emitter<'_> {
         self.next_emitted[b] == Some(self.resolved_target[target as usize])
     }
 
+    /// When neither branch target is the immediate fallthrough block, prefers inverting the
+    /// conditional branch if `not_taken` is strictly hotter (non-cold vs cold, deeper loop, or
+    /// backward loop edge vs forward exit) so the hot path executes 1 branch instead of 2.
+    fn prefer_invert_two_way(&self, b: usize, taken: u32, not_taken: u32) -> bool {
+        if self.next_is(b, taken) || self.next_is(b, not_taken) {
+            return false;
+        }
+        let rt_t = self.resolved_target[taken as usize];
+        let rt_n = self.resolved_target[not_taken as usize];
+        let bt = &self.vc.blocks[rt_t];
+        let bn = &self.vc.blocks[rt_n];
+        if bt.cold != bn.cold {
+            return bt.cold && !bn.cold;
+        }
+        if bn.loop_depth != bt.loop_depth {
+            return bn.loop_depth > bt.loop_depth;
+        }
+        rt_n <= b && rt_t > b
+    }
+
     fn jump(&mut self, b: usize, target: u32) {
         if !self.next_is(b, target) {
             self.a.b(self.labels[target as usize]);
@@ -2454,6 +2532,8 @@ impl Emitter<'_> {
                 | MKind::FConst { .. }
                 | MKind::VConst { .. }
                 | MKind::VecTbl2
+                | MKind::VecLdStruct { .. }
+                | MKind::VecStStruct { .. }
                 | MKind::FrameAddr { .. }
                 | MKind::SymAddr { .. }
                 | MKind::Mem { .. }
@@ -2551,6 +2631,52 @@ impl Emitter<'_> {
                     rm: idx,
                 });
             }
+            MKind::VecLdStruct { arr, n } => {
+                let n = *n as usize;
+                let rt = vreg(self.op_reg(i, 0));
+                for k in 0..n {
+                    let rk = vreg(self.op_reg(i, k));
+                    debug_assert_eq!(
+                        (rt.hw() + k as u32) % 32,
+                        rk.hw(),
+                        "VecLdStruct requires consecutive vector registers"
+                    );
+                    self.sp_reload_cache_clear_vec(rk);
+                }
+                let rn = gpr(self.op_reg(i, n));
+                self.a.emit(A64Inst::VecLdStStruct {
+                    load: true,
+                    arr: *arr,
+                    rt,
+                    n: n as u8,
+                    rn,
+                    post: None,
+                });
+            }
+            MKind::VecStStruct { arr, n } => {
+                let n = *n as usize;
+                let rt = vreg(self.op_reg(i, 0));
+                for k in 0..n {
+                    let rk = vreg(self.op_reg(i, k));
+                    debug_assert_eq!(
+                        (rt.hw() + k as u32) % 32,
+                        rk.hw(),
+                        "VecStStruct requires consecutive vector registers"
+                    );
+                }
+                let rn = gpr(self.op_reg(i, n));
+                if Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                }
+                self.a.emit(A64Inst::VecLdStStruct {
+                    load: false,
+                    arr: *arr,
+                    rt,
+                    n: n as u8,
+                    rn,
+                    post: None,
+                });
+            }
             MKind::FrameAddr { obj, addend } => {
                 let d = gpr(self.op_reg(i, 0));
                 self.frame_addr(d, *obj, *addend);
@@ -2560,7 +2686,7 @@ impl Emitter<'_> {
                 self.sym_addr(d, *sym, *addend, *got);
             }
             MKind::Tlv { sym } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let x0 = Gpr::new(0);
                 let x8 = Gpr::new(8);
                 self.a.emit_reloc(
@@ -2590,12 +2716,12 @@ impl Emitter<'_> {
                 self.a.emit(A64Inst::Blr { rn: x8 });
             }
             MKind::TlsElfLe { sym } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
                 self.a.tls_elf_le(d, *sym);
             }
             MKind::TlsElfIe { sym } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
                 self.a.tls_elf_ie(d, X17, *sym);
             }
@@ -2668,7 +2794,7 @@ impl Emitter<'_> {
             }
             MKind::Args | MKind::FixedDefs | MKind::Nop => {}
             MKind::Call { tgt } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 self.last_was_call = true;
                 match tgt {
                     CallTgt::Sym(s) => {
@@ -2685,7 +2811,7 @@ impl Emitter<'_> {
                 }
             }
             MKind::TailCall { tgt } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let sw_ep_lbl = self.epilogue_teardown(b);
                 match tgt {
                     CallTgt::Sym(s) => self.a.b_sym(*s, 0),
@@ -2706,7 +2832,7 @@ impl Emitter<'_> {
                 unwind,
                 unwind_ir,
             } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let (start_lbl, end_lbl) = match tgt {
                     CallTgt::Sym(s) => self.a.bl_sym_span(*s, 0),
                     CallTgt::Reg => {
@@ -2720,20 +2846,23 @@ impl Emitter<'_> {
             }
             MKind::Ret => self.epilogue(b),
             MKind::Jump { target } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 self.jump(b, *target);
             }
             MKind::BrFlags { cond, taken, not_taken } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 if self.next_is(b, *taken) {
                     self.a.b_cond(cond.invert(), self.labels[*not_taken as usize]);
+                } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
+                    self.a.b_cond(cond.invert(), self.labels[*not_taken as usize]);
+                    self.jump(b, *taken);
                 } else {
                     self.a.b_cond(*cond, self.labels[*taken as usize]);
                     self.jump(b, *not_taken);
                 }
             }
             MKind::BrZero { size, nonzero, taken, not_taken } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let r = gpr(self.op_reg(i, 0));
                 if self.next_is(b, *taken) {
                     if *nonzero {
@@ -2741,6 +2870,13 @@ impl Emitter<'_> {
                     } else {
                         self.a.cbnz(*size, r, self.labels[*not_taken as usize]);
                     }
+                } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
+                    if *nonzero {
+                        self.a.cbz(*size, r, self.labels[*not_taken as usize]);
+                    } else {
+                        self.a.cbnz(*size, r, self.labels[*not_taken as usize]);
+                    }
+                    self.jump(b, *taken);
                 } else {
                     if *nonzero {
                         self.a.cbnz(*size, r, self.labels[*taken as usize]);
@@ -2751,7 +2887,7 @@ impl Emitter<'_> {
                 }
             }
             MKind::BrBit { bit, nonzero, taken, not_taken } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let r = gpr(self.op_reg(i, 0));
                 if self.next_is(b, *taken) {
                     if *nonzero {
@@ -2759,6 +2895,13 @@ impl Emitter<'_> {
                     } else {
                         self.a.tbnz(r, *bit, self.labels[*not_taken as usize]);
                     }
+                } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
+                    if *nonzero {
+                        self.a.tbz(r, *bit, self.labels[*not_taken as usize]);
+                    } else {
+                        self.a.tbnz(r, *bit, self.labels[*not_taken as usize]);
+                    }
+                    self.jump(b, *taken);
                 } else {
                     if *nonzero {
                         self.a.tbnz(r, *bit, self.labels[*taken as usize]);
@@ -2769,7 +2912,7 @@ impl Emitter<'_> {
                 }
             }
             MKind::JumpTable(jt) => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 self.has_jump_table = true;
                 let scrut = gpr(self.op_reg(i, 0));
                 let idx = gpr(self.op_reg(i, 1));
@@ -2796,7 +2939,7 @@ impl Emitter<'_> {
                 self.a.jump_table(idx, X16, X17, &labels);
             }
             MKind::SwitchChain(sc) => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let lo = gpr(self.op_reg(i, 0));
                 if sc.bits > 64 {
                     let h = gpr(self.op_reg(i, 1));
@@ -2821,14 +2964,14 @@ impl Emitter<'_> {
                 }
             }
             MKind::Trap { imm } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 if !self.can_dedup_trap() || self.last_trap_imm != Some(*imm) {
                     self.a.emit(A64Inst::Brk { imm: *imm });
                     self.last_trap_imm = Some(*imm);
                 }
             }
             MKind::Unreachable { imm } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 if self.is_naked {
                     // Naked functions emit only their `naked_asm!` body (no trailing `brk`).
                 } else if self.can_dedup_trap()
@@ -2843,13 +2986,13 @@ impl Emitter<'_> {
                 }
             }
             MKind::InlineCopy { len, overlap } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
                 let s = if self.vc.inst_ops(i).len() > 1 { gpr(self.op_reg(i, 1)) } else { d };
                 self.inline_copy(i, d, s, *len, *overlap);
             }
             MKind::InlineCopyDyn { sym, inline_fast } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let dst = gpr(self.op_reg(i, 0));
                 let src = gpr(self.op_reg(i, 1));
                 let len = gpr(self.op_reg(i, 2));
@@ -2863,7 +3006,7 @@ impl Emitter<'_> {
                 }
             }
             MKind::InlineFill { len, byte } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
                 if *byte == Some(0) && *len >= 32 && self.vc.inst_ops(i).len() > 1 {
                     let q = vreg(self.op_reg(i, 1));
@@ -2888,7 +3031,7 @@ impl Emitter<'_> {
                 }
             }
             MKind::InlineFillDyn { byte } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
                 let n = gpr(self.op_reg(i, 1));
                 let cur = gpr(self.op_reg(i, 2));
@@ -3050,7 +3193,7 @@ impl Emitter<'_> {
                 acquire,
                 release,
             } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let old = gpr(self.op_reg(i, 0));
                 let p = gpr(self.op_reg(i, 1));
                 let v = gpr(self.op_reg(i, 2));
@@ -3134,7 +3277,7 @@ impl Emitter<'_> {
                 acquire,
                 release,
             } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let old = gpr(self.op_reg(i, 0));
                 let p = gpr(self.op_reg(i, 1));
                 let exp = gpr(self.op_reg(i, 2));
@@ -3166,7 +3309,7 @@ impl Emitter<'_> {
                 self.a.bind(done);
             }
             MKind::AtomicCas128Lse { acquire, release } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 self.a.emit(A64Inst::Casp {
                     size: Size::X,
                     acquire: *acquire,
@@ -3177,7 +3320,7 @@ impl Emitter<'_> {
                 });
             }
             MKind::AtomicCas128Llsc { acquire, release } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let old_lo = gpr(self.op_reg(i, 0));
                 let old_hi = gpr(self.op_reg(i, 1));
                 let p = gpr(self.op_reg(i, 2));
@@ -3221,7 +3364,7 @@ impl Emitter<'_> {
                 self.a.bind(done);
             }
             MKind::AtomicLoad128Lse2 { order } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let lo = gpr(self.op_reg(i, 0));
                 let hi = gpr(self.op_reg(i, 1));
                 let p = gpr(self.op_reg(i, 2));
@@ -3245,7 +3388,7 @@ impl Emitter<'_> {
                 }
             }
             MKind::AtomicLoad128Llsc { acquire, release } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let lo = gpr(self.op_reg(i, 0));
                 let hi = gpr(self.op_reg(i, 1));
                 let p = gpr(self.op_reg(i, 2));
@@ -3269,7 +3412,7 @@ impl Emitter<'_> {
                 self.a.cbnz(Size::W, X16, top);
             }
             MKind::AtomicStore128Llsc { acquire, release } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let p = gpr(self.op_reg(i, 0));
                 let vlo = gpr(self.op_reg(i, 1));
                 let vhi = gpr(self.op_reg(i, 2));
@@ -3297,7 +3440,7 @@ impl Emitter<'_> {
                 acquire,
                 release,
             } => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let old_lo = gpr(self.op_reg(i, 0));
                 let old_hi = gpr(self.op_reg(i, 1));
                 let tmp_lo = gpr(self.op_reg(i, 2));
@@ -3407,7 +3550,7 @@ impl Emitter<'_> {
                 self.a.cbnz(Size::W, X16, top);
             }
             MKind::InlineAsm(data) => {
-                self.x17_sp_base = None;
+                self.x17_base = None;
                 let pin = !is_unpinned_pure_xtn(data);
                 if pin {
                     self.a.set_pin_emits(true);
@@ -3416,7 +3559,7 @@ impl Emitter<'_> {
                 if pin {
                     self.a.set_pin_emits(false);
                 }
-                self.x17_sp_base = None;
+                self.x17_base = None;
             }
         }
         Ok(())
@@ -4187,9 +4330,9 @@ impl Emitter<'_> {
                     let rn = self.resolve_asm_gpr(i, rn);
                     let (eff_rn, mode) = match off {
                         AsmMemOff::Imm(offset) => {
-                            self.x17_sp_base = None;
+                            self.x17_base = None;
                             let res = self.addr(rn, op.bytes(), offset);
-                            self.x17_sp_base = None;
+                            self.x17_base = None;
                             res
                         }
                         AsmMemOff::Reg {
@@ -4235,9 +4378,9 @@ impl Emitter<'_> {
                             (rn, AddrMode::Unscaled(offset as i16))
                         }
                         AsmMemOff::Imm(offset) => {
-                            self.x17_sp_base = None;
+                            self.x17_base = None;
                             let res = self.addr(rn, 8, offset);
-                            self.x17_sp_base = None;
+                            self.x17_base = None;
                             res
                         }
                         AsmMemOff::Reg {
@@ -4699,22 +4842,22 @@ fn is_a64_call(inst: &A64Inst) -> bool {
 }
 
 #[inline]
-fn gpr_is_x17_or_sp(r: Gpr) -> bool {
-    r == X17 || r.is_sp()
+fn gpr_is_base_or_x17(r: Gpr, base: Gpr) -> bool {
+    r == X17 || r == base
 }
 
 #[inline]
-fn addr_mode_writes_x17_or_sp(rn: Gpr, mode: AddrMode) -> bool {
-    matches!(mode, AddrMode::PreIndex(_) | AddrMode::PostIndex(_)) && gpr_is_x17_or_sp(rn)
+fn addr_mode_writes_base_or_x17(rn: Gpr, mode: AddrMode, base: Gpr) -> bool {
+    matches!(mode, AddrMode::PreIndex(_) | AddrMode::PostIndex(_)) && gpr_is_base_or_x17(rn, base)
 }
 
 #[inline]
-fn pair_mode_writes_x17_or_sp(rn: Gpr, mode: PairMode) -> bool {
-    matches!(mode, PairMode::PreIndex | PairMode::PostIndex) && gpr_is_x17_or_sp(rn)
+fn pair_mode_writes_base_or_x17(rn: Gpr, mode: PairMode, base: Gpr) -> bool {
+    matches!(mode, PairMode::PreIndex | PairMode::PostIndex) && gpr_is_base_or_x17(rn, base)
 }
 
-/// Returns `true` if `inst` may overwrite `x17` or `sp` (or transfer control / act opaquely).
-fn a64_writes_x17_or_sp(inst: &A64Inst) -> bool {
+/// Returns `true` if `inst` may overwrite `x17` or `base` (or transfer control / act opaquely).
+fn a64_writes_gpr_or_x17(inst: &A64Inst, base: Gpr) -> bool {
     match *inst {
         A64Inst::AddSubImm { rd, .. }
         | A64Inst::AddSubShifted { rd, .. }
@@ -4737,15 +4880,15 @@ fn a64_writes_x17_or_sp(inst: &A64Inst) -> bool {
         | A64Inst::FpToInt { rd, .. }
         | A64Inst::VecUmov { rd, .. }
         | A64Inst::VecSmov { rd, .. }
-        | A64Inst::Mrs { rt: rd, .. } => gpr_is_x17_or_sp(rd),
+        | A64Inst::Mrs { rt: rd, .. } => gpr_is_base_or_x17(rd, base),
         A64Inst::LoadStore { op, rt, rn, mode } => {
             let is_load = !matches!(
                 op,
                 LdStOp::Strb | LdStOp::Strh | LdStOp::StrW | LdStOp::StrX
             );
-            (is_load && gpr_is_x17_or_sp(rt)) || addr_mode_writes_x17_or_sp(rn, mode)
+            (is_load && gpr_is_base_or_x17(rt, base)) || addr_mode_writes_base_or_x17(rn, mode, base)
         }
-        A64Inst::LoadStoreFp { rn, mode, .. } => addr_mode_writes_x17_or_sp(rn, mode),
+        A64Inst::LoadStoreFp { rn, mode, .. } => addr_mode_writes_base_or_x17(rn, mode, base),
         A64Inst::Prfm { .. } => false,
         A64Inst::LoadStorePair {
             op,
@@ -4756,22 +4899,22 @@ fn a64_writes_x17_or_sp(inst: &A64Inst) -> bool {
             ..
         } => {
             let is_load = !matches!(op, PairOp::StpW | PairOp::StpX);
-            (is_load && (gpr_is_x17_or_sp(rt) || gpr_is_x17_or_sp(rt2)))
-                || pair_mode_writes_x17_or_sp(rn, mode)
+            (is_load && (gpr_is_base_or_x17(rt, base) || gpr_is_base_or_x17(rt2, base)))
+                || pair_mode_writes_base_or_x17(rn, mode, base)
         }
-        A64Inst::LoadStorePairFp { rn, mode, .. } => pair_mode_writes_x17_or_sp(rn, mode),
+        A64Inst::LoadStorePairFp { rn, mode, .. } => pair_mode_writes_base_or_x17(rn, mode, base),
         A64Inst::LoadExclusive { rt, .. }
         | A64Inst::LoadAcquire { rt, .. }
-        | A64Inst::LoadAcquireRcpc { rt, .. } => {
-            gpr_is_x17_or_sp(rt)
-        }
+        | A64Inst::LoadAcquireRcpc { rt, .. } => gpr_is_base_or_x17(rt, base),
         A64Inst::StoreExclusive { rs, .. } | A64Inst::StoreExclusivePair { rs, .. } => {
-            gpr_is_x17_or_sp(rs)
+            gpr_is_base_or_x17(rs, base)
         }
         A64Inst::LoadExclusivePair { rt, rt2, .. } => {
-            gpr_is_x17_or_sp(rt) || gpr_is_x17_or_sp(rt2)
+            gpr_is_base_or_x17(rt, base) || gpr_is_base_or_x17(rt2, base)
         }
-        A64Inst::VecLdSt1 { rn, post, .. } => post.is_some() && gpr_is_x17_or_sp(rn),
+        A64Inst::VecLdSt1 { rn, post, .. }
+        | A64Inst::VecLd1r { rn, post, .. }
+        | A64Inst::VecLdStStruct { rn, post, .. } => post.is_some() && gpr_is_base_or_x17(rn, base),
         A64Inst::CondCompare { .. }
         | A64Inst::StoreRelease { .. }
         | A64Inst::Clrex
@@ -4801,6 +4944,8 @@ fn a64_writes_x17_or_sp(inst: &A64Inst) -> bool {
         | A64Inst::VecExt { .. }
         | A64Inst::VecTbl { .. }
         | A64Inst::VecMovi { .. }
+        | A64Inst::VecOrrImm { .. }
+        | A64Inst::VecBicImm { .. }
         | A64Inst::VecFmovImm { .. }
         | A64Inst::Crypto2 { .. }
         | A64Inst::Crypto3 { .. }
@@ -5676,9 +5821,21 @@ fn extract_inst_effects(
                 | I::FpCvt { rd, rn, .. }
                 | I::VecUnary { rd, rn, .. }
                 | I::VecAcross { rd, rn, .. }
-                | I::VecShiftImm { rd, rn, .. }
                 | I::VecDupElement { rd, rn, .. } => {
                     eff.read_fp(rn);
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::VecShiftImm { op, rd, rn, .. } => {
+                    eff.read_fp(rn);
+                    if matches!(op, VecShiftOp::Ssra | VecShiftOp::Usra | VecShiftOp::Sri) {
+                        eff.read_fp(rd);
+                    }
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::VecOrrImm { rd, .. } | I::VecBicImm { rd, .. } => {
+                    eff.read_fp(rd);
                     eff.write_fp(rd);
                     Some(eff)
                 }
@@ -5709,6 +5866,8 @@ fn extract_inst_effects(
                             | VecBinOp::Umlal2
                             | VecBinOp::Smlsl
                             | VecBinOp::Smlsl2
+                            | VecBinOp::Umlsl
+                            | VecBinOp::Umlsl2
                             | VecBinOp::Sdot
                             | VecBinOp::Udot
                             | VecBinOp::Fmla
@@ -6091,6 +6250,9 @@ pub(crate) fn emit_copy_dyn_32_stub(
             handler: None,
             seh_func_info: None,
         },
+        ObjectFormat::Wasm => {
+            return Err(CodegenError::unsupported("Wasm object format in wz-arm64"));
+        }
     };
     Ok(OutlinedFunction {
         sym,
@@ -6544,7 +6706,7 @@ mod tests {
             last_was_call: false,
             last_code_block: 0,
             has_jump_table: false,
-            x17_sp_base: None,
+            x17_base: None,
             gpr_imm_cache: [None; 31],
             edit_cursor: 0,
             sp_reload_cache: [None; 8],
@@ -6656,7 +6818,7 @@ mod tests {
             last_was_call: false,
             last_code_block: 0,
             has_jump_table: false,
-            x17_sp_base: None,
+            x17_base: None,
             gpr_imm_cache: [None; 31],
             edit_cursor: 0,
             sp_reload_cache: [None; 8],
@@ -6906,7 +7068,7 @@ mod tests {
             last_was_call: false,
             last_code_block: 0,
             has_jump_table: false,
-            x17_sp_base: None,
+            x17_base: None,
             gpr_imm_cache: [None; 31],
             edit_cursor: 0,
             sp_reload_cache: [None; 8],
@@ -7082,7 +7244,7 @@ mod tests {
             last_was_call: false,
             last_code_block: 0,
             has_jump_table: false,
-            x17_sp_base: None,
+            x17_base: None,
             gpr_imm_cache: [None; 31],
             edit_cursor: 0,
             sp_reload_cache: [None; 8],
@@ -7090,19 +7252,19 @@ mod tests {
 
         // 1. Establish cache for 0x200.
         e.ldst(MemOp::Int(LdStOp::LdrX), true, px(0), Gpr::SP, 0x281);
-        assert_eq!(e.x17_sp_base, Some(0x200));
+        assert_eq!(e.x17_base, Some((Gpr::SP, 0x200)));
 
         // 2. Call invalidates cache -> next [sp+0x281] re-emits `add x17, sp, #0x200`.
         e.inst(0, 0).expect("emit call");
-        assert_eq!(e.x17_sp_base, None);
+        assert_eq!(e.x17_base, None);
         e.ldst(MemOp::Int(LdStOp::LdrX), true, px(1), Gpr::SP, 0x281);
-        assert_eq!(e.x17_sp_base, Some(0x200));
+        assert_eq!(e.x17_base, Some((Gpr::SP, 0x200)));
 
         // 3. Direct write to X17 invalidates cache.
         e.emit_a64(A64Inst::mov(Size::X, X17, Gpr::new(0)));
-        assert_eq!(e.x17_sp_base, None);
+        assert_eq!(e.x17_base, None);
         e.ldst(MemOp::Int(LdStOp::LdrX), true, px(2), Gpr::SP, 0x281);
-        assert_eq!(e.x17_sp_base, Some(0x200));
+        assert_eq!(e.x17_base, Some((Gpr::SP, 0x200)));
 
         // 4. SP update invalidates cache.
         e.emit_a64(A64Inst::add_imm(
@@ -7112,9 +7274,24 @@ mod tests {
             Gpr::SP,
             16,
         ));
-        assert_eq!(e.x17_sp_base, None);
+        assert_eq!(e.x17_base, None);
         e.ldst(MemOp::Int(LdStOp::LdrX), true, px(3), Gpr::SP, 0x281);
-        assert_eq!(e.x17_sp_base, Some(0x200));
+        assert_eq!(e.x17_base, Some((Gpr::SP, 0x200)));
+
+        // 4b. Generalized non-SP base GPR caching and invalidation on base write.
+        e.ldst(MemOp::Int(LdStOp::LdrW), true, px(4), Gpr::new(10), 0x5004);
+        assert_eq!(e.x17_base, Some((Gpr::new(10), 0x5000)));
+        e.ldst(MemOp::Int(LdStOp::LdrW), true, px(5), Gpr::new(10), 0x5008);
+        assert_eq!(e.x17_base, Some((Gpr::new(10), 0x5000)));
+        // Writing to x10 invalidates cached `(x10, 0x5000)`.
+        e.emit_a64(A64Inst::add_imm(
+            AddSubOp::Add,
+            Size::X,
+            Gpr::new(10),
+            Gpr::new(10),
+            16,
+        ));
+        assert_eq!(e.x17_base, None);
 
         // 5. Block-level `emit_function_with_opt` label bind resets cache across blocks.
         let mut vc2 = VCode::default();
@@ -7278,7 +7455,7 @@ mod tests {
             last_was_call: false,
             last_code_block: 0,
             has_jump_table: false,
-            x17_sp_base: None,
+            x17_base: None,
             gpr_imm_cache: [None; 31],
             edit_cursor: 0,
             sp_reload_cache: [None; 8],
@@ -7323,7 +7500,7 @@ mod tests {
             last_was_call: false,
             last_code_block: 0,
             has_jump_table: false,
-            x17_sp_base: None,
+            x17_base: None,
             gpr_imm_cache: [None; 31],
             edit_cursor: 0,
             sp_reload_cache: [None; 8],
@@ -8688,699 +8865,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn o0_enables_opt_cache_and_dedup_traps_only_past_min_bytes_and_skips_nop_trampolines() {
-        // 1. `-O0` with `patchable_min_prefix == 0` folds zero-store, caches multi-inst imm,
-        //    and deduplicates consecutive traps while keeping monotonic debug offsets.
-        let mut vc = VCode::default();
-        let x0 = vc.new_vreg(RegClass::Gpr64);
-        let x1 = vc.new_vreg(RegClass::Gpr64);
-        let x2 = vc.new_vreg(RegClass::Gpr64);
-        vc.ops.push(Operand::Def(x0, Constraint::Fixed(px(0))));
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Const { bits: 0 },
-            ops_start: 0,
-            ops_len: 1,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: Some(1),
-        });
-        vc.ops.push(Operand::Use(x0, Constraint::Fixed(px(0))));
-        vc.ops.push(Operand::Use(x2, Constraint::Fixed(px(2))));
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Mem {
-                load: false,
-                op: MemOp::Int(LdStOp::StrX),
-                base: MBase::Reg,
-                off: 0,
-                volatile: false,
-                zero: false,
-            },
-            ops_start: 1,
-            ops_len: 2,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: Some(2),
-        });
-        vc.ops.push(Operand::Def(x0, Constraint::Fixed(px(0))));
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Const { bits: 0x1234_5678 },
-            ops_start: 3,
-            ops_len: 1,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: Some(3),
-        });
-        vc.ops.push(Operand::Def(x1, Constraint::Fixed(px(1))));
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Const { bits: 0x1234_5678 },
-            ops_start: 4,
-            ops_len: 1,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: Some(4),
-        });
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Trap { imm: 1 },
-            ops_start: 5,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: Some(5),
-        });
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Trap { imm: 1 },
-            ops_start: 5,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: Some(6),
-        });
-        vc.blocks.push(crate::vcode::VBlock {
-            start: 0,
-            end: 6,
-            ..crate::vcode::VBlock::default()
-        });
-        let alloc = AllocOutput {
-            inst_op_start: vec![0, 1, 3, 4, 5, 5, 5],
-            allocs: vec![px(0), px(0), px(2), px(0), px(1)],
-            ..AllocOutput::default()
-        };
-        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
-        let ctx = crate::ModuleCtx {
-            func_syms: &[],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 0,
-            pic: true,
-            emit_debug: true,
-            verify_regalloc: false,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = ModuleInfo::new(&mi_m, &ctx);
-        let lowered = Lowered {
-            vcode: vc,
-            frame_objs: Vec::new(),
-            out_args: 0,
-            landing_pads: Vec::new(),
-            itanium_personality: None,
-            itanium_landing_pads: Vec::new(),
-            has_calls: false,
-            has_inline_asm: false,
-            force_fp: false,
-            is_naked: false,
-        };
-        let layout = FrameLayout {
-            os: Os::MacOs,
-            frameless: true,
-            ..FrameLayout::default()
-        };
-        let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 0, OptLevel::None)
-            .expect("o0 emit");
-        let ws: Vec<u32> = em
-            .asm
-            .code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let str_xzr = encode(&A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::new(2), AddrMode::Scaled(0)));
-        let mov_x1_x0 = encode(&A64Inst::mov(Size::X, Gpr::new(1), Gpr::new(0)));
-        let brk1 = encode(&A64Inst::Brk { imm: 1 });
-        assert!(ws.contains(&str_xzr), "-O0 should fold zero store to xzr: {ws:#x?}");
-        assert!(ws.contains(&mov_x1_x0), "-O0 should reuse cached multi-inst imm: {ws:#x?}");
-        assert_eq!(ws.iter().filter(|&&w| w == brk1).count(), 1, "-O0 should dedup traps: {ws:#x?}");
-        assert!(em.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1));
-
-        // With `patchable_min_prefix == 12`, instructions inside `[0, 12)` stay untouched.
-        let em_p = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 12, OptLevel::None)
-            .expect("patchable o0 emit");
-        let ws_p: Vec<u32> = em_p
-            .asm
-            .code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let str_x0 = encode(&A64Inst::ldst(LdStOp::StrX, Gpr::new(0), Gpr::new(2), AddrMode::Scaled(0)));
-        assert!(ws_p.contains(&str_x0), "patchable prefix must keep str x0 untouched: {ws_p:#x?}");
-
-        // 2. `empty_jump_target` skips `Nop` + no-op self-move trampoline blocks.
-        let mut vc2 = VCode::default();
-        vc2.insts.push(crate::vcode::VInst {
-            kind: MKind::Jump { target: 1 },
-            ops_start: 0,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc2.insts.push(crate::vcode::VInst {
-            kind: MKind::Nop,
-            ops_start: 0,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc2.insts.push(crate::vcode::VInst {
-            kind: MKind::Jump { target: 2 },
-            ops_start: 0,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc2.insts.push(crate::vcode::VInst {
-            kind: MKind::Ret,
-            ops_start: 0,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc2.blocks.push(crate::vcode::VBlock { start: 0, end: 1, ..crate::vcode::VBlock::default() });
-        vc2.blocks.push(crate::vcode::VBlock { start: 1, end: 3, ..crate::vcode::VBlock::default() });
-        vc2.blocks.push(crate::vcode::VBlock { start: 3, end: 4, ..crate::vcode::VBlock::default() });
-        let mut alloc2 = AllocOutput {
-            inst_op_start: vec![0, 0, 0, 0, 0],
-            ..AllocOutput::default()
-        };
-        alloc2.edits.push(PlacedEdit {
-            point: InstPoint::use_pt(Inst(2)),
-            order: PlacedEdit::order_key(EditPhase::EdgeOut, 0),
-            edit: Edit::Move {
-                from: px(0),
-                to: px(0),
-                class: RegClass::Gpr64,
-            },
-        });
-        let lowered2 = Lowered {
-            vcode: vc2,
-            frame_objs: Vec::new(),
-            out_args: 0,
-            landing_pads: Vec::new(),
-            itanium_personality: None,
-            itanium_landing_pads: Vec::new(),
-            has_calls: false,
-            has_inline_asm: false,
-            force_fp: false,
-            is_naked: false,
-        };
-        let em2 = emit_function_with_opt(&mi, &lowered2, &alloc2, &layout, false, 0, OptLevel::Default)
-            .expect("trampoline emit");
-        assert_eq!(em2.asm.code.len(), 4, "nop + self-move jump trampoline must vanish");
-    }
-
-    #[test]
-    fn darwin_chkstk_does_not_reuse_x9() {
-        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let m = wz_ir::Module::new(target);
-        let ctx = crate::ModuleCtx {
-            func_syms: &[],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 0,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: false,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = crate::isel::ModuleInfo::new(&m, &ctx);
-        let vc = VCode::default();
-        let alloc = AllocOutput::default();
-        let emit_prologue_words = |locals_size: u64| -> Vec<u32> {
-            let layout = FrameLayout {
-                os: Os::MacOs,
-                locals_size,
-                ..FrameLayout::default()
-            };
-            let mut e = Emitter {
-                a: Assembler::new(),
-                vc: &vc,
-                alloc: &alloc,
-                layout: &layout,
-                format: ObjectFormat::MachO,
-                labels: Vec::new(),
-                resolved_target: Vec::new(),
-                next_emitted: Vec::new(),
-                invoke_sites: Vec::new(),
-                non_invoke_call_labels: Vec::new(),
-                epilog_labels: Vec::new(),
-                slow_epilog_spans: Vec::new(),
-                post_index: Vec::new(),
-                pair_inst: Vec::new(),
-                copy_dyn_32_sym: None,
-                nounwind_syms: None,
-                noreturn_syms: None,
-                has_inline_asm: false,
-                is_naked: false,
-                dedup_traps: true,
-                opt_cache_enabled: true,
-                min_opt_offset: 0,
-                last_trap_imm: None,
-                last_was_call: false,
-                last_code_block: 0,
-                has_jump_table: false,
-                x17_sp_base: None,
-                gpr_imm_cache: [None; 31],
-                edit_cursor: 0,
-                sp_reload_cache: [None; 8],
-            };
-            let _ = e.prologue(SymRef(42));
-            let out = e.a.finish().expect("chkstk finish");
-            out.code
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| u32::from_le_bytes(c))
-                .collect()
-        };
-
-        // Page-aligned 0x2_0000: uses shifted immediate `sub sp, sp, #0x20, lsl #12` (never x9).
-        let ws_aligned = emit_prologue_words(0x2_0000);
-        let expected_aligned_sub = crate::enc::encode(&A64Inst::AddSubImm {
-            op: AddSubOp::Sub,
-            size: Size::X,
-            rd: Gpr::SP,
-            rn: Gpr::SP,
-            imm12: 0x20,
-            lsl12: true,
-        });
-        assert_eq!(ws_aligned.len(), 5, "expected 5 prologue instructions: {ws_aligned:#x?}");
-        assert_eq!(ws_aligned[4], expected_aligned_sub, "expected sub sp, sp, #0x20, lsl #12");
-
-        // Non-page-aligned 0x3870: rematerializes total in x17 and emits `sub sp, sp, x17`.
-        let ws_unaligned = emit_prologue_words(0x3870);
-        let expected_unaligned_sub = crate::enc::encode(&A64Inst::AddSubExtended {
-            op: AddSubOp::Sub,
-            size: Size::X,
-            rd: Gpr::SP,
-            rn: Gpr::SP,
-            rm: X17,
-            extend: Extend::Uxtx,
-            amount: 0,
-        });
-        assert_eq!(ws_unaligned.len(), 6, "expected 6 prologue instructions: {ws_unaligned:#x?}");
-        assert_eq!(ws_unaligned[5], expected_unaligned_sub, "expected sub sp, sp, x17");
-        let _ = mi;
-    }
-
-    #[test]
-    fn sp_reload_cache_elides_reuses_and_invalidates_cleanly() {
-        let mut vc = VCode::default();
-        let x0 = vc.new_vreg(RegClass::Gpr64);
-        // 0: Call sym 0 (invalidates cache)
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Call {
-                tgt: CallTgt::Sym(SymRef(0)),
-            },
-            ops_start: 0,
-            ops_len: 0,
-            is_call: true,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-            move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        // 1: Frame/SP store `str x0, [sp, #0]` (invalidates cache)
-        vc.ops.push(Operand::Use(x0, Constraint::Fixed(px(0))));
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Mem {
-                load: false,
-                op: MemOp::Int(LdStOp::StrX),
-                base: MBase::OutArg,
-                off: 0,
-                volatile: false,
-                zero: false,
-            },
-            ops_start: 0,
-            ops_len: 1,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-            move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        // 2: Def `mov x10, x11` (invalidates only x10, not x9)
-        vc.insts.push(crate::vcode::VInst {
-            kind: MKind::Real(A64Inst::mov(Size::X, Gpr::new(0), Gpr::new(1))),
-            ops_start: 1,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-            move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc.blocks.push(crate::vcode::VBlock {
-            start: 0,
-            end: 3,
-            ..crate::vcode::VBlock::default()
-        });
-        let pt0 = InstPoint::use_pt(Inst(0));
-        let pt1 = InstPoint::use_pt(Inst(1));
-        let pt2 = InstPoint::use_pt(Inst(2));
-        let spill_slots = SpillSlotTable {
-            slots: vec![
-                SpillSlotDesc {
-                    offset: 0,
-                    size: 8,
-                    align: 8,
-                    class: RegClass::Gpr64,
-                },
-                SpillSlotDesc {
-                    offset: 16,
-                    size: 16,
-                    align: 16,
-                    class: RegClass::Vec128,
-                },
-                SpillSlotDesc {
-                    offset: 32,
-                    size: 8,
-                    align: 8,
-                    class: RegClass::Gpr64,
-                },
-            ],
-            frame_size: 48,
-            max_align: 16,
-        };
-        let alloc = AllocOutput {
-            inst_op_start: vec![0, 0, 1, 1],
-            allocs: vec![px(0)],
-            spill_slots,
-            edits: vec![
-                PlacedEdit {
-                    point: pt0,
-                    order: PlacedEdit::order_key(EditPhase::DefSpill, 0),
-                    edit: Edit::Spill {
-                        src: px(9),
-                        slot: SpillSlot(0),
-                        class: RegClass::Gpr64,
-                    },
-                },
-                PlacedEdit {
-                    point: pt0,
-                    order: PlacedEdit::order_key(EditPhase::DefSpill, 1),
-                    edit: Edit::Reload {
-                        slot: SpillSlot(0),
-                        dst: px(9),
-                        class: RegClass::Gpr64,
-                    },
-                },
-                PlacedEdit {
-                    point: pt0,
-                    order: PlacedEdit::order_key(EditPhase::DefSpill, 2),
-                    edit: Edit::Reload {
-                        slot: SpillSlot(0),
-                        dst: px(10),
-                        class: RegClass::Gpr64,
-                    },
-                },
-                PlacedEdit {
-                    point: pt0,
-                    order: PlacedEdit::order_key(EditPhase::DefSpill, 3),
-                    edit: Edit::Spill {
-                        src: pv(3),
-                        slot: SpillSlot(1),
-                        class: RegClass::Vec128,
-                    },
-                },
-                PlacedEdit {
-                    point: pt0,
-                    order: PlacedEdit::order_key(EditPhase::DefSpill, 4),
-                    edit: Edit::Reload {
-                        slot: SpillSlot(1),
-                        dst: pv(3),
-                        class: RegClass::Vec128,
-                    },
-                },
-                PlacedEdit {
-                    point: pt0,
-                    order: PlacedEdit::order_key(EditPhase::DefSpill, 5),
-                    edit: Edit::Reload {
-                        slot: SpillSlot(1),
-                        dst: pv(4),
-                        class: RegClass::Vec128,
-                    },
-                },
-                // After call at inst 0, reload slot 0 into x10 must emit ldr.
-                PlacedEdit {
-                    point: pt1,
-                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
-                    edit: Edit::Reload {
-                        slot: SpillSlot(0),
-                        dst: px(10),
-                        class: RegClass::Gpr64,
-                    },
-                },
-                // After SP store at inst 1, reload slot 0 into x10 must emit ldr again.
-                PlacedEdit {
-                    point: pt2,
-                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
-                    edit: Edit::Reload {
-                        slot: SpillSlot(0),
-                        dst: px(10),
-                        class: RegClass::Gpr64,
-                    },
-                },
-            ],
-            ..AllocOutput::default()
-        };
-        let layout = FrameLayout::default();
-        let mut e = Emitter {
-            a: Assembler::new(),
-            vc: &vc,
-            alloc: &alloc,
-            layout: &layout,
-            format: ObjectFormat::MachO,
-            labels: Vec::new(),
-            resolved_target: Vec::new(),
-            next_emitted: Vec::new(),
-            invoke_sites: Vec::new(),
-            non_invoke_call_labels: Vec::new(),
-            epilog_labels: Vec::new(),
-            slow_epilog_spans: Vec::new(),
-            post_index: Vec::new(),
-            pair_inst: Vec::new(),
-            copy_dyn_32_sym: None,
-            nounwind_syms: None,
-            noreturn_syms: None,
-            has_inline_asm: false,
-            is_naked: false,
-            dedup_traps: true,
-            opt_cache_enabled: true,
-            min_opt_offset: 0,
-            last_trap_imm: None,
-            last_was_call: false,
-            last_code_block: 0,
-            has_jump_table: false,
-            x17_sp_base: None,
-            gpr_imm_cache: [None; 31],
-            edit_cursor: 0,
-            sp_reload_cache: [None; 8],
-        };
-
-        // 1. Spill x9 -> [sp,#0], reload x9 (elided), reload x10 (mov x10, x9),
-        //    spill q3 -> [sp,#16], reload q3 (elided), reload q4 (vmov v4, v3).
-        e.edits(pt0).expect("pt0 edits");
-        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(9)), Some(px(10)));
-        assert_eq!(e.sp_reload_cache_lookup(16, 16, pv(3)), Some(pv(4)));
-
-        // 2. Def of x10 invalidates slot 0 (which was held in x10) but keeps slot 1 in v4.
-        e.emit_a64(A64Inst::mov(Size::X, Gpr::new(10), Gpr::new(11)));
-        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(10)), None);
-        assert_eq!(e.sp_reload_cache_lookup(16, 16, pv(4)), Some(pv(4)));
-
-        // 3. Call invalidates entire cache.
-        e.inst(0, 0).expect("call inst");
-        assert!(e.sp_reload_cache.iter().all(Option::is_none));
-        e.edits(pt1).expect("pt1 edits");
-        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(10)), Some(px(10)));
-
-        // 4. SP store invalidates entire cache.
-        e.inst(1, 0).expect("sp store inst");
-        assert!(e.sp_reload_cache.iter().all(Option::is_none));
-        e.edits(pt2).expect("pt2 edits");
-        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(10)), Some(px(10)));
-
-        // 5. Block label bind resets cache (test via `emit_function_with_opt` with 2 blocks).
-        let asm = e.a.finish().expect("asm finish");
-        let words: Vec<u32> = asm
-            .code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
-        let str_x9 = encode(&A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(0)));
-        let mov_x10_x9 = encode(&A64Inst::mov(Size::X, Gpr::new(10), Gpr::new(9)));
-        let str_q3 = encode(&A64Inst::LoadStoreFp {
-            load: false,
-            size: FpMemSize::Q,
-            rt: VReg::new(3),
-            rn: Gpr::SP,
-            mode: AddrMode::Scaled(16),
-        });
-        let mov_v4_v3 = encode(&A64Inst::vmov(VReg::new(4), VReg::new(3)));
-        let mov_x10_x11 = encode(&A64Inst::mov(Size::X, Gpr::new(10), Gpr::new(11)));
-        let ldr_x10 = encode(&A64Inst::ldst(LdStOp::LdrX, Gpr::new(10), Gpr::SP, AddrMode::Scaled(0)));
-        let str_x0 = encode(&A64Inst::ldst(LdStOp::StrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(0)));
-        assert_eq!(words.len(), 9, "unexpected word count: {words:#x?}");
-        assert_eq!(words[0], str_x9);
-        assert_eq!(words[1], mov_x10_x9);
-        assert_eq!(words[2], str_q3);
-        assert_eq!(words[3], mov_v4_v3);
-        assert_eq!(words[4], mov_x10_x11);
-        // words[5] is `bl sym0`
-        assert_eq!(words[6], ldr_x10);
-        assert_eq!(words[7], str_x0);
-        assert_eq!(words[8], ldr_x10);
-
-        // 6. Verify block-label reset across blocks in `emit_function_with_opt`.
-        // Insert an intervening `ret` block (`b1`) so `str` and `ldr` are not adjacent in the
-        // instruction stream (avoiding `peephole_misc_cleanup`'s adjacent store-load rule).
-        let mut vc2 = VCode::default();
-        vc2.insts.push(crate::vcode::VInst {
-            kind: MKind::Jump { target: 2 },
-            ops_start: 0,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-            move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc2.insts.push(crate::vcode::VInst {
-            kind: MKind::Ret,
-            ops_start: 0,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-            move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc2.insts.push(crate::vcode::VInst {
-            kind: MKind::Ret,
-            ops_start: 0,
-            ops_len: 0,
-            is_call: false,
-            move_dst: crate::vcode::VInst::NO_MOVE,
-            move_src: crate::vcode::VInst::NO_MOVE,
-            ir_inst: None,
-        });
-        vc2.blocks.push(crate::vcode::VBlock {
-            start: 0,
-            end: 1,
-            ..crate::vcode::VBlock::default()
-        });
-        vc2.blocks.push(crate::vcode::VBlock {
-            start: 1,
-            end: 2,
-            ..crate::vcode::VBlock::default()
-        });
-        vc2.blocks.push(crate::vcode::VBlock {
-            start: 2,
-            end: 3,
-            ..crate::vcode::VBlock::default()
-        });
-        let alloc2 = AllocOutput {
-            inst_op_start: vec![0, 0, 0, 0],
-            spill_slots: SpillSlotTable {
-                slots: vec![SpillSlotDesc {
-                    offset: 0,
-                    size: 8,
-                    align: 8,
-                    class: RegClass::Gpr64,
-                }],
-                frame_size: 16,
-                max_align: 16,
-            },
-            edits: vec![
-                PlacedEdit {
-                    point: InstPoint::use_pt(Inst(0)),
-                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
-                    edit: Edit::Spill {
-                        src: px(9),
-                        slot: SpillSlot(0),
-                        class: RegClass::Gpr64,
-                    },
-                },
-                PlacedEdit {
-                    point: InstPoint::use_pt(Inst(2)),
-                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
-                    edit: Edit::Reload {
-                        slot: SpillSlot(0),
-                        dst: px(9),
-                        class: RegClass::Gpr64,
-                    },
-                },
-            ],
-            ..AllocOutput::default()
-        };
-        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
-        let ctx = crate::ModuleCtx {
-            func_syms: &[],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 0,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: false,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = ModuleInfo::new(&mi_m, &ctx);
-        let lowered2 = Lowered {
-            vcode: vc2,
-            frame_objs: Vec::new(),
-            out_args: 0,
-            landing_pads: Vec::new(),
-            itanium_personality: None,
-            itanium_landing_pads: Vec::new(),
-            has_calls: false,
-            has_inline_asm: false,
-            is_naked: false,
-            force_fp: false,
-        };
-        let layout2 = FrameLayout {
-            os: Os::MacOs,
-            frameless: true,
-            locals_size: 16,
-            spill_base: 0,
-            ..FrameLayout::default()
-        };
-        let em2 = emit_function_with_opt(&mi, &lowered2, &alloc2, &layout2, false, 0, OptLevel::Default)
-            .expect("emit 3-block fn");
-        let ws2: Vec<u32> = em2
-            .asm
-            .code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
-        let ldr_x9 = encode(&A64Inst::ldst(LdStOp::LdrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(0)));
-        assert!(ws2.contains(&str_x9), "expected spill str x9 in block 0: {ws2:#x?}");
-        assert!(
-            ws2.contains(&ldr_x9),
-            "block label bind must invalidate sp_reload_cache so block 2 emits ldr x9: {ws2:#x?}"
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "emit_tests_ext.rs"]
+mod emit_tests_ext;
 
 #[cfg(test)]
 #[path = "emit_cache_tests.rs"]

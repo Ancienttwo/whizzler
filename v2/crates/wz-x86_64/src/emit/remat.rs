@@ -1,0 +1,576 @@
+//! Post-allocation `lea` rematerialization tracking, register-allocator `Edit`
+//! lowering (`Move`, `Spill`, `Reload`, `Remat`), and aligned/unaligned vector
+//! spill/reload helpers for x86-64.
+
+use wz_regalloc::{
+    AllocOutput, Edit, Inst, Loc, Operand, PReg, PlacedEdit, RegClass, RematKind, SpillSlot, VReg,
+};
+
+use super::{
+    EmitConfig, emit_lea_sym, emit_mov_imm_gpr, emit_reg_move, emit_slot_addr_into, emit_vec_zero,
+    gpr_from_preg, kreg_from_preg, vec_from_preg,
+};
+use crate::CodegenError;
+use crate::enc::Assembler;
+use crate::enc::encode::EvexConfig;
+use crate::enc::regs::{Gpr, GprSize, KReg, Mem, Scale, VecReg, VecRm, VecWidth};
+use crate::frame::FrameLayout;
+use crate::regs::{SCRATCH_GPR_EMIT, gpr_of};
+use crate::vcode::VCode;
+
+/// Per-block live-value tracker enabling safe post-allocation index-shift `lea`
+/// rematerialization during emission without breaking `wz-regalloc` verification.
+pub(super) struct LeaRematTracker {
+    gpr_vreg: [Option<VReg>; 16],
+    slot_vreg: Vec<Option<VReg>>,
+    slot_overlap: Vec<Vec<u32>>,
+}
+
+impl LeaRematTracker {
+    pub(super) fn new(spills: &wz_regalloc::SpillSlotTable) -> Self {
+        let slot_overlap = spills
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                spills
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, b)| {
+                        j != i
+                            && a.offset < b.offset + b.size as i32
+                            && b.offset < a.offset + a.size as i32
+                    })
+                    .map(|(j, _)| j as u32)
+                    .collect()
+            })
+            .collect();
+        Self {
+            gpr_vreg: [None; 16],
+            slot_vreg: vec![None; spills.slots.len()],
+            slot_overlap,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.gpr_vreg = [None; 16];
+        self.slot_vreg.fill(None);
+    }
+
+    pub(super) fn reset_from_entry(&mut self, alloc: &AllocOutput, block: wz_regalloc::Block) {
+        self.clear();
+        for &(v, loc) in alloc.entry_locs(block) {
+            match loc {
+                Loc::Reg(p) => {
+                    if let Some(g) = gpr_of(p) {
+                        self.gpr_vreg[g.enc() as usize] = Some(v);
+                    }
+                }
+                Loc::Stack(s) if s.index() < self.slot_vreg.len() => {
+                    self.slot_vreg[s.index()] = Some(v);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn find_gpr(&self, v: VReg) -> Option<Gpr> {
+        for (i, &cell) in self.gpr_vreg.iter().enumerate() {
+            if cell == Some(v) {
+                return Gpr::from_enc(i as u8);
+            }
+        }
+        None
+    }
+
+    fn write_gpr(&mut self, p: PReg, v: Option<VReg>) {
+        if let Some(g) = gpr_of(p) {
+            self.gpr_vreg[g.enc() as usize] = v;
+        }
+    }
+
+    fn write_slot(&mut self, s: SpillSlot, v: Option<VReg>) {
+        let si = s.index();
+        if si >= self.slot_vreg.len() {
+            return;
+        }
+        for &o in &self.slot_overlap[si] {
+            self.slot_vreg[o as usize] = None;
+        }
+        self.slot_vreg[si] = v;
+    }
+
+    pub(super) fn apply_inst(&mut self, vcode: &VCode, alloc: &AllocOutput, inst: Inst) {
+        let ops = vcode.inst_ops(inst);
+        let regs = alloc.inst_allocs(inst);
+        for op in ops {
+            if let Operand::CallClobberSet(mask) = *op {
+                for p in mask.iter() {
+                    self.write_gpr(p, None);
+                }
+            }
+        }
+        for (op, &r) in ops.iter().zip(regs) {
+            if let Operand::Def(v, _) | Operand::EarlyClobber(v, _) = *op {
+                self.write_gpr(r, Some(v));
+            }
+        }
+    }
+
+    fn try_remat_lea(&self, vcode: &VCode, slot: SpillSlot) -> Option<(VReg, Mem)> {
+        let v = self.slot_vreg.get(slot.index()).copied().flatten()?;
+        let desc = vcode.lea_remat.get(v.index()).copied().flatten()?;
+        let idx_gpr = self.find_gpr(desc.index)?;
+        if idx_gpr == Gpr::Rsp {
+            return None;
+        }
+        let mem = match desc.base {
+            Some(base_v) => {
+                let base_gpr = self.find_gpr(base_v)?;
+                Mem::BaseIndex {
+                    base: base_gpr,
+                    index: idx_gpr,
+                    scale: desc.scale,
+                    disp: desc.disp,
+                    seg: None,
+                }
+            }
+            None => {
+                if desc.scale == Scale::S2 {
+                    Mem::BaseIndex {
+                        base: idx_gpr,
+                        index: idx_gpr,
+                        scale: Scale::S1,
+                        disp: desc.disp,
+                        seg: None,
+                    }
+                } else {
+                    Mem::IndexDisp {
+                        index: idx_gpr,
+                        scale: desc.scale,
+                        disp: desc.disp,
+                        seg: None,
+                    }
+                }
+            }
+        };
+        Some((v, mem))
+    }
+}
+
+/// Applies all register-allocator edits placed at one program point.
+pub(super) fn emit_edits(
+    asm: &mut Assembler,
+    vcode: &VCode,
+    edits: &[PlacedEdit],
+    frame: &FrameLayout,
+    cfg: &EmitConfig,
+    mut tracker: Option<&mut LeaRematTracker>,
+) -> Result<(), CodegenError> {
+    for placed in edits {
+        match placed.edit {
+            Edit::Move { from, to, class } => {
+                emit_reg_move(asm, cfg, from, to, class)?;
+                if let Some(tr) = tracker.as_deref_mut()
+                    && class == RegClass::Gpr64
+                {
+                    let val = gpr_of(from).and_then(|g| tr.gpr_vreg[g.enc() as usize]);
+                    tr.write_gpr(to, val);
+                }
+            }
+            Edit::Spill { src, slot, class } => {
+                let mem = spill_slot_mem(frame, slot)?;
+                emit_spill(asm, cfg, frame, src, mem, class)?;
+                if let Some(tr) = tracker.as_deref_mut() {
+                    let val = if class == RegClass::Gpr64 {
+                        gpr_of(src).and_then(|g| tr.gpr_vreg[g.enc() as usize])
+                    } else {
+                        None
+                    };
+                    tr.write_slot(slot, val);
+                }
+            }
+            Edit::Reload { slot, dst, class } => {
+                if class == RegClass::Gpr64
+                    && let Some(tr) = tracker.as_deref_mut()
+                {
+                    if let Some((v, lea_mem)) = tr.try_remat_lea(vcode, slot) {
+                        let d = gpr_from_preg(dst)?;
+                        asm.lea(GprSize::B64, d, lea_mem)?;
+                        tr.write_gpr(dst, Some(v));
+                        continue;
+                    }
+                    let mem = spill_slot_mem(frame, slot)?;
+                    emit_reload(asm, cfg, frame, dst, mem, class)?;
+                    let val = tr.slot_vreg.get(slot.index()).copied().flatten();
+                    tr.write_gpr(dst, val);
+                } else {
+                    let mem = spill_slot_mem(frame, slot)?;
+                    emit_reload(asm, cfg, frame, dst, mem, class)?;
+                }
+            }
+            Edit::Remat {
+                kind,
+                dst,
+                class,
+                vreg,
+            } => {
+                emit_remat(asm, vcode, frame, cfg, kind, dst, class)?;
+                if let Some(tr) = tracker.as_deref_mut()
+                    && class == RegClass::Gpr64
+                {
+                    tr.write_gpr(dst, Some(vreg));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the stack-memory operand for a `wz-regalloc` [`SpillSlot`].
+fn spill_slot_mem(frame: &FrameLayout, slot: SpillSlot) -> Result<Mem, CodegenError> {
+    let off = *frame.spill_slot_offsets.get(slot.index()).ok_or_else(|| {
+        CodegenError::new(format!(
+            "wz-x86_64: spill slot {} out of bounds (table len {})",
+            slot.0,
+            frame.spill_slot_offsets.len()
+        ))
+    })?;
+    Ok(Mem::base(Gpr::Rsp, off))
+}
+
+/// Emits an opmask register-to-register move (`kmovq` on AVX-512BW, `kmovw` on AVX-512F).
+pub(super) fn emit_k_move(asm: &mut Assembler, cfg: &EmitConfig, dst: KReg, src: KReg) {
+    if cfg.features.avx512bw {
+        asm.kmovq_kk(dst, src);
+    } else {
+        asm.kmovw_kk(dst, src);
+    }
+}
+
+/// Emits a register spill store to `mem`. Uses aligned `vmovdqa`/`vmovdqa64` whenever
+/// dynamic stack realignment guarantees the vector spill slot's alignment, and unaligned
+/// stores otherwise so 16B-aligned frames and 8B-aligned red-zone leaves never `#GP` fault.
+fn emit_spill(
+    asm: &mut Assembler,
+    cfg: &EmitConfig,
+    frame: &FrameLayout,
+    src: PReg,
+    mem: Mem,
+    class: RegClass,
+) -> Result<(), CodegenError> {
+    match class {
+        RegClass::Gpr64 => {
+            asm.mov_mr(GprSize::B64, mem, gpr_from_preg(src)?)?;
+        }
+        RegClass::Vec128 => {
+            let (sv, _) = vec_from_preg(src)?;
+            if frame.stack_realign >= 16 {
+                emit_vec_store_aligned(asm, cfg, VecWidth::V128, mem, sv)?;
+            } else {
+                emit_vec_store_unaligned(asm, cfg, VecWidth::V128, mem, sv)?;
+            }
+        }
+        RegClass::Vec256 => {
+            let (sv, _) = vec_from_preg(src)?;
+            if frame.stack_realign >= 32 {
+                emit_vec_store_aligned(asm, cfg, VecWidth::V256, mem, sv)?;
+            } else {
+                emit_vec_store_unaligned(asm, cfg, VecWidth::V256, mem, sv)?;
+            }
+        }
+        RegClass::Vec512 => {
+            let (sv, _) = vec_from_preg(src)?;
+            if frame.stack_realign >= 64 {
+                emit_vec_store_aligned(asm, cfg, VecWidth::V512, mem, sv)?;
+            } else {
+                emit_vec_store_unaligned(asm, cfg, VecWidth::V512, mem, sv)?;
+            }
+        }
+        RegClass::Predicate => {
+            let sk = kreg_from_preg(src)?;
+            if cfg.features.avx512bw {
+                asm.kmovq_mk(mem, sk)?;
+            } else {
+                asm.kmovw_mk(mem, sk)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emits a register reload from `mem` (aligned when dynamic stack realignment guarantees alignment).
+fn emit_reload(
+    asm: &mut Assembler,
+    cfg: &EmitConfig,
+    frame: &FrameLayout,
+    dst: PReg,
+    mem: Mem,
+    class: RegClass,
+) -> Result<(), CodegenError> {
+    match class {
+        RegClass::Gpr64 => {
+            asm.mov_rm(GprSize::B64, gpr_from_preg(dst)?, mem)?;
+        }
+        RegClass::Vec128 => {
+            let (dv, _) = vec_from_preg(dst)?;
+            if frame.stack_realign >= 16 {
+                emit_vec_load_aligned(asm, cfg, VecWidth::V128, dv, mem)?;
+            } else {
+                emit_vec_load_unaligned(asm, cfg, VecWidth::V128, dv, mem)?;
+            }
+        }
+        RegClass::Vec256 => {
+            let (dv, _) = vec_from_preg(dst)?;
+            if frame.stack_realign >= 32 {
+                emit_vec_load_aligned(asm, cfg, VecWidth::V256, dv, mem)?;
+            } else {
+                emit_vec_load_unaligned(asm, cfg, VecWidth::V256, dv, mem)?;
+            }
+        }
+        RegClass::Vec512 => {
+            let (dv, _) = vec_from_preg(dst)?;
+            if frame.stack_realign >= 64 {
+                emit_vec_load_aligned(asm, cfg, VecWidth::V512, dv, mem)?;
+            } else {
+                emit_vec_load_unaligned(asm, cfg, VecWidth::V512, dv, mem)?;
+            }
+        }
+        RegClass::Predicate => {
+            let dk = kreg_from_preg(dst)?;
+            if cfg.features.avx512bw {
+                asm.kmovq_km(dk, mem)?;
+            } else {
+                asm.kmovw_km(dk, mem)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn emit_vec_store_aligned(
+    asm: &mut Assembler,
+    cfg: &EmitConfig,
+    width: VecWidth,
+    mem: Mem,
+    src: VecReg,
+) -> Result<(), CodegenError> {
+    if width == VecWidth::V512 || src.enc() >= 16 {
+        asm.evex_vmovdqa64_mr(EvexConfig::new(width), mem, src)?;
+    } else if width == VecWidth::V256 || cfg.features.supports_avx() {
+        asm.vmovdqa_mr(width, mem, src)?;
+    } else {
+        asm.movdqa_mr(mem, src)?;
+    }
+    Ok(())
+}
+
+pub(super) fn emit_vec_load_aligned(
+    asm: &mut Assembler,
+    cfg: &EmitConfig,
+    width: VecWidth,
+    dst: VecReg,
+    mem: Mem,
+) -> Result<(), CodegenError> {
+    if width == VecWidth::V512 || dst.enc() >= 16 {
+        asm.evex_vmovdqa64_rm(EvexConfig::new(width), dst, VecRm::Mem(mem))?;
+    } else if width == VecWidth::V256 || cfg.features.supports_avx() {
+        asm.vmovdqa_rm(width, dst, VecRm::Mem(mem))?;
+    } else {
+        asm.movdqa_rm(dst, VecRm::Mem(mem))?;
+    }
+    Ok(())
+}
+
+pub(super) fn emit_vec_store_unaligned(
+    asm: &mut Assembler,
+    cfg: &EmitConfig,
+    width: VecWidth,
+    mem: Mem,
+    src: VecReg,
+) -> Result<(), CodegenError> {
+    if width == VecWidth::V512 || src.enc() >= 16 {
+        asm.evex_vmovdqu64_mr(EvexConfig::new(width), mem, src)?;
+    } else if width == VecWidth::V256 || cfg.features.supports_avx() {
+        asm.vmovdqu_mr(width, mem, src)?;
+    } else {
+        asm.movdqu_mr(mem, src)?;
+    }
+    Ok(())
+}
+
+pub(super) fn emit_vec_load_unaligned(
+    asm: &mut Assembler,
+    cfg: &EmitConfig,
+    width: VecWidth,
+    dst: VecReg,
+    mem: Mem,
+) -> Result<(), CodegenError> {
+    if width == VecWidth::V512 || dst.enc() >= 16 {
+        asm.evex_vmovdqu64_rm(EvexConfig::new(width), dst, VecRm::Mem(mem))?;
+    } else if width == VecWidth::V256 || cfg.features.supports_avx() {
+        asm.vmovdqu_rm(width, dst, VecRm::Mem(mem))?;
+    } else {
+        asm.movdqu_rm(dst, VecRm::Mem(mem))?;
+    }
+    Ok(())
+}
+
+/// Emits a rematerialization edit (`ConstInt`, `ConstF32`, `ConstF64`, `StackSlotAddr`, `GlobalAddr`)
+/// using strictly flag-preserving instructions so live `EFLAGS.CF` carry chains are never clobbered.
+fn emit_remat(
+    asm: &mut Assembler,
+    vcode: &VCode,
+    frame: &FrameLayout,
+    cfg: &EmitConfig,
+    kind: RematKind,
+    dst: PReg,
+    class: RegClass,
+) -> Result<(), CodegenError> {
+    match kind {
+        RematKind::ConstInt(imm) => match class {
+            RegClass::Gpr64 => {
+                let d = gpr_from_preg(dst)?;
+                emit_mov_imm_gpr(asm, GprSize::B64, d, imm);
+            }
+            RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512 => {
+                let (dv, _) = vec_from_preg(dst)?;
+                let width = match class {
+                    RegClass::Vec128 => VecWidth::V128,
+                    RegClass::Vec256 => VecWidth::V256,
+                    _ => VecWidth::V512,
+                };
+                if imm == 0 {
+                    emit_vec_zero(asm, cfg, width, dv)?;
+                } else {
+                    let mut buf = vec![0u8; width.bytes() as usize];
+                    buf[..8].copy_from_slice(&imm.to_le_bytes());
+                    let lbl = asm.add_const_pool(16, buf);
+                    emit_vec_load_unaligned(asm, cfg, width, dv, Mem::rip_label(lbl))?;
+                }
+            }
+            RegClass::Predicate => {
+                let dk = kreg_from_preg(dst)?;
+                if imm == 0 {
+                    if cfg.features.avx512bw {
+                        asm.kxorq(dk, dk, dk);
+                    } else {
+                        asm.kxorw(dk, dk, dk);
+                    }
+                } else {
+                    emit_mov_imm_gpr(asm, GprSize::B64, SCRATCH_GPR_EMIT, imm);
+                    if cfg.features.avx512bw {
+                        asm.kmovq_kr(dk, SCRATCH_GPR_EMIT);
+                    } else {
+                        asm.kmovw_kr(dk, SCRATCH_GPR_EMIT);
+                    }
+                }
+            }
+        },
+        RematKind::ConstF32(bits) => match class {
+            RegClass::Vec128 => {
+                let (dv, _) = vec_from_preg(dst)?;
+                if bits == 0 {
+                    emit_vec_zero(asm, cfg, VecWidth::V128, dv)?;
+                } else if dv.enc() < 16 {
+                    let lbl = asm.add_const_pool(4, bits.to_le_bytes().to_vec());
+                    asm.movss_rm(dv, VecRm::Mem(Mem::rip_label(lbl)))?;
+                } else {
+                    let mut buf = vec![0u8; 16];
+                    buf[..4].copy_from_slice(&bits.to_le_bytes());
+                    let lbl = asm.add_const_pool(16, buf);
+                    asm.evex_vmovdqu32_rm(
+                        EvexConfig::new(VecWidth::V128),
+                        dv,
+                        VecRm::Mem(Mem::rip_label(lbl)),
+                    )?;
+                }
+            }
+            RegClass::Gpr64 => {
+                let d = gpr_from_preg(dst)?;
+                emit_mov_imm_gpr(asm, GprSize::B32, d, u64::from(bits));
+            }
+            _ => {
+                return Err(CodegenError::new(format!(
+                    "wz-x86_64: unsupported RematKind::ConstF32 for class {class:?}"
+                )));
+            }
+        },
+        RematKind::ConstF64(bits) => match class {
+            RegClass::Vec128 => {
+                let (dv, _) = vec_from_preg(dst)?;
+                if bits == 0 {
+                    emit_vec_zero(asm, cfg, VecWidth::V128, dv)?;
+                } else if dv.enc() < 16 {
+                    let lbl = asm.add_const_pool(8, bits.to_le_bytes().to_vec());
+                    asm.movsd_rm(dv, VecRm::Mem(Mem::rip_label(lbl)))?;
+                } else {
+                    let mut buf = vec![0u8; 16];
+                    buf[..8].copy_from_slice(&bits.to_le_bytes());
+                    let lbl = asm.add_const_pool(16, buf);
+                    asm.evex_vmovdqu64_rm(
+                        EvexConfig::new(VecWidth::V128),
+                        dv,
+                        VecRm::Mem(Mem::rip_label(lbl)),
+                    )?;
+                }
+            }
+            RegClass::Gpr64 => {
+                let d = gpr_from_preg(dst)?;
+                emit_mov_imm_gpr(asm, GprSize::B64, d, bits);
+            }
+            _ => {
+                return Err(CodegenError::new(format!(
+                    "wz-x86_64: unsupported RematKind::ConstF64 for class {class:?}"
+                )));
+            }
+        },
+        RematKind::ConstVecByte(byte) => match class {
+            RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512 => {
+                let (dv, _) = vec_from_preg(dst)?;
+                let width = match class {
+                    RegClass::Vec128 => VecWidth::V128,
+                    RegClass::Vec256 => VecWidth::V256,
+                    _ => VecWidth::V512,
+                };
+                if byte == 0 {
+                    emit_vec_zero(asm, cfg, width, dv)?;
+                } else {
+                    let buf = vec![byte; width.bytes() as usize];
+                    let lbl = asm.add_const_pool(16, buf);
+                    emit_vec_load_unaligned(asm, cfg, width, dv, Mem::rip_label(lbl))?;
+                }
+            }
+            RegClass::Gpr64 => {
+                let d = gpr_from_preg(dst)?;
+                emit_mov_imm_gpr(asm, GprSize::B64, d, u64::from_ne_bytes([byte; 8]));
+            }
+            _ => {
+                return Err(CodegenError::new(format!(
+                    "wz-x86_64: unsupported RematKind::ConstVecByte for class {class:?}"
+                )));
+            }
+        },
+        RematKind::StackSlotAddr(idx) => {
+            let d = gpr_from_preg(dst)?;
+            let &(slot, addend) = vcode.remat_tables.slots.get(idx as usize).ok_or_else(|| {
+                CodegenError::new(format!(
+                    "wz-x86_64: RematKind::StackSlotAddr({idx}) out of bounds"
+                ))
+            })?;
+            emit_slot_addr_into(asm, d, frame, slot, addend)?;
+        }
+        RematKind::GlobalAddr(idx) => {
+            let d = gpr_from_preg(dst)?;
+            let &(sym, reloc, addend) =
+                vcode.remat_tables.syms.get(idx as usize).ok_or_else(|| {
+                    CodegenError::new(format!(
+                        "wz-x86_64: RematKind::GlobalAddr({idx}) out of bounds"
+                    ))
+                })?;
+            emit_lea_sym(asm, d, sym, reloc, addend)?;
+        }
+    }
+    Ok(())
+}

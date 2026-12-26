@@ -340,9 +340,10 @@ fn pick_sdk(env: &ConductorEnv, sysroot_word: Option<&str>, cwd: &Path, seen: &m
     Ok(PathBuf::from(text))
 }
 
-/// The SDK lines of the identity. At least one `SDKSettings` file must exist.
+/// The SDK lines of the container-portable identity (content hashes only, no host mount prefix).
+/// At least one `SDKSettings` file must exist.
 fn sdk_lines(sdk: &Path, seen: &mut Vec<PathBuf>) -> Result<String, String> {
-    let mut text = format!("sdk {}\n", sdk.display());
+    let mut text = String::from("sdk-settings\n");
     let mut settings = false;
     seen.push(sdk.to_path_buf());
     for rel in ["SDKSettings.json", "SDKSettings.plist", "System/Library/CoreServices/SystemVersion.plist"] {
@@ -361,12 +362,69 @@ fn sdk_lines(sdk: &Path, seen: &mut Vec<PathBuf>) -> Result<String, String> {
     Ok(text)
 }
 
-/// Builds the identity of the compiler at `invoked` (as found on `PATH`, or as given
-/// to the probe), plus every path it was read from (the memo's witnesses).
+/// Normalizes a compiler `-v` banner for container portability by scrubbing host-specific
+/// path lines (`InstalledDir:`, `Configuration file:`, `Reading specs from`) while
+/// preserving version, target, thread model, and feature lines verbatim.
+fn normalize_banner_for_portable_identity(banner: &str) -> String {
+    let mut out = String::with_capacity(banner.len());
+    for line in banner.lines() {
+        if line.starts_with("InstalledDir: ") {
+            out.push_str("InstalledDir: <normalized>\n");
+        } else if line.starts_with("Configuration file: ") {
+            let leaf = Path::new(line.trim_start_matches("Configuration file: ").trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config");
+            out.push_str(&format!("Configuration file: <normalized>/{leaf}\n"));
+        } else if line.starts_with("Reading specs from ") {
+            let leaf = Path::new(line.trim_start_matches("Reading specs from ").trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("specs");
+            out.push_str(&format!("Reading specs from <normalized>/{leaf}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Normalizes a resource include directory relative to the compiler's toolchain prefix
+/// (e.g. `.../lib/clang/17/include` -> `lib/clang/17/include`) for container portability.
+fn normalized_resource_include_layout(real_inc: &Path, canonical_compiler: &Path, installed_dir: Option<&Path>) -> String {
+    let mut prefixes = Vec::new();
+    if let Some(p) = toolchain_prefix_of_bin(canonical_compiler) {
+        prefixes.push(p);
+    }
+    if let Some(dir) = installed_dir {
+        if let Some(p) = dir.parent() {
+            prefixes.push(p.to_path_buf());
+        }
+        if let Ok(real_dir) = std::fs::canonicalize(dir)
+            && let Some(p) = real_dir.parent()
+        {
+            prefixes.push(p.to_path_buf());
+        }
+    }
+    for prefix in prefixes {
+        if let Ok(rel) = real_inc.strip_prefix(&prefix) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    real_inc
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "include".to_string())
+}
+
+/// Builds the container-portable identity of the compiler at `invoked` (version banner +
+/// binary content hashes + normalized relative search layout), plus every local path it
+/// was read from (for the local fast-memo stat witness sheet).
 fn sketch_with_witnesses(
     invoked: &Path,
     canonical: &Path,
-    stat: &str,
+    _stat: &str,
     env: &ConductorEnv,
     sysroot_word: Option<&str>,
     cwd: &Path,
@@ -378,7 +436,9 @@ fn sketch_with_witnesses(
     }
     // A config file dropped next to the driver changes its banner.
     seen.extend(canonical.parent().map(Path::to_path_buf));
-    let mut text = format!("invoked {}\nresolved {}\nstat {stat}\n", invoked.display(), canonical.display());
+    let (compiler_sha, _) =
+        digest_file(canonical).map_err(|e| format!("cannot hash {}: {e}", canonical.display()))?;
+    let mut text = format!("portable-cc/k2\ncompiler-sha {compiler_sha}\n");
     let invoked = invoked.to_path_buf();
     let apple = apple_shim_like(&invoked, canonical);
     if apple {
@@ -395,12 +455,15 @@ fn sketch_with_witnesses(
         (banner?, Some(listing?))
     };
     text.push_str("banner\n");
-    text.push_str(&banner);
-    text.push('\n');
+    text.push_str(&normalize_banner_for_portable_identity(&banner));
     for file in banner_config_files(&banner) {
         let spot = cwd.join(&file);
         let (sha, _) = digest_file(&spot).map_err(|e| format!("cannot read config file {file}: {e}"))?;
-        text.push_str(&format!("config {file} {sha}\n"));
+        let leaf = Path::new(&file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config");
+        text.push_str(&format!("config {leaf} {sha}\n"));
         seen.push(spot);
     }
     let mut installed_dir: Option<PathBuf> = None;
@@ -411,7 +474,8 @@ fn sketch_with_witnesses(
         seen.push(dir_path.clone());
         seen.push(clang.clone());
         if clang.is_file() {
-            text.push_str(&format!("installed {} {}\n", clang.display(), stat_line(&clang)?));
+            let (clang_sha, _) = digest_file(&clang).map_err(|e| format!("cannot hash {}: {e}", clang.display()))?;
+            text.push_str(&format!("installed clang {clang_sha}\n"));
             installed_clang_fingerprinted = true;
         }
         installed_dir = Some(dir_path);
@@ -434,7 +498,8 @@ fn sketch_with_witnesses(
             }
             match found {
                 Some(p) => {
-                    text.push_str(&format!("part {part} {} {}\n", p.display(), stat_line(&p)?));
+                    let (part_sha, _) = digest_file(&p).map_err(|e| format!("cannot hash {}: {e}", p.display()))?;
+                    text.push_str(&format!("part {part} {part_sha}\n"));
                     seen.push(cwd.join(p));
                 }
                 None => text.push_str(&format!("part {part} absent\n")),
@@ -466,9 +531,9 @@ fn sketch_with_witnesses(
             installed_dir.as_deref(),
             installed_clang_fingerprinted,
         )
-        && let Ok(inc_stat) = stat_line(&real_inc)
     {
-        text.push_str(&format!("resource-include {} {inc_stat}\n", real_inc.display()));
+        let rel_layout = normalized_resource_include_layout(&real_inc, canonical, installed_dir.as_deref());
+        text.push_str(&format!("resource-include {rel_layout}\n"));
         if !raw_inc.components().any(|c| matches!(c, Component::ParentDir)) {
             seen.push(raw_inc.clone());
             push_root(raw_inc);
@@ -669,7 +734,16 @@ exit 1\n",
         assert!(!fresh.recalled);
         assert!(!fresh.print.gnu);
         assert!(fresh.print.sdk_roots.contains(&res_inc), "sdk_roots={:?}", fresh.print.sdk_roots);
-        assert!(fresh.print.text.contains(&format!("resource-include {}", res_inc.display())), "{}", fresh.print.text);
+        assert!(
+            fresh.print.text.contains("resource-include lib/clang/17/include"),
+            "{}",
+            fresh.print.text
+        );
+        assert!(
+            !fresh.print.text.contains(&root.display().to_string()),
+            "container-portable tool print must not embed host paths: {}",
+            fresh.print.text
+        );
 
         let memo = sight_tool_print(&cc, &env, None, &root).expect("recalled clang tool print");
         assert!(memo.recalled);
@@ -740,6 +814,88 @@ exit 1\n",
         env.set(names::DEVELOPER_DIR, "/other/developer/dir");
         assert_eq!(pinned_sdk_for_env(&env), None);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nativecc_container_portable_identity_matches_across_different_install_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("wz-portable-cc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let make_cc = |prefix_name: &str| {
+            let prefix = root.join(prefix_name);
+            let bin = prefix.join("bin");
+            let res_inc = prefix.join("lib/clang/17/include");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&res_inc).unwrap();
+            let cc = bin.join("clang");
+            let script = format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   -v)\n\
+                     printf 'clang version 17.0.6\\nTarget: x86_64-unknown-linux-gnu\\nInstalledDir: {}\\n' >&2\n\
+                     exit 0\n\
+                     ;;\n\
+                   -print-resource-dir)\n\
+                     printf '{}\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                   -print-search-dirs)\n\
+                     printf 'programs: ={}\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                 esac\n",
+                bin.display(),
+                prefix.join("lib/clang/17").display(),
+                bin.display()
+            );
+            // Notice: to simulate identical binary bytes across container mount prefixes,
+            // both scripts read their own directory via `$0` so both files have identical SHA-256!
+            let _ = script;
+            let portable_script = "#!/bin/sh\n\
+                BIN=$(cd \"$(dirname \"$0\")\" && pwd)\n\
+                PREFIX=$(cd \"$BIN/..\" && pwd)\n\
+                case \"$1\" in\n\
+                  -v)\n\
+                    printf 'clang version 17.0.6\\nTarget: x86_64-unknown-linux-gnu\\nInstalledDir: %s\\n' \"$BIN\" >&2\n\
+                    exit 0\n\
+                    ;;\n\
+                  -print-resource-dir)\n\
+                    printf '%s/lib/clang/17\\n' \"$PREFIX\"\n\
+                    exit 0\n\
+                    ;;\n\
+                  -print-search-dirs)\n\
+                    printf 'programs: =%s\\n' \"$BIN\"\n\
+                    exit 0\n\
+                    ;;\n\
+                esac\n";
+            std::fs::write(&cc, portable_script).unwrap();
+            std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            cc
+        };
+
+        let cc_a = make_cc("container-a/usr");
+        let cc_b = make_cc("container-b/opt/llvm");
+        let env = ConductorEnv::seeded_with([
+            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/usr/bin:/bin")),
+            (std::ffi::OsString::from(names::HOME), home.into_os_string()),
+        ]);
+        let id_a = sight_tool_print(&cc_a, &env, None, &root).expect("cc_a print");
+        let id_b = sight_tool_print(&cc_b, &env, None, &root).expect("cc_b print");
+        assert_eq!(
+            id_a.print.text, id_b.print.text,
+            "identical C compiler at different mount paths must share container-portable cache identity"
+        );
+        assert_ne!(
+            toolprint_memo_key(&cc_a, &cc_a, "stat-a", &env, None, &root),
+            toolprint_memo_key(&cc_b, &cc_b, "stat-b", &env, None, &root),
+            "local memo witness key must remain distinct per path"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

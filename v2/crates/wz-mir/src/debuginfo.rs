@@ -243,7 +243,7 @@ impl DebugUnitInfo {
     /// Returns the dense per-function `InstId -> WzDebugLoc` slice when indexed
     /// (empty sentinel `WzDebugLoc(0)` means no location recorded for that `InstId`).
     #[inline]
-    pub(crate) fn inst_locs_for(&self, func: FuncId) -> Option<&[WzDebugLoc]> {
+    pub fn inst_locs_for(&self, func: FuncId) -> Option<&[WzDebugLoc]> {
         self.inst_locs_by_func
             .get(func.index())
             .filter(|v| !v.is_empty())

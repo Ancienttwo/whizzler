@@ -81,7 +81,11 @@ fn installed_manifest(self_exe: &Path) -> Option<serde_json::Value> {
 }
 
 pub fn print_version(ctx: &Ctx, detail: bool) -> RunCode {
-    let stamp = BuildStamp::of_this_build(&ctx.self_exe);
+    print_version_for_exe(&ctx.self_exe, detail)
+}
+
+pub fn print_version_for_exe(self_exe: &Path, detail: bool) -> RunCode {
+    let stamp = BuildStamp::of_this_build(self_exe);
     if detail {
         crate::voice::put_out(&stamp.detail());
     } else {

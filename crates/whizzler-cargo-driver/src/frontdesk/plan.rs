@@ -227,13 +227,15 @@ pub enum LtoSetting {
     Unset,
     Thin,
     Fat,
+    Local,
     Off,
 }
 
 fn lto_from_text(value: &str) -> LtoSetting {
-    match value.trim().trim_matches('"') {
+    match value.trim().trim_matches('"').to_ascii_lowercase().as_str() {
         "thin" => LtoSetting::Thin,
         "true" | "fat" => LtoSetting::Fat,
+        "local" => LtoSetting::Local,
         "false" | "off" | "no" => LtoSetting::Off,
         _ => LtoSetting::Unset,
     }
@@ -325,10 +327,172 @@ pub fn lto_mapping(setting: LtoSetting, release: bool, on_demand: bool) -> Optio
     match setting {
         LtoSetting::Thin => Some("auto"),
         LtoSetting::Fat => Some("1"),
+        LtoSetting::Local => Some("local"),
         LtoSetting::Off => None,
         LtoSetting::Unset if release || on_demand => Some("auto"),
         LtoSetting::Unset => None,
     }
+}
+
+/// Evaluates whether an explicit user `WHIZZLER_LTO` value (including `"local"`,
+/// `"thin"`, `"fat"`, `"auto"`, `"1"`) actively requests Whizzler LTO and should
+/// override `lto = "off"` via [`silence_cargo_lto`].
+pub fn user_lto_is_active(value: Option<&str>) -> bool {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// Resolves the fastest available linker for the requested [`crate::seams::LinkerChoice`]
+/// on `host` (only for native host builds; cross-targets stay untouched).
+///
+/// - macOS: `"ld64"` (`auto`/`ld64`), `"lld"` (if `ld64.lld` / `rust-lld` found), or `"system"`
+/// - Linux: `wild` -> `mold` -> `lld` (`ld.lld` / `rust-lld`) -> `"system"`
+/// - Windows: `lld-link` -> `"system"` (`link.exe`)
+pub fn resolve_fast_linker(
+    choice: crate::seams::LinkerChoice,
+    host: &str,
+    targets: &[String],
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+) -> Option<&'static str> {
+    use crate::seams::LinkerChoice;
+    use crate::toolfacts::run::find_on_path;
+
+    // Never override cross-compilation linkers automatically.
+    if targets.iter().any(|t| t != host) {
+        return None;
+    }
+    match choice {
+        LinkerChoice::System => Some("system"),
+        LinkerChoice::Ld64 => host.contains("-apple-darwin").then_some("ld64"),
+        LinkerChoice::Wild => find_on_path("wild", path_var, pathext).map(|_| "wild"),
+        LinkerChoice::Mold => find_on_path("mold", path_var, pathext).map(|_| "mold"),
+        LinkerChoice::Lld => {
+            if host.contains("-windows-") {
+                find_on_path("lld-link", path_var, pathext).map(|_| "lld-link")
+            } else if host.contains("-apple-darwin") {
+                find_on_path("ld64.lld", path_var, pathext).map(|_| "lld")
+            } else {
+                find_on_path("ld.lld", path_var, pathext)
+                    .or_else(|| find_on_path("lld", path_var, pathext))
+                    .map(|_| "lld")
+            }
+        }
+        LinkerChoice::Auto => {
+            if host.contains("-apple-darwin") {
+                Some("ld64")
+            } else if host.contains("-linux-") {
+                if find_on_path("wild", path_var, pathext).is_some() {
+                    Some("wild")
+                } else if find_on_path("mold", path_var, pathext).is_some() {
+                    Some("mold")
+                } else if find_on_path("ld.lld", path_var, pathext).is_some()
+                    || find_on_path("lld", path_var, pathext).is_some()
+                {
+                    Some("lld")
+                } else {
+                    Some("system")
+                }
+            } else if host.contains("-windows-") {
+                if find_on_path("lld-link", path_var, pathext).is_some() {
+                    Some("lld-link")
+                } else {
+                    Some("system")
+                }
+            } else {
+                Some("system")
+            }
+        }
+    }
+}
+
+/// Build-level inputs deciding conservative, fail-closed auto dev-dylib eligibility.
+#[derive(Clone, Debug)]
+pub struct DevDylibBuildInputs<'a> {
+    pub host: &'a str,
+    pub targets: &'a [String],
+    pub release: bool,
+    pub no_dev_dylib_flag: bool,
+    pub env_dev_dylib: Option<bool>,
+    pub has_custom_linker: bool,
+    pub publishes_rlib: bool,
+}
+
+/// Returns `true` only when build-level auto dev-dylib eligibility is explicitly enabled
+/// and passes every native `-O0` safety invariant; fails closed (`false`) otherwise.
+pub fn dev_dylib_eligible_for_build(inputs: &DevDylibBuildInputs<'_>) -> bool {
+    if inputs.no_dev_dylib_flag || inputs.release || inputs.has_custom_linker || inputs.publishes_rlib {
+        return false;
+    }
+    // Fail closed unless opted in (`WHIZZLER_DEV_DYLIB=1`) or explicitly enabled without opt-out.
+    if inputs.env_dev_dylib != Some(true) {
+        return false;
+    }
+    // Native Linux glibc or macOS only (never Windows, musl, wasm, or cross-compilation).
+    let native_os_ok =
+        inputs.host.contains("-apple-darwin") || inputs.host.ends_with("-unknown-linux-gnu");
+    if !native_os_ok || inputs.targets.iter().any(|t| t != inputs.host) {
+        return false;
+    }
+    true
+}
+
+/// Per-unit fail-closed check for third-party registry `-O0` dev-dylib linking:
+/// returns `false` (falling back to static `rlib`) for workspace crates, proc-macros,
+/// build scripts, `cdylib`/`staticlib`, optimized crates, or custom linkers.
+pub fn dev_dylib_eligible_for_unit(
+    manifest_dir: Option<&Path>,
+    cargo_home: Option<&Path>,
+    opt_level: Option<&str>,
+    crate_types: &[String],
+    is_build_script: bool,
+    has_user_linker: bool,
+) -> bool {
+    if is_build_script || has_user_linker {
+        return false;
+    }
+    if opt_level.is_some_and(|o| o != "0") {
+        return false;
+    }
+    // Only pure `lib`/`rlib` third-party registry crates (never proc-macro, cdylib, staticlib, bin).
+    let types_ok = !crate_types.is_empty()
+        && crate_types.iter().all(|t| matches!(t.as_str(), "lib" | "rlib"));
+    if !types_ok {
+        return false;
+    }
+    let (Some(manifest), Some(home)) = (manifest_dir, cargo_home) else {
+        return false;
+    };
+    let registry_src = home.join("registry").join("src");
+    manifest.starts_with(&registry_src)
+}
+
+const SHELF_CONFIG_ID_LEAF: &str = ".wz-config-id";
+
+/// Stamps `<shelf>/.wz-config-id` with `config_id`. If a previous stamp exists and differs
+/// from `config_id`, purges stale `<shelf>/incremental` sessions so Cargo/rustc never reuse
+/// incremental artifacts compiled under a different Whizzler config.
+/// Returns `true` if `<shelf>/incremental` was purged.
+pub fn sync_shelf_config_id(shelf: &Path, config_id: &str) -> bool {
+    if config_id.is_empty() {
+        return false;
+    }
+    let stamp_path = shelf.join(SHELF_CONFIG_ID_LEAF);
+    let mut purged = false;
+    if let Ok(prev) = std::fs::read_to_string(&stamp_path)
+        && prev.trim() != config_id
+    {
+        let inc = shelf.join("incremental");
+        if inc.is_dir() && std::fs::remove_dir_all(&inc).is_ok() {
+            purged = true;
+        }
+    }
+    if shelf.is_dir() {
+        let _ = whizzler_depot::swap_in_owner_note(&stamp_path, format!("{config_id}\n").as_bytes());
+    }
+    purged
 }
 
 /// Turns Cargo's own LTO off for the profile and its test/bench variant.
@@ -424,10 +588,96 @@ mod tests {
     fn lto_mapping_table_of_section_4_2() {
         assert_eq!(lto_mapping(LtoSetting::Thin, false, false), Some("auto"));
         assert_eq!(lto_mapping(LtoSetting::Fat, false, false), Some("1"));
+        assert_eq!(lto_mapping(LtoSetting::Local, false, false), Some("local"));
+        assert_eq!(lto_mapping(LtoSetting::Local, true, false), Some("local"));
         assert_eq!(lto_mapping(LtoSetting::Unset, true, false), Some("auto"));
         assert_eq!(lto_mapping(LtoSetting::Unset, false, true), Some("auto"));
         assert_eq!(lto_mapping(LtoSetting::Unset, false, false), None);
         assert_eq!(lto_mapping(LtoSetting::Off, true, true), None);
+        assert!(user_lto_is_active(Some("local")));
+        assert!(user_lto_is_active(Some("thin")));
+        assert!(!user_lto_is_active(Some("off")));
+        assert!(!user_lto_is_active(Some("0")));
+        assert!(!user_lto_is_active(None));
+    }
+
+    #[test]
+    fn auto_fast_linker_and_dev_dylib_eligibility_fail_closed() {
+        use crate::seams::LinkerChoice;
+
+        // macOS defaults to ld64; cross-compilation returns None.
+        assert_eq!(
+            resolve_fast_linker(LinkerChoice::Auto, "aarch64-apple-darwin", &[], None, None),
+            Some("ld64")
+        );
+        assert_eq!(
+            resolve_fast_linker(
+                LinkerChoice::Auto,
+                "aarch64-apple-darwin",
+                &["x86_64-unknown-linux-gnu".into()],
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_fast_linker(LinkerChoice::System, "x86_64-unknown-linux-gnu", &[], None, None),
+            Some("system")
+        );
+
+        // Dev-dylib build-level eligibility fails closed on release, --no-dev-dylib, custom linker, cross, musl, Windows.
+        let ok_build = DevDylibBuildInputs {
+            host: "aarch64-apple-darwin",
+            targets: &[],
+            release: false,
+            no_dev_dylib_flag: false,
+            env_dev_dylib: Some(true),
+            has_custom_linker: false,
+            publishes_rlib: false,
+        };
+        assert!(dev_dylib_eligible_for_build(&ok_build));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { no_dev_dylib_flag: true, ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { release: true, ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { has_custom_linker: true, ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-pc-windows-msvc", ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-unknown-linux-musl", ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { env_dev_dylib: Some(false), ..ok_build }));
+
+        // Unit-level eligibility allows only -O0 third-party registry lib/rlib crates.
+        let home = Path::new("/home/u/.cargo");
+        let reg_crate = Path::new("/home/u/.cargo/registry/src/index/serde-1.0.0");
+        let ws_crate = Path::new("/work/app/crates/core");
+        assert!(dev_dylib_eligible_for_unit(Some(reg_crate), Some(home), Some("0"), &["lib".into()], false, false));
+        assert!(!dev_dylib_eligible_for_unit(Some(ws_crate), Some(home), Some("0"), &["lib".into()], false, false));
+        assert!(!dev_dylib_eligible_for_unit(Some(reg_crate), Some(home), Some("2"), &["lib".into()], false, false));
+        assert!(!dev_dylib_eligible_for_unit(Some(reg_crate), Some(home), Some("0"), &["proc-macro".into()], false, false));
+        assert!(!dev_dylib_eligible_for_unit(Some(reg_crate), Some(home), Some("0"), &["cdylib".into()], false, false));
+        assert!(!dev_dylib_eligible_for_unit(Some(reg_crate), Some(home), Some("0"), &["staticlib".into()], false, false));
+        assert!(!dev_dylib_eligible_for_unit(Some(reg_crate), Some(home), Some("0"), &["lib".into()], true, false));
+        assert!(!dev_dylib_eligible_for_unit(Some(reg_crate), Some(home), Some("0"), &["lib".into()], false, true));
+    }
+
+    #[test]
+    fn sync_shelf_config_id_purges_incremental_only_on_change() {
+        let dir = crate::chores::burrow::scratch_den("config-id-purge");
+        let shelf = dir.join("target/debug");
+        let inc = shelf.join("incremental/crate-a");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::write(inc.join("s.bin"), b"data").unwrap();
+
+        // First stamp records config A without purging.
+        assert!(!sync_shelf_config_id(&shelf, "cfg-aaa"));
+        assert!(inc.is_dir());
+
+        // Matching config A keeps incremental intact.
+        assert!(!sync_shelf_config_id(&shelf, "cfg-aaa"));
+        assert!(inc.is_dir());
+
+        // Changing config to B purges `<shelf>/incremental`.
+        assert!(sync_shelf_config_id(&shelf, "cfg-bbb"));
+        assert!(!shelf.join("incremental").exists());
+        assert_eq!(std::fs::read_to_string(shelf.join(SHELF_CONFIG_ID_LEAF)).unwrap().trim(), "cfg-bbb");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

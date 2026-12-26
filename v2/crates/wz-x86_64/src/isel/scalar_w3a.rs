@@ -1,0 +1,937 @@
+//! Atomic, control-flow, EH, and Wave 3A magic division/remainder scalar lowering helpers.
+
+use super::*;
+
+pub(super) fn lower_atomic_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    let ptr = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
+    let ty = ctx.result_ty(inst);
+    if ty == TypeId::I128 {
+        ctx.flush_carry_before_clobber();
+        let base = ctx.val_reg(ptr)?;
+        let (dlo, dhi) = ctx.val_pair(inst.result)?;
+        // Atomic 128-bit load via `lock cmpxchg16b [mem]` with `rdx:rax = rcx:rbx = 0`:
+        // returns `[mem]` atomically in `rdx:rax` (writing 0 only if already 0).
+        let z0 = ctx.materialize_const(GprSize::B64, 0);
+        let z1 = ctx.materialize_const(GprSize::B64, 0);
+        let z2 = ctx.materialize_const(GprSize::B64, 0);
+        let z3 = ctx.materialize_const(GprSize::B64, 0);
+        let addr = VAddr::BaseDisp {
+            base_op: 0,
+            disp: 0,
+            seg: None,
+        };
+        ctx.vcode.push_inst(
+            MKind::LockCmpXchg16B { addr },
+            &[
+                use_any(base),
+                use_fixed(z0, preg_gpr(Gpr::Rax)),
+                use_fixed(z1, preg_gpr(Gpr::Rdx)),
+                use_fixed(z2, preg_gpr(Gpr::Rbx)),
+                use_fixed(z3, preg_gpr(Gpr::Rcx)),
+                def_fixed(dlo, preg_gpr(Gpr::Rax)),
+                def_fixed(dhi, preg_gpr(Gpr::Rdx)),
+            ],
+        );
+        return Ok(());
+    }
+    let size = int_gpr_size(ty)?;
+    let (addr, mut ops) = ctx.lower_addr(ptr)?;
+    let dst = ctx.val_reg(inst.result)?;
+    ops.push(def_any(dst));
+    ctx.vcode.push_inst(
+        MKind::Load {
+            size,
+            signed: false,
+            addr,
+        },
+        &ops,
+    );
+    Ok(())
+}
+
+pub(super) fn lower_atomic_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let ptr = ValueId::new(ops[0]);
+    let val_v = ValueId::new(ops[1]);
+    let ty = ctx.val_ty(val_v);
+    if ty == TypeId::I128 {
+        ctx.flush_carry_before_clobber();
+        let base = ctx.val_reg(ptr)?;
+        let (vlo, vhi) = ctx.val_pair(val_v)?;
+        let b_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let c_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode
+            .push_inst(MKind::Copy, &[use_any(vlo), def_any(b_v)]);
+        ctx.vcode
+            .push_inst(MKind::Copy, &[use_any(vhi), def_any(c_v)]);
+        let tmp_ax = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let tmp_dx = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let addr = VAddr::BaseDisp {
+            base_op: 0,
+            disp: 0,
+            seg: None,
+        };
+        ctx.vcode.push_inst(
+            MKind::LockStore16B { addr },
+            &[
+                use_any(base),
+                use_fixed(b_v, preg_gpr(Gpr::Rbx)),
+                use_fixed(c_v, preg_gpr(Gpr::Rcx)),
+                Operand::EarlyClobber(tmp_ax, Constraint::Fixed(preg_gpr(Gpr::Rax))),
+                Operand::EarlyClobber(tmp_dx, Constraint::Fixed(preg_gpr(Gpr::Rdx))),
+            ],
+        );
+        return Ok(());
+    }
+    let order = AtomicOrder::from_u8(inst.aux as u8)
+        .ok_or_else(|| CodegenError::new("wz-x86_64: invalid AtomicOrder".to_owned()))?;
+    let size = int_gpr_size(ty)?;
+    let (addr, mut mops) = ctx.lower_addr(ptr)?;
+    let val = ctx.val_reg(val_v)?;
+    mops.push(use_any(val));
+    ctx.vcode.push_inst(MKind::Store { size, addr }, &mops);
+    if order == AtomicOrder::SeqCst {
+        ctx.vcode
+            .push_inst(MKind::Fence { order: AtomicOrder::SeqCst }, &[]);
+    }
+    Ok(())
+}
+
+pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    ctx.flush_carry_before_clobber();
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let ptr = ValueId::new(ops[0]);
+    let val_v = ValueId::new(ops[1]);
+    let ty = ctx.result_ty(inst);
+    if ty == TypeId::I128 || ty.is_float() {
+        return Err(CodegenError::unsupported(&format!("atomic_rmw on {ty}")));
+    }
+    let rmw_op = AtomicRmwOp::from_u16(inst.aux)
+        .ok_or_else(|| CodegenError::new("wz-x86_64: invalid AtomicRmwOp".to_owned()))?;
+    if rmw_op == AtomicRmwOp::FAdd {
+        return Err(CodegenError::unsupported("atomic_rmw fadd"));
+    }
+    let order = inst
+        .flags
+        .atomic_order()
+        .unwrap_or(AtomicOrder::SeqCst);
+    let size = int_gpr_size(ty)?;
+    let base = ctx.val_reg(ptr)?;
+    let val = ctx.val_reg(val_v)?;
+    let dst = ctx.val_reg(inst.result)?;
+    let addr = VAddr::BaseDisp {
+        base_op: 0,
+        disp: 0,
+        seg: None,
+    };
+
+    match rmw_op {
+        AtomicRmwOp::Xchg | AtomicRmwOp::Add => {
+            ctx.vcode.push_inst(
+                MKind::LockRmw {
+                    op: rmw_op,
+                    size,
+                    order,
+                    addr,
+                },
+                &[use_any(base), use_any(val), def_tied(dst, 1)],
+            );
+        }
+        AtomicRmwOp::Sub => {
+            let neg_val = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::UnaryR {
+                    op: UnaryOp::Neg,
+                    size,
+                },
+                &[use_any(val), def_tied(neg_val, 0)],
+            );
+            ctx.vcode.push_inst(
+                MKind::LockRmw {
+                    op: AtomicRmwOp::Add,
+                    size,
+                    order,
+                    addr,
+                },
+                &[use_any(base), use_any(neg_val), def_tied(dst, 1)],
+            );
+        }
+        _ => {
+            // `lock cmpxchg` CAS loop clobbers `rax` and returns old value in `rax`.
+            ctx.vcode.push_inst(
+                MKind::LockRmw {
+                    op: rmw_op,
+                    size,
+                    order,
+                    addr,
+                },
+                &[
+                    use_any(base),
+                    use_any(val),
+                    Operand::EarlyClobber(dst, Constraint::Fixed(preg_gpr(Gpr::Rax))),
+                ],
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    ctx.flush_carry_before_clobber();
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let ptr = ValueId::new(ops[0]);
+    let expected_v = ValueId::new(ops[1]);
+    let desired_v = ValueId::new(ops[2]);
+    let ty = ctx.val_ty(expected_v);
+    if ty == TypeId::I128 {
+        let base = ctx.val_reg(ptr)?;
+        let (exp_lo, exp_hi) = ctx.val_pair(expected_v)?;
+        let (des_lo, des_hi) = ctx.val_pair(desired_v)?;
+        let (old_lo, old_hi, ok_dst) = ctx.val_triple(inst.result)?;
+        // Copy inputs into distinct VRegs so aliasing SSA operands (e.g. `expected == desired`)
+        // never attach conflicting Fixed constraints to the same VReg.
+        let a_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let d_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let b_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let c_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode
+            .push_inst(MKind::Copy, &[use_any(exp_lo), def_any(a_v)]);
+        ctx.vcode
+            .push_inst(MKind::Copy, &[use_any(exp_hi), def_any(d_v)]);
+        ctx.vcode
+            .push_inst(MKind::Copy, &[use_any(des_lo), def_any(b_v)]);
+        ctx.vcode
+            .push_inst(MKind::Copy, &[use_any(des_hi), def_any(c_v)]);
+        let addr = VAddr::BaseDisp {
+            base_op: 0,
+            disp: 0,
+            seg: None,
+        };
+        ctx.vcode.push_inst(
+            MKind::LockCmpXchg16B { addr },
+            &[
+                use_any(base),
+                use_fixed(a_v, preg_gpr(Gpr::Rax)),
+                use_fixed(d_v, preg_gpr(Gpr::Rdx)),
+                use_fixed(b_v, preg_gpr(Gpr::Rbx)),
+                use_fixed(c_v, preg_gpr(Gpr::Rcx)),
+                def_fixed(old_lo, preg_gpr(Gpr::Rax)),
+                def_fixed(old_hi, preg_gpr(Gpr::Rdx)),
+            ],
+        );
+        ctx.vcode
+            .push_inst(MKind::SetCc { cc: Cc::E }, &[def_any(ok_dst)]);
+        return Ok(());
+    }
+    let success = AtomicOrder::from_u8((inst.aux & 0xFF) as u8).unwrap_or(AtomicOrder::SeqCst);
+    let failure = AtomicOrder::from_u8((inst.aux >> 8) as u8).unwrap_or(AtomicOrder::Acquire);
+    let weak = inst.flags.contains(InstFlags::WEAK);
+    let size = int_gpr_size(ty)?;
+
+    let base = ctx.val_reg(ptr)?;
+    let expected = ctx.val_reg(expected_v)?;
+    let desired = ctx.val_reg(desired_v)?;
+    let (old_dst, ok_dst) = ctx.val_pair(inst.result)?;
+    let addr = VAddr::BaseDisp {
+        base_op: 0,
+        disp: 0,
+        seg: None,
+    };
+
+    ctx.vcode.push_inst(
+        MKind::LockCmpXchg {
+            size,
+            success,
+            failure,
+            weak,
+            addr,
+        },
+        &[
+            use_any(base),
+            use_fixed(expected, preg_gpr(Gpr::Rax)),
+            use_any(desired),
+            def_fixed(old_dst, preg_gpr(Gpr::Rax)),
+        ],
+    );
+    ctx.vcode
+        .push_inst(MKind::SetCc { cc: Cc::E }, &[def_any(ok_dst)]);
+    Ok(())
+}
+
+pub(super) fn lower_fence(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    if inst.flags.contains(InstFlags::SINGLE_THREAD) {
+        return Ok(());
+    }
+    let order = AtomicOrder::from_u8(inst.aux as u8).unwrap_or(AtomicOrder::SeqCst);
+    ctx.vcode.push_inst(MKind::Fence { order }, &[]);
+    Ok(())
+}
+
+pub(super) fn lower_prefetch(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    let ptr = ctx.val_reg(ValueId::new(ctx.func.inst_raw_operands(&inst)[0]))?;
+    ctx.vcode.push_inst(
+        MKind::Prefetch {
+            rw_loc: (inst.aux & 7) as u8,
+        },
+        &[use_any(ptr)],
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Terminators
+// ---------------------------------------------------------------------------
+
+pub(super) fn lower_jump(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    ctx.flush_carry_before_clobber();
+    let target_ir = BlockId::new(ctx.func.inst_raw_operands(&inst)[0]);
+    let target = ctx.edge_target(target_ir)?;
+    ctx.vcode.push_inst(MKind::Jmp { target }, &[]);
+    Ok(())
+}
+
+pub(super) fn lower_branch(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let cond_v = ValueId::new(ops[0]);
+    let then_ir = BlockId::new(ops[1]);
+    let else_ir = BlockId::new(ops[2]);
+    let taken = ctx.edge_target(then_ir)?;
+    let not_taken = ctx.edge_target(else_ir)?;
+
+    if taken == not_taken {
+        ctx.flush_carry_before_clobber();
+        ctx.vcode.push_inst(MKind::Jmp { target: taken }, &[]);
+        return Ok(());
+    }
+
+    if let Some(cc) = ctx.fused_branch_cc.take() {
+        ctx.vcode.push_inst(
+            MKind::Jcc {
+                cc,
+                taken,
+                not_taken,
+            },
+            &[],
+        );
+        return Ok(());
+    }
+
+    ctx.flush_carry_before_clobber();
+    let cond = ctx.val_reg(cond_v)?;
+    ctx.vcode.push_inst(
+        MKind::Test {
+            size: GprSize::B8,
+            imm: Some(1),
+        },
+        &[use_any(cond)],
+    );
+    ctx.vcode.push_inst(
+        MKind::Jcc {
+            cc: Cc::Ne,
+            taken,
+            not_taken,
+        },
+        &[],
+    );
+    Ok(())
+}
+
+pub(super) fn lower_return(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let mut fixed_uses = Vec::new();
+
+    match ctx.func_abi.ret.clone() {
+        RetLoc::Void => {}
+        RetLoc::Indirect { sret_out_reg, .. } => {
+            if let Some(sv) = ctx.sret_vreg {
+                fixed_uses.push(use_fixed(sv, sret_out_reg));
+            }
+        }
+        RetLoc::Regs(regs) => {
+            let mut flat_vregs = Vec::with_capacity(regs.len());
+            for (i, &w) in ops.iter().enumerate() {
+                let v = ValueId::new(w);
+                let ty = ctx.val_ty(v);
+                let ext = ctx.func.sig.ret_attr(i).ext;
+                match ctx.val_reps[v.index()] {
+                    ValRep::None => {}
+                    ValRep::Single(_) => {
+                        let r = ctx.val_reg(v)?;
+                        flat_vregs.push(ctx.apply_abi_ext(r, ty, ext));
+                    }
+                    ValRep::Pair(_, _) => {
+                        let (a, b) = ctx.val_pair(v)?;
+                        flat_vregs.push(a);
+                        flat_vregs.push(b);
+                    }
+                    ValRep::Triple(_, _, _) => {
+                        let (a, b, c) = ctx.val_triple(v)?;
+                        flat_vregs.push(a);
+                        flat_vregs.push(b);
+                        flat_vregs.push(c);
+                    }
+                }
+            }
+            for (v, p) in flat_vregs.into_iter().zip(regs) {
+                fixed_uses.push(use_fixed(v, p));
+            }
+        }
+    }
+
+    if ctx.vcode.uses_wide_avx && !ctx.returns_wide_avx {
+        ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
+    }
+    if !fixed_uses.is_empty() {
+        ctx.vcode.push_inst(MKind::FixedUses, &fixed_uses);
+    }
+    ctx.vcode.push_inst(MKind::Ret, &[]);
+    Ok(())
+}
+
+pub(super) fn lower_trap(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    let code = TrapCode::from_u16(inst.aux).unwrap_or(TrapCode::Abort);
+    ctx.vcode.push_inst(MKind::Trap { code }, &[]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Itanium EH (`LandingPad` / `Resume`) for SysV64 ELF64 & Intel macOS Mach-O
+// ---------------------------------------------------------------------------
+
+pub(super) fn lower_landing_pad(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    if !matches!(
+        ctx.mi.module.target.object_format(),
+        ObjectFormat::Elf | ObjectFormat::MachO
+    ) {
+        return Err(CodegenError::unsupported("landingpad"));
+    }
+    let Some(EhAux::LandingPad {
+        personality,
+        is_cleanup,
+        clauses,
+    }) = ctx.func.aux_eh.get(inst.aux as usize).cloned()
+    else {
+        return Err(CodegenError::new(
+            "wz-x86_64: invalid LandingPad EhAux index".to_owned(),
+        ));
+    };
+
+    let pers_sym = ctx.mi.func_sym(personality)?;
+    if let Some(prev) = ctx.vcode.itanium_personality
+        && prev != pers_sym
+    {
+        return Err(CodegenError::new(
+            "wz-x86_64: conflicting personality symbols in function".to_owned(),
+        ));
+    }
+    ctx.vcode.itanium_personality = Some(pers_sym);
+
+    let mut resolved_clauses = Vec::with_capacity(clauses.len());
+    for clause in &clauses {
+        match clause {
+            EhClause::CatchAll => resolved_clauses.push(crate::vcode::ItaniumLpClause::Catch(None)),
+            EhClause::Catch(GlobalRef::Data(did)) => {
+                let (sym, _) = ctx.mi.data_sym(*did)?;
+                resolved_clauses.push(crate::vcode::ItaniumLpClause::Catch(Some(sym)));
+            }
+            EhClause::Catch(GlobalRef::Func(fid)) => {
+                let sym = ctx.mi.func_sym(*fid)?;
+                resolved_clauses.push(crate::vcode::ItaniumLpClause::Catch(Some(sym)));
+            }
+            EhClause::Filter(grefs) => {
+                let mut syms = Vec::with_capacity(grefs.len());
+                for gref in grefs {
+                    match gref {
+                        GlobalRef::Data(did) => {
+                            let (sym, _) = ctx.mi.data_sym(*did)?;
+                            syms.push(sym);
+                        }
+                        GlobalRef::Func(fid) => {
+                            let sym = ctx.mi.func_sym(*fid)?;
+                            syms.push(sym);
+                        }
+                    }
+                }
+                resolved_clauses.push(crate::vcode::ItaniumLpClause::Filter(syms));
+            }
+        }
+    }
+
+    ctx.vcode.itanium_landing_pads.push((
+        ctx.cur_ir_bb,
+        ItaniumLpDesc {
+            is_cleanup,
+            clauses: resolved_clauses,
+        },
+    ));
+
+    if !ctx.split_lpad_phis.contains_key(&ctx.cur_mblock) {
+        let (exn_v, sel_v) = ctx.val_pair(inst.result)?;
+        ctx.vcode.push_inst(
+            MKind::FixedDefs,
+            &[
+                Operand::EarlyClobber(exn_v, Constraint::Fixed(preg_gpr(Gpr::Rax))),
+                Operand::EarlyClobber(sel_v, Constraint::Fixed(preg_gpr(Gpr::Rdx))),
+            ],
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn lower_resume(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    if !matches!(
+        ctx.mi.module.target.object_format(),
+        ObjectFormat::Elf | ObjectFormat::MachO
+    ) {
+        return Err(CodegenError::unsupported("resume"));
+    }
+    let ops = ctx.func.inst_raw_operands(&inst);
+    if ops.is_empty() {
+        return Err(CodegenError::new(
+            "wz-x86_64: resume missing exception operand".to_owned(),
+        ));
+    }
+    let exn_val = ValueId::new(ops[0]);
+    let exn_v = match ctx.val_reps[exn_val.index()] {
+        ValRep::Single(v) => v,
+        ValRep::Pair(v0, _) => v0,
+        _ => {
+            return Err(CodegenError::new(
+                "wz-x86_64: resume operand must be ptr or (ptr, i32)".to_owned(),
+            ));
+        }
+    };
+    ctx.emit_helper_call(
+        "_Unwind_Resume",
+        vec![TypeId::PTR],
+        vec![],
+        &[(exn_v, TypeId::PTR)],
+        None,
+    )?;
+    ctx.vcode.push_inst(MKind::Ud2, &[]);
+    Ok(())
+}
+
+/// Strength-reduces constant non-power-of-two `i32`/`i64` div/rem using exact
+/// Granlund–Montgomery / Hacker's Delight magic multipliers, avoiding `div`/`idiv`.
+pub(super) fn try_lower_magic_div_rem(
+    ctx: &mut LowerCtx<'_>,
+    ty: TypeId,
+    signed: bool,
+    want_rem: bool,
+    lhs_v: ValueId,
+    raw_d: u64,
+    result_v: ValueId,
+) -> Result<bool, CodegenError> {
+    let (size, bits) = match ty {
+        TypeId::I32 => (GprSize::B32, 32u32),
+        TypeId::I64 => (GprSize::B64, 64u32),
+        _ => return Ok(false),
+    };
+
+    let emit_mul_d = |ctx: &mut LowerCtx<'_>, q: VReg, d_imm: u64| -> VReg {
+        if size == GprSize::B32 {
+            emit_alu_ri(ctx, AluOp::Imul, GprSize::B32, q, d_imm as i32)
+        } else if let Ok(imm32) = i32::try_from(d_imm as i64) {
+            emit_alu_ri(ctx, AluOp::Imul, GprSize::B64, q, imm32)
+        } else {
+            let prod = ctx.vcode.new_vreg(RegClass::Gpr64);
+            let kd = ctx.materialize_const(GprSize::B64, d_imm);
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op: AluOp::Imul,
+                    size: GprSize::B64,
+                },
+                &[use_any(q), use_any(kd), def_tied(prod, 0)],
+            );
+            prod
+        }
+    };
+
+    if !signed {
+        let (m_u64, s, add, d_imm) = if bits == 32 {
+            let d = raw_d as u32;
+            if d < 3 || d.is_power_of_two() {
+                return Ok(false);
+            }
+            let (m, s, add) = x86_magic_u32(d);
+            (u64::from(m), s, add, u64::from(d))
+        } else {
+            let d = raw_d;
+            if d < 3 || d.is_power_of_two() {
+                return Ok(false);
+            }
+            let (m, s, add) = x86_magic_u64(d);
+            (m, s, add, d)
+        };
+
+        let lhs = ctx.val_reg(lhs_v)?;
+        let km = ctx.materialize_const(size, m_u64);
+        let lo = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let t = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::ImulWide {
+                signed: false,
+                size,
+            },
+            &[
+                use_fixed(lhs, preg_gpr(Gpr::Rax)),
+                use_any(km),
+                def_fixed(lo, preg_gpr(Gpr::Rax)),
+                def_fixed(t, preg_gpr(Gpr::Rdx)),
+            ],
+        );
+
+        let q = if !add {
+            if s == 0 {
+                t
+            } else {
+                emit_alu_ri(ctx, AluOp::Shr, size, t, s as i32)
+            }
+        } else {
+            let diff = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op: AluOp::Sub,
+                    size,
+                },
+                &[use_any(lhs), use_any(t), def_tied(diff, 0)],
+            );
+            let half = emit_alu_ri(ctx, AluOp::Shr, size, diff, 1);
+            let sum = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op: AluOp::Add,
+                    size,
+                },
+                &[use_any(half), use_any(t), def_tied(sum, 0)],
+            );
+            if s <= 1 {
+                sum
+            } else {
+                emit_alu_ri(ctx, AluOp::Shr, size, sum, (s - 1) as i32)
+            }
+        };
+
+        let dst = ctx.val_reg(result_v)?;
+        if want_rem {
+            let prod = emit_mul_d(ctx, q, d_imm);
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op: AluOp::Sub,
+                    size,
+                },
+                &[use_any(lhs), use_any(prod), def_tied(dst, 0)],
+            );
+        } else {
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(q), def_any(dst)]);
+        }
+        return Ok(true);
+    }
+
+    // Signed division/remainder.
+    let (m_u64, s, adj, d_imm) = if bits == 32 {
+        let d = raw_d as i32;
+        let ad = d.unsigned_abs();
+        if ad < 3 || ad.is_power_of_two() {
+            return Ok(false);
+        }
+        let (m, s, adj) = x86_magic_i32(d);
+        (u64::from(m as u32), s, adj, u64::from(d as u32))
+    } else {
+        let d = raw_d as i64;
+        let ad = d.unsigned_abs();
+        if ad < 3 || ad.is_power_of_two() {
+            return Ok(false);
+        }
+        let (m, s, adj) = x86_magic_i64(d);
+        (m as u64, s, adj, d as u64)
+    };
+
+    let lhs = ctx.val_reg(lhs_v)?;
+    let km = ctx.materialize_const(size, m_u64);
+    let lo = ctx.vcode.new_vreg(RegClass::Gpr64);
+    let mut t = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(
+        MKind::ImulWide { signed: true, size },
+        &[
+            use_fixed(lhs, preg_gpr(Gpr::Rax)),
+            use_any(km),
+            def_fixed(lo, preg_gpr(Gpr::Rax)),
+            def_fixed(t, preg_gpr(Gpr::Rdx)),
+        ],
+    );
+    if adj > 0 {
+        let next = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::AluRR {
+                op: AluOp::Add,
+                size,
+            },
+            &[use_any(t), use_any(lhs), def_tied(next, 0)],
+        );
+        t = next;
+    } else if adj < 0 {
+        let next = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::AluRR {
+                op: AluOp::Sub,
+                size,
+            },
+            &[use_any(t), use_any(lhs), def_tied(next, 0)],
+        );
+        t = next;
+    }
+    if s > 0 {
+        t = emit_alu_ri(ctx, AluOp::Sar, size, t, s as i32);
+    }
+    let sign = emit_alu_ri(ctx, AluOp::Shr, size, t, (bits - 1) as i32);
+    let q = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(
+        MKind::AluRR {
+            op: AluOp::Add,
+            size,
+        },
+        &[use_any(t), use_any(sign), def_tied(q, 0)],
+    );
+
+    let dst = ctx.val_reg(result_v)?;
+    if want_rem {
+        let prod = emit_mul_d(ctx, q, d_imm);
+        ctx.vcode.push_inst(
+            MKind::AluRR {
+                op: AluOp::Sub,
+                size,
+            },
+            &[use_any(lhs), use_any(prod), def_tied(dst, 0)],
+        );
+    } else {
+        ctx.vcode
+            .push_inst(MKind::Copy, &[use_any(q), def_any(dst)]);
+    }
+    Ok(true)
+}
+
+fn x86_magic_u32(d: u32) -> (u32, u32, bool) {
+    debug_assert!(d >= 3 && !d.is_power_of_two());
+    let mut add = false;
+    let two31 = 1u32 << 31;
+    let nc = u32::MAX - (0u32.wrapping_sub(d) % d);
+    let mut p: u32 = 31;
+    let mut q1 = two31 / nc;
+    let mut r1 = two31 - q1 * nc;
+    let mut q2 = (two31 - 1) / d;
+    let mut r2 = (two31 - 1) - q2 * d;
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_mul(2).wrapping_add(1);
+            r1 = r1.wrapping_mul(2).wrapping_sub(nc);
+        } else {
+            q1 = q1.wrapping_mul(2);
+            r1 = r1.wrapping_mul(2);
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= two31 - 1 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2).wrapping_add(1);
+            r2 = r2.wrapping_mul(2).wrapping_add(1).wrapping_sub(d);
+        } else {
+            if q2 >= two31 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2);
+            r2 = r2.wrapping_mul(2).wrapping_add(1);
+        }
+        let delta = d - 1 - r2;
+        if !(p < 64 && (q1 < delta || (q1 == delta && r1 == 0))) {
+            break;
+        }
+    }
+    (q2.wrapping_add(1), p - 32, add)
+}
+
+fn x86_magic_u64(d: u64) -> (u64, u32, bool) {
+    debug_assert!(d >= 3 && !d.is_power_of_two());
+    let mut add = false;
+    let two63 = 1u64 << 63;
+    let nc = u64::MAX - (0u64.wrapping_sub(d) % d);
+    let mut p: u32 = 63;
+    let mut q1 = two63 / nc;
+    let mut r1 = two63 - q1 * nc;
+    let mut q2 = (two63 - 1) / d;
+    let mut r2 = (two63 - 1) - q2 * d;
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_mul(2).wrapping_add(1);
+            r1 = r1.wrapping_mul(2).wrapping_sub(nc);
+        } else {
+            q1 = q1.wrapping_mul(2);
+            r1 = r1.wrapping_mul(2);
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= two63 - 1 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2).wrapping_add(1);
+            r2 = r2.wrapping_mul(2).wrapping_add(1).wrapping_sub(d);
+        } else {
+            if q2 >= two63 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2);
+            r2 = r2.wrapping_mul(2).wrapping_add(1);
+        }
+        let delta = d - 1 - r2;
+        if !(p < 128 && (q1 < delta || (q1 == delta && r1 == 0))) {
+            break;
+        }
+    }
+    (q2.wrapping_add(1), p - 64, add)
+}
+
+fn x86_magic_i32(d: i32) -> (i32, u32, i8) {
+    let ad = d.unsigned_abs();
+    debug_assert!(ad >= 3 && !ad.is_power_of_two());
+    let two31 = 1u32 << 31;
+    let t = two31 + ((d as u32) >> 31);
+    let anc = t - 1 - (t % ad);
+    let mut p: u32 = 31;
+    let mut q1 = two31 / anc;
+    let mut r1 = two31 - q1 * anc;
+    let mut q2 = two31 / ad;
+    let mut r2 = two31 - q2 * ad;
+    loop {
+        p += 1;
+        q1 = q1.wrapping_mul(2);
+        r1 = r1.wrapping_mul(2);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_mul(2);
+        r2 = r2.wrapping_mul(2);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mut m = q2.wrapping_add(1) as i32;
+    if d < 0 {
+        m = m.wrapping_neg();
+    }
+    let adj = if d > 0 && m < 0 {
+        1
+    } else if d < 0 && m > 0 {
+        -1
+    } else {
+        0
+    };
+    (m, p - 32, adj)
+}
+
+fn x86_magic_i64(d: i64) -> (i64, u32, i8) {
+    let ad = d.unsigned_abs();
+    debug_assert!(ad >= 3 && !ad.is_power_of_two());
+    let two63 = 1u64 << 63;
+    let t = two63 + ((d as u64) >> 63);
+    let anc = t - 1 - (t % ad);
+    let mut p: u32 = 63;
+    let mut q1 = two63 / anc;
+    let mut r1 = two63 - q1 * anc;
+    let mut q2 = two63 / ad;
+    let mut r2 = two63 - q2 * ad;
+    loop {
+        p += 1;
+        q1 = q1.wrapping_mul(2);
+        r1 = r1.wrapping_mul(2);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_mul(2);
+        r2 = r2.wrapping_mul(2);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mut m = q2.wrapping_add(1) as i64;
+    if d < 0 {
+        m = m.wrapping_neg();
+    }
+    let adj = if d > 0 && m < 0 {
+        1
+    } else if d < 0 && m > 0 {
+        -1
+    } else {
+        0
+    };
+    (m, p - 64, adj)
+}
+
+#[cfg(test)]
+mod x86_magic_div_tests {
+    use super::{x86_magic_i32, x86_magic_i64, x86_magic_u32, x86_magic_u64};
+
+    #[test]
+    fn x86_magic_div_rem_exact_all_edge_cases() {
+        for &d in &[3u32, 5, 7, 10, 100, 10000, u32::MAX - 1, u32::MAX] {
+            let (m, s, add) = x86_magic_u32(d);
+            for &n in &[0u32, 1, 6, 7, 9, 10, 99, 100, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+                let t = ((u64::from(n) * u64::from(m)) >> 32) as u32;
+                let q = if !add {
+                    if s == 0 { t } else { t >> s }
+                } else {
+                    let sum = t.wrapping_add(n.wrapping_sub(t) >> 1);
+                    if s <= 1 { sum } else { sum >> (s - 1) }
+                };
+                assert_eq!((q, n.wrapping_sub(q.wrapping_mul(d))), (n / d, n % d));
+            }
+        }
+        for &d in &[3u64, 5, 7, 10, 100, 10000, u64::MAX - 1, u64::MAX] {
+            let (m, s, add) = x86_magic_u64(d);
+            for &n in &[0u64, 1, 6, 7, 9, 10, 99, 100, 1u64 << 63, u64::MAX - 1, u64::MAX] {
+                let t = ((u128::from(n) * u128::from(m)) >> 64) as u64;
+                let q = if !add {
+                    if s == 0 { t } else { t >> s }
+                } else {
+                    let sum = t.wrapping_add(n.wrapping_sub(t) >> 1);
+                    if s <= 1 { sum } else { sum >> (s - 1) }
+                };
+                assert_eq!((q, n.wrapping_sub(q.wrapping_mul(d))), (n / d, n % d));
+            }
+        }
+        for &d in &[3i32, -3, 5, -5, 7, -7, 10, -10, 100, -100, 10000, -10000, i32::MAX] {
+            let (m, s, adj) = x86_magic_i32(d);
+            for &n in &[i32::MIN, i32::MIN + 1, -100, -10, -7, -1, 0, 1, 7, 10, 100, i32::MAX] {
+                let mut t = ((i64::from(n) * i64::from(m)) >> 32) as i32;
+                if adj > 0 { t = t.wrapping_add(n); } else if adj < 0 { t = t.wrapping_sub(n); }
+                if s > 0 { t >>= s; }
+                let q = t.wrapping_add(((t as u32) >> 31) as i32);
+                assert_eq!((q, n.wrapping_sub(q.wrapping_mul(d))), (n / d, n % d));
+            }
+        }
+        for &d in &[3i64, -3, 5, -5, 7, -7, 10, -10, 100, -100, 10000, -10000, i64::MAX] {
+            let (m, s, adj) = x86_magic_i64(d);
+            for &n in &[i64::MIN, i64::MIN + 1, -100, -10, -7, -1, 0, 1, 7, 10, 100, i64::MAX] {
+                let mut t = ((i128::from(n) * i128::from(m)) >> 64) as i64;
+                if adj > 0 { t = t.wrapping_add(n); } else if adj < 0 { t = t.wrapping_sub(n); }
+                if s > 0 { t >>= s; }
+                let q = t.wrapping_add(((t as u64) >> 63) as i64);
+                assert_eq!((q, n.wrapping_sub(q.wrapping_mul(d))), (n / d, n % d));
+            }
+        }
+    }
+}

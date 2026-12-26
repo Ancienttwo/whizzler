@@ -19,6 +19,8 @@ const ENV_BACKEND_THREADS: &str = "__WHIZZLER_BACKEND_THREADS";
 const ENV_CPU_LLVM: &str = "__WHIZZLER_CPU_LLVM";
 const ENV_SLOT_DIR: &str = "__WHIZZLER_SLOT_DIR";
 const ENV_SLOT_COUNT: &str = "__WHIZZLER_SLOT_COUNT";
+const ENV_CARGO_MAKEFLAGS: &str = "CARGO_MAKEFLAGS";
+const ENV_MAKEFLAGS: &str = "MAKEFLAGS";
 
 const TOKEN_SUBDIR: &str = "cg-tokens";
 const LANES_SUBDIR: &str = "lanes";
@@ -31,13 +33,15 @@ static ACQUIRE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Active thread budget lease for one codegen unit (optimization + machine codegen).
 ///
-/// Any cross-process file-lock tokens acquired from `<__WHIZZLER_SLOT_DIR>/cg-tokens`
-/// are held for the lifetime of this guard and automatically released by the OS on drop
-/// (including on abnormal process termination).
+/// Any POSIX Cargo/GNU Make jobserver tokens or cross-process file-lock tokens
+/// (`<__WHIZZLER_SLOT_DIR>/cg-tokens`) acquired for this module are held for the
+/// lifetime of this guard and automatically released on drop.
 #[derive(Debug)]
 pub struct ThreadLease {
     threads: usize,
     _locks: Vec<File>,
+    #[cfg(unix)]
+    _jobserver: Option<PosixJobserverLease>,
 }
 
 impl ThreadLease {
@@ -52,8 +56,229 @@ impl ThreadLease {
         Self {
             threads: threads.max(1),
             _locks: Vec::new(),
+            #[cfg(unix)]
+            _jobserver: None,
         }
     }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct PosixJobserverLease {
+    write_fd: libc::c_int,
+    close_on_drop: bool,
+    tokens: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl Drop for PosixJobserverLease {
+    fn drop(&mut self) {
+        for &tok in &self.tokens {
+            let mut retries = 0u32;
+            loop {
+                // SAFETY: `write_fd` is a validated open pipe or FIFO descriptor and `&tok`
+                // points to 1 readable byte.
+                let n = unsafe {
+                    libc::write(self.write_fd, (&tok as *const u8).cast::<libc::c_void>(), 1)
+                };
+                if n == 1 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) {
+                    continue;
+                }
+                if (err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK)) && retries < 64 {
+                    retries += 1;
+                    std::thread::yield_now();
+                    continue;
+                }
+                break;
+            }
+        }
+        if self.close_on_drop && self.write_fd >= 0 {
+            // SAFETY: `write_fd` was privately opened by `acquire_posix_jobserver` for a FIFO.
+            unsafe {
+                libc::close(self.write_fd);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PosixJobserverAuth {
+    Pipe { read_fd: libc::c_int, write_fd: libc::c_int },
+    Fifo(PathBuf),
+}
+
+#[cfg(unix)]
+fn parse_jobserver_auth(makeflags: &str) -> Option<PosixJobserverAuth> {
+    let mut found: Option<PosixJobserverAuth> = None;
+    for part in makeflags.split_whitespace() {
+        let value = part
+            .strip_prefix("--jobserver-auth=")
+            .or_else(|| part.strip_prefix("--jobserver-fds="));
+        let Some(val) = value else {
+            continue;
+        };
+        if let Some(fifo_path) = val.strip_prefix("fifo:") {
+            if !fifo_path.is_empty() {
+                found = Some(PosixJobserverAuth::Fifo(PathBuf::from(fifo_path)));
+            }
+            continue;
+        }
+        if let Some((r_str, w_str)) = val.split_once(',')
+            && let (Ok(read_fd), Ok(write_fd)) =
+                (r_str.parse::<libc::c_int>(), w_str.parse::<libc::c_int>())
+            && read_fd >= 0
+            && write_fd >= 0
+        {
+            found = Some(PosixJobserverAuth::Pipe { read_fd, write_fd });
+        }
+    }
+    found
+}
+
+#[cfg(unix)]
+fn try_acquire_posix_jobserver(
+    makeflags: &str,
+    extra_needed: usize,
+) -> Option<ThreadLease> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Mutex;
+
+    static PIPE_MUTEX: Mutex<()> = Mutex::new(());
+
+    let auth = parse_jobserver_auth(makeflags)?;
+    let (read_fd, write_fd, close_on_drop, is_private_nonblock) = match auth {
+        PosixJobserverAuth::Fifo(path) => {
+            let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+            // Open O_RDWR | O_NONBLOCK | O_CLOEXEC so reading never blocks and writing back
+            // tokens on Drop always has an open reader+writer endpoint on our private FD.
+            // SAFETY: `cpath` is a valid NUL-terminated path string.
+            let fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            (fd, fd, true, true)
+        }
+        PosixJobserverAuth::Pipe { read_fd, write_fd } => {
+            // Validate both FDs are open and have compatible access modes before touching them.
+            // SAFETY: `fcntl(F_GETFD / F_GETFL)` has no side effects on valid or invalid FDs.
+            let r_fl = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+            let w_fl = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+            if r_fl < 0 || w_fl < 0 {
+                return None;
+            }
+            let r_acc = r_fl & libc::O_ACCMODE;
+            let w_acc = w_fl & libc::O_ACCMODE;
+            if (r_acc != libc::O_RDONLY && r_acc != libc::O_RDWR)
+                || (w_acc != libc::O_WRONLY && w_acc != libc::O_RDWR)
+            {
+                return None;
+            }
+            (read_fd, write_fd, false, false)
+        }
+    };
+
+    let mut tokens = Vec::with_capacity(extra_needed);
+    if extra_needed > 0 {
+        if is_private_nonblock {
+            for _ in 0..extra_needed {
+                let mut byte = 0u8;
+                loop {
+                    // SAFETY: `read_fd` is our privately opened `O_NONBLOCK` FIFO descriptor.
+                    let n = unsafe {
+                        libc::read(read_fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1)
+                    };
+                    if n == 1 {
+                        tokens.push(byte);
+                        break;
+                    }
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::EINTR) {
+                        continue;
+                    }
+                    // EAGAIN / EOF / error: stop acquiring more tokens.
+                    return Some(ThreadLease {
+                        threads: 1 + tokens.len(),
+                        _locks: Vec::new(),
+                        _jobserver: Some(PosixJobserverLease {
+                            write_fd,
+                            close_on_drop,
+                            tokens,
+                        }),
+                    });
+                }
+            }
+        } else {
+            let _guard = PIPE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pfd = libc::pollfd {
+                fd: read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to 1 valid `pollfd` struct with 0ms non-blocking timeout.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                // SAFETY: `read_fd` was validated open above.
+                let orig_flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+                let need_restore = orig_flags >= 0 && (orig_flags & libc::O_NONBLOCK) == 0;
+                if need_restore {
+                    // SAFETY: temporarily enable `O_NONBLOCK` under `PIPE_MUTEX` so a concurrent
+                    // process stealing the last byte between `poll` and `read` can never deadlock.
+                    unsafe {
+                        libc::fcntl(read_fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK);
+                    }
+                }
+                for _ in 0..extra_needed {
+                    let mut byte = 0u8;
+                    let acquired = loop {
+                        // SAFETY: `read_fd` is open and non-blocking; `&mut byte` is 1 writable byte.
+                        let n = unsafe {
+                            libc::read(read_fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1)
+                        };
+                        if n == 1 {
+                            break true;
+                        }
+                        let err = std::io::Error::last_os_error().raw_os_error();
+                        if err == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break false;
+                    };
+                    if acquired {
+                        tokens.push(byte);
+                    } else {
+                        break;
+                    }
+                }
+                if need_restore {
+                    // SAFETY: restore original flags immediately before releasing `PIPE_MUTEX`.
+                    unsafe {
+                        libc::fcntl(read_fd, libc::F_SETFL, orig_flags);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(ThreadLease {
+        threads: 1 + tokens.len(),
+        _locks: Vec::new(),
+        _jobserver: Some(PosixJobserverLease {
+            write_fd,
+            close_on_drop,
+            tokens,
+        }),
+    })
 }
 
 /// Acquires a dynamic intra-module thread budget for a crate using `cgu_count` codegen units.
@@ -81,6 +306,7 @@ struct BudgetEnv {
     cpu_llvm: Option<String>,
     slot_dir: Option<PathBuf>,
     slot_count: Option<String>,
+    makeflags: Option<String>,
     available_parallelism: Option<usize>,
 }
 
@@ -89,12 +315,15 @@ impl BudgetEnv {
         let slot_dir = std::env::var_os(ENV_SLOT_DIR)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let makeflags =
+            read_nonempty_var(ENV_CARGO_MAKEFLAGS).or_else(|| read_nonempty_var(ENV_MAKEFLAGS));
         Self {
             codegen_threads: read_nonempty_var(ENV_CODEGEN_THREADS),
             backend_threads: read_nonempty_var(ENV_BACKEND_THREADS),
             cpu_llvm: read_nonempty_var(ENV_CPU_LLVM),
             slot_dir,
             slot_count: read_nonempty_var(ENV_SLOT_COUNT),
+            makeflags,
             available_parallelism: std::thread::available_parallelism().ok().map(|n| n.get()),
         }
     }
@@ -145,6 +374,20 @@ fn acquire_module_threads_with_env(
         .or(env.available_parallelism)
         .unwrap_or(1)
         .max(1);
+
+    // Prefer a real POSIX Cargo / GNU Make jobserver (`CARGO_MAKEFLAGS` / `MAKEFLAGS`)
+    // when present, falling back to `cg-tokens` file locks only if no jobserver is active.
+    #[cfg(unix)]
+    if let Some(makeflags) = env.makeflags.as_deref() {
+        let job_cap = parse_positive_usize(env.slot_count.as_deref())
+            .unwrap_or(base_budget)
+            .min(base_budget)
+            .max(1);
+        let extra_needed = job_cap.saturating_sub(1);
+        if let Some(lease) = try_acquire_posix_jobserver(makeflags, extra_needed) {
+            return lease;
+        }
+    }
 
     let slot_dir = env
         .slot_dir
@@ -252,6 +495,8 @@ fn acquire_slot_tokens(
     ThreadLease {
         threads: 1 + locks.len(),
         _locks: locks,
+        #[cfg(unix)]
+        _jobserver: None,
     }
 }
 
@@ -500,5 +745,137 @@ mod tests {
         let solo = acquire_module_threads_with_env(1, &env, 5003);
         assert_eq!(solo.threads(), 12);
         assert_eq!(solo._locks.len(), 11);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_pipe_jobserver_acquires_contention_bounds_and_releases_on_drop() {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+
+        // Seed 3 jobserver tokens (`+++`).
+        let seed = b"+++";
+        // SAFETY: `wfd` is a valid pipe write end.
+        assert_eq!(
+            unsafe { libc::write(wfd, seed.as_ptr().cast(), seed.len()) },
+            3
+        );
+
+        let dir = TempDirGuard::new("pipe-fallback-unused");
+        let env = BudgetEnv {
+            cpu_llvm: Some("8".into()),
+            slot_dir: Some(dir.path.clone()),
+            slot_count: Some("8".into()),
+            makeflags: Some(format!("-j --jobserver-auth={rfd},{wfd}")),
+            available_parallelism: Some(8),
+            ..Default::default()
+        };
+
+        // First lease claims all 3 extra tokens (1 implicit + 3 = 4 threads) without touching cg-tokens.
+        let lease1 = acquire_module_threads_with_env(1, &env, 6001);
+        assert_eq!(lease1.threads(), 4);
+        assert!(lease1._locks.is_empty());
+        assert!(!dir.path.join(TOKEN_SUBDIR).exists());
+
+        // Second concurrent lease sees 0 free tokens -> 1 thread.
+        let lease2 = acquire_module_threads_with_env(1, &env, 6002);
+        assert_eq!(lease2.threads(), 1);
+        assert!(lease2._locks.is_empty());
+
+        // Dropping lease1 returns all 3 tokens to the pipe so lease3 re-acquires them.
+        drop(lease1);
+        drop(lease2);
+        let lease3 = acquire_module_threads_with_env(1, &env, 6003);
+        assert_eq!(lease3.threads(), 4);
+        drop(lease3);
+
+        // Drain and verify all 3 exact token bytes were returned.
+        let mut drained = [0u8; 3];
+        // SAFETY: `rfd` is open and holds the 3 returned tokens.
+        assert_eq!(
+            unsafe { libc::read(rfd, drained.as_mut_ptr().cast(), 3) },
+            3
+        );
+        assert_eq!(&drained, b"+++");
+
+        // SAFETY: close test pipe endpoints.
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_fifo_jobserver_acquires_releases_and_invalid_auth_falls_back_to_cg_tokens() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = TempDirGuard::new("fifo-jobserver");
+        let fifo_path = dir.path.join("jobserver.fifo");
+        let cpath = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a valid NUL-terminated path in our temp directory.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+        // Keep an anchor O_RDWR descriptor open on the FIFO while seeding 2 tokens.
+        // SAFETY: `cpath` is the freshly created FIFO.
+        let anchor_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        assert!(anchor_fd >= 0);
+        let seed = b"AB";
+        // SAFETY: `anchor_fd` is valid and writable.
+        assert_eq!(
+            unsafe { libc::write(anchor_fd, seed.as_ptr().cast(), seed.len()) },
+            2
+        );
+
+        let env = BudgetEnv {
+            cpu_llvm: Some("6".into()),
+            slot_dir: Some(dir.path.clone()),
+            slot_count: Some("6".into()),
+            makeflags: Some(format!(
+                "-j --jobserver-auth=fifo:{}",
+                fifo_path.display()
+            )),
+            available_parallelism: Some(6),
+            ..Default::default()
+        };
+
+        let l1 = acquire_module_threads_with_env(1, &env, 7001);
+        assert_eq!(l1.threads(), 3);
+        assert!(l1._locks.is_empty());
+
+        let l2 = acquire_module_threads_with_env(1, &env, 7002);
+        assert_eq!(l2.threads(), 1);
+        drop(l2);
+        drop(l1);
+
+        // Tokens returned on drop can be re-acquired immediately.
+        let l3 = acquire_module_threads_with_env(1, &env, 7003);
+        assert_eq!(l3.threads(), 3);
+        drop(l3);
+
+        // Invalid/missing FIFO path falls back cleanly to `cg-tokens` file locks.
+        let fallback_env = BudgetEnv {
+            cpu_llvm: Some("4".into()),
+            slot_dir: Some(dir.path.clone()),
+            slot_count: Some("4".into()),
+            makeflags: Some(format!(
+                "--jobserver-auth=fifo:{}",
+                dir.path.join("does-not-exist.fifo").display()
+            )),
+            available_parallelism: Some(4),
+            ..Default::default()
+        };
+        let fb = acquire_module_threads_with_env(1, &fallback_env, 7004);
+        assert_eq!(fb.threads(), 4);
+        assert_eq!(fb._locks.len(), 3);
+        drop(fb);
+
+        // SAFETY: close anchor descriptor.
+        unsafe {
+            libc::close(anchor_fd);
+        }
     }
 }

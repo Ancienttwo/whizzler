@@ -2303,17 +2303,14 @@ fn materialize_split_preheader(
         },
     );
     let b_inst = func.insts[branch_iid.index()];
-    let start = if b_inst.ops_len == u16::MAX {
-        b_inst.ops_start as usize + 1
-    } else {
-        b_inst.ops_start as usize
-    };
+    let start = b_inst.ops_start as usize + usize::from(b_inst.ops_len == u16::MAX);
     if BlockId::new(func.operand_pool[start + 1]) == header {
         func.operand_pool[start + 1] = new_ph.raw();
     } else if BlockId::new(func.operand_pool[start + 2]) == header {
         func.operand_pool[start + 2] = new_ph.raw();
     }
     rename_phi_pred(func, header, outside_pred, new_ph);
+    crate::passes::pgo_util::propagate_pgo_on_edge_split(func, outside_pred, header, new_ph);
     new_ph
 }
 

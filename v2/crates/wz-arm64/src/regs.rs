@@ -74,6 +74,14 @@ pub const CSR_FPR_PAIRS: [(u8, u8); 4] = [(8, 9), (10, 11), (12, 13), (14, 15)];
 pub const VEC_TBL2_LO: PReg = pv(28);
 pub const VEC_TBL2_HI: PReg = pv(29);
 
+/// Base physical register index for consecutive 2..=4 vector tuples (`v24..=v27`)
+/// used by NEON interleaving structure loads/stores (`ld2`/`ld3`/`ld4`/`st2`/`st3`/`st4`).
+pub const VEC_STRUCT_BASE: u8 = 24;
+
+/// Low-16 caller-saved vector register reserved for halfword `VecIndexed` (`H4`/`H8`,
+/// which architecturally requires `rm.hw() < 16`).
+pub const VEC_INDEXED_H_REG: PReg = pv(7);
+
 /// Returns `true` if `p` is an AAPCS64 callee-saved register (`x19..=x28`, `d8..=d15`, `x29`, `x30`).
 pub const fn is_callee_saved(p: PReg) -> bool {
     (p.0 >= 19 && p.0 <= 30) || (p.0 >= VEC_BASE + 8 && p.0 <= VEC_BASE + 15)
@@ -111,7 +119,7 @@ pub fn env_for_os(os: Os) -> MachineEnv {
         scratch: vec![pv(31)],
     };
     env.reserved = match os {
-        Os::Linux => PRegSet::from_slice(&[px(17), px(29), px(30)]),
+        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
         Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
     };
     env

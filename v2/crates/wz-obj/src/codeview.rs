@@ -221,6 +221,11 @@ pub(crate) fn build_codeview(
     let machine = match arch {
         Arch::X86_64 => CV_CFL_X64,
         Arch::AArch64 => CV_CFL_ARM64,
+        Arch::Wasm32 => {
+            return Err(ObjectError::EmitError(
+                "CodeView debug info is unsupported for wasm32".into(),
+            ));
+        }
     };
     emit_sym_record(&mut debug_s, S_COMPILE3, |buf| {
         buf.extend_from_slice(&CV_CFL_RUST.to_le_bytes()); // flags (language = Rust)
@@ -331,6 +336,11 @@ pub(crate) fn build_codeview(
                     let sp_reg = match arch {
                         Arch::X86_64 => CV_AMD64_RSP,
                         Arch::AArch64 => CV_ARM64_SP,
+                        Arch::Wasm32 => {
+                            return Err(ObjectError::EmitError(
+                                "CodeView stack register is unsupported for wasm32".into(),
+                            ));
+                        }
                     };
                     emit_sym_record_with_relocs(
                         &mut debug_s,

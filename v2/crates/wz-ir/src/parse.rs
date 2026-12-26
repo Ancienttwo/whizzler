@@ -5,7 +5,8 @@ use core::fmt;
 use std::collections::HashMap;
 
 use wz_target::{
-    Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, TargetSpec, X86_64Features,
+    Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, TargetSpec, WasmFeatures,
+    X86_64Features,
 };
 
 use crate::func::{
@@ -45,408 +46,9 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-// ===========================================================================
-// Lexer
-// ===========================================================================
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum TokKind {
-    Ident(String),
-    Sym(String),   // @name or @"..."
-    Local(String), // %name
-    Str(String),   // "..."
-    Int(String),   // 123, -45, 0x1a2b
-    Float(String), // 1.5, -2.0e3
-    LParen,
-    RParen,
-    LBracket,
-    RBracket,
-    LBrace,
-    RBrace,
-    LAngle,
-    RAngle,
-    Comma,
-    Colon,
-    Eq,
-    Arrow, // ->
-    Dots,  // ...
-    Plus,
-    Minus,
-    Eof,
-}
-
-#[derive(Clone, Debug)]
-struct Token {
-    kind: TokKind,
-    line: usize,
-    col: usize,
-}
-
-struct Lexer<'a> {
-    src: &'a [u8],
-    pos: usize,
-    line: usize,
-    col: usize,
-}
-
-impl<'a> Lexer<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            src: input.as_bytes(),
-            pos: 0,
-            line: 1,
-            col: 1,
-        }
-    }
-
-    fn err(&self, msg: impl Into<String>) -> ParseError {
-        ParseError {
-            line: self.line,
-            col: self.col,
-            message: msg.into(),
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.src.get(self.pos + offset).copied()
-    }
-
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        if b == b'\n' {
-            self.line += 1;
-            self.col = 1;
-        } else {
-            self.col += 1;
-        }
-        Some(b)
-    }
-
-    fn skip_ws_and_comments(&mut self) {
-        loop {
-            while let Some(b) = self.peek() {
-                if b.is_ascii_whitespace() {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            if self.peek() == Some(b'#')
-                || (self.peek() == Some(b'/') && self.peek_at(1) == Some(b'/'))
-                || self.peek() == Some(b';')
-            {
-                while let Some(b) = self.bump() {
-                    if b == b'\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            break;
-        }
-    }
-
-    fn read_quoted_string(&mut self) -> Result<String, ParseError> {
-        let start_line = self.line;
-        let start_col = self.col;
-        debug_assert_eq!(self.bump(), Some(b'"'));
-        let mut out = String::new();
-        while let Some(b) = self.bump() {
-            if b == b'"' {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                let esc = self.bump().ok_or(ParseError {
-                    line: start_line,
-                    col: start_col,
-                    message: "unterminated escape sequence in string literal".to_owned(),
-                })?;
-                match esc {
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'0' => out.push('\0'),
-                    b'u' => {
-                        if self.bump() != Some(b'{') {
-                            return Err(self.err("expected '{' after \\u"));
-                        }
-                        let mut hex = String::new();
-                        let mut closed = false;
-                        while let Some(hb) = self.bump() {
-                            if hb == b'}' {
-                                closed = true;
-                                break;
-                            }
-                            hex.push(hb as char);
-                        }
-                        if !closed {
-                            return Err(self.err("unterminated \\u{...} escape (expected '}')"));
-                        }
-                        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(self.err("invalid \\u{...} hex escape"));
-                        }
-                        let cp = u32::from_str_radix(&hex, 16)
-                            .map_err(|_| self.err("invalid \\u{...} hex escape"))?;
-                        let ch = char::from_u32(cp)
-                            .ok_or_else(|| self.err("invalid unicode scalar in \\u{...}"))?;
-                        out.push(ch);
-                    }
-                    other => {
-                        return Err(
-                            self.err(format!("unknown string escape '\\{}'", other as char))
-                        );
-                    }
-                }
-            } else if b < 0x80 {
-                out.push(b as char);
-            } else {
-                // Multi-byte UTF-8 sequence: step back 1 and decode char from str slice
-                self.pos -= 1;
-                self.col -= 1;
-                let rest = std::str::from_utf8(&self.src[self.pos..])
-                    .map_err(|_| self.err("invalid UTF-8 in string literal"))?;
-                let ch = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| self.err("unexpected EOF"))?;
-                self.pos += ch.len_utf8();
-                self.col += 1;
-                out.push(ch);
-            }
-        }
-        Err(ParseError {
-            line: start_line,
-            col: start_col,
-            message: "unterminated string literal".to_owned(),
-        })
-    }
-
-    fn read_ident_bytes(&mut self, allow_dot: bool, allow_dash: bool) -> String {
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            let ok = b.is_ascii_alphanumeric()
-                || b == b'_'
-                || b == b'$'
-                || (allow_dot && b == b'.')
-                || (allow_dash && b == b'-');
-            if ok {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&self.src[start..self.pos]).into_owned()
-    }
-
-    fn tokenize(mut self) -> Result<Vec<Token>, ParseError> {
-        let mut tokens = Vec::new();
-        loop {
-            self.skip_ws_and_comments();
-            let line = self.line;
-            let col = self.col;
-            let Some(b) = self.peek() else {
-                tokens.push(Token {
-                    kind: TokKind::Eof,
-                    line,
-                    col,
-                });
-                return Ok(tokens);
-            };
-
-            let kind = match b {
-                b'(' => {
-                    self.bump();
-                    TokKind::LParen
-                }
-                b')' => {
-                    self.bump();
-                    TokKind::RParen
-                }
-                b'[' => {
-                    self.bump();
-                    TokKind::LBracket
-                }
-                b']' => {
-                    self.bump();
-                    TokKind::RBracket
-                }
-                b'{' => {
-                    self.bump();
-                    TokKind::LBrace
-                }
-                b'}' => {
-                    self.bump();
-                    TokKind::RBrace
-                }
-                b'<' => {
-                    self.bump();
-                    TokKind::LAngle
-                }
-                b'>' => {
-                    self.bump();
-                    TokKind::RAngle
-                }
-                b',' => {
-                    self.bump();
-                    TokKind::Comma
-                }
-                b':' => {
-                    self.bump();
-                    TokKind::Colon
-                }
-                b'=' => {
-                    self.bump();
-                    TokKind::Eq
-                }
-                b'+' => {
-                    self.bump();
-                    TokKind::Plus
-                }
-                b'-' => {
-                    if self.peek_at(1) == Some(b'>') {
-                        self.bump();
-                        self.bump();
-                        TokKind::Arrow
-                    } else if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
-                        self.read_number()?
-                    } else {
-                        self.bump();
-                        TokKind::Minus
-                    }
-                }
-                b'.' => {
-                    if self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.') {
-                        self.bump();
-                        self.bump();
-                        self.bump();
-                        TokKind::Dots
-                    } else {
-                        return Err(self.err("unexpected '.'"));
-                    }
-                }
-                b'"' => TokKind::Str(self.read_quoted_string()?),
-                b'@' => {
-                    self.bump();
-                    if self.peek() == Some(b'"') {
-                        TokKind::Sym(self.read_quoted_string()?)
-                    } else {
-                        let name = self.read_ident_bytes(true, false);
-                        if name.is_empty() {
-                            return Err(self.err("expected symbol name after '@'"));
-                        }
-                        TokKind::Sym(name)
-                    }
-                }
-                b'%' => {
-                    self.bump();
-                    let name = self.read_ident_bytes(false, false);
-                    if name.is_empty() {
-                        return Err(self.err("expected local name after '%'"));
-                    }
-                    TokKind::Local(name)
-                }
-                c if c.is_ascii_digit() => self.read_number()?,
-                c if c.is_ascii_alphabetic() || c == b'_' => {
-                    // Allow '.' inside identifiers for dotted opcodes like `const.i64`, `add.nsw`, `icmp.sgt`
-                    // Stop before `...` or non-ident chars
-                    let mut s = String::new();
-                    while let Some(ch) = self.peek() {
-                        if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-' {
-                            s.push(ch as char);
-                            self.bump();
-                        } else if ch == b'.'
-                            && self
-                                .peek_at(1)
-                                .is_some_and(|n| n.is_ascii_alphanumeric() || n == b'_')
-                        {
-                            s.push('.');
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                    TokKind::Ident(s)
-                }
-                other => {
-                    return Err(self.err(format!("unexpected character '{}'", other as char)));
-                }
-            };
-            tokens.push(Token { kind, line, col });
-        }
-    }
-
-    fn read_number(&mut self) -> Result<TokKind, ParseError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.bump();
-        }
-        if self.peek() == Some(b'0') && matches!(self.peek_at(1), Some(b'x' | b'X')) {
-            self.bump();
-            self.bump();
-            let hex_start = self.pos;
-            while let Some(b) = self.peek() {
-                if b.is_ascii_hexdigit() || b == b'_' {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            if self.pos == hex_start {
-                return Err(self.err("expected hex digits after 0x"));
-            }
-            return Ok(TokKind::Int(
-                String::from_utf8_lossy(&self.src[start..self.pos]).into_owned(),
-            ));
-        }
-
-        let mut is_float = false;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
-            is_float = true;
-            self.bump();
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.bump();
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.bump();
-            }
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-        }
-        let s = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
-        if is_float {
-            Ok(TokKind::Float(s))
-        } else {
-            Ok(TokKind::Int(s))
-        }
-    }
-}
+#[path = "parse_lexer.rs"]
+mod parse_lexer;
+use parse_lexer::{Lexer, TokKind, Token};
 
 // ===========================================================================
 // Intermediate AST for clean two-pass symbol / block / value resolution
@@ -545,6 +147,21 @@ struct ParsedParamDeref {
     param_idx: u32,
     bytes: u32,
     align: u32,
+}
+
+struct ParsedPgoBlock {
+    block: String,
+    count: u64,
+    line: usize,
+    col: usize,
+}
+
+struct ParsedPgoEdge {
+    src: String,
+    dst: String,
+    count: u64,
+    line: usize,
+    col: usize,
 }
 
 enum ParsedCallTarget {
@@ -730,6 +347,11 @@ struct ParsedFunc {
     branch_weights: Vec<ParsedBranchWeight>,
     value_ranges: Vec<ParsedValueRange>,
     param_deref: Vec<ParsedParamDeref>,
+    pgo_entry_count: Option<u64>,
+    pgo_cfg_hash: u64,
+    pgo_block_counts: Vec<ParsedPgoBlock>,
+    pgo_edge_counts: Vec<ParsedPgoEdge>,
+    locs: Vec<(String, u32, usize, usize)>,
     blocks: Vec<ParsedBlock>,
     line: usize,
     col: usize,
@@ -910,6 +532,13 @@ impl Parser {
                 format!("expected integer literal, found {:?}", tok.kind),
             )),
         }
+    }
+
+    fn expect_u64(&mut self) -> Result<u64, ParseError> {
+        let t = self.cur().clone();
+        let v = self.expect_u128()?;
+        u64::try_from(v)
+            .map_err(|_| self.err_at(t.line, t.col, format!("integer {v} overflows u64")))
     }
 
     fn expect_u32(&mut self) -> Result<u32, ParseError> {
@@ -1174,6 +803,10 @@ impl Parser {
                         "avx512vl" => f.avx512vl = true,
                         "avx512vbmi" => f.avx512vbmi = true,
                         "avx512vpopcntdq" => f.avx512vpopcntdq = true,
+                        "avx_vnni" | "avxvnni" => f.avx_vnni = true,
+                        "avx512_vnni" | "avx512vnni" => f.avx512_vnni = true,
+                        "avx512_bf16" | "avx512bf16" => f.avx512_bf16 = true,
+                        "avx512_vbmi2" | "avx512vbmi2" => f.avx512_vbmi2 = true,
                         "xsave_xgetbv" | "xsave" | "xgetbv" => f.xsave_xgetbv = true,
                         _ => {
                             return Err(self.err_at(
@@ -1185,6 +818,31 @@ impl Parser {
                     }
                 }
                 Ok(CpuFeatures::X86_64(f))
+            }
+            Arch::Wasm32 => {
+                let mut f = WasmFeatures::default();
+                for (name, line, col) in names {
+                    match name.as_str() {
+                        "simd128" => f.simd128 = true,
+                        "bulk_memory" | "bulk-memory" => f.bulk_memory = true,
+                        "sign_ext" | "sign-ext" => f.sign_ext = true,
+                        "nontrapping_fptoint" | "nontrapping-fptoint" => {
+                            f.nontrapping_fptoint = true
+                        }
+                        "mutable_globals" | "mutable-globals" => f.mutable_globals = true,
+                        "multivalue" => f.multivalue = true,
+                        "reference_types" | "reference-types" => f.reference_types = true,
+                        "tail_call" | "tail-call" => f.tail_call = true,
+                        _ => {
+                            return Err(self.err_at(
+                                line,
+                                col,
+                                format!("unknown wasm32 feature '{name}'"),
+                            ));
+                        }
+                    }
+                }
+                Ok(CpuFeatures::Wasm32(f))
             }
         }
     }
@@ -1361,7 +1019,7 @@ impl Parser {
         })?;
         let mut linkage = Linkage::External;
         let mut visibility = Visibility::Default;
-        let mut writable = !matches!(section, DataSection::Rodata);
+        let mut writable = !matches!(section, DataSection::Rodata | DataSection::PgoMeta);
 
         if *self.peek_kind() == TokKind::LBracket {
             self.bump();
@@ -1442,6 +1100,10 @@ impl Parser {
                         TokKind::Sym(tag) if tag == "imgrel32" => {
                             self.bump();
                             DataRelocKind::ImgRel32
+                        }
+                        TokKind::Sym(tag) if tag == "pcrel32" => {
+                            self.bump();
+                            DataRelocKind::PcRel32
                         }
                         TokKind::Sym(tag) if tag == "absptr" => {
                             self.bump();
@@ -1712,9 +1374,14 @@ impl Parser {
         let mut branch_weights = Vec::new();
         let mut value_ranges = Vec::new();
         let mut param_deref = Vec::new();
+        let mut pgo_entry_count = None;
+        let mut pgo_cfg_hash = 0u64;
+        let mut pgo_block_counts = Vec::new();
+        let mut pgo_edge_counts = Vec::new();
+        let mut locs = Vec::new();
         let mut blocks = Vec::new();
 
-        // Header declarations: slot / region / branch_weight / value_range / param_deref
+        // Header declarations: slot / region / branch_weight / value_range / param_deref / pgo_*
         while *self.peek_kind() != TokKind::RBrace {
             if matches!(self.peek_kind(), TokKind::Ident(s) if s == "slot")
                 && matches!(self.peek_next_kind(), TokKind::Local(_))
@@ -1741,6 +1408,53 @@ impl Parser {
             {
                 self.bump();
                 param_deref.push(self.parse_param_deref()?);
+            } else if matches!(self.peek_kind(), TokKind::Ident(s) if s == "pgo_entry")
+                && matches!(self.peek_next_kind(), TokKind::Int(_))
+            {
+                self.bump();
+                pgo_entry_count = Some(self.expect_u64()?);
+            } else if matches!(self.peek_kind(), TokKind::Ident(s) if s == "pgo_cfg_hash")
+                && matches!(self.peek_next_kind(), TokKind::Int(_))
+            {
+                self.bump();
+                pgo_cfg_hash = self.expect_u64()?;
+            } else if matches!(self.peek_kind(), TokKind::Ident(s) if s == "pgo_block")
+                && matches!(self.peek_next_kind(), TokKind::Ident(_))
+            {
+                let pt = self.bump();
+                let block = self.expect_ident()?;
+                self.expect(&TokKind::Colon)?;
+                let count = self.expect_u64()?;
+                pgo_block_counts.push(ParsedPgoBlock {
+                    block,
+                    count,
+                    line: pt.line,
+                    col: pt.col,
+                });
+            } else if matches!(self.peek_kind(), TokKind::Ident(s) if s == "pgo_edge")
+                && matches!(self.peek_next_kind(), TokKind::Ident(_))
+            {
+                let pt = self.bump();
+                let src = self.expect_ident()?;
+                self.expect(&TokKind::Arrow)?;
+                let dst = self.expect_ident()?;
+                self.expect(&TokKind::Colon)?;
+                let count = self.expect_u64()?;
+                pgo_edge_counts.push(ParsedPgoEdge {
+                    src,
+                    dst,
+                    count,
+                    line: pt.line,
+                    col: pt.col,
+                });
+            } else if matches!(self.peek_kind(), TokKind::Ident(s) if s == "loc")
+                && matches!(self.peek_next_kind(), TokKind::Ident(_))
+            {
+                let lt = self.bump();
+                let block = self.expect_ident()?;
+                self.expect(&TokKind::Colon)?;
+                let line_no = self.expect_u32()?;
+                locs.push((block, line_no, lt.line, lt.col));
             } else {
                 break;
             }
@@ -1778,6 +1492,11 @@ impl Parser {
             branch_weights,
             value_ranges,
             param_deref,
+            pgo_entry_count,
+            pgo_cfg_hash,
+            pgo_block_counts,
+            pgo_edge_counts,
+            locs,
             blocks,
             line,
             col,
@@ -3010,6 +2729,38 @@ impl Parser {
                     aux: ord as u16,
                 }
             }
+            "prefetch" => {
+                let rw_str = parts.get(1).copied().ok_or_else(|| {
+                    self.err_at(op_tok.line, op_tok.col, "expected prefetch.read|write")
+                })?;
+                let rw: u16 = match rw_str {
+                    "read" => 0,
+                    "write" => 1,
+                    other => {
+                        return Err(self.err_at(
+                            op_tok.line,
+                            op_tok.col,
+                            format!("unknown prefetch access kind '{other}' (expected read|write)"),
+                        ));
+                    }
+                };
+                let ptr = self.expect_local()?;
+                self.expect(&TokKind::Comma)?;
+                let loc = self.expect_u16()?;
+                if loc > 3 {
+                    return Err(self.err_at(
+                        op_tok.line,
+                        op_tok.col,
+                        format!("prefetch locality {loc} out of range 0..=3"),
+                    ));
+                }
+                ParsedInstBody::ValOps {
+                    op: Opcode::Prefetch,
+                    flags: InstFlags::NONE,
+                    aux: rw | (loc << 1),
+                    vals: vec![ptr],
+                }
+            }
 
             // Remaining SIMD
             "vec_extract" => {
@@ -3400,6 +3151,7 @@ fn parse_cc(s: &str) -> Option<CallingConv> {
         "preserve_most" | "preserve-most" => Some(CallingConv::PreserveMost),
         "preserve_all" | "preserve-all" => Some(CallingConv::PreserveAll),
         "naked" => Some(CallingConv::Naked),
+        "wasm" => Some(CallingConv::Wasm),
         _ => None,
     }
 }
@@ -3747,6 +3499,11 @@ fn resolve_function(
         branch_weights: Vec::new(),
         value_ranges: Vec::new(),
         param_deref: Vec::new(),
+        pgo_entry_count: pf.pgo_entry_count,
+        pgo_block_counts: Vec::new(),
+        pgo_edge_counts: Vec::new(),
+        pgo_cfg_hash: pf.pgo_cfg_hash,
+        locs: Vec::new(),
     };
 
     // Create blocks
@@ -4566,6 +4323,19 @@ fn resolve_function(
     for ppd in pf.param_deref {
         func.param_deref
             .push((ppd.param_idx, ppd.bytes, ppd.align));
+    }
+    for pb in pf.pgo_block_counts {
+        let bb = lookup_bb(&pb.block, pb.line, pb.col)?;
+        func.pgo_block_counts.push((bb, pb.count));
+    }
+    for pe in pf.pgo_edge_counts {
+        let src = lookup_bb(&pe.src, pe.line, pe.col)?;
+        let dst = lookup_bb(&pe.dst, pe.line, pe.col)?;
+        func.pgo_edge_counts.push((src, dst, pe.count));
+    }
+    for (bname, line_no, line, col) in pf.locs {
+        let bb = lookup_bb(&bname, line, col)?;
+        func.locs.push((bb, line_no));
     }
 
     func.recompute_cfg();

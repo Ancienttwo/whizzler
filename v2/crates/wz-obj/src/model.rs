@@ -878,6 +878,7 @@ impl RelocKind {
                 Self::Subtractor64
                     | Self::Abs64
                     | Self::Abs32
+                    | Self::PcRel32
                     | Self::Arm64Branch26
                     | Self::Arm64Call26
                     | Self::Arm64Page21
@@ -953,6 +954,7 @@ impl RelocKind {
                     | Self::CoffArm64PageOffset12A
                     | Self::CoffArm64PageOffset12L
             ),
+            (ObjectFormat::Wasm, _) | (_, Arch::Wasm32) => false,
         }
     }
 }

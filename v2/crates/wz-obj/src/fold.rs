@@ -554,11 +554,11 @@ fn fold_data_pass(
                 .entry((obj.section.canonical_rank(), obj.bytes.len(), obj.relocs.len()))
                 .or_insert((0, false));
             entry.0 += 1;
-            let removable = !obj.address_significant
-                && !retained_set.contains(&obj.symbol.id)
-                && !(format == ObjectFormat::MachO
+            let removable = !(obj.address_significant
+                || retained_set.contains(&obj.symbol.id)
+                || (format == ObjectFormat::MachO
                     && obj.section.literal_width().is_some()
-                    && obj.symbol.linkage != Linkage::Local);
+                    && obj.symbol.linkage != Linkage::Local));
             if removable {
                 entry.1 = true;
             }

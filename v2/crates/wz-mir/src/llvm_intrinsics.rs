@@ -376,13 +376,13 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
             )
         };
 
-        let c_slot = bx.alloca(Size::from_bytes(4), Align::FOUR);
+        let c_slot = bx.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
         let d_slot = bx.alloca(Size::from_bytes(8), Align::EIGHT);
-        let i_slot = bx.alloca(Size::from_bytes(4), Align::FOUR);
-        bx.store(bx.ssa(crc_init, TypeId::I32), c_slot, Align::FOUR);
+        let i_slot = bx.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
+        bx.store(bx.ssa(crc_init, TypeId::I32), c_slot, crate::rustc_compat::ALIGN_4);
         bx.store(bx.ssa(data_init, TypeId::I64), d_slot, Align::EIGHT);
         let cnt0 = bx.const_i32(nbits as i32);
-        bx.store(cnt0, i_slot, Align::FOUR);
+        bx.store(cnt0, i_slot, crate::rustc_compat::ALIGN_4);
 
         let hdr_bb = bx.append_sibling_block("crc32_hdr");
         let body_bb = bx.append_sibling_block("crc32_body");
@@ -390,7 +390,7 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         bx.br(hdr_bb);
 
         bx.switch_to_block(hdr_bb);
-        let cur_i_w = bx.load(WzType::Ir(TypeId::I32), i_slot, Align::FOUR);
+        let cur_i_w = bx.load(WzType::Ir(TypeId::I32), i_slot, crate::rustc_compat::ALIGN_4);
         let cur_i = bx.ensure_scalar(cur_i_w, TypeId::I32);
         let zero32 = bx.hoist_const_int(TypeId::I32, 0);
         let cont = bx.emit_inst(
@@ -403,7 +403,7 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         bx.cond_br(bx.ssa(cont, TypeId::I1), body_bb, done_bb);
 
         bx.switch_to_block(body_bb);
-        let cur_c_w = bx.load(WzType::Ir(TypeId::I32), c_slot, Align::FOUR);
+        let cur_c_w = bx.load(WzType::Ir(TypeId::I32), c_slot, crate::rustc_compat::ALIGN_4);
         let cur_c = bx.ensure_scalar(cur_c_w, TypeId::I32);
         let cur_d_w = bx.load(WzType::Ir(TypeId::I64), d_slot, Align::EIGHT);
         let cur_d = bx.ensure_scalar(cur_d_w, TypeId::I64);
@@ -467,13 +467,13 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
             0,
             InstFlags::NONE,
         );
-        bx.store(bx.ssa(next_c, TypeId::I32), c_slot, Align::FOUR);
+        bx.store(bx.ssa(next_c, TypeId::I32), c_slot, crate::rustc_compat::ALIGN_4);
         bx.store(bx.ssa(next_d, TypeId::I64), d_slot, Align::EIGHT);
-        bx.store(bx.ssa(next_i, TypeId::I32), i_slot, Align::FOUR);
+        bx.store(bx.ssa(next_i, TypeId::I32), i_slot, crate::rustc_compat::ALIGN_4);
         bx.br(hdr_bb);
 
         bx.switch_to_block(done_bb);
-        let res = bx.load(WzType::Ir(TypeId::I32), c_slot, Align::FOUR);
+        let res = bx.load(WzType::Ir(TypeId::I32), c_slot, crate::rustc_compat::ALIGN_4);
         return Some(CommonLlvmResult::Value(res));
     }
     if (sym_name == "llvm.x86.avx.ldu.dq.256" || sym_name == "llvm.x86.sse3.ldu.dq")
@@ -504,10 +504,60 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         return Some(CommonLlvmResult::Value(bx.ssa(mask, TypeId::I32)));
     }
 
-    // ---- No-ops, optimization hints, lifetimes, and invariant markers ----
+    // ---- Hardware cache prefetch hints (`Opcode::Prefetch`) ----
     if matches_llvm_name(sym_name, "llvm.prefetch")
         || matches_llvm_name(sym_name, "llvm.x86.sse.prefetch")
-        || matches_llvm_name(sym_name, "llvm.assume")
+    {
+        if !ir_args.is_empty() {
+            let const_i64 = |bx: &WzBuilder<'_, '_>, vid: ValueId| -> Option<i64> {
+                let st = bx.cx.state.borrow();
+                let f = st.module.defined_func(bx.func)?;
+                let def_id = f.values.get(vid.index())?.def;
+                if def_id == u32::MAX {
+                    return None;
+                }
+                let inst = f.insts.get(def_id as usize)?;
+                match inst.op {
+                    Opcode::ConstZero => Some(0),
+                    Opcode::ConstInt => match f.aux_consts.get(inst.aux as usize)? {
+                        wz_ir::ConstData::Int(v) => Some(*v as i64),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let ptr = bx.coerce_ir_value(ir_args[0], TypeId::PTR);
+            let (rw, locality) = if matches_llvm_name(sym_name, "llvm.x86.sse.prefetch")
+                && ir_args.len() == 2
+            {
+                // 2-arg form `(ptr, sel)` where `_MM_HINT_NTA=0, _MM_HINT_T2=1, _MM_HINT_T1=2, _MM_HINT_T0=3`.
+                let loc = const_i64(bx, ir_args[1]).unwrap_or(3).clamp(0, 3) as u16;
+                (0u16, loc)
+            } else {
+                // Standard 4-arg LLVM form `(ptr, rw, locality, cache_type)`.
+                let rw = ir_args
+                    .get(1)
+                    .and_then(|&v| const_i64(bx, v))
+                    .map_or(0u16, |v| u16::from(v != 0));
+                let loc = ir_args
+                    .get(2)
+                    .and_then(|&v| const_i64(bx, v))
+                    .unwrap_or(3)
+                    .clamp(0, 3) as u16;
+                (rw, loc)
+            };
+            bx.emit_void(
+                Opcode::Prefetch,
+                InstFlags::NONE,
+                &[ptr.raw()],
+                rw | (locality << 1),
+            );
+        }
+        return Some(CommonLlvmResult::Value(WzValue::Zst));
+    }
+
+    // ---- No-ops, optimization hints, lifetimes, and invariant markers ----
+    if matches_llvm_name(sym_name, "llvm.assume")
         || matches_llvm_name(sym_name, "llvm.donothing")
         || matches_llvm_name(sym_name, "llvm.sideeffect")
         || matches_llvm_name(sym_name, "llvm.lifetime.start")

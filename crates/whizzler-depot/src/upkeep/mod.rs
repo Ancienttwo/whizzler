@@ -2,10 +2,12 @@
 //! Every entry point starts with `inspect_root` and never claims or creates a root.
 
 mod audit;
+mod doctor;
 mod footprint;
 mod tally;
 mod trim;
 
+pub use doctor::{DiskBudget, DoctorReport, OrphanWorktreeSummary};
 pub use footprint::measure_footprint;
 
 use std::fmt;
@@ -40,6 +42,8 @@ pub struct TrimPlan {
     pub shrink_to: Option<u64>,
     pub everything: bool,
     pub grace: std::time::Duration,
+    /// When `true`, compute exact reclaimable counts/bytes without deleting anything on disk.
+    pub dry_run: bool,
 }
 
 /// What `depot trim` did.
@@ -51,12 +55,14 @@ pub struct TrimReport {
     pub bytes_freed: u64,
     pub logical_left: u64,
     pub notes_removed: u64,     // wholelib notes pruned (D3.14)
+    pub orphan_worktrees_removed: u64,
     pub shortfall: Option<u64>, // --shrink-to could not be reached: bytes still over target
     /// Items the selectors (or an unreferenced-object sweep, or a short `--shrink-to`)
     /// would have removed but the grace period kept, across unit entries, casts,
     /// yields, objects (bare, squeezed, fusion), mono and the natives instance; each
     /// path is counted once.
     pub grace_spared: u64,
+    pub dry_run: bool,
 }
 
 /// Maintenance on a root that may not be a depot (D3.15).

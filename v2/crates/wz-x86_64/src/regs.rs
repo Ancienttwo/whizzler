@@ -500,7 +500,8 @@ pub fn call_clobbers(cc: CallingConv, features: X86_64Features) -> PRegSet {
         | CallingConv::Tail
         | CallingConv::Naked
         | CallingConv::Aapcs64
-        | CallingConv::AppleAapcs64 => {
+        | CallingConv::AppleAapcs64
+        | CallingConv::Wasm => {
             for g in [
                 Gpr::Rax,
                 Gpr::Rcx,

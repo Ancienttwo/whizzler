@@ -1,5 +1,13 @@
 //! Which backend compiles a unit (§2.4 step 4, §4.1, §4.3).
 
+use std::path::{Path, PathBuf};
+
+use whizzler_depot::{Depot, RootState};
+use wz_runtime::pgo::{WzPgoMode, WzPgoProfile};
+
+use crate::chores::pgo_cmd::canonical_workspace_key;
+use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
 use crate::rustcwrap::invocation::RustcLine;
 use crate::rustcwrap::route::Handoff;
 
@@ -117,6 +125,147 @@ pub fn pick_backend(handoff: &Handoff, line: &RustcLine, place: &UnitPlace<'_>) 
         return Err(LlvmWhy::StaticNativeLib);
     }
     Ok(())
+}
+
+/// Effective PGO action resolved for one compilation unit (`TS-1602`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnitPgoPlan {
+    /// PGO disabled: strip all `WHIZZLER_PGO*` env vars and emit no PGO cache key fields.
+    Off,
+    /// Instrumentation recording on an eligible release crate.
+    Record,
+    /// Profile-guided optimization using a resolved `.wzpgo` v1 profile and its BLAKE3 hex digest.
+    Use {
+        profile_path: PathBuf,
+        profile_sha: String,
+    },
+}
+
+/// Hard exclusion invariant (`TS-1602`): proc-macros, build scripts, and host-side cross helpers
+/// MUST NEVER enable PGO or fold PGO metadata into their depot cache keys.
+#[inline]
+pub fn is_pgo_excluded(line: &RustcLine, place: &UnitPlace<'_>) -> bool {
+    line.makes_macro_lib() || line.is_setup_script() || place.host_side
+}
+
+/// Returns `true` for release optimization levels eligible for PGO (`-C opt-level=2|3|s|z`).
+/// Debug builds (`-O0` / no opt-level / `-O1`) stay PGO-off for zero compile-time overhead.
+#[inline]
+pub fn is_pgo_release_opt(line: &RustcLine) -> bool {
+    matches!(line.opt_level(), Some("2" | "3" | "s" | "z"))
+}
+
+fn depot_for_handoff(handoff: &Handoff) -> Option<Depot> {
+    handoff
+        .cache_root
+        .as_deref()
+        .map(Depot::at)
+        .filter(|d| d.state() == RootState::Ready)
+        .or_else(Depot::from_handoff)
+}
+
+fn resolve_explicit_profile(raw: &std::ffi::OsStr, cwd: &Path) -> Result<(PathBuf, String), String> {
+    let p = Path::new(raw);
+    let path = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    let prof = WzPgoProfile::read_file(&path)
+        .map_err(|e| format!("invalid WHIZZLER_PGO_PROFILE {}: {e}", path.display()))?;
+    let sha = prof.blake3_hex();
+    Ok((path, sha))
+}
+
+/// Resolves the effective PGO plan for one unit from its crate kind, opt level, environment,
+/// rustc `-C profile-generate` / `-C profile-use=<path>` flags, and depot PGO index.
+pub fn resolve_unit_pgo(
+    handoff: &Handoff,
+    line: &RustcLine,
+    place: &UnitPlace<'_>,
+    base_env: &ConductorEnv,
+    cwd: &Path,
+) -> Result<UnitPgoPlan, String> {
+    if is_pgo_excluded(line, place) || !is_pgo_release_opt(line) {
+        return Ok(UnitPgoPlan::Off);
+    }
+    let env_mode = base_env
+        .text(names::PGO)
+        .and_then(WzPgoMode::parse)
+        .unwrap_or(WzPgoMode::Off);
+    let rustc_profile_gen = line.has_knob("profile-generate");
+    let rustc_profile_use = line.knob("profile-use").filter(|p| !p.trim().is_empty());
+
+    // 1. Record mode (`WHIZZLER_PGO=record` or `-C profile-generate` when env did not select use/auto).
+    if env_mode == WzPgoMode::Record || (env_mode == WzPgoMode::Off && rustc_profile_gen) {
+        return Ok(UnitPgoPlan::Record);
+    }
+
+    // 2. Explicit use mode (`WHIZZLER_PGO=use` or `-C profile-use=<path>`).
+    if env_mode == WzPgoMode::Use || rustc_profile_use.is_some() {
+        let explicit_path = base_env
+            .present_value(names::PGO_PROFILE)
+            .or_else(|| rustc_profile_use.map(std::ffi::OsStr::new));
+        if let Some(raw) = explicit_path {
+            let (profile_path, profile_sha) = resolve_explicit_profile(raw, cwd)?;
+            return Ok(UnitPgoPlan::Use { profile_path, profile_sha });
+        }
+        let ws_key = canonical_workspace_key(handoff.tree_top.as_deref().unwrap_or(cwd));
+        if let Some(depot) = depot_for_handoff(handoff)
+            && let Some(entry) = depot.latest_pgo(&ws_key, place.target)
+        {
+            return Ok(UnitPgoPlan::Use {
+                profile_path: entry.path,
+                profile_sha: entry.digest,
+            });
+        }
+        return Err("WHIZZLER_PGO=use requires WHIZZLER_PGO_PROFILE, -C profile-use=<path>, or a stored depot profile".to_owned());
+    }
+
+    // 3. Auto mode (`WHIZZLER_PGO=auto`): apply explicit profile or latest depot profile if present.
+    if env_mode == WzPgoMode::Auto {
+        if let Some(raw) = base_env.present_value(names::PGO_PROFILE)
+            && let Ok((profile_path, profile_sha)) = resolve_explicit_profile(raw, cwd)
+        {
+            return Ok(UnitPgoPlan::Use { profile_path, profile_sha });
+        }
+        let ws_key = canonical_workspace_key(handoff.tree_top.as_deref().unwrap_or(cwd));
+        if let Some(depot) = depot_for_handoff(handoff)
+            && let Some(entry) = depot.latest_pgo(&ws_key, place.target)
+        {
+            return Ok(UnitPgoPlan::Use {
+                profile_path: entry.path,
+                profile_sha: entry.digest,
+            });
+        }
+        return Ok(UnitPgoPlan::Off);
+    }
+
+    Ok(UnitPgoPlan::Off)
+}
+
+/// Applies the resolved PGO policy directly to a unit's child compiler environment (`dress.env`):
+/// - Strips `WHIZZLER_PGO`, `WHIZZLER_PGO_PROFILE`, `WHIZZLER_PGO_OUT` for proc-macros,
+///   build scripts, host helpers, debug builds, and `auto` with no stored profile.
+/// - Rewrites `WHIZZLER_PGO=auto` (or `use`) into `WHIZZLER_PGO=use` + `WHIZZLER_PGO_PROFILE=<path>`
+///   when a matching depot profile is found on release builds.
+pub fn apply_pgo_env(handoff: &Handoff, line: &RustcLine, place: &UnitPlace<'_>, env: &mut ConductorEnv) {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    match resolve_unit_pgo(handoff, line, place, env, &cwd) {
+        Ok(UnitPgoPlan::Off) => {
+            env.remove(names::PGO);
+            env.remove(names::PGO_PROFILE);
+            env.remove(names::PGO_OUT);
+        }
+        Ok(UnitPgoPlan::Record) => {
+            env.set(names::PGO, "record");
+            env.remove(names::PGO_PROFILE);
+        }
+        Ok(UnitPgoPlan::Use { profile_path, .. }) => {
+            env.set(names::PGO, "use");
+            env.set(names::PGO_PROFILE, profile_path);
+            env.remove(names::PGO_OUT);
+        }
+        Err(_) => {
+            // Preserve explicit `WHIZZLER_PGO=use` so the backend reports the missing/corrupt profile.
+        }
+    }
 }
 
 #[cfg(test)]

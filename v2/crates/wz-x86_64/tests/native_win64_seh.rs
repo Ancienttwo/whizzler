@@ -169,6 +169,7 @@ fn build_coff_object(ir: &wz_ir::Module, extern_data: &[bool]) -> (CompiledModul
             local_vars: Vec::new(),
         });
     }
+    obj.data.extend(compiled.const_pools.iter().cloned());
 
     let coff_bytes =
         write_object(&ir.target, &obj, &ObjectOptions::default()).expect("write_object COFF");

@@ -216,6 +216,12 @@ pub enum MKind {
     /// `ops[0]` (def, Vec128) = dst, `ops[1]` (fixed `v28`) = table lo,
     /// `ops[2]` (fixed `v29`) = table hi, `ops[3]` (use, Vec128) = byte indices.
     VecTbl2,
+    /// Interleaving NEON structure load `ld{n} {v24.<arr>, ...}, [xAddr]`:
+    /// `ops[0..n]` (fixed defs `v24..v24+n`), `ops[n]` (use, GPR) = base address.
+    VecLdStruct { arr: VArr, n: u8 },
+    /// Interleaving NEON structure store `st{n} {v24.<arr>, ...}, [xAddr]`:
+    /// `ops[0..n]` (fixed uses `v24..v24+n`), `ops[n]` (use, GPR) = base address.
+    VecStStruct { arr: VArr, n: u8 },
     /// `ops[0]` (def) = address of frame object `obj` + `addend`.
     FrameAddr { obj: u32, addend: i64 },
     /// `ops[0]` (def) = address of `sym` + `addend` (`got`: load it from the GOT).
@@ -794,6 +800,8 @@ fn is_dce_safe_a64_vec(inst: &A64Inst) -> bool {
             | A64Inst::VecAcross { .. }
             | A64Inst::VecShiftImm { .. }
             | A64Inst::VecMovi { .. }
+            | A64Inst::VecOrrImm { .. }
+            | A64Inst::VecBicImm { .. }
             | A64Inst::VecFmovImm { .. }
             | A64Inst::VecExt { .. }
     ) {
@@ -1088,7 +1096,11 @@ pub fn map_regs(inst: &A64Inst, g: &dyn Fn(Gpr) -> Gpr, v: &dyn Fn(PhysVReg) -> 
                 *r = v(*r);
             }
         }
-        I::FpMovImm { rd, .. } | I::VecMovi { rd, .. } | I::VecFmovImm { rd, .. } => *rd = v(*rd),
+        I::FpMovImm { rd, .. }
+        | I::VecMovi { rd, .. }
+        | I::VecOrrImm { rd, .. }
+        | I::VecBicImm { rd, .. }
+        | I::VecFmovImm { rd, .. } => *rd = v(*rd),
         I::FmovToGpr { rd, rn, .. } | I::FmovToGprHigh { rd, rn } | I::FpToInt { rd, rn, .. } => {
             *rd = gm(*rd);
             *rn = v(*rn);
@@ -1130,7 +1142,9 @@ pub fn map_regs(inst: &A64Inst, g: &dyn Fn(Gpr) -> Gpr, v: &dyn Fn(PhysVReg) -> 
             *rd = gm(*rd);
             *rn = v(*rn);
         }
-        I::VecLdSt1 { rt, rn, post, .. } => {
+        I::VecLdSt1 { rt, rn, post, .. }
+        | I::VecLd1r { rt, rn, post, .. }
+        | I::VecLdStStruct { rt, rn, post, .. } => {
             *rt = v(*rt);
             *rn = gm(*rn);
             if let Some(crate::enc::PostInc::Reg(r)) = post {

@@ -88,6 +88,7 @@ impl WideVecConfig {
                     use_sdot_i16: true,
                 })
             }
+            _ => None,
         }
     }
 
@@ -161,6 +162,7 @@ impl WideVecConfig {
                     use_sdot_i16: true,
                 })
             }
+            _ => None,
         }
     }
 }
@@ -320,10 +322,12 @@ pub(super) fn emit_wide_accum_from_vals(
 /// Returns `true` iff every node in `p` lowers natively to AVX2 `V256` in `wz-x86_64`
 /// without multi-scratch fallback sequences (keeping `i8`/`i64` `Mul` at `V128`).
 pub(super) fn elem_map_supports_v256(p: &ElemMapPlan) -> bool {
-    if !matches!(
-        p.lane_ty,
-        LaneType::I8 | LaneType::I16 | LaneType::I32 | LaneType::I64
-    ) {
+    if !p.desc_streams.is_empty()
+        || !matches!(
+            p.lane_ty,
+            LaneType::I8 | LaneType::I16 | LaneType::I32 | LaneType::I64
+        )
+    {
         return false;
     }
     p.nodes.iter().all(|n| match *n {
@@ -336,6 +340,7 @@ pub(super) fn elem_map_supports_v256(p: &ElemMapPlan) -> bool {
             Opcode::Mul => matches!(p.lane_ty, LaneType::I16 | LaneType::I32),
             _ => false,
         },
+        _ => false,
     })
 }
 
@@ -352,10 +357,11 @@ pub(super) struct ElemMapVecConfig {
 
 impl ElemMapVecConfig {
     pub(super) fn for_plan(target: &TargetSpec, p: &ElemMapPlan) -> Self {
+        let total_streams = p.bases.len() + p.desc_streams.len() + p.extra_dsts.len();
         match target.arch {
             Arch::X86_64 => {
                 if target_supports_avx2(target) && elem_map_supports_v256(p) {
-                    let unroll = if p.bases.len() <= 5 { 4 } else { 2 };
+                    let unroll = if total_streams <= 5 { 4 } else { 2 };
                     Self {
                         width: VecWidth::V256,
                         vec_bytes: 32,
@@ -377,7 +383,7 @@ impl ElemMapVecConfig {
                 width: VecWidth::V128,
                 vec_bytes: 16,
                 lanes: 16 / p.elem_bytes,
-                unroll: if p.bases.len() <= 5 { 8 } else { 4 },
+                unroll: if total_streams <= 5 { 8 } else { 4 },
                 group_size: 4,
             },
         }
@@ -394,7 +400,9 @@ pub(super) fn emit_elem_map_groups(
     p: &ElemMapPlan,
     splats: &[Option<ValueId>],
     v4_base_ptrs: &[ValueId],
-    v4_dst_base: ValueId,
+    v4_desc_ptrs: &[ValueId],
+    all_dsts: &[(ValueId, u32, usize)],
+    v4_dst_bases: &[ValueId],
 ) {
     let vec_bytes = ecfg.vec_bytes;
     if ecfg.group_size == 4 {
@@ -409,6 +417,7 @@ pub(super) fn emit_elem_map_groups(
                 &p.nodes,
                 splats,
                 v4_base_ptrs,
+                v4_desc_ptrs,
                 [
                     base_off,
                     base_off + vec_bytes,
@@ -416,40 +425,44 @@ pub(super) fn emit_elem_map_groups(
                     base_off + 3 * vec_bytes,
                 ],
             );
-            let outs = [
-                quads[0][p.root_node],
-                quads[1][p.root_node],
-                quads[2][p.root_node],
-                quads[3][p.root_node],
-            ];
-            let mut dst_ptrs = [v4_dst_base; 4];
-            for (u, dst_ptr) in dst_ptrs.iter_mut().enumerate() {
-                let off = base_off + (u as u64) * vec_bytes;
-                if off > 0 {
-                    let d = append_const_int(func, bb, TypeId::I64, u128::from(off));
-                    *dst_ptr = append_val_inst(
+            for (di, &(_, d_align, d_root)) in all_dsts.iter().enumerate() {
+                let outs = [
+                    quads[0][d_root],
+                    quads[1][d_root],
+                    quads[2][d_root],
+                    quads[3][d_root],
+                ];
+                let dst_base_cur = v4_dst_bases[di];
+                let mut dst_ptrs = [dst_base_cur; 4];
+                for (u, dst_ptr) in dst_ptrs.iter_mut().enumerate() {
+                    let off = base_off + (u as u64) * vec_bytes;
+                    if off > 0 {
+                        let d = append_const_int(func, bb, TypeId::I64, u128::from(off));
+                        *dst_ptr = append_val_inst(
+                            func,
+                            bb,
+                            Opcode::PtrOffset,
+                            InstFlags::NONE,
+                            TypeId::PTR,
+                            &[dst_base_cur.raw(), d.raw()],
+                            0,
+                        );
+                    }
+                }
+                for u in 0..4usize {
+                    append_void_inst(
                         func,
                         bb,
-                        Opcode::PtrOffset,
+                        Opcode::Store,
                         InstFlags::NONE,
-                        TypeId::PTR,
-                        &[v4_dst_base.raw(), d.raw()],
+                        &[dst_ptrs[u].raw(), outs[u].raw(), d_align],
                         0,
                     );
                 }
             }
-            for u in 0..4usize {
-                append_void_inst(
-                    func,
-                    bb,
-                    Opcode::Store,
-                    InstFlags::NONE,
-                    &[dst_ptrs[u].raw(), outs[u].raw(), p.store_align],
-                    0,
-                );
-            }
         }
     } else {
+        debug_assert!(v4_desc_ptrs.is_empty());
         let n_pairs = (ecfg.unroll as usize) / 2;
         for pair in 0..n_pairs {
             let base_off = (pair as u64) * (2 * vec_bytes);
@@ -464,32 +477,35 @@ pub(super) fn emit_elem_map_groups(
                 base_off,
                 base_off + vec_bytes,
             );
-            let outs = [va[p.root_node], vb[p.root_node]];
-            let mut dst_ptrs = [v4_dst_base; 2];
-            for (u, dst_ptr) in dst_ptrs.iter_mut().enumerate() {
-                let off = base_off + (u as u64) * vec_bytes;
-                if off > 0 {
-                    let d = append_const_int(func, bb, TypeId::I64, u128::from(off));
-                    *dst_ptr = append_val_inst(
+            for (di, &(_, d_align, d_root)) in all_dsts.iter().enumerate() {
+                let outs = [va[d_root], vb[d_root]];
+                let dst_base_cur = v4_dst_bases[di];
+                let mut dst_ptrs = [dst_base_cur; 2];
+                for (u, dst_ptr) in dst_ptrs.iter_mut().enumerate() {
+                    let off = base_off + (u as u64) * vec_bytes;
+                    if off > 0 {
+                        let d = append_const_int(func, bb, TypeId::I64, u128::from(off));
+                        *dst_ptr = append_val_inst(
+                            func,
+                            bb,
+                            Opcode::PtrOffset,
+                            InstFlags::NONE,
+                            TypeId::PTR,
+                            &[dst_base_cur.raw(), d.raw()],
+                            0,
+                        );
+                    }
+                }
+                for u in 0..2usize {
+                    append_void_inst(
                         func,
                         bb,
-                        Opcode::PtrOffset,
+                        Opcode::Store,
                         InstFlags::NONE,
-                        TypeId::PTR,
-                        &[v4_dst_base.raw(), d.raw()],
+                        &[dst_ptrs[u].raw(), outs[u].raw(), d_align],
                         0,
                     );
                 }
-            }
-            for u in 0..2usize {
-                append_void_inst(
-                    func,
-                    bb,
-                    Opcode::Store,
-                    InstFlags::NONE,
-                    &[dst_ptrs[u].raw(), outs[u].raw(), p.store_align],
-                    0,
-                );
             }
         }
     }

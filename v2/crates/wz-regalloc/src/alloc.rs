@@ -114,6 +114,7 @@ pub(crate) struct Allocator<'a> {
     heap: BinaryHeap<(HeapKey, u32)>,
     dirty_callee: PRegSet,
     group_reg: Vec<Option<PReg>>,
+    group_reg_count: Vec<u32>,
     /// Soft register affinity between non-coalesced phi/move groups: `(partner_group, weight)`.
     affinity: Vec<Vec<(u32, u64)>>,
     fast_o0: bool,
@@ -179,6 +180,7 @@ impl<'a> Allocator<'a> {
             heap: BinaryHeap::new(),
             dirty_callee: PRegSet::empty(),
             group_reg: Vec::new(),
+            group_reg_count: Vec::new(),
             affinity: Vec::new(),
             fast_o0,
             num_groups: 0,
@@ -336,13 +338,22 @@ impl<'a> Allocator<'a> {
                 return Err(RegallocError::Internal(format!("tied pair {u}/{v} at inst {i} not coalescable")));
             }
         }
-        // 2. Phi edges, then 3. copies; each by descending frequency.
+        // 2. Phi edges (prioritizing loop-carried backedges), 3. pure copies,
+        // 4. zero-extending copies; each by descending frequency.
         let mut cands: Vec<(u8, Reverse<u64>, u32, VReg, VReg)> = Vec::new();
         let mut seq = 0u32;
         for bi in 0..a.block_insts.len() {
+            let b_depth = a.depth[bi];
             for (k, ins) in a.phi_edges[bi].iter().enumerate() {
-                let p = a.preds[bi][k];
-                let w = depth_weight(a.depth[p as usize]);
+                let p = a.preds[bi][k] as usize;
+                let base_w = depth_weight(a.depth[p]);
+                // Boost loop-carried backedge phi edges so inner loops coalesce first
+                // and receive strongest soft register affinity when non-coalescable.
+                let w = if b_depth > 0 && a.depth[p] >= b_depth && p >= bi {
+                    base_w.saturating_mul(4)
+                } else {
+                    base_w
+                };
                 for &(d, u) in ins {
                     cands.push((0, Reverse(w), seq, u, d));
                     seq += 1;
@@ -352,6 +363,11 @@ impl<'a> Allocator<'a> {
         for &(d, s, i) in &a.moves {
             let w = depth_weight(a.depth[a.block_of_inst[i as usize] as usize]);
             cands.push((1, Reverse(w), seq, d, s));
+            seq += 1;
+        }
+        for &(d, s, i) in &a.zext_moves {
+            let w = depth_weight(a.depth[a.block_of_inst[i as usize] as usize]);
+            cands.push((2, Reverse(w), seq, d, s));
             seq += 1;
         }
         cands.sort_unstable();
@@ -381,6 +397,7 @@ impl<'a> Allocator<'a> {
         }
         self.num_groups = self.bundles.len() as u32;
         self.group_reg = vec![None; self.bundles.len()];
+        self.group_reg_count = vec![0; self.bundles.len()];
         if !self.fast_o0 {
             self.affinity = vec![Vec::new(); self.bundles.len()];
             // Record soft register affinities for non-coalesced phi edges and moves.
@@ -424,9 +441,13 @@ impl<'a> Allocator<'a> {
         }
         let mut sum = 0u64;
         let mut all_remat = true;
+        let mut all_cheap_recompute = !b.ranges.is_empty();
         let mut remat_scale = 16u64;
         for r in &b.ranges {
             let vi = &a.vregs[r.vreg as usize];
+            if !vi.cheap_recompute {
+                all_cheap_recompute = false;
+            }
             let s = vi.occ.partition_point(|o| o.0 < r.from);
             let e = vi.occ.partition_point(|o| o.0 < r.to);
             let mut has_loop_occ = false;
@@ -434,11 +455,22 @@ impl<'a> Allocator<'a> {
                 vi.occ[s..e]
                     .iter()
                     .map(|o| {
-                        let d = a.depth[a.block_of_point(o.0)].min(6);
+                        let bi = a.block_of_point(o.0);
+                        let d = a.depth[bi].min(6);
                         if d > 0 {
                             has_loop_occ = true;
                         }
-                        o.1.saturating_mul(3u64.pow(d))
+                        let mut w = o.1.saturating_mul(3u64.pow(d));
+                        // In wide switch/dispatch loops, down-weight single-arm occurrences
+                        // and boost dispatch-header occurrences so live-through loop state
+                        // stays in registers across arms.
+                        let arm_div = a.dispatch_arm_div[bi];
+                        if arm_div > 1 {
+                            w = (w / arm_div).max(1);
+                        } else if a.is_dispatch_header[bi] {
+                            w = w.saturating_mul(2);
+                        }
+                        w
                     })
                     .fold(0u64, u64::saturating_add),
             );
@@ -463,7 +495,13 @@ impl<'a> Allocator<'a> {
                 }
             }
         }
-        let scale = if all_remat { remat_scale } else { 1024 };
+        let scale = if all_remat {
+            remat_scale
+        } else if all_cheap_recompute {
+            384
+        } else {
+            1024
+        };
         // Sublinear length denominator prevents long outer-loop carried values from
         // being starved orders of magnitude below 1-instruction temporaries.
         let denom = isqrt_u64(u64::from(b.len.max(1))).max(1);
@@ -604,7 +642,12 @@ impl<'a> Allocator<'a> {
             self.dirty_callee.insert(p);
         }
         let g = b.group as usize;
-        self.group_reg[g] = Some(p);
+        if self.group_reg[g] == Some(p) {
+            self.group_reg_count[g] = self.group_reg_count[g].saturating_add(1);
+        } else {
+            self.group_reg[g] = Some(p);
+            self.group_reg_count[g] = 1;
+        }
     }
 
     fn unassign(&mut self, id: u32) {
@@ -620,7 +663,10 @@ impl<'a> Allocator<'a> {
                 self.dirty_callee.remove(p);
             }
             if self.group_reg[g] == Some(p) {
-                self.group_reg[g] = None;
+                self.group_reg_count[g] = self.group_reg_count[g].saturating_sub(1);
+                if self.group_reg_count[g] == 0 {
+                    self.group_reg[g] = None;
+                }
             }
         }
         b.state = BState::Unassigned;
@@ -666,10 +712,38 @@ impl<'a> Allocator<'a> {
                 });
                 if !has_req {
                     let group = self.bundles[id as usize].group as usize;
+                    let hint = self.bundles[id as usize].hint;
+                    // Prefer the group's existing register (or fixed hint / affinity partner
+                    // register) whenever free over the hole so split fragments avoid spurious
+                    // reloads across live-through dispatch-loop holes.
+                    let mut chosen = None;
                     if let Some(p) = self.group_reg[group]
                         && cands.contains(&p)
                         && self.is_free(id, p)
                     {
+                        chosen = Some(p);
+                    }
+                    if chosen.is_none()
+                        && let Some(h) = hint
+                        && cands.contains(&h)
+                        && self.is_free(id, h)
+                    {
+                        chosen = Some(h);
+                    }
+                    if chosen.is_none()
+                        && let Some(affs) = self.affinity.get(group)
+                    {
+                        for &(partner, _) in affs {
+                            if let Some(p) = self.group_reg.get(partner as usize).and_then(|&x| x)
+                                && cands.contains(&p)
+                                && self.is_free(id, p)
+                            {
+                                chosen = Some(p);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(p) = chosen {
                         self.assign(id, p);
                     } else {
                         self.bundles[id as usize].state = BState::Spilled;
@@ -1708,5 +1782,74 @@ mod tests {
         let mut cands = Vec::new();
         al.candidates_into(0, &mut cands);
         assert_eq!(cands[0], low_csr, "call-crossing bundle must prefer lowest CSR: {cands:?}");
+    }
+
+    #[test]
+    fn dispatch_loop_header_state_outranks_arm_temps_and_verifies() {
+        let mut env = crate::MachineEnv::empty();
+        env.classes[Gpr64.index()] = crate::env::ClassRegs {
+            preferred_caller_saved: vec![PReg(0), PReg(1), PReg(2)],
+            non_preferred_callee_saved: vec![PReg(3)],
+            scratch: vec![PReg(8)],
+        };
+        env.reserved = PRegSet::empty().with(PReg(31));
+
+        let mut t = TFunc::new();
+        let entry = t.block(0);
+        let hdr = t.block(1);
+        let arms: Vec<_> = (0..5).map(|_| t.block(1)).collect();
+        let exit = t.block(0);
+        let latch = t.block(1);
+
+        let state_init = t.vreg(Gpr64);
+        let state = t.vreg(Gpr64);
+        let state_next = t.vreg(Gpr64);
+        let tag = t.vreg(Gpr64);
+
+        t.inst(entry, vec![Def(state_init, AnyReg)]);
+        t.inst(entry, vec![]);
+        t.inst(hdr, vec![Use(state, AnyReg), Def(tag, AnyReg)]);
+        t.inst(hdr, vec![Use(tag, AnyReg)]);
+
+        t.edge(entry, hdr);
+        t.edge(hdr, exit);
+        for &arm in &arms {
+            t.edge(hdr, arm);
+            t.edge(arm, latch);
+            let t0 = t.vreg(Gpr64);
+            let t1 = t.vreg(Gpr64);
+            let t2 = t.vreg(Gpr64);
+            let t3 = t.vreg(Gpr64);
+            t.inst(arm, vec![Def(t0, AnyReg), Def(t1, AnyReg)]);
+            t.inst(arm, vec![Def(t2, AnyReg), Def(t3, AnyReg)]);
+            t.inst(arm, vec![Use(t0, AnyReg), Use(t1, AnyReg), Use(t2, AnyReg), Use(t3, AnyReg)]);
+            t.inst(arm, vec![]);
+        }
+        t.inst(latch, vec![Use(state, AnyReg), Def(state_next, AnyReg)]);
+        t.inst(latch, vec![]);
+        t.edge(latch, hdr);
+        t.phi(hdr, state, &[state_init, state_next]);
+        t.inst(exit, vec![Use(state, AnyReg)]);
+
+        let f = t.finish();
+        let info = EnvInfo::new(&env);
+        let an = analyze(&f, &info).unwrap();
+        assert!(an.is_dispatch_header[hdr.index()]);
+        for &arm in &arms {
+            assert_eq!(an.dispatch_arm_div[arm.index()], 6);
+        }
+        let out = crate::allocate(&f, &env).unwrap();
+        crate::verify::verify(&f, &env, &out).unwrap();
+        let hdr_state_locs: Vec<_> = out
+            .entry_locs(hdr)
+            .iter()
+            .filter(|&&(v, _)| v == state)
+            .map(|&(_, l)| l)
+            .collect();
+        assert!(
+            hdr_state_locs.iter().any(|l| matches!(l, crate::types::Loc::Reg(_)))
+                && !hdr_state_locs.iter().any(|l| matches!(l, crate::types::Loc::Stack(_))),
+            "dispatch header state should stay purely in a register: {hdr_state_locs:?}"
+        );
     }
 }

@@ -495,11 +495,9 @@ fn make_trivial_good_fn_module() -> Module {
 #[test]
 fn delta_compile_fails_closed_on_missing_extern_data_and_slack_overflow() {
     let elf_bytes = build_minimal_prepared_elf64(0x1000); // 4096-byte slack segment
-    let base = BaseBinarySymbols::from_bytes(elf_bytes).expect("parse prepared ELF64");
-    assert!(base.has_slack_segment());
-    assert_eq!(base.slack_capacity(), 0x1000);
-    assert!(base.contains("good_fn"));
-    assert!(base.contains_extern("KNOWN_STATIC"));
+    let pbase = BaseBinarySymbols::from_bytes(elf_bytes.clone()).expect("parse prepared ELF64");
+    assert!(pbase.has_slack_segment() && pbase.slack_capacity() == 0x1000 && pbase.contains("good_fn") && pbase.contains_extern("KNOWN_STATIC"));
+    let base = rustc_codegen_whizzler_v2::delta_compile::BaseBinarySymbols::from_bytes(elf_bytes).expect("wrap ELF64");
 
     // 1. Missing external data symbol in `WzModule::extern_data` MUST fail closed!
     let mut ir_missing_data = make_trivial_good_fn_module();

@@ -100,9 +100,11 @@ impl AbiKind {
                     ))),
                 }
             }
-            CallingConv::Aapcs64 | CallingConv::AppleAapcs64 => Err(AbiError::new(format!(
-                "wz-x86_64: unsupported ARM64 calling convention {cc}"
-            ))),
+            CallingConv::Aapcs64 | CallingConv::AppleAapcs64 | CallingConv::Wasm => {
+                Err(AbiError::new(format!(
+                    "wz-x86_64: unsupported non-x86-64 calling convention {cc}"
+                )))
+            }
         }
     }
 

@@ -89,7 +89,7 @@ const COMMANDS: &[&str] = &[
     "depot info",
     "depot where",
     "depot trim",
-    "depot audit",
+    "depot audit", "depot doctor", "depot explain",
     "depot share",
     "depot pin",
     "depot unpin",
@@ -98,7 +98,7 @@ const COMMANDS: &[&str] = &[
     "pool",
     "pool list",
     "pool shutdown",
-    "live",
+    "live", "pgo", "pgo record", "pgo sample", "pgo import", "pgo info", "pgo clear",
     "help",
 ];
 
