@@ -2,10 +2,11 @@
 //! spawned rustc whose stderr lines reach Cargo as they arrive (pipelining needs the
 //! `artifact` notifications early) while a copy is kept for the depot.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::envplan::child::ConductorEnv;
@@ -95,6 +96,118 @@ impl DiagSink for DiagRelay<'_> {
     }
 }
 
+/// Conservative UTF-16 length threshold below Windows' 32,767-char `CreateProcessW` cap
+/// (`ERROR_FILENAME_EXCED_RANGE`, os error 206). When a spawned `rustc` command line reaches
+/// this length on Windows, arguments are spilled to a temporary `@response-file` (UTF-8,
+/// one verbatim argument per `\n`-terminated line, as supported by `rustc`/`clippy-driver`).
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_CMDLINE_SPILL_THRESHOLD: usize = 24_000;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+static RSP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Removes temporary `@response-file`s once the spawned compiler process has exited.
+#[derive(Debug, Default)]
+struct TempRspGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for TempRspGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn estimate_windows_arg_len(arg: &OsStr) -> usize {
+    let text = arg.to_string_lossy();
+    let esc_overhead = text.bytes().filter(|b| matches!(*b, b'"' | b'\\')).count();
+    text.encode_utf16().count() + esc_overhead + 3
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn estimate_windows_cmdline_len<'a>(
+    program: &Path,
+    tail_programs: &[PathBuf],
+    args: impl Iterator<Item = &'a OsStr>,
+) -> usize {
+    let mut total = estimate_windows_arg_len(program.as_os_str());
+    for p in tail_programs {
+        total += estimate_windows_arg_len(p.as_os_str());
+    }
+    for a in args {
+        total += estimate_windows_arg_len(a);
+    }
+    total
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn can_spill_to_rsp(arg: &OsStr) -> Option<&str> {
+    let s = arg.to_str()?;
+    if s.starts_with('@') || s.contains('\n') || s.contains('\r') {
+        return None;
+    }
+    Some(s)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_rsp_chunk(lines: &[&str], guard: &mut TempRspGuard) -> Option<OsString> {
+    let seq = RSP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("wz-rustc-{}-{seq}.rsp", std::process::id()));
+    let cap: usize = lines.iter().map(|l| l.len() + 1).sum();
+    let mut body = String::with_capacity(cap);
+    for line in lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    std::fs::write(&path, body.as_bytes()).ok()?;
+    let mut at = OsString::with_capacity(path.as_os_str().len() + 1);
+    at.push("@");
+    at.push(&path);
+    guard.paths.push(path);
+    Some(at)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn spill_args_if_needed(
+    program: &Path,
+    tail_programs: &[PathBuf],
+    args: &[&OsStr],
+    threshold: usize,
+) -> (Vec<OsString>, TempRspGuard) {
+    let mut guard = TempRspGuard::default();
+    if estimate_windows_cmdline_len(program, tail_programs, args.iter().copied()) < threshold {
+        return (args.iter().map(|a| a.to_os_string()).collect(), guard);
+    }
+    let mut out = Vec::new();
+    let mut chunk: Vec<&str> = Vec::new();
+    let flush = |chunk: &mut Vec<&str>, out: &mut Vec<OsString>, guard: &mut TempRspGuard| {
+        if chunk.is_empty() {
+            return;
+        }
+        if let Some(at) = write_rsp_chunk(chunk, guard) {
+            out.push(at);
+        } else {
+            for s in chunk.iter() {
+                out.push(OsString::from(*s));
+            }
+        }
+        chunk.clear();
+    };
+    for &arg in args {
+        if let Some(s) = can_spill_to_rsp(arg) {
+            chunk.push(s);
+        } else {
+            flush(&mut chunk, &mut out, &mut guard);
+            out.push(arg.to_os_string());
+        }
+    }
+    flush(&mut chunk, &mut out, &mut guard);
+    (out, guard)
+}
+
 /// The command line of one compile: programs (`rustc`, or `clippy-driver rustc`), Cargo's
 /// words (unexpanded) and the injected flags.
 pub struct CompileLine<'a> {
@@ -116,6 +229,34 @@ impl CompileLine<'_> {
         crate::budget::clamp_child_qos(&mut cmd, env);
         cmd
     }
+
+    fn command_with_rsp(&self, env: &ConductorEnv) -> (Command, TempRspGuard) {
+        let mut cmd = Command::new(&self.programs[0]);
+        cmd.args(&self.programs[1..]);
+        #[cfg(windows)]
+        let guard = {
+            let mut all: Vec<&OsStr> =
+                Vec::with_capacity(self.words.len() + self.extra.len() + self.extra_os.len());
+            all.extend(self.words.iter().map(OsString::as_os_str));
+            all.extend(self.extra.iter().map(OsStr::new));
+            all.extend(self.extra_os.iter().map(OsString::as_os_str));
+            let (final_args, guard) =
+                spill_args_if_needed(&self.programs[0], &self.programs[1..], &all, WIN_CMDLINE_SPILL_THRESHOLD);
+            cmd.args(final_args);
+            guard
+        };
+        #[cfg(not(windows))]
+        let guard = {
+            cmd.args(self.words).args(self.extra).args(self.extra_os);
+            TempRspGuard::default()
+        };
+        env.apply(&mut cmd);
+        if let Some(dir) = self.cwd {
+            cmd.current_dir(dir);
+        }
+        crate::budget::clamp_child_qos(&mut cmd, env);
+        (cmd, guard)
+    }
 }
 
 fn exit_of(status: std::process::ExitStatus) -> (i32, bool) {
@@ -133,7 +274,7 @@ fn exit_of(status: std::process::ExitStatus) -> (i32, bool) {
 /// Spawns the compiler and relays its output; `stdin` feeds a probe's standard input.
 pub fn spawn_compiler(line: &CompileLine<'_>, env: &ConductorEnv, relay: &mut DiagRelay<'_>, stdin: Option<&[u8]>) -> CompileVerdict {
     let started = Instant::now();
-    let mut cmd = line.command(env);
+    let (mut cmd, _rsp_guard) = line.command_with_rsp(env);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::inherit() });
     let mut child = match cmd.spawn() {
@@ -187,7 +328,17 @@ pub fn spawn_compiler(line: &CompileLine<'_>, env: &ConductorEnv, relay: &mut Di
 /// Runs a command with inherited streams and returns its exit code (the unchanged route).
 pub fn run_verbatim(programs: &[PathBuf], words: &[OsString]) -> i32 {
     let mut cmd = Command::new(&programs[0]);
-    cmd.args(&programs[1..]).args(words);
+    cmd.args(&programs[1..]);
+    #[cfg(windows)]
+    let _rsp_guard = {
+        let refs: Vec<&OsStr> = words.iter().map(OsString::as_os_str).collect();
+        let (final_args, guard) =
+            spill_args_if_needed(&programs[0], &programs[1..], &refs, WIN_CMDLINE_SPILL_THRESHOLD);
+        cmd.args(final_args);
+        guard
+    };
+    #[cfg(not(windows))]
+    cmd.args(words);
     match cmd.status() {
         Ok(status) => exit_of(status).0,
         Err(e) => {
@@ -252,5 +403,51 @@ mod tests {
         assert_eq!(seen, vec![b"error: real\n".to_vec()], "only unseen lines are forwarded");
         assert_eq!(outcome.stderr, b"warning: w\n{\"$message_type\":\"artifact\",\"emit\":\"metadata\"}\nerror: real\n", "the kept copy is whole");
         assert_eq!(outcome.stdout, b"o1o2");
+    }
+}
+
+#[cfg(test)]
+mod rsp_tests {
+    use super::*;
+
+    #[test]
+    fn short_cmdline_is_not_spilled() {
+        let prog = Path::new("rustc.exe");
+        let a1 = OsString::from("--crate-name");
+        let a2 = OsString::from("demo");
+        let args = [a1.as_os_str(), a2.as_os_str()];
+        let (out, guard) = spill_args_if_needed(prog, &[], &args, 1024);
+        assert!(guard.paths.is_empty());
+        assert_eq!(out, vec![a1, a2]);
+    }
+
+    #[test]
+    fn long_cmdline_spills_preserving_order_existing_at_files_and_cleans_up() {
+        let prog = Path::new("rustc.exe");
+        let raw = [
+            OsString::from("--cfg"),
+            OsString::from(r#"feature="hello""#),
+            OsString::from("@cargo-existing.rsp"),
+            OsString::from("-L"),
+            OsString::from(r"dependency=D:\Repos\whizzle\target\debug\deps"),
+        ];
+        let refs: Vec<&OsStr> = raw.iter().map(OsString::as_os_str).collect();
+        let (out, guard) = spill_args_if_needed(prog, &[], &refs, 10);
+        assert_eq!(out.len(), 3, "expected [@rsp1, @cargo-existing.rsp, @rsp2]");
+        assert_eq!(out[1], OsString::from("@cargo-existing.rsp"));
+        assert_eq!(guard.paths.len(), 2);
+        let p0 = guard.paths[0].clone();
+        let p1 = guard.paths[1].clone();
+        assert_eq!(
+            std::fs::read_to_string(&p0).unwrap(),
+            "--cfg\nfeature=\"hello\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p1).unwrap(),
+            "-L\ndependency=D:\\Repos\\whizzle\\target\\debug\\deps\n"
+        );
+        drop(guard);
+        assert!(!p0.exists());
+        assert!(!p1.exists());
     }
 }

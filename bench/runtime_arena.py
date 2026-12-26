@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "whizzler.bench.track_b/1"
-NIGHTLY = "nightly-2026-11-13"
+NIGHTLY = "1.101.0"
 MUSL_TARGET = "x86_64-unknown-linux-musl"
 
 LEV_REPO_URL = "https://github.com/bddicken/languages.git"

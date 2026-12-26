@@ -115,8 +115,11 @@ fn main() {
     )
     .unwrap();
 
+    let rustc_bin = option_env!("WZ_MIR_BUILD_RUSTC")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rustc");
     let run_rustc = |src: &PathBuf, out: &PathBuf, crate_name: &str, crate_type: &str| {
-        let output = Command::new("rustc")
+        let output = Command::new(rustc_bin)
             .arg(format!("-Zcodegen-backend={}", plugin.display()))
             .arg("--edition=2021")
             .arg("-Copt-level=0")
@@ -128,6 +131,7 @@ fn main() {
             .arg(src)
             .arg("-o")
             .arg(out)
+            .env("RUSTC_BOOTSTRAP", "1")
             .env("WHIZZLER_CACHE_DIR", &mono_store)
             .env("WHIZZLER_ENABLE_MONO_CACHE", "1")
             .env("WHIZZLER_MONO_STATS", "1")

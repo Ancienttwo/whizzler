@@ -29,7 +29,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  WHIZZLER_NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+  WHIZZLER_TOOLCHAIN: "1.101.0"
 
 jobs:
   prepare:
@@ -153,17 +153,19 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Install pinned nightly toolchain for wz-mir
+      - name: Install pinned Rust toolchain for wz-mir
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-13
+          toolchain: "1.101.0"
           components: rustc-dev, llvm-tools-preview
 
       - name: Build whizzler conductor and whizzler-cc (release)
         run: cargo build --release -p whizzler-conductor -p whizzler-cc --locked
 
       - name: Build wz-mir plugin and whizzlerd-v2 daemon (release)
-        run: cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
 
       - name: Ad-hoc sign macOS binaries
         if: runner.os == 'macOS'
@@ -189,7 +191,7 @@ jobs:
             --whizzlerd "$PWD/v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
           test -f "$WHIZZLER_HOME/bin/${{ matrix.daemon }}"
           WHIZZLER_BACKEND_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.plugin }}" \
-            cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+            cargo +1.101.0 test -p whizzler-conductor --test llvm_diff_gate --locked
 
       - name: Run release smoke test & LLVM differential parity (Windows)
         if: runner.os == 'Windows'
@@ -204,20 +206,20 @@ jobs:
             --whizzlerd "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
           if (-not (Test-Path "$env:WHIZZLER_HOME\bin\${{ matrix.daemon }}")) { throw "missing daemon" }
           $env:WHIZZLER_BACKEND_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.plugin }}"
-          cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+          cargo +1.101.0 test -p whizzler-conductor --test llvm_diff_gate --locked
 
-      - name: Capture nightly rustc -vV and package deterministic tarball
+      - name: Capture pinned rustc -vV and package deterministic tarball
         shell: bash
         run: |
           set -euo pipefail
           if [ "${RUNNER_OS:-}" = "Windows" ]; then PY="python"; else PY="python3"; fi
-          rustc +nightly-2026-11-13 -vV > rustc-vv.txt
+          rustc +1.101.0 -vV > rustc-vv.txt
           "$PY" scripts/package_release.py package \
             --tag "${WHIZZLER_BUILD_TAG}" \
             --target "${{ matrix.target }}" \
             --channel "${WHIZZLER_BUILD_CHANNEL}" \
             --sha "${WHIZZLER_BUILD_SHA}" \
-            --toolchain "${WHIZZLER_NIGHTLY_TOOLCHAIN}" \
+            --toolchain "${WHIZZLER_TOOLCHAIN}" \
             --whizzler "target/release/${{ matrix.whizzler }}" \
             --whizzler-cc "target/release/${{ matrix.whizzler_cc }}" \
             --whizzlerd "v2/crates/wz-mir/target/release/${{ matrix.daemon }}" \

@@ -20,6 +20,9 @@ use crate::vcode::{
 
 use super::{LowerCtx, PendingCarry, SehLowerMode, ValRep};
 
+#[path = "scalar_i1.rs"]
+mod scalar_i1;
+
 pub(super) fn lower_scalar_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     match inst.op {
         // --- Constants & SSA ---
@@ -33,7 +36,7 @@ pub(super) fn lower_scalar_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<()
         Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor => {
             lower_int_binop(ctx, inst)
         }
-        Opcode::Neg | Opcode::Not => lower_int_unop(ctx, inst),
+        Opcode::Neg | Opcode::Not => scalar_i1::lower_int_unop(ctx, inst),
         Opcode::SDiv | Opcode::UDiv | Opcode::SRem | Opcode::URem => lower_div_rem(ctx, inst),
         Opcode::AddOverflow | Opcode::SubOverflow | Opcode::MulOverflow => {
             lower_int_overflow(ctx, inst)
@@ -686,14 +689,18 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
         }
     }
 
-    let op = match inst.op {
-        Opcode::Add => AluOp::Add,
-        Opcode::Sub => AluOp::Sub,
-        Opcode::Mul => AluOp::Imul,
-        Opcode::And => AluOp::And,
-        Opcode::Or => AluOp::Or,
-        Opcode::Xor => AluOp::Xor,
-        _ => unreachable!(),
+    let op = if ty == TypeId::I1 {
+        scalar_i1::i1_binop_alu(inst.op)
+    } else {
+        match inst.op {
+            Opcode::Add => AluOp::Add,
+            Opcode::Sub => AluOp::Sub,
+            Opcode::Mul => AluOp::Imul,
+            Opcode::And => AluOp::And,
+            Opcode::Or => AluOp::Or,
+            Opcode::Xor => AluOp::Xor,
+            _ => unreachable!(),
+        }
     };
     let alu_size = if size == GprSize::B8 && op == AluOp::Imul {
         GprSize::B32
@@ -1007,64 +1014,6 @@ fn lower_i128_binop(
         }
         _ => unreachable!(),
     }
-    Ok(())
-}
-
-fn lower_int_unop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
-    ctx.flush_carry_before_clobber();
-    let src_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
-    let ty = ctx.result_ty(inst);
-    if ty == TypeId::I128 {
-        let (lo, hi) = ctx.val_pair(src_v)?;
-        let (dlo, dhi) = ctx.val_pair(inst.result)?;
-        if inst.op == Opcode::Not {
-            ctx.vcode.push_inst(
-                MKind::UnaryR {
-                    op: UnaryOp::Not,
-                    size: GprSize::B64,
-                },
-                &[use_any(lo), def_tied(dlo, 0)],
-            );
-            ctx.vcode.push_inst(
-                MKind::UnaryR {
-                    op: UnaryOp::Not,
-                    size: GprSize::B64,
-                },
-                &[use_any(hi), def_tied(dhi, 0)],
-            );
-        } else {
-            let z0 = ctx.materialize_const(GprSize::B64, 0);
-            let z1 = ctx.materialize_const(GprSize::B64, 0);
-            let tok = ctx.vcode.new_flag_token();
-            ctx.vcode.push_inst(
-                MKind::SubBorrow {
-                    size: GprSize::B64,
-                    borrow_in: None,
-                    borrow_out: Some(tok),
-                },
-                &[use_any(z0), use_any(lo), def_tied(dlo, 0)],
-            );
-            ctx.vcode.push_inst(
-                MKind::SubBorrow {
-                    size: GprSize::B64,
-                    borrow_in: Some(tok),
-                    borrow_out: None,
-                },
-                &[use_any(z1), use_any(hi), def_tied(dhi, 0)],
-            );
-        }
-        return Ok(());
-    }
-    let size = int_gpr_size(ty)?;
-    let src = ctx.val_reg(src_v)?;
-    let dst = ctx.val_reg(inst.result)?;
-    let op = if inst.op == Opcode::Neg {
-        UnaryOp::Neg
-    } else {
-        UnaryOp::Not
-    };
-    ctx.vcode
-        .push_inst(MKind::UnaryR { op, size }, &[use_any(src), def_tied(dst, 0)]);
     Ok(())
 }
 
@@ -1732,6 +1681,9 @@ fn lower_shift_rotate(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
     if ty == TypeId::I128 {
         ctx.flush_carry_before_clobber();
         return lower_i128_shift(ctx, inst.op, lhs_v, rhs_v, inst.result);
+    }
+    if ty == TypeId::I1 {
+        return scalar_i1::lower_i1_shift_rotate(ctx, lhs_v, inst.result);
     }
 
     let size = int_gpr_size(ty)?;
@@ -2638,6 +2590,7 @@ pub(super) fn emit_scalar_icmp_flags(
     let ty = ctx.val_ty(lhs_v);
     let pred = ICmpPred::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid ICmpPred".to_owned()))?;
+    let pred = scalar_i1::canonicalize_icmp_pred(ty, pred);
     let size = int_gpr_size(ty)?;
     if ctx.folded_cmp_loads.contains(&lhs_v)
         && let Some(imm) = ctx.const_imm32(rhs_v, ty)
@@ -2707,6 +2660,7 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ty = ctx.val_ty(lhs_v);
     let pred = ICmpPred::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid ICmpPred".to_owned()))?;
+    let pred = scalar_i1::canonicalize_icmp_pred(ty, pred);
     let dst = ctx.val_reg(inst.result)?;
 
     if ty == TypeId::I128 {
@@ -3743,8 +3697,16 @@ fn emit_fp_to_int_core(
             (true, TypeId::I64) => ScalarCvtKind::F64ToI64,
             _ => return Err(CodegenError::unsupported(&format!("fptosi to {dst_ty}"))),
         };
+        let raw = if dst_ty == TypeId::I1 {
+            ctx.vcode.new_vreg(RegClass::Gpr64)
+        } else {
+            dst
+        };
         ctx.vcode
-            .push_inst(MKind::ScalarCvt { kind }, &[use_any(src), def_any(dst)]);
+            .push_inst(MKind::ScalarCvt { kind }, &[use_any(src), def_any(raw)]);
+        if dst_ty == TypeId::I1 {
+            scalar_i1::mask_i1_result(ctx, raw, dst);
+        }
         return Ok(());
     }
 
@@ -3755,8 +3717,16 @@ fn emit_fp_to_int_core(
             } else {
                 ScalarCvtKind::F32ToI64
             };
+            let raw = if dst_ty == TypeId::I1 {
+                ctx.vcode.new_vreg(RegClass::Gpr64)
+            } else {
+                dst
+            };
             ctx.vcode
-                .push_inst(MKind::ScalarCvt { kind }, &[use_any(src), def_any(dst)]);
+                .push_inst(MKind::ScalarCvt { kind }, &[use_any(src), def_any(raw)]);
+            if dst_ty == TypeId::I1 {
+                scalar_i1::mask_i1_result(ctx, raw, dst);
+            }
         }
         TypeId::I64 => {
             ctx.flush_carry_before_clobber();

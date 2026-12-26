@@ -12,7 +12,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  WHIZZLER_NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+  WHIZZLER_TOOLCHAIN: "1.101.0"
 
 jobs:
   release-packager:
@@ -70,7 +70,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   nightly-backend:
-    name: Nightly wz-mir & Parity (${{ matrix.target }})
+    name: Backend wz-mir & Parity (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -95,27 +95,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned nightly toolchain
+      - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-13
-          components: rustc-dev, llvm-tools-preview
+          toolchain: "1.101.0"
+          components: rustc-dev, llvm-tools-preview, rust-src
 
       - name: Cache Cargo artifacts
         if: runner.environment != 'self-hosted'
         uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-${{ matrix.target }}
+          key: backend-1.101.0-${{ matrix.target }}
           workspaces: |
             . -> target
             v2/crates/wz-mir -> v2/crates/wz-mir/target
 
       - name: Build wz-mir plugin and whizzlerd-v2 daemon
-        run: cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
 
       - name: Run wz-mir and whizzlerd-v2 tests
+        env:
+          RUSTC_BOOTSTRAP: "1"
         run: >
-          cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
+          cargo +1.101.0 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
           --lib --bin whizzlerd-v2
           --test subsystems_and_daemon
           --test daemon_and_loader_regressions
@@ -126,19 +130,23 @@ jobs:
 
       - name: Run wz-mir native ARM64 e2e tests (macOS ARM64)
         if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          RUSTC_BOOTSTRAP: "1"
         run: >
-          cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
+          cargo +1.101.0 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
           --test e2e_native_arm64
 
       - name: Run wz-mir Windows native and SEH tests (Windows)
         if: runner.os == 'Windows'
+        env:
+          RUSTC_BOOTSTRAP: "1"
         run: >
-          cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
+          cargo +1.101.0 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
           --test e2e_native_win64
           --test windows_and_seh_seams
 
       - name: Build whizzler conductor
-        run: cargo +nightly-2026-11-13 build --release -p whizzler-conductor --locked
+        run: cargo +1.101.0 build --release -p whizzler-conductor --locked
 
       - name: Smoke-test kit deploy and daemon trial launch (Unix)
         if: runner.os != 'Windows'
@@ -175,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           WHIZZLER_BACKEND_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
-            cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+            cargo +1.101.0 test -p whizzler-conductor --test llvm_diff_gate --locked
 
       - name: Run LLVM differential parity gate (Windows)
         if: runner.os == 'Windows'
@@ -183,7 +191,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:WHIZZLER_BACKEND_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}"
-          cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+          cargo +1.101.0 test -p whizzler-conductor --test llvm_diff_gate --locked
 
       - name: Run fast-edit gate (macOS ARM64)
         if: matrix.target == 'aarch64-apple-darwin'
@@ -192,7 +200,7 @@ jobs:
           set -euo pipefail
           WHIZZLER_BACKEND_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
           WHIZZLER_POOL_EXE="$PWD/v2/crates/wz-mir/target/release/${{ matrix.daemon }}" \
-            cargo +nightly-2026-11-13 test -p whizzler-conductor --test fast_edit_gate --locked
+            cargo +1.101.0 test -p whizzler-conductor --test fast_edit_gate --locked
 
       - name: Run fast-edit gate (Windows x86-64)
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -201,7 +209,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $env:WHIZZLER_BACKEND_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}"
           $env:WHIZZLER_POOL_EXE = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
-          cargo +nightly-2026-11-13 test -p whizzler-conductor --test fast_edit_gate --locked
+          cargo +1.101.0 test -p whizzler-conductor --test fast_edit_gate --locked
 
       - name: Run live plugin, pool & fast-edit surface gate (Unix)
         if: runner.os != 'Windows'
@@ -226,8 +234,8 @@ jobs:
             )
           fi
           WZ_GATE_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
-          WZ_GATE_TOOLCHAIN="${{ env.WHIZZLER_NIGHTLY_TOOLCHAIN }}" \
-            cargo +nightly-2026-11-13 test -p whizzler-conductor --test surface_gate --locked -- "${tests[@]}"
+          WZ_GATE_TOOLCHAIN="${{ env.WHIZZLER_TOOLCHAIN }}" \
+            cargo +1.101.0 test -p whizzler-conductor --test surface_gate --locked -- "${tests[@]}"
 
       - name: Run live plugin, pool & fast-edit surface gate (Windows)
         if: runner.os == 'Windows'
@@ -235,8 +243,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:WZ_GATE_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}"
-          $env:WZ_GATE_TOOLCHAIN = "${{ env.WHIZZLER_NIGHTLY_TOOLCHAIN }}"
-          cargo +nightly-2026-11-13 test -p whizzler-conductor --test surface_gate --locked -- `
+          $env:WZ_GATE_TOOLCHAIN = "${{ env.WHIZZLER_TOOLCHAIN }}"
+          cargo +1.101.0 test -p whizzler-conductor --test surface_gate --locked -- `
             surface_kit_deploy_into_a_scratch_home `
             surface_build_restores_with_the_plugin `
             surface_pool_lists_workers_and_never_reuses_one_across_depot_roots `

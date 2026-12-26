@@ -20,7 +20,7 @@ import disasm
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-NIGHTLY = "nightly-2026-11-13"
+NIGHTLY = "1.101.0"
 FLAGS = ["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "-Ccodegen-units=1", "-Clto=off"]
 EXE = ".exe" if sys.platform == "win32" else ""
 BACKEND_NAME = (
@@ -91,6 +91,7 @@ def build(args, dest, rustc, env, variants):
         cmd = [rustc, *FLAGS, "--crate-type=rlib", HERE / "kernels.rs", "-o", sub / "libkernels.rlib"]
         if plugin:
             cmd.append(f"-Zcodegen-backend={plugin}")
+            extra = dict(extra, RUSTC_BOOTSTRAP="1")
         commands[name] = cmd, dict(env, **extra)
     for i in range(args.compile_runs + 1):
         for name in order(list(variants), i):
@@ -124,7 +125,7 @@ def diagnostics(dest, rustc, env, variants, args):
         sub = dest / name
         cmd = [rustc, *FLAGS, "--crate-type=rlib", f"-Zcodegen-backend={plugin}",
                HERE / "kernels.rs", "-o", sub / "diagnostic.rlib"]
-        settings = dict(env, **extra)
+        settings = dict(env, RUSTC_BOOTSTRAP="1", **extra)
         trace = invoke(cmd, dict(settings, WHIZZLER_TIME="1", WHIZZLER_OPT_TIME="1")).stderr.decode()
         (sub / "compiler.log").write_text(trace)
         passes = pass_times(trace)

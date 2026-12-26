@@ -1093,10 +1093,7 @@ fn gather_state_with(
             UnitRole::Harness => return None,
             _ => GearRole::Fixed,
         };
-        let outputs = match role {
-            GearRole::Bin => vec![unit.executable.clone()?],
-            _ => unit.filenames.clone(),
-        };
+        let outputs = if role == GearRole::Bin { vec![unit.executable.clone()?] } else { state::gear_outputs(role, &unit.filenames) };
         let dep_info = match unit.dep_info.as_deref() {
             Some(path) => path,
             None if role == GearRole::Bin => {

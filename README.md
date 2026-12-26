@@ -183,13 +183,13 @@ time xargs ./target-wz/release/code   < ../input.txt
 
 ### 3. Reproduce every chart in this README (`bench/` harnesses)
 
-Clone the repository and build the release CLI and v2 backend (requires Python 3.10+ and `nightly-2026-11-13` with `rustc-dev`, `llvm-tools`, and `rust-src`):
+Clone the repository and build the release CLI and v2 backend (requires Python 3.10+ and `1.101.0` with `rustc-dev`, `llvm-tools`, and `rust-src`):
 
 ```bash
-rustup toolchain install nightly-2026-11-13 -c rustc-dev -c llvm-tools -c rust-src
+rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
 cargo build --release -p whizzler-conductor -p whizzler-cc
-cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
 ```
 
 Then run any suite directly:
@@ -236,13 +236,13 @@ Full per-suite breakdown and reproducibility scripts: [docs/verification.md](doc
 
 ## Build from Source
 
-Requires the pinned nightly with `rustc-dev`, `llvm-tools`, and `rust-src` to build the backend plugin; once deployed, Whizzler compiles any stable or nightly Rust workspace.
+Requires pinned Rust `1.101.0` with `rustc-dev`, `llvm-tools`, and `rust-src` to build the backend plugin (`RUSTC_BOOTSTRAP=1`); once deployed, Whizzler compiles any matching stable or nightly Rust workspace.
 
 ```bash
-rustup toolchain install nightly-2026-11-13 -c rustc-dev -c llvm-tools -c rust-src
+rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
 cargo build --release -p whizzler-conductor -p whizzler-cc
-cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
 
 # macOS (.dylib) · Linux (.so)
 target/release/whizzler kit deploy --plugin v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib

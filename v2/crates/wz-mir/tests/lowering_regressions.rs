@@ -97,8 +97,14 @@ fn nightly_rustc_path() -> PathBuf {
             return p;
         }
     }
+    if let Some(rustc) = option_env!("WZ_MIR_BUILD_RUSTC") {
+        let p = PathBuf::from(rustc);
+        if p.is_file() {
+            return p;
+        }
+    }
     if let Ok(out) = Command::new("rustup")
-        .args(["which", "--toolchain", "nightly-2026-11-13", "rustc"])
+        .args(["which", "--toolchain", "1.101.0", "rustc"])
         .output()
         && out.status.success()
     {
@@ -131,6 +137,7 @@ fn run_rustc_raw(crate_name: &str, src: &str, extra_flags: &[&str]) -> (TempDirG
         .arg(&src_path)
         .arg("-o")
         .arg(&out_path)
+        .env("RUSTC_BOOTSTRAP", "1")
         .env(IR_ONLY_ENV.0, IR_ONLY_ENV.1);
 
     let output = cmd.output().expect("spawn rustc with wz-mir backend");
@@ -159,6 +166,7 @@ fn compile_rust_to_verified_ir(crate_name: &str, src: &str, extra_flags: &[&str]
         .arg(&src_path)
         .arg("-o")
         .arg(&rlib_path)
+        .env("RUSTC_BOOTSTRAP", "1")
         .env(IR_ONLY_ENV.0, IR_ONLY_ENV.1)
         .env("WZ_MIR_DUMP_IR_DIR", &ir_dir);
 
@@ -711,6 +719,7 @@ pub extern "C" fn read_extern_static() -> u64 {
         .arg(&src_path)
         .arg("-o")
         .arg(&obj_path)
+        .env("RUSTC_BOOTSTRAP", "1")
         .env(IR_ONLY_ENV.0, IR_ONLY_ENV.1)
         .output()
         .expect("spawn rustc --emit=obj");

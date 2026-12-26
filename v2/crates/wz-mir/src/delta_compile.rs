@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustc_attr_ir::{InlineAttr, Linkage as RustcLinkage};
 use rustc_codegen_ssa::back::write::TargetMachineFactoryConfig;
 use rustc_codegen_ssa::mir::codegen_mir;
-use rustc_codegen_ssa::traits::{PreDefineCodegenMethods, WriteBackendMethods};
+use rustc_codegen_ssa::traits::PreDefineCodegenMethods;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2639,8 +2639,7 @@ fn collect_dirty_instances<'tcx>(
 /// via `crate::driver::register_pipeline`.
 fn active_target_machine(tcx: TyCtxt<'_>, output_obj_file: Option<PathBuf>) -> WzTargetMachine {
     let backend = WzCodegenBackend::new();
-    let factory =
-        <WzCodegenBackend as WriteBackendMethods>::target_machine_factory(&backend, tcx.sess);
+    let factory = crate::rustc_compat::invoke_target_machine_factory(&backend, tcx.sess);
     factory(
         tcx.sess.dcx(),
         TargetMachineFactoryConfig {

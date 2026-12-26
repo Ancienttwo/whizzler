@@ -96,7 +96,7 @@ fn toolset() -> Option<Toolset> {
         if !is_nightly {
             eprintln!(
                 "skipping fast_edit_gate: active rustc ({release}) is not nightly; \
-                 run with cargo +nightly-2026-11-13 test -p whizzler-conductor --test fast_edit_gate"
+                 run with WHIZZLER_BACKEND_PLUGIN=... WHIZZLER_POOL_EXE=... cargo +1.101.0 test -p whizzler-conductor --test fast_edit_gate"
             );
             return None;
         }
@@ -192,7 +192,7 @@ fn toolset() -> Option<Toolset> {
         eprintln!(
             "skipping fast_edit_gate: no directory holds {wzd} and {BACKEND} (looked in {}); \
              build them first: cargo build --release -p whizzler-conductor && \
-             cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release",
+             RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release",
             backend_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
         );
         None
@@ -313,7 +313,7 @@ fn install(scratch: &Scratch, tools: &Toolset) {
         daemon.is_file() && !log.contains("whizzlerd not installed"),
         "whizzler kit deploy did not install whizzlerd-v2, so this gate cannot exercise fast edit:\n{log}\n\
          {} and {} come from different builds. Rebuild them together right before \
-         this gate: cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release",
+         this gate: RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release",
         tools.whizzlerd.display(),
         tools.plugin.display(),
     );

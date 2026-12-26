@@ -37,7 +37,9 @@ pub const fn float_to_ir(fl: Float) -> TypeId {
         Float::F16B => TypeId::I16,
         Float::F32 => TypeId::F32,
         Float::F64 => TypeId::F64,
-        Float::F128 | Float::X87F80 | Float::PpcF128 => TypeId::F128,
+        Float::F128 | Float::PpcF128 => TypeId::F128,
+        #[cfg(wz_rustc_ge_1_102)]
+        Float::X87F80 => TypeId::F128,
     }
 }
 
@@ -253,6 +255,7 @@ impl<'tcx> BaseTypeCodegenMethods for WzCodegenCx<'tcx> {
     fn type_ppcf128(&self) -> Self::Type {
         WzType::Ir(TypeId::F128)
     }
+    #[cfg(wz_rustc_ge_1_102)]
     fn type_x87_f80(&self) -> Self::Type {
         WzType::Ir(TypeId::F128)
     }

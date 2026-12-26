@@ -218,12 +218,17 @@ mod tests {
     }
 
     fn find_stdarch_core_arch_dir() -> PathBuf {
-        let out = Command::new("rustup")
-            .args(["run", "nightly-2026-11-13", "rustc", "--print", "sysroot"])
-            .output()
-            .expect("failed to query nightly-2026-11-13 sysroot");
-        assert!(out.status.success(), "rustup sysroot query failed");
-        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let sysroot = option_env!("WZ_MIR_BUILD_SYSROOT")
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let out = Command::new("rustup")
+                    .args(["run", "1.101.0", "rustc", "--print", "sysroot"])
+                    .output()
+                    .expect("failed to query 1.101.0 sysroot");
+                assert!(out.status.success(), "rustup sysroot query failed");
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            });
         Path::new(&sysroot).join("lib/rustlib/src/rust/library/stdarch/crates/core_arch/src")
     }
 

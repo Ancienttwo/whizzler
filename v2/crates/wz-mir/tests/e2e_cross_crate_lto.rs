@@ -67,8 +67,14 @@ fn nightly_rustc_path() -> PathBuf {
             return p;
         }
     }
+    if let Some(rustc) = option_env!("WZ_MIR_BUILD_RUSTC") {
+        let p = PathBuf::from(rustc);
+        if p.is_file() {
+            return p;
+        }
+    }
     if let Ok(out) = Command::new("rustup")
-        .args(["which", "--toolchain", "nightly-2026-11-13", "rustc"])
+        .args(["which", "--toolchain", "1.101.0", "rustc"])
         .output()
         && out.status.success()
     {
@@ -87,6 +93,7 @@ fn run_rustc(args: &[&str], envs: &[(&str, Option<&str>)]) -> std::process::Outp
     cmd.args(args)
         .arg("--edition=2024")
         .arg(format!("-Zcodegen-backend={}", backend.display()))
+        .env("RUSTC_BOOTSTRAP", "1")
         .env_remove("WHIZZLER_V2_EMITTER")
         .env_remove("WZ_MIR_DUMP_IR_DIR")
         .env_remove("WHIZZLER_LTO")

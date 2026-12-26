@@ -33,6 +33,9 @@ mod unix_streaming {
     }
 
     fn resolve_nightly_sysroot() -> String {
+        if let Some(s) = option_env!("WZ_MIR_BUILD_SYSROOT").filter(|s| !s.is_empty()) {
+            return s.to_owned();
+        }
         std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .output()
@@ -40,13 +43,13 @@ mod unix_streaming {
             .filter(|o| o.status.success())
             .or_else(|| {
                 std::process::Command::new("rustup")
-                    .args(["run", "nightly-2026-11-13", "rustc", "--print", "sysroot"])
+                    .args(["run", "1.101.0", "rustc", "--print", "sysroot"])
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
             })
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .expect("resolve nightly rustc sysroot")
+            .expect("resolve build rustc sysroot")
     }
 
     impl TestDaemon {

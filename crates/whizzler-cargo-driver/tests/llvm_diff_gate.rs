@@ -58,7 +58,7 @@ fn find_backend_plugin(driver: &str) -> Option<PathBuf> {
     if !is_nightly {
         eprintln!(
             "skipping llvm_diff_gate: active rustc ({release}) is not nightly; \
-             run with cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate"
+             run with WHIZZLER_BACKEND_PLUGIN=... cargo +1.101.0 test -p whizzler-conductor --test llvm_diff_gate"
         );
         return None;
     }
@@ -138,6 +138,7 @@ impl ParityRunner {
             proc_cmd.args(["-C", "panic=abort"]);
         }
         if whizzler {
+            proc_cmd.env("RUSTC_BOOTSTRAP", "1");
             proc_cmd.env("WHIZZLER_VERIFY_EACH_PASS", "1");
             proc_cmd.arg(format!("-Zcodegen-backend={}", self.plugin.display()));
         } // if whizzler

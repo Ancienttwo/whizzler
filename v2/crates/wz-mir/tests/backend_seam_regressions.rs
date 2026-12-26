@@ -87,8 +87,14 @@ fn nightly_rustc_path() -> PathBuf {
             return p;
         }
     }
+    if let Some(rustc) = option_env!("WZ_MIR_BUILD_RUSTC") {
+        let p = PathBuf::from(rustc);
+        if p.is_file() {
+            return p;
+        }
+    }
     if let Ok(out) = Command::new("rustup")
-        .args(["which", "--toolchain", "nightly-2026-11-13", "rustc"])
+        .args(["which", "--toolchain", "1.101.0", "rustc"])
         .output()
         && out.status.success()
     {
@@ -129,6 +135,7 @@ fn run_rustc(
     .args(args)
     .arg(&src_path)
     .current_dir(tmp)
+    .env("RUSTC_BOOTSTRAP", "1")
     .env_remove(IR_ONLY_ENV.0);
     for (k, v) in env {
         cmd.env(k, v);

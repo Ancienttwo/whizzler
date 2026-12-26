@@ -11,7 +11,7 @@ These rules apply to every AI agent and contributor making changes in this repos
 Local commits do **not** require running the benchmark or parity gate. Before **pushing** any change to compiler optimization, lowering, LTO, codegen, object emission (`v2/crates/*`), or the build conductor / depot / daemon (`crates/*`), you **must** rebuild and deploy the local binaries and run the benchmark and parity checks below to prove there are **zero runtime, compile-time, or correctness regressions**:
 
 ### 1. Rebuild and deploy locally (before benchmarking)
-Use the pinned nightly toolchain (`nightly-2026-11-13`):
+Use the pinned stable toolchain (`1.101.0`, with `RUSTC_BOOTSTRAP=1` when building/testing `v2/crates/wz-mir`):
 - Build `whizzler` (`crates/whizzler-cargo-driver`), `librustc_codegen_whizzler_v2.{dylib,so,dll}`, and `whizzlerd-v2` (`v2/crates/wz-mir`) in `--release`.
 - On macOS Apple Silicon, **remove before copying** (`rm -f` then `cp`) into `~/.whizzler/bin/` and `~/.whizzler/backend/`, run `codesign -s - --force` on the installed binaries, and run `~/.whizzler/bin/whizzler pool shutdown` so benchmarks never test stale daemon workers or hit kernel code-sign `SIGKILL` (exit 137).
 
@@ -40,7 +40,7 @@ Use the pinned nightly toolchain (`nightly-2026-11-13`):
 ### 3. Required correctness, lint, & CI gates
 - `cargo +stable clippy --workspace --all-targets --locked -- -D warnings` (zero warnings across all targets)
 - `cargo +stable test --workspace --locked` (unit, integration, `fuzz_10k`, `pipeline_and_size`, and `surface_gate`)
-- `cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked --lib --bin whizzlerd-v2 --test subsystems_and_daemon`
+- `RUSTC_BOOTSTRAP=1 cargo +1.101.0 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked --lib --bin whizzlerd-v2 --test subsystems_and_daemon`
 - `WHIZZLER_BACKEND_PLUGIN=... WHIZZLER_DAEMON_BIN=... cargo test -p whizzler-conductor --test llvm_diff_gate --locked`
 - **Post-push 3-OS CI verification:** After pushing to `main`, always verify the triggered `Cross-Platform CI` GitHub Actions run passes across macOS ARM64, Linux x86-64, and Windows x86-64 (`gh run list` / `gh run view`; if the shell overrides `HOME`/`XDG_CONFIG_HOME`, pass the user's `HOME` and `XDG_CONFIG_HOME` so `gh` uses the logged-in config).
 

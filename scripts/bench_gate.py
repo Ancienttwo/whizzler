@@ -70,11 +70,12 @@ def sha256_file(path: Path) -> str:
 def installed_binaries() -> list[Path]:
     home = Path(os.environ.get("WHIZZLER_HOME", Path.home() / ".whizzler"))
     ext = ".dylib" if sys.platform == "darwin" else (".dll" if sys.platform == "win32" else ".so")
+    prefix = "" if sys.platform == "win32" else "lib"
     exe = ".exe" if sys.platform == "win32" else ""
     return [
         home / "bin" / f"whizzler{exe}",
         home / "bin" / f"whizzlerd-v2{exe}",
-        home / "backend" / f"librustc_codegen_whizzler_v2{ext}",
+        home / "backend" / f"{prefix}rustc_codegen_whizzler_v2{ext}",
     ]
 
 

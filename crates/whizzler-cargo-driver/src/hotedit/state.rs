@@ -367,6 +367,28 @@ impl HotState {
     }
 }
 
+/// Normalizes Cargo artifact filenames for a non-binary gear.
+///
+/// Cargo's `build-dir` layout (`target/<profile>/build/<pkg>/<hash>/out/`) reports
+/// the uplifted `target/<profile>/lib<crate>.rlib` alongside the hashed `.rmeta`
+/// under `out/`, omitting the sibling hashed `.rlib` that `rustc` wrote and
+/// `Recipe::rlib` records. Include that existing sibling `.rlib` so hot-edit
+/// matches library recipes cleanly across both `deps/` and `build-dir` layouts.
+pub(super) fn gear_outputs(role: GearRole, filenames: &[PathBuf]) -> Vec<PathBuf> {
+    let mut outputs = filenames.to_vec();
+    if role == GearRole::Lib {
+        for p in filenames {
+            if p.extension().is_some_and(|e| e == "rmeta") {
+                let sibling_rlib = p.with_extension("rlib");
+                if sibling_rlib.is_file() && !outputs.contains(&sibling_rlib) {
+                    outputs.push(sibling_rlib);
+                }
+            }
+        }
+    }
+    outputs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +437,26 @@ mod tests {
         broken.gears[0].inputs[0] = 7;
         assert_eq!(HotState::parse(&broken.render()), None, "an input index out of range is refused");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gear_outputs_includes_sibling_hashed_rlib_for_build_dir_libs() {
+        let dir = std::env::temp_dir().join(format!("wzhot-gear-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("build/gatelib/abc123/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let uplifted = dir.join("libgatelib.rlib");
+        let rmeta = out_dir.join("libgatelib-abc123.rmeta");
+        let hashed_rlib = out_dir.join("libgatelib-abc123.rlib");
+        std::fs::write(&uplifted, b"rlib").unwrap();
+        std::fs::write(&rmeta, b"rmeta").unwrap();
+        std::fs::write(&hashed_rlib, b"rlib").unwrap();
+
+        let lib_out = gear_outputs(GearRole::Lib, &[uplifted.clone(), rmeta.clone()]);
+        assert_eq!(lib_out, vec![uplifted.clone(), rmeta.clone(), hashed_rlib.clone()]);
+
+        let fixed_out = gear_outputs(GearRole::Fixed, &[uplifted, rmeta]);
+        assert!(!fixed_out.contains(&hashed_rlib));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10697,13 +10697,10 @@ impl WriteBackendMethods for WzCodegenBackend {
     type ModuleBuffer = WzModuleBuffer;
     type ThinData = WzThinData;
 
-    fn target_machine_factory(&self, sess: &Session) -> TargetMachineFactoryFn<Self> {
-        let is_pure_rlib = !sess.opts.test
-            && !sess.opts.crate_types.is_empty()
-            && non_rlib_crate_types(&sess.opts.crate_types).is_empty();
-        let tm = self.make_target_machine_for_crate(sess, is_pure_rlib);
-        Arc::new(move |_dcx: DiagCtxtHandle<'_>, _cfg: TargetMachineFactoryConfig| tm.clone())
-    }
+    #[cfg(wz_rustc_ge_1_102)]
+    fn target_machine_factory(&self, sess: &Session) -> TargetMachineFactoryFn<Self> { crate::rustc_compat::make_target_machine_factory(self, sess) }
+    #[cfg(not(wz_rustc_ge_1_102))]
+    fn target_machine_factory(&self, sess: &Session, _: rustc_session::config::OptLevel) -> TargetMachineFactoryFn<Self> { crate::rustc_compat::make_target_machine_factory(self, sess) }
 
     fn optimize(
         _cgcx: &CodegenContext,

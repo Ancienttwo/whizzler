@@ -51,7 +51,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 SCHEMA_VERSION = "whizzler.bench.track_a/1"
-NIGHTLY = "nightly-2026-11-13"
+NIGHTLY = "1.101.0"
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WHIZZLER_BIN = ROOT / "target/release/whizzler"
 V2_RELEASE = ROOT / "v2/crates/wz-mir/target/release"

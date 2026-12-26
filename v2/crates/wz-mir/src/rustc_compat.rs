@@ -30,6 +30,48 @@ pub fn non_rlib_crate_types(crate_types: &[CrateType]) -> Vec<String> {
         .collect()
 }
 
+/// Builds the `TargetMachineFactoryFn` for [`crate::driver::WzCodegenBackend`],
+/// shared across the 2-arg (`>= 1.102`) and 3-arg (`1.101`) `WriteBackendMethods`
+/// trait signatures.
+pub(crate) fn make_target_machine_factory(
+    backend: &crate::driver::WzCodegenBackend,
+    sess: &Session,
+) -> rustc_codegen_ssa::back::write::TargetMachineFactoryFn<crate::driver::WzCodegenBackend> {
+    let is_pure_rlib = !sess.opts.test
+        && !sess.opts.crate_types.is_empty()
+        && non_rlib_crate_types(&sess.opts.crate_types).is_empty();
+    let tm = backend.make_target_machine_for_crate(sess, is_pure_rlib);
+    std::sync::Arc::new(
+        move |_dcx: rustc_errors::DiagCtxtHandle<'_>,
+              _cfg: rustc_codegen_ssa::back::write::TargetMachineFactoryConfig| {
+            tm.clone()
+        },
+    )
+}
+
+/// Invokes `<WzCodegenBackend as WriteBackendMethods>::target_machine_factory`
+/// across both `rustc 1.101` (3-arg) and `rustc >= 1.102` (2-arg).
+pub(crate) fn invoke_target_machine_factory(
+    backend: &crate::driver::WzCodegenBackend,
+    sess: &Session,
+) -> rustc_codegen_ssa::back::write::TargetMachineFactoryFn<crate::driver::WzCodegenBackend> {
+    use rustc_codegen_ssa::traits::WriteBackendMethods;
+    #[cfg(wz_rustc_ge_1_102)]
+    {
+        <crate::driver::WzCodegenBackend as WriteBackendMethods>::target_machine_factory(
+            backend, sess,
+        )
+    }
+    #[cfg(not(wz_rustc_ge_1_102))]
+    {
+        <crate::driver::WzCodegenBackend as WriteBackendMethods>::target_machine_factory(
+            backend,
+            sess,
+            sess.opts.optimize,
+        )
+    }
+}
+
 /// Translates a `rustc` [`Target`] into the authoritative [`wz_target::TargetSpec`].
 pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
     let arch = match target.arch {

@@ -26,14 +26,14 @@ From the repository root, use [rustup](https://rustup.rs/) to install the
 toolchain used for the compiler backend.
 
 ```sh
-rustup toolchain install nightly-2026-11-13 --component rustc-dev --component llvm-tools --component rust-src
+rustup toolchain install 1.101.0 --component rustc-dev --component llvm-tools --component rust-src
 ```
 
 You can run a test without installing Whizzler. This example checks that
 the depot can read back a unit ledger record it wrote.
 
 ```sh
-rustup run nightly-2026-11-13 cargo test --locked -p whizzler-depot --lib ledger_round_trip_preserves_every_character
+rustup run 1.101.0 cargo test --locked -p whizzler-depot --lib ledger_round_trip_preserves_every_character
 ```
 
 Look for `ledger_round_trip_preserves_every_character ... ok` in the output. Replace the last argument

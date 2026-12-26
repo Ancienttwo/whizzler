@@ -945,7 +945,11 @@ fn objdump_path() -> Option<PathBuf> {
                 .filter(|p| {
                     p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("nightly-2026-11-13"))
+                        .is_some_and(|n| {
+                            n.starts_with("1.101.0")
+                                || n.starts_with("stable")
+                                || n.starts_with("nightly-2026-11-13")
+                        })
                 })
                 .map(|p| p.join("lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump"))
                 .filter(|p| p.exists())

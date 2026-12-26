@@ -50,8 +50,14 @@ fn nightly_rustc_path() -> PathBuf {
             return p;
         }
     }
+    if let Some(rustc) = option_env!("WZ_MIR_BUILD_RUSTC") {
+        let p = PathBuf::from(rustc);
+        if p.is_file() {
+            return p;
+        }
+    }
     if let Ok(out) = Command::new("rustup")
-        .args(["which", "--toolchain", "nightly-2026-11-13", "rustc"])
+        .args(["which", "--toolchain", "1.101.0", "rustc"])
         .output()
         && out.status.success()
     {
@@ -90,7 +96,8 @@ enum Backend {
 fn rustc(backend: Backend, src: &Path, out: &Path, args: &[&str], ir_dir: Option<&Path>) -> Output {
     let mut cmd = Command::new(nightly_rustc_path());
     if backend == Backend::Wz {
-        cmd.arg(format!("-Zcodegen-backend={}", backend_dylib_path().display()));
+        cmd.arg(format!("-Zcodegen-backend={}", backend_dylib_path().display()))
+            .env("RUSTC_BOOTSTRAP", "1");
     }
     cmd.args(["--edition=2024", "-C", "codegen-units=1"])
         .args(args)

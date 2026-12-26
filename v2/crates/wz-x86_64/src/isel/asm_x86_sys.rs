@@ -32,6 +32,13 @@ pub enum SysAsmInst {
     XbeginNext,
     /// `setcc r/m8` (`0F 9x /0`).
     SetCc { cc_opcode: u8, dst: AsmOperand },
+    /// `cmovcc dst(16/32/64), src(r/m16/32/64)` (`[66] [REX] 0F 4x /r`).
+    CmovCc {
+        cc_opcode: u8,
+        size: GprSize,
+        dst: AsmRegRef,
+        src: AsmOperand,
+    },
     /// `movzx dst(32/64), src(8/16)` (`0F B6 /r` or `0F B7 /r`).
     Movzx {
         dst: AsmRegRef,
@@ -165,6 +172,10 @@ pub(super) fn collect_sys_literal_fixed_regs(
             out_gprs.insert(preg_gpr(Gpr::Rax));
         }
         SysAsmInst::SetCc { dst, .. } => rec_op(dst, out_gprs, out_vec_banks),
+        SysAsmInst::CmovCc { dst, src, .. } => {
+            rec_gpr(*dst, out_gprs);
+            rec_op(src, out_gprs, out_vec_banks);
+        }
         SysAsmInst::Movzx { dst, src, .. } => {
             rec_gpr(*dst, out_gprs);
             rec_op(src, out_gprs, out_vec_banks);
@@ -305,6 +316,55 @@ pub(super) fn try_parse_sys_statement(
         } else {
             (raw_operands[0], raw_operands[1])
         };
+
+        if let Some((cc_opcode, cmov_sz)) = parse_cmovcc_opcode(mnem) {
+            let dst = parse_operand(dst_s, att_syntax, slots)?;
+            let src = parse_operand(src_s, att_syntax, slots)?;
+            let AsmOperand::Reg {
+                reg: d_r,
+                size: d_sz,
+            } = dst
+            else {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{mnem}` requires 16/32/64-bit GPR destination"
+                )));
+            };
+            let eff_sz = att_size.or(cmov_sz).unwrap_or(d_sz);
+            if eff_sz == GprSize::B8 || d_sz != eff_sz {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{mnem}` requires matching 16/32/64-bit operands"
+                )));
+            }
+            match src {
+                AsmOperand::Reg { size: s_sz, .. } => {
+                    if s_sz != eff_sz {
+                        return Err(CodegenError::unsupported(&format!(
+                            "`{mnem}` operand size mismatch"
+                        )));
+                    }
+                }
+                AsmOperand::MemBaseDisp { size: m_sz, .. } => {
+                    if let Some(ms) = m_sz
+                        && ms != eff_sz
+                    {
+                        return Err(CodegenError::unsupported(&format!(
+                            "`{mnem}` memory operand size mismatch"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(CodegenError::unsupported(&format!(
+                        "`{mnem}` requires GPR or memory source"
+                    )));
+                }
+            }
+            return Ok(Some(SysAsmInst::CmovCc {
+                cc_opcode,
+                size: eff_sz,
+                dst: d_r,
+                src,
+            }));
+        }
 
         if mnem == "movzx" {
             let dst = parse_operand(dst_s, att_syntax, slots)?;
@@ -550,6 +610,42 @@ pub(super) fn try_parse_sys_statement(
     Ok(None)
 }
 
+fn parse_cmovcc_exact(mnem: &str) -> Option<u8> {
+    match mnem {
+        "cmovo" => Some(0x40),
+        "cmovno" => Some(0x41),
+        "cmovb" | "cmovc" | "cmovnae" => Some(0x42),
+        "cmovae" | "cmovnb" | "cmovnc" => Some(0x43),
+        "cmove" | "cmovz" => Some(0x44),
+        "cmovne" | "cmovnz" => Some(0x45),
+        "cmovbe" | "cmovna" => Some(0x46),
+        "cmova" | "cmovnbe" => Some(0x47),
+        "cmovs" => Some(0x48),
+        "cmovns" => Some(0x49),
+        "cmovp" | "cmovpe" => Some(0x4A),
+        "cmovnp" | "cmovpo" => Some(0x4B),
+        "cmovl" | "cmovnge" => Some(0x4C),
+        "cmovge" | "cmovnl" => Some(0x4D),
+        "cmovle" | "cmovng" => Some(0x4E),
+        "cmovg" | "cmovnle" => Some(0x4F),
+        _ => None,
+    }
+}
+
+fn parse_cmovcc_opcode(mnem: &str) -> Option<(u8, Option<GprSize>)> {
+    if let Some(op) = parse_cmovcc_exact(mnem) {
+        return Some((op, None));
+    }
+    let (stem, last) = mnem.split_at_checked(mnem.len().checked_sub(1)?)?;
+    let sz = match last {
+        "w" => GprSize::B16,
+        "l" => GprSize::B32,
+        "q" => GprSize::B64,
+        _ => return None,
+    };
+    parse_cmovcc_exact(stem).map(|op| (op, Some(sz)))
+}
+
 fn parse_setcc_opcode(mnem: &str) -> Option<u8> {
     match mnem {
         "seto" => Some(0x90),
@@ -638,6 +734,36 @@ pub(super) fn emit_sys_asm(
                 ));
             }
         },
+        SysAsmInst::CmovCc {
+            cc_opcode,
+            size,
+            dst,
+            src,
+        } => {
+            let d = resolve_gpr(*dst)?;
+            if *size == GprSize::B16 {
+                enc.emit_raw(&[0x66]);
+            }
+            let w = *size == GprSize::B64;
+            match *src {
+                AsmOperand::Reg { reg, .. } => {
+                    let s = resolve_gpr(reg)?;
+                    emit_rex_if_needed(enc, w, d.high_bit(), false, s.high_bit(), false);
+                    enc.emit_raw(&[0x0F, *cc_opcode, 0xC0 | (d.low3() << 3) | s.low3()]);
+                }
+                AsmOperand::MemBaseDisp { base, disp, .. } => {
+                    let b = resolve_gpr(base)?;
+                    emit_rex_if_needed(enc, w, d.high_bit(), false, b.high_bit(), false);
+                    enc.emit_raw(&[0x0F, *cc_opcode]);
+                    emit_mem_modrm(enc, d.low3(), b, disp);
+                }
+                _ => {
+                    return Err(CodegenError::unsupported(
+                        "`cmovcc` requires GPR or memory source",
+                    ));
+                }
+            }
+        }
         SysAsmInst::Movzx {
             dst,
             dst_size,
@@ -1158,5 +1284,147 @@ mod tests {
                 .expect("emit_function on x86_64_v4 failed");
             assert!(!emitted.bytes.is_empty());
         }
+    }
+
+    fn parse_and_emit_syntax(stmt: &str, att_syntax: bool) -> Result<Vec<u8>, crate::CodegenError> {
+        let mut split = stmt.len();
+        for (i, ch) in stmt.char_indices() {
+            if ch.is_whitespace() {
+                split = i;
+                break;
+            }
+        }
+        let mnem = stmt[..split].to_ascii_lowercase();
+        let rest = stmt[split..].trim();
+        let raw_ops: Vec<&str> = if rest.is_empty() {
+            Vec::new()
+        } else {
+            rest.split(',').map(str::trim).collect()
+        };
+        let inst = try_parse_ext_statement(
+            &mnem,
+            None,
+            &raw_ops,
+            AsmPrefixes::default(),
+            att_syntax,
+            &[],
+        )?
+        .expect("expected ext asm inst");
+        let mut asm = Assembler::new();
+        let mut rg = |r: AsmRegRef| match r {
+            AsmRegRef::Fixed(g) => Ok(g),
+            AsmRegRef::Op(_) => unreachable!(),
+        };
+        let mut rv = |v: AsmVecRegRef| match v {
+            AsmVecRegRef::Fixed(vr) => Ok(vr),
+            AsmVecRegRef::Op(_) => unreachable!(),
+        };
+        emit_ext_asm(&mut asm, &mut rg, &mut rv, &inst)?;
+        Ok(asm.encoder().bytes().to_vec())
+    }
+
+    #[test]
+    fn cmovcc_all_conditions_sizes_mem_att_and_fail_closed() {
+        // Every Intel/AT&T condition alias maps to the exact `0F 4x` opcode.
+        let cc_cases: &[(&str, u8)] = &[
+            ("cmovo", 0x40),
+            ("cmovno", 0x41),
+            ("cmovb", 0x42),
+            ("cmovc", 0x42),
+            ("cmovnae", 0x42),
+            ("cmovae", 0x43),
+            ("cmovnb", 0x43),
+            ("cmovnc", 0x43),
+            ("cmove", 0x44),
+            ("cmovz", 0x44),
+            ("cmovne", 0x45),
+            ("cmovnz", 0x45),
+            ("cmovbe", 0x46),
+            ("cmovna", 0x46),
+            ("cmova", 0x47),
+            ("cmovnbe", 0x47),
+            ("cmovs", 0x48),
+            ("cmovns", 0x49),
+            ("cmovp", 0x4A),
+            ("cmovpe", 0x4A),
+            ("cmovnp", 0x4B),
+            ("cmovpo", 0x4B),
+            ("cmovl", 0x4C),
+            ("cmovnge", 0x4C),
+            ("cmovge", 0x4D),
+            ("cmovnl", 0x4D),
+            ("cmovle", 0x4E),
+            ("cmovng", 0x4E),
+            ("cmovg", 0x4F),
+            ("cmovnle", 0x4F),
+        ];
+        for &(mnem, op) in cc_cases {
+            // 32-bit: `cmovcc eax, ecx` -> `0F op C1`
+            assert_eq!(
+                parse_and_emit_one(&format!("{mnem} eax, ecx")).unwrap(),
+                vec![0x0F, op, 0xC1],
+                "32-bit {mnem}"
+            );
+            // 64-bit: `cmovcc rax, rcx` -> `48 0F op C1`
+            assert_eq!(
+                parse_and_emit_one(&format!("{mnem} rax, rcx")).unwrap(),
+                vec![0x48, 0x0F, op, 0xC1],
+                "64-bit {mnem}"
+            );
+            // 16-bit: `cmovcc ax, cx` -> `66 0F op C1`
+            assert_eq!(
+                parse_and_emit_one(&format!("{mnem} ax, cx")).unwrap(),
+                vec![0x66, 0x0F, op, 0xC1],
+                "16-bit {mnem}"
+            );
+        }
+
+        // High GPRs (REX.R / REX.B) and memory forms (SIB for rsp, disp8=0 for rbp).
+        assert_eq!(
+            parse_and_emit_one("cmovz r8d, r9d").unwrap(),
+            vec![0x45, 0x0F, 0x44, 0xC1]
+        );
+        assert_eq!(
+            parse_and_emit_one("cmovnz r10, qword ptr [r11 + 8]").unwrap(),
+            vec![0x4D, 0x0F, 0x45, 0x53, 0x08]
+        );
+        assert_eq!(
+            parse_and_emit_one("cmovz eax, dword ptr [rsp]").unwrap(),
+            vec![0x0F, 0x44, 0x04, 0x24]
+        );
+        assert_eq!(
+            parse_and_emit_one("cmovz ax, word ptr [rbp]").unwrap(),
+            vec![0x66, 0x0F, 0x44, 0x45, 0x00]
+        );
+
+        // AT&T syntax (reversed operands, optional w/l/q suffix, including `cmovll`/`cmovbq`).
+        assert_eq!(
+            parse_and_emit_syntax("cmovzq %rcx, %rax", true).unwrap(),
+            vec![0x48, 0x0F, 0x44, 0xC1]
+        );
+        assert_eq!(
+            parse_and_emit_syntax("cmovzl %ecx, %eax", true).unwrap(),
+            vec![0x0F, 0x44, 0xC1]
+        );
+        assert_eq!(
+            parse_and_emit_syntax("cmovzw %cx, %ax", true).unwrap(),
+            vec![0x66, 0x0F, 0x44, 0xC1]
+        );
+        assert_eq!(
+            parse_and_emit_syntax("cmovll %ecx, %eax", true).unwrap(),
+            vec![0x0F, 0x4C, 0xC1]
+        );
+        assert_eq!(
+            parse_and_emit_syntax("cmovbq 8(%r11), %r10", true).unwrap(),
+            vec![0x4D, 0x0F, 0x42, 0x53, 0x08]
+        );
+
+        // Fail-closed on invalid operand sizes / forms.
+        assert!(parse_and_emit_one("cmovz al, cl").is_err());
+        assert!(parse_and_emit_one("cmovz rax, ecx").is_err());
+        assert!(parse_and_emit_one("cmovz rax, 1").is_err());
+        assert!(parse_and_emit_one("cmovz [rax], rbx").is_err());
+        assert!(parse_and_emit_one("cmovz rax, dword ptr [rbx]").is_err());
+        assert!(parse_and_emit_syntax("cmovzq %ecx, %eax", true).is_err());
     }
 }
