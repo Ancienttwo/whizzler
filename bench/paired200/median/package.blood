@@ -1,0 +1,4 @@
+Package {
+    name: "median",
+    entry: "bench.main",
+}

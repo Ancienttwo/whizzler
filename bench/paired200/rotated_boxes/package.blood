@@ -1,0 +1,4 @@
+Package {
+    name: "rotated_boxes",
+    entry: "bench.main",
+}

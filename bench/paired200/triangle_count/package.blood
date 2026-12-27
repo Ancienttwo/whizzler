@@ -1,0 +1,4 @@
+Package {
+    name: "triangle_count",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "naive_bayes",
+    entry: "bench.main",
+}

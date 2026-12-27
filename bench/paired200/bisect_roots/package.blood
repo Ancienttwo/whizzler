@@ -1,0 +1,4 @@
+Package {
+    name: "bisect_roots",
+    entry: "bench.main",
+}

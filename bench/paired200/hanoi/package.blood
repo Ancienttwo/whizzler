@@ -1,0 +1,4 @@
+Package {
+    name: "hanoi",
+    entry: "bench.main",
+}

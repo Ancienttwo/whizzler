@@ -1,0 +1,4 @@
+Package {
+    name: "set_cover",
+    entry: "bench.main",
+}

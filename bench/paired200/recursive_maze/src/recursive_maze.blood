@@ -1,0 +1,90 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn digest(a: Vec<i64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, a[idx(i)])
+    }
+    h
+}
+
+fn step4(i: i64, d: i64, n: i64) -> i64 {
+    if d == 0 && i % n < n - 1 {
+        return i + 1
+    }
+    if d == 1 && i < n * n - n {
+        return i + n
+    }
+    if d == 2 && i % n > 0 {
+        return i - 1
+    }
+    if d == 3 && i >= n {
+        return i - n
+    }
+    -1
+}
+
+fn carve(mut a: Vec<i64>, i: i64, s: i64) {
+    let t = next(s)
+    a[idx(i)] = 16
+    for j in 0i64..4 {
+        let d = (j + t) % 4
+        let v = step4(i, d, 32)
+        if v >= 0 && a[idx(v)] == 0 {
+            a[idx(i)] |= 1 << d
+            carve(mut a, v, t + j)
+        }
+    }
+}
+
+fn case_recursive_maze(seed: i64) -> i64 {
+    let a = ints(1024, 0)
+    carve(mut a, seed % 1024, seed)
+    digest(a, 1024)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_recursive_maze(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

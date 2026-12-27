@@ -1,0 +1,4 @@
+Package {
+    name: "falling_sand",
+    entry: "bench.main",
+}

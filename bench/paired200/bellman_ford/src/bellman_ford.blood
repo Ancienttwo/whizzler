@@ -1,0 +1,87 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn digest(a: Vec<i64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, a[idx(i)])
+    }
+    h
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+fn case_bellman_ford(seed: i64) -> i64 {
+    let weights = samples(seed, 4096, 99)
+    let g = ints(256, 100000)
+    g[idx(0)] = 0
+    for _pass in 1i64..256 {
+        let changed = false
+        for i in 0i64..4096 {
+            let u = i % 256
+            let v = (u + 1 + i / 256 * 13) % 256
+            let alt = g[idx(u)] + weights[idx(i)] + 1
+            if g[idx(v)] > alt {
+                g[idx(v)] = alt
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    digest(g, 256)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_bellman_ford(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

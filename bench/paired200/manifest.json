@@ -1,0 +1,1602 @@
+[
+  {
+    "name": "mandelbrot",
+    "suite": "A",
+    "suite_id": 1,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "julia",
+    "suite": "A",
+    "suite_id": 2,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "burning_ship",
+    "suite": "A",
+    "suite_id": 3,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "newton",
+    "suite": "A",
+    "suite_id": 4,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "mandelbulb",
+    "suite": "A",
+    "suite_id": 5,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "sierpinski",
+    "suite": "A",
+    "suite_id": 6,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "koch_snowflake",
+    "suite": "A",
+    "suite_id": 7,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "validation"
+  },
+  {
+    "name": "dragon",
+    "suite": "A",
+    "suite_id": 8,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "validation"
+  },
+  {
+    "name": "barnsley_fern",
+    "suite": "A",
+    "suite_id": 9,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "fractal_tree",
+    "suite": "A",
+    "suite_id": 10,
+    "category": "Fractals",
+    "topic": "a_fractals",
+    "split": "tuning"
+  },
+  {
+    "name": "boids",
+    "suite": "A",
+    "suite_id": 11,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "murmuration",
+    "suite": "A",
+    "suite_id": 12,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "ant_colony",
+    "suite": "A",
+    "suite_id": 13,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "validation"
+  },
+  {
+    "name": "particle_swarm",
+    "suite": "A",
+    "suite_id": 14,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "predator_prey",
+    "suite": "A",
+    "suite_id": 15,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "validation"
+  },
+  {
+    "name": "bee_colony",
+    "suite": "A",
+    "suite_id": 16,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "firefly",
+    "suite": "A",
+    "suite_id": 17,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "physarum",
+    "suite": "A",
+    "suite_id": 18,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "vicsek",
+    "suite": "A",
+    "suite_id": 19,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "game_of_life",
+    "suite": "A",
+    "suite_id": 20,
+    "category": "Swarms & Cellular Automata",
+    "topic": "b_swarms",
+    "split": "tuning"
+  },
+  {
+    "name": "bfs",
+    "suite": "A",
+    "suite_id": 21,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "dfs",
+    "suite": "A",
+    "suite_id": 22,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "dijkstra",
+    "suite": "A",
+    "suite_id": 23,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "astar",
+    "suite": "A",
+    "suite_id": 24,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "bidirectional_bfs",
+    "suite": "A",
+    "suite_id": 25,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "bellman_ford",
+    "suite": "A",
+    "suite_id": 26,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "validation"
+  },
+  {
+    "name": "floyd_warshall",
+    "suite": "A",
+    "suite_id": 27,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "validation"
+  },
+  {
+    "name": "jump_point",
+    "suite": "A",
+    "suite_id": 28,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "prim",
+    "suite": "A",
+    "suite_id": 29,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "kruskal",
+    "suite": "A",
+    "suite_id": 30,
+    "category": "Graphs",
+    "topic": "c_graphs",
+    "split": "tuning"
+  },
+  {
+    "name": "n_queens",
+    "suite": "A",
+    "suite_id": 31,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "sudoku",
+    "suite": "A",
+    "suite_id": 32,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "hanoi",
+    "suite": "A",
+    "suite_id": 33,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "validation"
+  },
+  {
+    "name": "knights_tour",
+    "suite": "A",
+    "suite_id": 34,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "fibonacci",
+    "suite": "A",
+    "suite_id": 35,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "validation"
+  },
+  {
+    "name": "ackermann",
+    "suite": "A",
+    "suite_id": 36,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "alpha_beta",
+    "suite": "A",
+    "suite_id": 37,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "dancing_links",
+    "suite": "A",
+    "suite_id": 38,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "recursive_maze",
+    "suite": "A",
+    "suite_id": 39,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "traveling_salesman",
+    "suite": "A",
+    "suite_id": 40,
+    "category": "Recursion & Search",
+    "topic": "d_recursion",
+    "split": "tuning"
+  },
+  {
+    "name": "n_body",
+    "suite": "A",
+    "suite_id": 41,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "barnes_hut",
+    "suite": "A",
+    "suite_id": 42,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "sph",
+    "suite": "A",
+    "suite_id": 43,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "verlet_cloth",
+    "suite": "A",
+    "suite_id": 44,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "lattice_boltzmann",
+    "suite": "A",
+    "suite_id": 45,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "molecular_dynamics",
+    "suite": "A",
+    "suite_id": 46,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "validation"
+  },
+  {
+    "name": "falling_sand",
+    "suite": "A",
+    "suite_id": 47,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "spring_mass",
+    "suite": "A",
+    "suite_id": 48,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "double_pendulum",
+    "suite": "A",
+    "suite_id": 49,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "tuning"
+  },
+  {
+    "name": "particle_collision",
+    "suite": "A",
+    "suite_id": 50,
+    "category": "Physics",
+    "topic": "e_physics",
+    "split": "validation"
+  },
+  {
+    "name": "ray_tracing",
+    "suite": "A",
+    "suite_id": 51,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "path_tracing",
+    "suite": "A",
+    "suite_id": 52,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "ray_marching",
+    "suite": "A",
+    "suite_id": 53,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "rasterization",
+    "suite": "A",
+    "suite_id": 54,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "marching_cubes",
+    "suite": "A",
+    "suite_id": 55,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "perlin",
+    "suite": "A",
+    "suite_id": 56,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "validation"
+  },
+  {
+    "name": "simplex",
+    "suite": "A",
+    "suite_id": 57,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "validation"
+  },
+  {
+    "name": "voronoi",
+    "suite": "A",
+    "suite_id": 58,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "delaunay",
+    "suite": "A",
+    "suite_id": 59,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "bvh",
+    "suite": "A",
+    "suite_id": 60,
+    "category": "Graphics & Geometry",
+    "topic": "f_graphics",
+    "split": "tuning"
+  },
+  {
+    "name": "quicksort",
+    "suite": "A",
+    "suite_id": 61,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "merge_sort",
+    "suite": "A",
+    "suite_id": 62,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "heap_sort",
+    "suite": "A",
+    "suite_id": 63,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "radix_sort",
+    "suite": "A",
+    "suite_id": 64,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "validation"
+  },
+  {
+    "name": "timsort",
+    "suite": "A",
+    "suite_id": 65,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "bitonic_sort",
+    "suite": "A",
+    "suite_id": 66,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "shell_sort",
+    "suite": "A",
+    "suite_id": 67,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "counting_sort",
+    "suite": "A",
+    "suite_id": 68,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "validation"
+  },
+  {
+    "name": "quickselect",
+    "suite": "A",
+    "suite_id": 69,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "binary_search",
+    "suite": "A",
+    "suite_id": 70,
+    "category": "Sorting & Selection",
+    "topic": "g_sorting",
+    "split": "tuning"
+  },
+  {
+    "name": "levenshtein",
+    "suite": "A",
+    "suite_id": 71,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "lcs",
+    "suite": "A",
+    "suite_id": 72,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "smith_waterman",
+    "suite": "A",
+    "suite_id": 73,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "needleman_wunsch",
+    "suite": "A",
+    "suite_id": 74,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "dynamic_time_warping",
+    "suite": "A",
+    "suite_id": 75,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "knapsack",
+    "suite": "A",
+    "suite_id": 76,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "validation"
+  },
+  {
+    "name": "matrix_chain",
+    "suite": "A",
+    "suite_id": 77,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "validation"
+  },
+  {
+    "name": "kmp",
+    "suite": "A",
+    "suite_id": 78,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "aho_corasick",
+    "suite": "A",
+    "suite_id": 79,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "boyer_moore",
+    "suite": "A",
+    "suite_id": 80,
+    "category": "Sequences & Dynamic Programming",
+    "topic": "h_sequences",
+    "split": "tuning"
+  },
+  {
+    "name": "gemm",
+    "suite": "A",
+    "suite_id": 81,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "fft",
+    "suite": "A",
+    "suite_id": 82,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "dct",
+    "suite": "A",
+    "suite_id": 83,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "gaussian_elimination",
+    "suite": "A",
+    "suite_id": 84,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "lu",
+    "suite": "A",
+    "suite_id": 85,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "cholesky",
+    "suite": "A",
+    "suite_id": 86,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "jacobi",
+    "suite": "A",
+    "suite_id": 87,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "validation"
+  },
+  {
+    "name": "gauss_seidel",
+    "suite": "A",
+    "suite_id": 88,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "validation"
+  },
+  {
+    "name": "monte_carlo_pi",
+    "suite": "A",
+    "suite_id": 89,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "sieve",
+    "suite": "A",
+    "suite_id": 90,
+    "category": "Numerics & Linear Algebra",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "gaussian_blur",
+    "suite": "A",
+    "suite_id": 91,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "sobel",
+    "suite": "A",
+    "suite_id": 92,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "canny",
+    "suite": "A",
+    "suite_id": 93,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "median",
+    "suite": "A",
+    "suite_id": 94,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "flood_fill",
+    "suite": "A",
+    "suite_id": 95,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "seam_carving",
+    "suite": "A",
+    "suite_id": 96,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "gray_scott",
+    "suite": "A",
+    "suite_id": 97,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "validation"
+  },
+  {
+    "name": "wave_function_collapse",
+    "suite": "A",
+    "suite_id": 98,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "hydraulic_erosion",
+    "suite": "A",
+    "suite_id": 99,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "tuning"
+  },
+  {
+    "name": "diamond_square",
+    "suite": "A",
+    "suite_id": 100,
+    "category": "Image Processing & Terrain",
+    "topic": "j_images",
+    "split": "validation"
+  },
+  {
+    "name": "fenwick",
+    "suite": "B",
+    "suite_id": 1,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "segment_min",
+    "suite": "B",
+    "suite_id": 2,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "prefix_trie",
+    "suite": "B",
+    "suite_id": 3,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "validation"
+  },
+  {
+    "name": "disjoint_sets",
+    "suite": "B",
+    "suite_id": 4,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "window_max",
+    "suite": "B",
+    "suite_id": 5,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "open_counter",
+    "suite": "B",
+    "suite_id": 6,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "lru_cache",
+    "suite": "B",
+    "suite_id": 7,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "validation"
+  },
+  {
+    "name": "rank_tree",
+    "suite": "B",
+    "suite_id": 8,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "event_heap",
+    "suite": "B",
+    "suite_id": 9,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "sparse_table",
+    "suite": "B",
+    "suite_id": 10,
+    "category": "Data Structures",
+    "topic": "a_structures",
+    "split": "tuning"
+  },
+  {
+    "name": "z_search",
+    "suite": "B",
+    "suite_id": 11,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "manacher",
+    "suite": "B",
+    "suite_id": 12,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "validation"
+  },
+  {
+    "name": "glob_match",
+    "suite": "B",
+    "suite_id": 13,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "burrows_wheeler",
+    "suite": "B",
+    "suite_id": 14,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "lzss",
+    "suite": "B",
+    "suite_id": 15,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "validation"
+  },
+  {
+    "name": "move_to_front",
+    "suite": "B",
+    "suite_id": 16,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "packbits",
+    "suite": "B",
+    "suite_id": 17,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "csv_scan",
+    "suite": "B",
+    "suite_id": 18,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "utf8_decode",
+    "suite": "B",
+    "suite_id": 19,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "parenthesis_span",
+    "suite": "B",
+    "suite_id": 20,
+    "category": "Text & Compression",
+    "topic": "b_text",
+    "split": "tuning"
+  },
+  {
+    "name": "critical_path",
+    "suite": "B",
+    "suite_id": 21,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "strong_components",
+    "suite": "B",
+    "suite_id": 22,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "bridges",
+    "suite": "B",
+    "suite_id": 23,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "validation"
+  },
+  {
+    "name": "bipartite_matching",
+    "suite": "B",
+    "suite_id": 24,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "max_flow",
+    "suite": "B",
+    "suite_id": 25,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "validation"
+  },
+  {
+    "name": "pagerank",
+    "suite": "B",
+    "suite_id": 26,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "greedy_coloring",
+    "suite": "B",
+    "suite_id": 27,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "triangle_count",
+    "suite": "B",
+    "suite_id": 28,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "reachability",
+    "suite": "B",
+    "suite_id": 29,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "euler_circuit",
+    "suite": "B",
+    "suite_id": 30,
+    "category": "Networks",
+    "topic": "c_networks",
+    "split": "tuning"
+  },
+  {
+    "name": "stable_matching",
+    "suite": "B",
+    "suite_id": 31,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "hungarian",
+    "suite": "B",
+    "suite_id": 32,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "validation"
+  },
+  {
+    "name": "interval_profit",
+    "suite": "B",
+    "suite_id": 33,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "first_fit",
+    "suite": "B",
+    "suite_id": 34,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "coin_change",
+    "suite": "B",
+    "suite_id": 35,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "rod_cut",
+    "suite": "B",
+    "suite_id": 36,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "validation"
+  },
+  {
+    "name": "optimal_bst",
+    "suite": "B",
+    "suite_id": 37,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "set_cover",
+    "suite": "B",
+    "suite_id": 38,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "job_deadlines",
+    "suite": "B",
+    "suite_id": 39,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "flow_shop",
+    "suite": "B",
+    "suite_id": 40,
+    "category": "Planning & Scheduling",
+    "topic": "d_planning",
+    "split": "tuning"
+  },
+  {
+    "name": "bollinger",
+    "suite": "B",
+    "suite_id": 41,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "rsi",
+    "suite": "B",
+    "suite_id": 42,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "macd",
+    "suite": "B",
+    "suite_id": 43,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "volume_bars",
+    "suite": "B",
+    "suite_id": 44,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "drawdown",
+    "suite": "B",
+    "suite_id": 45,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "trailing_stop",
+    "suite": "B",
+    "suite_id": 46,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "validation"
+  },
+  {
+    "name": "fifo_pnl",
+    "suite": "B",
+    "suite_id": 47,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "validation"
+  },
+  {
+    "name": "order_book",
+    "suite": "B",
+    "suite_id": 48,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "rolling_beta",
+    "suite": "B",
+    "suite_id": 49,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "grid_strategies",
+    "suite": "B",
+    "suite_id": 50,
+    "category": "Markets & Backtesting",
+    "topic": "e_markets",
+    "split": "tuning"
+  },
+  {
+    "name": "fir",
+    "suite": "B",
+    "suite_id": 51,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "biquad",
+    "suite": "B",
+    "suite_id": 52,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "resample",
+    "suite": "B",
+    "suite_id": 53,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "pitch_lag",
+    "suite": "B",
+    "suite_id": 54,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "haar",
+    "suite": "B",
+    "suite_id": 55,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "validation"
+  },
+  {
+    "name": "goertzel",
+    "suite": "B",
+    "suite_id": 56,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "adpcm",
+    "suite": "B",
+    "suite_id": 57,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "validation"
+  },
+  {
+    "name": "echo_cancel",
+    "suite": "B",
+    "suite_id": 58,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "compressor",
+    "suite": "B",
+    "suite_id": 59,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "reverb",
+    "suite": "B",
+    "suite_id": 60,
+    "category": "Signal Processing",
+    "topic": "f_signals",
+    "split": "tuning"
+  },
+  {
+    "name": "traffic_ring",
+    "suite": "B",
+    "suite_id": 61,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "sandpile",
+    "suite": "B",
+    "suite_id": 62,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "forest_fire",
+    "suite": "B",
+    "suite_id": 63,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "validation"
+  },
+  {
+    "name": "epidemic",
+    "suite": "B",
+    "suite_id": 64,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "diffusion_walk",
+    "suite": "B",
+    "suite_id": 65,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "ising",
+    "suite": "B",
+    "suite_id": 66,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "coupled_phases",
+    "suite": "B",
+    "suite_id": 67,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "queue_servers",
+    "suite": "B",
+    "suite_id": 68,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "pid_plant",
+    "suite": "B",
+    "suite_id": 69,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "tuning"
+  },
+  {
+    "name": "string_wave",
+    "suite": "B",
+    "suite_id": 70,
+    "category": "Simulation & Control",
+    "topic": "g_simulation",
+    "split": "validation"
+  },
+  {
+    "name": "kmeans",
+    "suite": "B",
+    "suite_id": 71,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "k_neighbors",
+    "suite": "B",
+    "suite_id": 72,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "perceptron",
+    "suite": "B",
+    "suite_id": 73,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "ridge_regression",
+    "suite": "B",
+    "suite_id": 74,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "som",
+    "suite": "B",
+    "suite_id": 75,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "decision_stump",
+    "suite": "B",
+    "suite_id": 76,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "dbscan",
+    "suite": "B",
+    "suite_id": 77,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "validation"
+  },
+  {
+    "name": "viterbi",
+    "suite": "B",
+    "suite_id": 78,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "validation"
+  },
+  {
+    "name": "naive_bayes",
+    "suite": "B",
+    "suite_id": 79,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "matrix_factor",
+    "suite": "B",
+    "suite_id": 80,
+    "category": "Machine Learning",
+    "topic": "h_learning",
+    "split": "tuning"
+  },
+  {
+    "name": "sparse_matvec",
+    "suite": "B",
+    "suite_id": 81,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "conjugate_gradient",
+    "suite": "B",
+    "suite_id": 82,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "thomas",
+    "suite": "B",
+    "suite_id": 83,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "householder_qr",
+    "suite": "B",
+    "suite_id": 84,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "validation"
+  },
+  {
+    "name": "natural_spline",
+    "suite": "B",
+    "suite_id": 85,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "validation"
+  },
+  {
+    "name": "simpson",
+    "suite": "B",
+    "suite_id": 86,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "lorenz_rk4",
+    "suite": "B",
+    "suite_id": 87,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "bisect_roots",
+    "suite": "B",
+    "suite_id": 88,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "barycentric",
+    "suite": "B",
+    "suite_id": 89,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "power_iteration",
+    "suite": "B",
+    "suite_id": 90,
+    "category": "Numerical Methods",
+    "topic": "i_numerics",
+    "split": "tuning"
+  },
+  {
+    "name": "point_in_polygon",
+    "suite": "B",
+    "suite_id": 91,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  },
+  {
+    "name": "hull",
+    "suite": "B",
+    "suite_id": 92,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "validation"
+  },
+  {
+    "name": "segment_intersections",
+    "suite": "B",
+    "suite_id": 93,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  },
+  {
+    "name": "line_clip",
+    "suite": "B",
+    "suite_id": 94,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "validation"
+  },
+  {
+    "name": "bezier_length",
+    "suite": "B",
+    "suite_id": 95,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  },
+  {
+    "name": "closest_pair",
+    "suite": "B",
+    "suite_id": 96,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  },
+  {
+    "name": "bresenham",
+    "suite": "B",
+    "suite_id": 97,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  },
+  {
+    "name": "simplify_path",
+    "suite": "B",
+    "suite_id": 98,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  },
+  {
+    "name": "rotated_boxes",
+    "suite": "B",
+    "suite_id": 99,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  },
+  {
+    "name": "hough_lines",
+    "suite": "B",
+    "suite_id": 100,
+    "category": "Computational Geometry",
+    "topic": "j_geometry",
+    "split": "tuning"
+  }
+]

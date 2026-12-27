@@ -1,0 +1,4 @@
+Package {
+    name: "fractal_tree",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "rsi",
+    entry: "bench.main",
+}

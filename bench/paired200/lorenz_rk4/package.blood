@@ -1,0 +1,4 @@
+Package {
+    name: "lorenz_rk4",
+    entry: "bench.main",
+}

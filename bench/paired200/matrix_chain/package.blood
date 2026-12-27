@@ -1,0 +1,4 @@
+Package {
+    name: "matrix_chain",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "disjoint_sets",
+    entry: "bench.main",
+}

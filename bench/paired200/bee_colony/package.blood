@@ -1,0 +1,4 @@
+Package {
+    name: "bee_colony",
+    entry: "bench.main",
+}

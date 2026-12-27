@@ -1,0 +1,4 @@
+Package {
+    name: "knights_tour",
+    entry: "bench.main",
+}

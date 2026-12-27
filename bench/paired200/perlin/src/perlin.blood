@@ -1,0 +1,74 @@
+namespace bench
+
+fn real(v: i64) -> f64 { v.to_f64() }
+fn bits(v: f64) -> i64 { v.to_bits().to_i64() }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn grad(i: i64, j: i64, x: f64, y: f64, s: i64) -> f64 {
+    let k = next(next(s + i * 137) + j * 101) % 4
+    (if k < 2 { x } else { -x }) + (if k % 2 == 0 { y } else { -y })
+}
+
+fn fade(x: f64) -> f64 {
+    x * x * x * (x * (6.0 * x - 15.0) + 10.0)
+}
+
+fn case_perlin(seed: i64) -> i64 {
+    let h: i64 = 0
+    for p in 0i64..16384 {
+        let i = p % 128 / 8
+        let j = p / 1024
+        let x = real(p % 8) / 8.0
+        let y = real(p / 128 % 8) / 8.0
+        let a = grad(i, j, x, y, seed)
+        let b = grad(i + 1, j, x - 1.0, y, seed)
+        let c = grad(i, j + 1, x, y - 1.0, seed)
+        let d = grad(i + 1, j + 1, x - 1.0, y - 1.0, seed)
+        let u = a + fade(x) * (b - a)
+        let v = c + fade(x) * (d - c)
+        h = mix(h, bits(u + fade(y) * (v - u)))
+    }
+    h
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_perlin(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

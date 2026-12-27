@@ -1,0 +1,118 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn digest(a: Vec<i64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, a[idx(i)])
+    }
+    h
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+// Minimum-cost square assignment using dual potentials and augmenting paths.
+fn case_hungarian(seed: i64) -> i64 {
+    let n: i64 = 112
+    let cost = samples(seed, n * n, 10000)
+    let u = ints(n + 1, 0)
+    let v = ints(n + 1, 0)
+    let p = ints(n + 1, 0)
+    let via = ints(n + 1, 0)
+    let seen = ints(n + 1, 0)
+    let slack = ints(n + 1, 0)
+    for i in 1i64..n + 1 {
+        p[idx(0)] = i
+        for k in 0i64..n + 1 {
+            seen[idx(k)] = 0
+            slack[idx(k)] = 10000000
+        }
+        let j: i64 = 0
+        while p[idx(j)] != 0 {
+            seen[idx(j)] = 1
+            let x = p[idx(j)]
+            let delta: i64 = 10000000
+            let best: i64 = 0
+            for k in 1i64..n + 1 {
+                if seen[idx(k)] == 0 {
+                    let reduced = cost[idx((x - 1) * n + k - 1)] - u[idx(x)] - v[idx(k)]
+                    if reduced < slack[idx(k)] {
+                        slack[idx(k)] = reduced
+                        via[idx(k)] = j
+                    }
+                    if slack[idx(k)] < delta {
+                        delta = slack[idx(k)]
+                        best = k
+                    }
+                }
+            }
+            for k in 0i64..n + 1 {
+                if seen[idx(k)] == 1 {
+                    u[idx(p[idx(k)])] += delta
+                    v[idx(k)] -= delta
+                } else {
+                    slack[idx(k)] -= delta
+                }
+            }
+            j = best
+        }
+        while j != 0 {
+            p[idx(j)] = p[idx(via[idx(j)])]
+            j = via[idx(j)]
+        }
+    }
+    mix(digest(p, n + 1), -v[idx(0)])
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_hungarian(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

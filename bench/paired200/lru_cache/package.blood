@@ -1,0 +1,4 @@
+Package {
+    name: "lru_cache",
+    entry: "bench.main",
+}

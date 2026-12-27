@@ -1,0 +1,4 @@
+Package {
+    name: "rank_tree",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "astar",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "echo_cancel",
+    entry: "bench.main",
+}

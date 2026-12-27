@@ -1,0 +1,4 @@
+Package {
+    name: "point_in_polygon",
+    entry: "bench.main",
+}

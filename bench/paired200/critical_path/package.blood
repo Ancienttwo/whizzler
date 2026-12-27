@@ -1,0 +1,4 @@
+Package {
+    name: "critical_path",
+    entry: "bench.main",
+}

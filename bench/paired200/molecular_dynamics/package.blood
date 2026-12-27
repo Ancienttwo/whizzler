@@ -1,0 +1,4 @@
+Package {
+    name: "molecular_dynamics",
+    entry: "bench.main",
+}

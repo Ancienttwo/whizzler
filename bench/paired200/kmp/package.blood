@@ -1,0 +1,4 @@
+Package {
+    name: "kmp",
+    entry: "bench.main",
+}

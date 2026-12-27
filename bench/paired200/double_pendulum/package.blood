@@ -1,0 +1,4 @@
+Package {
+    name: "double_pendulum",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "som",
+    entry: "bench.main",
+}

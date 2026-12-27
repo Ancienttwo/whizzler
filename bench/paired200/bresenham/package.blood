@@ -1,0 +1,4 @@
+Package {
+    name: "bresenham",
+    entry: "bench.main",
+}

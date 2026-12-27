@@ -1,0 +1,4 @@
+Package {
+    name: "gauss_seidel",
+    entry: "bench.main",
+}

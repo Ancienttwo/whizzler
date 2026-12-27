@@ -1,0 +1,4 @@
+Package {
+    name: "manacher",
+    entry: "bench.main",
+}

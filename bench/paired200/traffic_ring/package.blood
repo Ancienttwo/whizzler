@@ -1,0 +1,4 @@
+Package {
+    name: "traffic_ring",
+    entry: "bench.main",
+}

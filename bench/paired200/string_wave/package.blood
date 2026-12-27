@@ -1,0 +1,4 @@
+Package {
+    name: "string_wave",
+    entry: "bench.main",
+}

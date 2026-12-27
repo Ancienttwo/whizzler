@@ -1,0 +1,4 @@
+Package {
+    name: "lattice_boltzmann",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "ray_marching",
+    entry: "bench.main",
+}

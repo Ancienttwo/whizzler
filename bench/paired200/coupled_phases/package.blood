@@ -1,0 +1,4 @@
+Package {
+    name: "coupled_phases",
+    entry: "bench.main",
+}

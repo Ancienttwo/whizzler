@@ -1,0 +1,4 @@
+Package {
+    name: "diamond_square",
+    entry: "bench.main",
+}

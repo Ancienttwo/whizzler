@@ -1,0 +1,4 @@
+Package {
+    name: "hough_lines",
+    entry: "bench.main",
+}

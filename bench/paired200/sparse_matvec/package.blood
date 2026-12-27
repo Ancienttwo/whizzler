@@ -1,0 +1,4 @@
+Package {
+    name: "sparse_matvec",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "radix_sort",
+    entry: "bench.main",
+}

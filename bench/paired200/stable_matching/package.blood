@@ -1,0 +1,4 @@
+Package {
+    name: "stable_matching",
+    entry: "bench.main",
+}

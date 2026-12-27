@@ -1,0 +1,4 @@
+Package {
+    name: "conjugate_gradient",
+    entry: "bench.main",
+}

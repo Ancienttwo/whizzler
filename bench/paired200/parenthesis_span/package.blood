@@ -1,0 +1,4 @@
+Package {
+    name: "parenthesis_span",
+    entry: "bench.main",
+}

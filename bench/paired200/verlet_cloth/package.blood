@@ -1,0 +1,4 @@
+Package {
+    name: "verlet_cloth",
+    entry: "bench.main",
+}
