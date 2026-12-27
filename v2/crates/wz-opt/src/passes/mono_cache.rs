@@ -163,7 +163,7 @@ define_wire_reloc_kinds!(
         TlsGdX86: 0x010A,
         TlsIeX86: 0x010B,
         TlsLeX86: 0x010C,
-        TlsTlvX86: 0x010D,
+        TlsTlvX86: 0x010D, TlsLdX86: 0x010E, Dtpoff32X86: 0x010F,
     },
     arm64: {
         Arm64Branch26: 0x0200,

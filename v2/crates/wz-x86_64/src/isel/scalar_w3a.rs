@@ -1,6 +1,7 @@
 //! Atomic, control-flow, EH, and Wave 3A magic division/remainder scalar lowering helpers.
 
 use super::*;
+use wz_target::ObjectFormat;
 
 pub(super) fn lower_atomic_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ptr = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);

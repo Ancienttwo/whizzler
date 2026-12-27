@@ -30,7 +30,7 @@ use crate::isel::Lowered;
 use crate::regs::{CSR_FPR_PAIRS, CSR_GPR_PAIRS, is_callee_saved, pv, px};
 use crate::vcode::{MBase, MBlock, MKind, VCode};
 
-/// Threshold at which the prologue probes the stack (Darwin / Windows).
+/// Threshold at which the prologue probes the stack (Darwin / Windows / Linux).
 pub const PROBE_THRESHOLD: u64 = 4096;
 
 /// Maximum `locals_size` eligible for a frameless leaf frame (spec 05 §7.2).
@@ -238,11 +238,11 @@ impl FrameLayout {
         }
     }
 
-    /// Whether the prologue calls the platform stack-probe helper (`___chkstk_darwin` on Darwin,
-    /// `__chkstk` on Windows ARM64; Linux does not require explicit stack probing).
+    /// Whether the prologue probes the stack before allocating locals
+    /// (`___chkstk_darwin` on Darwin, `__chkstk` on Windows ARM64, and an inline
+    /// 4 KiB page-touch loop on Linux ELF64).
     pub fn needs_probe(&self) -> bool {
         !self.frameless
-            && self.os != Os::Linux
             && self.locals_size.saturating_add(u64::from(self.realign)) >= PROBE_THRESHOLD
     }
 

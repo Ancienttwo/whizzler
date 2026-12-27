@@ -165,6 +165,11 @@ pub const fn dwarf_reg_x86_64(reg: Gpr) -> u16 {
     }
 }
 
+/// DWARF x86-64 XMM register number (`xmm0..=xmm15` -> `17..=32`, System V AMD64 ABI Table 3.36).
+pub const fn dwarf_xmm_reg_x86_64(xmm: u8) -> u16 {
+    17 + xmm as u16
+}
+
 /// Builds a System V AMD64 DWARF CFI unwind record from recorded prologue events.
 pub fn build_dwarf_cfi_unwind(events: &[PrologEvent]) -> UnwindRecord {
     let mut ops = Vec::new();
@@ -206,7 +211,17 @@ pub fn build_dwarf_cfi_unwind(events: &[PrologEvent]) -> UnwindRecord {
                     }
                 }
             }
-            PrologEvent::SaveXmm128 { .. } => {}
+            PrologEvent::SaveXmm128 {
+                xmm, stack_offset, ..
+            } => {
+                // `movaps [rsp + stack_offset], xmm{xmm}` stores the 128-bit register at
+                // `rsp + stack_offset == (CFA - cfa_off) + stack_offset`.
+                let cfa_rel = i64::from(stack_offset) - (cfa_off as i64);
+                ops.push(CfiOp::Offset {
+                    reg: dwarf_xmm_reg_x86_64(xmm),
+                    offset: cfa_rel,
+                });
+            }
         }
     }
 

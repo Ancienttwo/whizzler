@@ -241,6 +241,9 @@ pub struct Switch128Data {
 /// Thread-local storage lowering model for [`MKind::TlsAddr`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum TlsModel {
+    /// ELF64 General-Dynamic (PIC/shared-library safe; linker-relaxable to LE/IE):
+    /// `data16 lea rdi, [rip + sym@TLSGD]; data16 data16 rex.W call __tls_get_addr@PLT` (result in `rax`).
+    ElfGd { tls_get_addr: SymRef },
     /// ELF64 Local-Exec: `mov dst, fs:[0]; lea dst, [dst + sym@TPOFF]`.
     ElfLe,
     /// ELF64 Initial-Exec: `mov dst, fs:[0]; add dst, [rip + sym@GOTTPOFF]`.
@@ -726,7 +729,7 @@ pub enum MKind {
     LeaRip { label: LabelId, addend: i32 },
     /// Flag-preserving effective address computation (`lea dst, [addr]`).
     LeaMem { addr: VAddr },
-    /// Thread-local storage address computation (ELF64 LE/IE or Mach-O TLV).
+    /// Thread-local storage address computation (ELF64 GD/LE/IE, Mach-O TLV, or Win64 COFF).
     TlsAddr { sym: SymRef, model: TlsModel },
 
     // --- Calls & Control-Flow Terminators ---
@@ -968,7 +971,7 @@ impl MKind {
                 | Self::InvokeIndirect { .. }
                 | Self::InlineCopyDyn { .. }
                 | Self::TlsAddr {
-                    model: TlsModel::MachoTlv,
+                    model: TlsModel::MachoTlv | TlsModel::ElfGd { .. },
                     ..
                 }
         )

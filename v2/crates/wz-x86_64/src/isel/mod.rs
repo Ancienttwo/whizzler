@@ -9,6 +9,7 @@ mod asm_x86_sys;
 mod scalar;
 mod simd;
 mod tail_call;
+mod tls;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -17,12 +18,12 @@ use wz_ir::{
     VecWidth as IrVecWidth,
 };
 use wz_regalloc::{Constraint, Inst as VInst, Operand, PReg, RegClass, RematKind, VReg};
-use wz_target::{CpuFeatures, ObjectFormat, Os, X86_64Features};
+use wz_target::{CpuFeatures, ObjectFormat, X86_64Features};
 
 use crate::CodegenError;
 use crate::abi::{AbiKind, ArgLoc, FuncAbiLayout, RetLoc, plan_call_abi, plan_func_abi};
 use crate::cfg::MachCfg;
-use crate::enc::regs::{Cc, Gpr, GprSize, Scale, SymRef, SymReloc, VecWidth};
+use crate::enc::regs::{Cc, Gpr, GprSize, Scale, SymRef, VecWidth};
 use crate::regs::{preg_gpr, vec_reg_of};
 use crate::vcode::{
     AluOp, BitMemOp, FlagToken, MBlock, MKind, Switch128Data, SwitchJumpTableData, VAddr, VCode,
@@ -30,7 +31,7 @@ use crate::vcode::{
 };
 
 /// Standard runtime helper names potentially referenced by instruction selection or frame emission.
-const RUNTIME_HELPERS: [&str; 21] = [
+const RUNTIME_HELPERS: [&str; 22] = [
     "memcpy",
     "memmove",
     "memset",
@@ -52,6 +53,7 @@ const RUNTIME_HELPERS: [&str; 21] = [
     "__CxxFrameHandler3",
     "_Unwind_Resume",
     "_tls_index",
+    "__tls_get_addr",
 ];
 
 /// Descriptor for a compiler runtime helper symbol (`memcpy`, `memmove`, `memset`,
@@ -184,6 +186,12 @@ impl<'a> ModuleInfo<'a> {
     #[inline]
     pub fn tls_index_sym(&self) -> SymRef {
         self.helper_sym("_tls_index")
+    }
+
+    /// Returns the symbol handle for the ELF64 General-Dynamic TLS `__tls_get_addr` runtime helper.
+    #[inline]
+    pub fn tls_get_addr_sym(&self) -> SymRef {
+        self.helper_sym("__tls_get_addr")
     }
 
     /// Returns the symbol handle for runtime helper `name`
@@ -2976,26 +2984,6 @@ impl<'a> LowerCtx<'a> {
             })
     }
 
-    /// Computes `(SymRef, SymReloc)` for `Opcode::AddrOfGlobal`.
-    pub(super) fn global_sym_and_reloc(
-        &self,
-        raw_id: u32,
-        is_func: bool,
-    ) -> Result<(SymRef, SymReloc), CodegenError> {
-        if is_func {
-            let sym = self.mi.func_sym(FuncId::new(raw_id))?;
-            Ok((sym, SymReloc::PcRel))
-        } else {
-            let (sym, is_ext) = self.mi.data_sym(DataId::new(raw_id))?;
-            let reloc = if is_ext && self.mi.module.target.os != Os::Windows {
-                SymReloc::GotPcRel
-            } else {
-                SymReloc::PcRel
-            };
-            Ok((sym, reloc))
-        }
-    }
-
     /// Checks if `sel_inst`'s condition is a same-block single-use scalar `ICmp` or
     /// single-`Cc` `FCmp` that can be fused directly into `Select`'s `CmovCc`.
     fn can_fuse_select_cond(&self, sel_inst: Inst) -> Option<ValueId> {
@@ -3090,18 +3078,19 @@ impl<'a> LowerCtx<'a> {
         }
         for &mid_id in &inst_ids[cond_pos + 1..term_idx] {
             let mid = self.func.insts[mid_id.index()];
-            if !matches!(
-                mid.op,
+            let safe_mid = match mid.op {
+                Opcode::AddrOfGlobal => !tls::is_tls_addr_of_global(self, mid),
                 Opcode::AddrOfSlot
-                    | Opcode::AddrOfGlobal
-                    | Opcode::ConstInt
-                    | Opcode::ConstFloat
-                    | Opcode::ConstZero
-                    | Opcode::ConstUndef
-                    | Opcode::ConstPoison
-                    | Opcode::LifetimeStart
-                    | Opcode::LifetimeEnd
-            ) {
+                | Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd => true,
+                _ => false,
+            };
+            if !safe_mid {
                 return None;
             }
         }

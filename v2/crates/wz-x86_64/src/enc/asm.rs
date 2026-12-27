@@ -236,6 +236,37 @@ impl Assembler {
         });
     }
 
+    /// Emits the exact 16-byte ELF64 x86-64 General-Dynamic linker-relaxable TLS
+    /// sequence (Ulrich Drepper ELF TLS spec §4.2.3):
+    ///
+    /// - `66 48 8D 3D 00 00 00 00`: `data16 lea rdi, [rip + sym@TLSGD]` with
+    ///   `RelocKind::TlsGdX86` (`R_X86_64_TLSGD`, addend `0` -> `-4` in ELF) at `+4`.
+    /// - `66 66 48 E8 00 00 00 00`: `data16 data16 rex.W call __tls_get_addr@PLT` with
+    ///   `RelocKind::CallRel32` (`R_X86_64_PLT32`, addend `0` -> `-4` in ELF) at `+12`.
+    ///
+    /// Returns the resolved thread-local address in `rax`.
+    pub fn tls_gd_elf64(&mut self, sym: SymRef, tls_get_addr: SymRef) {
+        let base = self.enc.offset();
+        self.enc.emit_raw(&[
+            0x66, 0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00,
+            0x66, 0x66, 0x48, 0xE8, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        self.extra_sym_relocs.push(RelocFixup {
+            offset: base + 4,
+            sym,
+            reloc: SymReloc::TlsGd,
+            addend: 0,
+            imm_bytes: 0,
+        });
+        self.extra_sym_relocs.push(RelocFixup {
+            offset: base + 12,
+            sym: tls_get_addr,
+            reloc: SymReloc::Call,
+            addend: 0,
+            imm_bytes: 0,
+        });
+    }
+
     /// Emits `inc dst` (`FE /0` for 8-bit, `FF /0` for 16/32/64-bit; preserves `CF`).
     pub fn inc(&mut self, size: GprSize, dst: Gpr) {
         self.emit_inc_dec(size, dst, 0);
@@ -885,6 +916,7 @@ fn translate_sym_reloc(
         (ObjectFormat::Coff, SymReloc::Call, 0) => (RelocKind::CoffRel32, fixup.addend),
 
         // Thread-local storage
+        (ObjectFormat::Elf, SymReloc::TlsGd, 0) => (RelocKind::TlsGdX86, fixup.addend),
         (ObjectFormat::Elf, SymReloc::TlsIe, 0) => (RelocKind::TlsIeX86, fixup.addend),
         (ObjectFormat::Elf, SymReloc::TlsLe, 0) => (RelocKind::TlsLeX86, fixup.addend),
         (ObjectFormat::MachO, SymReloc::TlsTlv, 0) => (RelocKind::TlsTlvX86, fixup.addend),

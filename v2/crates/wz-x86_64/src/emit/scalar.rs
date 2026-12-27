@@ -28,7 +28,7 @@ use crate::vcode::{
     AluOp, AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp,
     AsmVecBinOp, AsmVecRegRef, AsmVecTernImmOp, AsmVecTernOp, AsmZeroOp, BitMemOp, Bmi1Op,
     Bmi2Op, InlineAsmData, MBlock, MKind, ScalarCvtKind, ScalarFpOp, Switch128Data,
-    SwitchJumpTableData, TlsModel, UnaryOp, VAddr, VCode,
+    SwitchJumpTableData, UnaryOp, VAddr, VCode,
 };
 
 use super::{
@@ -249,7 +249,7 @@ pub(super) fn emit_scalar_inst(
             asm.lea(GprSize::B64, dst, mem)?;
             Ok(())
         }
-        MKind::TlsAddr { sym, model } => emit_tls_addr(asm, ctx, inst, *sym, *model),
+        MKind::TlsAddr { sym, model } => super::tls::emit_tls_addr(asm, ctx, inst, *sym, *model),
 
         // --- Calls & Control-Flow Terminators ---
         MKind::CallDirect { sym, cc: _ } => {
@@ -3607,68 +3607,8 @@ fn emit_cpuid_xgetbv_probe(
 }
 
 // =============================================================================
-// Thread-Local Storage (`TlsAddr`) & Inline Assembly (`InlineAsm`)
+// Inline Assembly (`InlineAsm`)
 // =============================================================================
-
-fn emit_tls_addr(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    sym: SymRef,
-    model: TlsModel,
-) -> Result<(), CodegenError> {
-    match model {
-        TlsModel::ElfLe => {
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_fs_zero(dst);
-            asm.lea_tls_le(dst, sym, 0);
-            Ok(())
-        }
-        TlsModel::ElfIe => {
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_fs_zero(dst);
-            asm.alu_rm(
-                EncAluOp::Add,
-                GprSize::B64,
-                dst,
-                Mem::rip_sym(sym, SymReloc::TlsIe, 0),
-            )?;
-            Ok(())
-        }
-        TlsModel::MachoTlv => {
-            // Darwin x86-64 TLV protocol: load descriptor into `rdi`, call through `[rdi]`,
-            // result returned in `rax` (which is the fixed def register of this instruction).
-            asm.mov_rm(
-                GprSize::B64,
-                Gpr::Rdi,
-                Mem::rip_sym(sym, SymReloc::TlsTlv, 0),
-            )?;
-            asm.call_mem(Mem::base(Gpr::Rdi, 0))?;
-            Ok(())
-        }
-        TlsModel::CoffWin64 { tls_index } => {
-            // Win64 PE/COFF TLS:
-            //   mov r10d, dword ptr [rip + _tls_index]  (zero-extends to r10)
-            //   mov dst, qword ptr gs:[0x58]            (TEB.ThreadLocalStoragePointer)
-            //   mov dst, qword ptr [dst + r10*8]        (module TLS block base)
-            //   lea dst, [dst + sym@SECREL32]           (offset within .tls)
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_rm(
-                GprSize::B32,
-                SCRATCH_GPR_EMIT,
-                Mem::rip_sym(tls_index, SymReloc::PcRel, 0),
-            )?;
-            asm.mov_gs_disp32(dst, 0x58);
-            asm.mov_rm(
-                GprSize::B64,
-                dst,
-                Mem::base_index(dst, SCRATCH_GPR_EMIT, Scale::S8, 0),
-            )?;
-            asm.lea_coff_secrel(dst, sym, 0);
-            Ok(())
-        }
-    }
-}
 
 #[path = "inline_asm.rs"]
 mod inline_asm;

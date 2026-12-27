@@ -66,6 +66,8 @@ pub struct FrameLayout {
     pub xmm_save_alloc: u32,
     /// Whether the Win64 prologue must probe stack pages via `__chkstk`.
     pub needs_chkstk: bool,
+    /// Whether the SysV64 prologue must probe stack pages inline (`>= 4096` bytes, non-naked).
+    pub needs_inline_stack_probe: bool,
     /// Win64 MSVC SEH frame role (controls prologue order, `UnwindHelp`, and `rbp` slot base).
     pub seh_kind: SehFrameKind,
     /// Callee-saved GPRs pushed in the prologue (excluding `rbp` which is tracked by `uses_fp`).
@@ -465,6 +467,7 @@ impl FrameLayout {
                     stack_realign: 0,
                     xmm_save_alloc: 0,
                     needs_chkstk: false,
+                    needs_inline_stack_probe: false,
                     seh_kind: SehFrameKind::None,
                     saved_gprs: Vec::new(),
                     saved_xmms: Vec::new(),
@@ -605,7 +608,11 @@ impl FrameLayout {
             }
         };
 
-        let needs_chkstk = abi == AbiKind::Win64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
+        let is_naked = cc == CallingConv::Naked;
+        let needs_chkstk =
+            !is_naked && abi == AbiKind::Win64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
+        let needs_inline_stack_probe =
+            !is_naked && abi == AbiKind::SysV64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
         let rsp_to_ret_addr = (push_bytes + xmm_save_alloc + stack_alloc) as i32;
 
         // Sanity check: no saved GPR overlaps RSP.
@@ -622,6 +629,7 @@ impl FrameLayout {
             stack_realign,
             xmm_save_alloc,
             needs_chkstk,
+            needs_inline_stack_probe,
             seh_kind,
             saved_gprs,
             saved_xmms,
@@ -700,6 +708,7 @@ impl FrameLayout {
             || self.uses_fp
             || self.uses_red_zone
             || self.needs_chkstk
+            || self.needs_inline_stack_probe
             || !self.saved_xmms.is_empty()
             || (self.saved_gprs.is_empty() && self.stack_alloc == 0)
         {

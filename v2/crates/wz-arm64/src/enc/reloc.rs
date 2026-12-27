@@ -44,6 +44,14 @@ pub enum RelocKind {
     TlvpLoadPage21,
     /// `ldr x0, [x0, sym@TLVPPAGEOFF]` — `ARM64_RELOC_TLVP_LOAD_PAGEOFF12`.
     TlvpLoadPageOff12,
+    /// ELF TLS General-Dynamic (`TLSDESC`) `adrp x0, :tlsdesc:sym` — `R_AARCH64_TLSDESC_ADR_PAGE21`.
+    TlsGdPage21,
+    /// ELF TLS General-Dynamic (`TLSDESC`) `ldr x1, [x0, #:tlsdesc_lo12:sym]` — `R_AARCH64_TLSDESC_LD64_LO12`.
+    TlsGdPageOff12,
+    /// ELF TLS General-Dynamic (`TLSDESC`) `add x0, x0, #:tlsdesc_lo12:sym` — `R_AARCH64_TLSDESC_ADD_LO12`.
+    TlsGdAddLo12,
+    /// ELF TLS General-Dynamic (`TLSDESC`) `.tlsdesccall sym; blr x1` — `R_AARCH64_TLSDESC_CALL`.
+    TlsGdCall,
     /// ELF TLS Initial-Exec `adrp xt, :gottprel:sym` — `R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21`.
     TlsIePage21,
     /// ELF TLS Initial-Exec `ldr xt, [xt, :gottprel_lo12:sym]` — `R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC`.
@@ -74,6 +82,10 @@ impl RelocKind {
             RelocKind::GotLoadPageOff12 => O::Arm64GotLoadPageOff12,
             RelocKind::TlvpLoadPage21 => O::Arm64TlvpLoadPage21,
             RelocKind::TlvpLoadPageOff12 => O::Arm64TlvpLoadPageOff12,
+            RelocKind::TlsGdPage21 => O::Arm64TlsGdPage21,
+            RelocKind::TlsGdPageOff12 => O::Arm64TlsGdPageOff12,
+            RelocKind::TlsGdAddLo12 => O::Arm64TlsGdAddLo12,
+            RelocKind::TlsGdCall => O::Arm64TlsGdCall,
             RelocKind::TlsIePage21 => O::Arm64TlsIePage21,
             RelocKind::TlsIePageOff12 => O::Arm64TlsIePageOff12,
             RelocKind::TlsLeHi12 => O::Arm64TlsLeHi12,

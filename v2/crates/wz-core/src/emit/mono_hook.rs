@@ -163,7 +163,7 @@ map_reloc_kinds!(
     x86_64 => {
         PcRel32, PcRel32Off1, PcRel32Off2, PcRel32Off3, PcRel32Off4, PcRel32Off5,
         CallRel32, GotPcRel32, GotPcRelX32, GotLoadPcRel32,
-        TlsGdX86, TlsIeX86, TlsLeX86, TlsTlvX86,
+        TlsGdX86, TlsIeX86, TlsLeX86, TlsTlvX86, TlsLdX86, Dtpoff32X86,
     },
     arm64 => {
         Arm64Branch26, Arm64Call26, Arm64Page21, Arm64PageOff12,

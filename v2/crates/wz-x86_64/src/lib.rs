@@ -877,7 +877,7 @@ fn compile_one(
     );
     let format = mi.module.target.object_format();
     frame.try_enable_sysv64_shrink_wrap(&lowered.vcode, alloc, format);
-    let chkstk_sym = if frame.needs_chkstk {
+    let chkstk_sym = if format == ObjectFormat::Coff && frame.needs_chkstk {
         Some(mi.chkstk_sym())
     } else {
         None
