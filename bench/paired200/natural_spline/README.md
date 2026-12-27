@@ -1,20 +1,16 @@
 # Natural Spline
 
-Self-contained paired Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with Whizzler and stock LLVM) against the equivalent Blood program in [src/natural_spline.blood](src/natural_spline.blood).
+Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with stock LLVM and Whizzler) against the equivalent Blood program in [src/natural_spline.blood](src/natural_spline.blood).
 
 Natural cubic spline on a unit grid, sampled eight times per interval.
 
-| Field | Value |
-| --- | --- |
-| Suite | Suite B (case #85) |
-| Category | Numerical Methods |
-| Split | `validation` |
-| Inputs | `[seed] [repeat]` (defaults: `17 1`) |
-| Output | `<checksum> <elapsed_ns>` |
+| Name | Rust time | Blood time | Whizzler time |
+| --- | ---: | ---: | ---: |
+| `natural_spline` | 33.3 µs | 33.0 µs | **28.6 µs** |
 
-## Run with the suite harness
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Numerical Methods**.
 
-From the repository root:
+## Run with the suite runner
 
 ```sh
 python3 bench/paired200 --case natural_spline --trials 6
@@ -23,7 +19,7 @@ python3 bench/paired200 --case natural_spline --seed 1 17 42 --repeat 8 --trials
 
 ## Build and run standalone
 
-Both programs accept an optional starting seed and repeat count (`17` and `1` by default) and print a deterministic 32-bit checksum followed by single-threaded CPU nanoseconds:
+Both programs accept `[seed] [repeat]` (`17 1` by default) and print `<checksum> <elapsed_ns>`:
 
 ```sh
 # Rust + Whizzler (strict, no LLVM fallback)

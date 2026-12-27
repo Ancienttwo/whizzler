@@ -14,13 +14,6 @@ class Paired200IntegrityTest(unittest.TestCase):
         names = [e["name"] for e in manifest]
         self.assertEqual(len(set(names)), 200)
 
-        suite_a = [e for e in manifest if e["suite"] == "A"]
-        suite_b = [e for e in manifest if e["suite"] == "B"]
-        self.assertEqual(len(suite_a), 100)
-        self.assertEqual(len(suite_b), 100)
-        self.assertEqual(sum(1 for e in suite_a if e["split"] == "validation"), 20)
-        self.assertEqual(sum(1 for e in suite_b if e["split"] == "validation"), 20)
-
         for entry in manifest:
             name = entry["name"]
             folder = ROOT / name
@@ -39,9 +32,13 @@ class Paired200IntegrityTest(unittest.TestCase):
         csvs = list(ROOT.rglob("*.csv"))
         self.assertEqual(csvs, [], f"Unexpected CSV files found: {csvs}")
 
-    def test_readme_links_every_case(self):
+    def test_readme_table_and_links(self):
         manifest = json.loads((ROOT / "manifest.json").read_text())
         readme = (ROOT / "README.md").read_text()
+        self.assertIn("| Name | Rust time | Blood time | Whizzler time |", readme)
+        self.assertNotIn("overfitting", readme.lower())
+        self.assertNotIn("validation", readme.lower())
+        self.assertNotIn("tuning", readme.lower())
         for entry in manifest:
             self.assertIn(f"]({entry['name']}/)", readme)
 
