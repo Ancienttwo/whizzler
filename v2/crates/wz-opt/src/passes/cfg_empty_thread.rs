@@ -925,11 +925,6 @@ pub(super) fn thread_partial_phi_merge_branches(
         {
             continue;
         }
-        let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
-        if preds.iter().any(|&p| dom.dominates(m, p)) {
-            continue;
-        }
-
         #[derive(Copy, Clone)]
         enum EdgeKind {
             Jump,
@@ -981,6 +976,10 @@ pub(super) fn thread_partial_phi_merge_branches(
             rem_preds.push(pred);
         }
         if t_edges.is_empty() && f_edges.is_empty() {
+            continue;
+        }
+        let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+        if preds.iter().any(|&p| dom.dominates(m, p)) {
             continue;
         }
 
@@ -1147,14 +1146,12 @@ pub(super) fn thread_partial_phi_merge_branches(
             continue;
         }
 
-        // Snapshot existing Phi IDs in `t_bb` / `f_bb` and append threaded edges while keeping `m`.
-        let mut existing_arm_phis: FxHashSet<InstId> = FxHashSet::default();
+        // Append threaded edges to existing Phis in `t_bb` / `f_bb` while keeping `m`.
         let append_arm_phis = |func: &mut Function,
                                val_uses: &mut ValUses,
                                arm_bb: BlockId,
                                edge_bbs: &[BlockId],
-                               phi_map: &FxHashMap<ValueId, Vec<(BlockId, ValueId)>>,
-                               existing: &mut FxHashSet<InstId>| {
+                               phi_map: &FxHashMap<ValueId, Vec<(BlockId, ValueId)>>| {
             if edge_bbs.is_empty() {
                 return;
             }
@@ -1163,7 +1160,6 @@ pub(super) fn thread_partial_phi_merge_branches(
                 .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
                 .collect();
             for pid in phis {
-                existing.insert(pid);
                 let pinst = func.insts[pid.index()];
                 let mut cur_words: Vec<u32> = Vec::with_capacity((pinst.ops_len as usize) + edge_bbs.len() * 2);
                 let mut val_from_m = None;
@@ -1193,8 +1189,8 @@ pub(super) fn thread_partial_phi_merge_branches(
                 func.insts[pid.index()].ops_len = ol;
             }
         };
-        append_arm_phis(func, val_uses, t_bb, &t_edge_bbs, &t_phi_map, &mut existing_arm_phis);
-        append_arm_phis(func, val_uses, f_bb, &f_edge_bbs, &f_phi_map, &mut existing_arm_phis);
+        append_arm_phis(func, val_uses, t_bb, &t_edge_bbs, &t_phi_map);
+        append_arm_phis(func, val_uses, f_bb, &f_edge_bbs, &f_phi_map);
 
         // Insert fresh Phis at the top of `t_bb` / `f_bb` for any `m`-Phi used under a threaded sole arm.
         let mut new_arm_phis: FxHashSet<InstId> = FxHashSet::default();
@@ -1262,7 +1258,6 @@ pub(super) fn thread_partial_phi_merge_branches(
                     for &(ubb, iid) in uses {
                         if ubb != m
                             && !new_arm_phis.contains(&iid)
-                            && !existing_arm_phis.contains(&iid)
                             && cfg.is_reachable(ubb)
                             && func.inst_links[iid.index()].block == ubb
                             && seen_iids.insert(iid)
@@ -1281,8 +1276,8 @@ pub(super) fn thread_partial_phi_merge_branches(
                     while i + 1 < len {
                         let inc_bb = BlockId::new(func.operand_pool[start + i]);
                         let inc_v = ValueId::new(func.operand_pool[start + i + 1]);
-                        if let Some(&(vt, vf)) = phi_lookup.get(&inc_v) {
-                            let repl = if dom.dominates(t_bb, inc_bb) { vt } else if dom.dominates(f_bb, inc_bb) { vf } else { None };
+                        if inc_bb != m && let Some(&(vt, vf)) = phi_lookup.get(&inc_v) {
+                            let repl = if t_sole && dom.dominates(t_bb, inc_bb) { vt } else if f_sole && dom.dominates(f_bb, inc_bb) { vf } else { None };
                             if let Some(r) = repl {
                                 func.operand_pool[start + i + 1] = r.raw();
                                 record_val_use(val_uses, r, ubb, iid);
@@ -1294,7 +1289,7 @@ pub(super) fn thread_partial_phi_merge_branches(
                     let mut repl_map: Vec<(ValueId, ValueId)> = Vec::new();
                     for_each_inst_value_use(func, &inst, |v| {
                         if let Some(&(vt, vf)) = phi_lookup.get(&v) {
-                            let repl = if dom.dominates(t_bb, ubb) { vt } else if dom.dominates(f_bb, ubb) { vf } else { None };
+                            let repl = if t_sole && dom.dominates(t_bb, ubb) { vt } else if f_sole && dom.dominates(f_bb, ubb) { vf } else { None };
                             if let Some(r) = repl {
                                 repl_map.push((v, r));
                             }
@@ -1799,5 +1794,93 @@ mod tests {
             "hot1 and hot2 must jump-thread directly into parse_key alongside check_some"
         );
         let _ = parse_key_bb;
+    }
+
+    /// Regression test for `helix` ICE: when `t_bb` is a loop header dominating `m` (`t_sole == false`)
+    /// while `f_bb` is a sole-pred loop exit (`f_sole == true`), `dom.dominates(t_bb, exit_use)` is
+    /// still true, so rewriting `m`'s Phis MUST check `t_sole && dom.dominates(t_bb, ...)` rather than
+    /// `dom.dominates(t_bb, ...)` (which panicked on `vt.unwrap()`).
+    #[test]
+    fn thread_phi_merge_loop_header_true_arm_does_not_panic_on_exit_phi_use() {
+        use wz_ir::{ICmpPred, InterpConfig, InterpValue, Interpreter};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "loop_header_thread",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let cont_arm = fb.create_block();
+            let exit_arm = fb.create_block();
+            let m = fb.create_block();
+            let exit_bb = fb.create_block();
+            let done_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let done = fb.icmp(ICmpPred::Uge, i_phi, n);
+            fb.branch(done, exit_arm, cont_arm);
+
+            fb.switch_to_block(cont_arm);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let next_i = fb.add(i_phi, c1);
+            let t_flag = fb.const_int(TypeId::I1, 1);
+            fb.jump(m);
+
+            fb.switch_to_block(exit_arm);
+            let c42 = fb.const_int(TypeId::I64, 42);
+            let exit_v = fb.add(i_phi, c42);
+            let f_flag = fb.const_int(TypeId::I1, 0);
+            fb.jump(m);
+
+            // `m` branches back to `hdr` (`t_sole == false`, dominates `m` & `exit_bb`) or to
+            // `exit_bb` (`f_sole == true`), carrying `p_val` used under `exit_bb` and in `done_bb`'s Phi.
+            fb.switch_to_block(m);
+            let (_, p_flag) = fb.phi(TypeId::I1, &[(cont_arm, t_flag), (exit_arm, f_flag)]);
+            let (_, p_val) = fb.phi(TypeId::I64, &[(cont_arm, next_i), (exit_arm, exit_v)]);
+            fb.branch(p_flag, hdr, exit_bb);
+
+            fb.add_phi_incoming(i_phi_id, m, p_val);
+
+            fb.switch_to_block(exit_bb);
+            let c7 = fb.const_int(TypeId::I64, 7);
+            let adjusted = fb.add(p_val, c7);
+            fb.jump(done_bb);
+
+            fb.switch_to_block(done_bb);
+            let (_, out_phi) = fb.phi(TypeId::I64, &[(exit_bb, p_val)]);
+            let total = fb.add(out_phi, adjusted);
+            fb.ret(&[total]);
+            fb.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+
+        let mut opt = orig.clone();
+        let mut pipe = crate::pipeline::OptPipeline::empty(OptPipelineConfig::for_level(
+            OptLevel::Aggressive,
+            target,
+        ));
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+
+        for n_val in [0i64, 1, 5] {
+            let args = [InterpValue::i64(n_val)];
+            let r_orig = Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status;
+            let r_opt = Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status;
+            assert_eq!(r_opt, r_orig, "mismatch for n={n_val}");
+        }
     }
 }

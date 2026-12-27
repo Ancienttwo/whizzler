@@ -29,7 +29,7 @@ use crate::analysis::{AliasResult, CfgInfo, DomTree, EscapeKind, FnEffectSummary
 
 use super::licm::{is_ptr_loop_invariant, materialize_split_preheader};
 use super::util::{
-    insert_const_int_before, inst_value_uses, rename_phi_pred, replace_terminator_target,
+    insert_const_int_before, rename_phi_pred, replace_terminator_target,
     replace_use_in_inst, unlink_inst_clean,
 };
 
@@ -618,6 +618,32 @@ fn split_phi_pred_into_two(
     }
 }
 
+/// Zero-allocation check whether `val` is used by any non-`Load` instruction inside `loop_blocks`.
+pub(super) fn has_non_load_use_in_loop(
+    func: &Function,
+    loop_blocks: &[BlockId],
+    val: ValueId,
+) -> bool {
+    for &b in loop_blocks {
+        for iid in func.block_insts(b) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Load {
+                continue;
+            }
+            let mut found = false;
+            crate::passes::util::for_each_inst_value_use(func, inst, |v| {
+                if v == val {
+                    found = true;
+                }
+            });
+            if found {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Constantizes outside-loop uses of a loop-header exiting `Branch(cond, t_bb, f_bb)`
 /// `i1` condition when every predecessor of the post-exit merge block comes exclusively
 /// from loop exit edges along which `cond` is provably `0` or `1` (e.g. `parse_decimal`
@@ -678,7 +704,13 @@ pub(super) fn try_constantize_loop_exit_conds(
             if iid == hdr_term {
                 continue;
             }
-            if inst_value_uses(func, &func.insts[iid.index()]).contains(&cond) {
+            let mut uses_cond = false;
+            crate::passes::util::for_each_inst_value_use(func, &func.insts[iid.index()], |v| {
+                if v == cond {
+                    uses_cond = true;
+                }
+            });
+            if uses_cond {
                 if loop_blocks.contains(&bb) {
                     return false;
                 }

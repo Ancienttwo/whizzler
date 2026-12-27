@@ -108,10 +108,9 @@ pub(super) fn thread_phi_merge_switches(
         let Some(sw_data) = func.aux_switches.get(sw_aux) else {
             continue;
         };
-        let cases: Vec<(u128, BlockId)> = sw_data.cases.clone();
         let mut all_tgts: FxHashSet<BlockId> = FxHashSet::default();
         all_tgts.insert(default_bb);
-        for &(_, tb) in &cases {
+        for &(_, tb) in &sw_data.cases {
             all_tgts.insert(tb);
         }
         if all_tgts.iter().any(|&tb| {
@@ -121,11 +120,6 @@ pub(super) fn thread_phi_merge_switches(
                 || touched[tb.index()]
                 || block_has_eh_pad(func, tb)
         }) {
-            continue;
-        }
-
-        let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
-        if preds.iter().any(|&p| dom.dominates(m, p)) {
             continue;
         }
 
@@ -169,7 +163,8 @@ pub(super) fn thread_phi_merge_switches(
                 && let Some((bits, _)) =
                     const_along_pred_with_term(func, m, pred, Some(&p_term), scrut, 0)
             {
-                let tgt = cases
+                let tgt = func.aux_switches[sw_aux]
+                    .cases
                     .iter()
                     .find_map(|&(ck, tb)| (ck == bits).then_some(tb))
                     .unwrap_or(default_bb);
@@ -181,6 +176,10 @@ pub(super) fn thread_phi_merge_switches(
             rem_preds.push(pred);
         }
         if threaded_by_tgt.is_empty() {
+            continue;
+        }
+        let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+        if preds.iter().any(|&p| dom.dominates(m, p)) {
             continue;
         }
 
@@ -457,7 +456,6 @@ pub(super) fn thread_phi_merge_switches(
         }
 
         // 1. Update existing Phis in every threaded target block.
-        let mut existing_arm_phis: FxHashSet<InstId> = FxHashSet::default();
         for (&tgt, edges) in &threaded_by_tgt {
             let edge_bbs: Vec<BlockId> = edges.iter().map(|&(p, _)| p).collect();
             let phi_map = &per_tgt_phi_maps[&tgt];
@@ -465,9 +463,6 @@ pub(super) fn thread_phi_merge_switches(
                 .block_insts(tgt)
                 .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
                 .collect();
-            for &pid in &phis {
-                existing_arm_phis.insert(pid);
-            }
             if full_thread {
                 let mut new_uses = Vec::new();
                 expand_arm_phis_for_threaded_edges(func, m, tgt, &edge_bbs, phi_map, &mut new_uses);
@@ -602,7 +597,6 @@ pub(super) fn thread_phi_merge_switches(
                     for &(ubb, iid) in uses {
                         if ubb != m
                             && !new_arm_phis.contains(&iid)
-                            && !existing_arm_phis.contains(&iid)
                             && cfg.is_reachable(ubb)
                             && func.inst_links[iid.index()].block == ubb
                             && seen.insert(iid)
@@ -621,7 +615,8 @@ pub(super) fn thread_phi_merge_switches(
                     while i + 1 < len {
                         let inc_bb = BlockId::new(func.operand_pool[start + i]);
                         let inc_v = ValueId::new(func.operand_pool[start + i + 1]);
-                        if let Some(entries) = repl_by_orig.get(&inc_v)
+                        if inc_bb != m
+                            && let Some(entries) = repl_by_orig.get(&inc_v)
                             && let Some(&(_, r)) = entries.iter().find(|&&(st, _)| dom.dominates(st, inc_bb))
                         {
                             func.operand_pool[start + i + 1] = r.raw();
@@ -1019,5 +1014,91 @@ mod tests {
                 && f.block_insts(m1_bb).any(|iid| f.insts[iid.index()].op == Opcode::Add),
             "m0 and m1 must thread past the Switch directly into a0/a1"
         );
+    }
+
+    /// Regression test for `helix` (`Vec<Tabstop>::drain::<RangeInclusive<usize>>`):
+    /// when a `Switch` target `join_bb` already has a `Phi` receiving BOTH `(m, val_a)` AND
+    /// `(inc_arm, m_phi)` from a sibling sole-pred `Switch` arm `inc_arm`, full threading must
+    /// rewrite `(inc_arm, m_phi)` on `join_bb`'s existing `Phi` (instead of skipping it via
+    /// `existing_arm_phis` and leaving a dangling reference after `m` becomes unreachable).
+    #[test]
+    fn switch_thread_rewrites_sibling_arm_incoming_in_shared_target_existing_phi() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "range_inclusive_end_bound_like",
+            vec![TypeId::I1, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let (exhausted, end_v, extra_v) = (fb.param(0), fb.param(1), fb.param(2));
+            let entry = fb.create_block();
+            let arm_inc = fb.create_block();
+            let arm_exc = fb.create_block();
+            let m = fb.create_block();
+            let inc_step = fb.create_block();
+            let join_bb = fb.create_block();
+            let unb_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.branch(exhausted, arm_exc, arm_inc);
+
+            fb.switch_to_block(arm_inc);
+            let tag0 = fb.const_int(TypeId::I8, 0);
+            let c10 = fb.const_int(TypeId::I64, 10);
+            let v_inc = fb.add(end_v, c10);
+            fb.jump(m);
+
+            fb.switch_to_block(arm_exc);
+            let tag1 = fb.const_int(TypeId::I8, 1);
+            fb.jump(m);
+
+            fb.switch_to_block(m);
+            let (_, tag_phi) = fb.phi(TypeId::I8, &[(arm_inc, tag0), (arm_exc, tag1)]);
+            let (_, val_phi) = fb.phi(TypeId::I64, &[(arm_inc, v_inc), (arm_exc, end_v)]);
+            let (_, aux_phi) = fb.phi(TypeId::I64, &[(arm_inc, extra_v), (arm_exc, end_v)]);
+            fb.switch(tag_phi, unb_bb, vec![(0, inc_step), (1, join_bb)]);
+
+            fb.switch_to_block(inc_step);
+            let one = fb.const_int(TypeId::I64, 1);
+            let bumped = fb.add(val_phi, one);
+            fb.jump(join_bb);
+
+            fb.switch_to_block(unb_bb);
+            let c99 = fb.const_int(TypeId::I64, 99);
+            fb.ret(&[c99]);
+
+            // `join_bb` is directly a `Switch` target (`1 => join_bb`) AND reached from
+            // sole-pred sibling target `inc_step`, with an existing Phi referencing `aux_phi`
+            // from `inc_step` alongside `val_phi` from `m`.
+            fb.switch_to_block(join_bb);
+            let (_, end_res) = fb.phi(TypeId::I64, &[(m, val_phi), (inc_step, bumped)]);
+            let (_, aux_res) = fb.phi(TypeId::I64, &[(m, extra_v), (inc_step, aux_phi)]);
+            let sum = fb.add(end_res, aux_res);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.config_mut().verify_each = true;
+        pipe.add_function_pass(CfgSimplifyPass);
+        for ex in [false, true] {
+            let after = crate::fuzz::diff_check_pipeline(
+                &m,
+                &pipe,
+                fid,
+                &[
+                    wz_ir::InterpValue::bool_val(ex),
+                    wz_ir::InterpValue::i64(7),
+                    wz_ir::InterpValue::i64(33),
+                ],
+                wz_ir::InterpConfig::default(),
+            )
+            .unwrap();
+            verify_module(&after).unwrap();
+        }
     }
 }

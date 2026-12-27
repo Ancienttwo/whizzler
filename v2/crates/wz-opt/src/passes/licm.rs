@@ -71,14 +71,14 @@ impl FunctionPass for LicmPass {
         let mut escapes = compute_escape_map(func, effects);
         let mut param_safe = compute_noalias_param_safe(func, effects);
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let mut changed = false;
-        let mut cfg_changed = false;
+        let (mut changed, mut cfg_changed, mut done_headers) = (false, false, FxHashSet::<BlockId>::default());
 
         for _split_round in 0..12 {
             let mut round_cfg_changed = false;
             // `loops.loops` is ordered outer-before-inner by header RPO; iterate in reverse
             // so inner loops hoist into their preheaders before enclosing outer loops run.
             for lp in loops.loops.iter().rev() {
+                if done_headers.contains(&lp.header) { continue; }
                 let orig_ph = lp.preheader.and_then(|ph| {
                     preheader_jump_terminator(func, ph, lp.header).map(|ph_term| (ph, ph_term))
                 });
@@ -104,7 +104,7 @@ impl FunctionPass for LicmPass {
                         let insts: Vec<InstId> = func.block_insts(bb).collect();
                         for inst_id in insts {
                             let inst = func.insts[inst_id.index()];
-                            if !is_hoist_candidate(func, &inst) || (inst.op == Opcode::AddrOfGlobal && loop_has_call && lp.blocks.iter().any(|&b2| func.block_insts(b2).any(|u| func.insts[u.index()].op != Opcode::Load && safe_inst_value_uses(func, &func.insts[u.index()]).contains(&inst.result)))) {
+                            if !is_hoist_candidate(func, &inst) || (inst.op == Opcode::AddrOfGlobal && loop_has_call && super::licm_store_sink::has_non_load_use_in_loop(func, &lp.blocks, inst.result)) {
                                 continue;
                             }
                             if !all_operands_loop_invariant(func, &inst, &loop_blocks) {
@@ -210,7 +210,7 @@ impl FunctionPass for LicmPass {
                 if !had_orig_ph {
                     if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, active_ph, split_branch, &loop_blocks, effects, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
                     if loop_split_ph { break; }
-                    continue;
+                    done_headers.insert(lp.header); continue;
                 }
                 let (ph, ph_term) = orig_ph.unwrap();
 
@@ -257,11 +257,9 @@ impl FunctionPass for LicmPass {
                         (ptr_bytes * 8) as u8,
                     )
                 {
-                    changed = true;
-                    cfg_changed = true;
-                    round_cfg_changed = true;
-                    break;
+                    changed = true; cfg_changed = true; round_cfg_changed = true; break;
                 }
+                done_headers.insert(lp.header);
             }
 
             if round_cfg_changed && _split_round + 1 < 12 {

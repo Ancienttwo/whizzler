@@ -1137,7 +1137,7 @@ impl FunctionPass for InstCombinePass {
         } else {
             (analyses.cfg(func).rpo(), None)
         };
-        let mut any_changed = false;
+        let (mut any_changed, mut has_i8_icmp, mut has_fp_load, mut has_int_bc) = (false, false, false, false);
         let mut kb_computed = false;
 
         let mut scratch_guard = InstCombineScratchGuard::take();
@@ -2161,9 +2161,9 @@ impl FunctionPass for InstCombinePass {
                 for &bb in rpo {
                     let mut cur = func.blocks[bb.index()].first_inst;
                     while cur.is_valid() {
-                        let iid = cur;
-                        let next = func.inst_links[iid.index()].next;
+                        let (iid, next) = (cur, func.inst_links[cur.index()].next);
                         cur = next;
+                        { let inst = func.insts[iid.index()]; if inst.op == Opcode::ICmp && !has_i8_icmp && func.inst_raw_operands(&inst).first().and_then(|&w| func.value_type(ValueId::new(w))) == Some(TypeId::I8) { has_i8_icmp = true; } else if inst.op == Opcode::Load && !has_fp_load && matches!(func.value_type(inst.result), Some(TypeId::F32 | TypeId::F64)) { has_fp_load = true; } else if inst.op == Opcode::Bitcast && !has_int_bc && matches!(func.value_type(inst.result), Some(TypeId::I32 | TypeId::I64)) { has_int_bc = true; } }
                         if process_inst(
                             func,
                             iid,
@@ -2216,7 +2216,7 @@ impl FunctionPass for InstCombinePass {
             });
         }
 
-        if pack_fold::widen_subword_range_checks(func) | pack_fold::fold_float_load_int_bitcasts(func) { any_changed = true; }
+        if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func)) | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func)) { any_changed = true; }
         if any_changed {
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::EFFECTS))
         } else {

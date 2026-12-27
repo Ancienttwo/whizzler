@@ -7554,7 +7554,7 @@ fn thread_full_phi_merge_branches(
                         let inc_bb = BlockId::new(func.operand_pool[start + i]);
                         let inc_v = ValueId::new(func.operand_pool[start + i + 1]);
                         if let Some(&(vt, vf)) = phi_lookup.get(&inc_v) {
-                            let repl = if dom.dominates(t_bb, inc_bb) {
+                            let repl = if t_sole && dom.dominates(t_bb, inc_bb) {
                                 vt.unwrap()
                             } else {
                                 vf.unwrap()
@@ -7568,7 +7568,7 @@ fn thread_full_phi_merge_branches(
                     let mut repl_map: Vec<(ValueId, ValueId)> = Vec::new();
                     for_each_inst_value_use(func, &inst, |v| {
                         if let Some(&(vt, vf)) = phi_lookup.get(&v) {
-                            let repl = if dom.dominates(t_bb, ubb) {
+                            let repl = if t_sole && dom.dominates(t_bb, ubb) {
                                 vt.unwrap()
                             } else {
                                 vf.unwrap()

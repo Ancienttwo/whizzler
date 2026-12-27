@@ -721,6 +721,68 @@ pub(super) fn widen_subword_range_checks(func: &mut Function) -> bool {
             }
         }
 
+        // Also discover duplicate `Sub(b, sub_c)` -> `ZExt` inside `dom_set` (e.g.
+        // `parse_integer`'s second `b - b'0'` after `<= 9`) BEFORE mutating so we only widen
+        // when the shifted byte actually has a widened consumer (avoiding de-vectorizing
+        // `i8` byte-range reductions such as `wz_digits` before `ByteReductionsPass`).
+        let mut dup_zexts: Vec<(InstId, TypeId)> = Vec::new();
+        if let Some(dom_set) = dom_set_opt.as_ref() {
+            for (ubi, &is_dom) in dom_set.iter().enumerate() {
+                if !is_dom {
+                    continue;
+                }
+                for ziid in func.block_insts(BlockId::from_usize(ubi)) {
+                    let zinst = func.insts[ziid.index()];
+                    if zinst.op != Opcode::ZExt || !zinst.result.is_valid() {
+                        continue;
+                    }
+                    let Some(dst_ty) = func.value_type(zinst.result) else {
+                        continue;
+                    };
+                    if !matches!(dst_ty, TypeId::I32 | TypeId::I64) {
+                        continue;
+                    }
+                    let Some(&src_raw) = func.inst_raw_operands(&zinst).first() else {
+                        continue;
+                    };
+                    let src_v = ValueId::new(src_raw);
+                    if func.value_type(src_v) != Some(TypeId::I8) {
+                        continue;
+                    }
+                    let Some(sdef) = defining_inst(func, src_v) else {
+                        continue;
+                    };
+                    let sops = func.inst_raw_operands(&sdef);
+                    if sops.len() < 2 {
+                        continue;
+                    }
+                    let (sl, sr) = (ValueId::new(sops[0]), ValueId::new(sops[1]));
+                    let matches_dup = match sdef.op {
+                        Opcode::Sub => {
+                            sl == c.b_val
+                                && const_int_of(func, sr).is_some_and(|(x, _)| (x & 0xff) == c.sub_c)
+                        }
+                        Opcode::Add => {
+                            (sl == c.b_val
+                                && const_int_of(func, sr)
+                                    .is_some_and(|(x, _)| ((256 - (x & 0xff)) & 0xff) == c.sub_c))
+                                || (sr == c.b_val
+                                    && const_int_of(func, sl).is_some_and(|(x, _)| {
+                                        ((256 - (x & 0xff)) & 0xff) == c.sub_c
+                                    }))
+                        }
+                        _ => false,
+                    };
+                    if matches_dup {
+                        dup_zexts.push((ziid, dst_ty));
+                    }
+                }
+            }
+        }
+        if zext_users.is_empty() && dup_zexts.is_empty() {
+            continue;
+        }
+
         // Insert `b32 = zext.i32(b)`, `c32 = const(sub_c)`, `d32 = sub.i32(b32, c32)`, `k32 = const(k)`
         // right before `c.sub_iid` so `d32` dominates both `c.icmp_iid` and `dom_set`.
         let b32_est = func.insts.len() as u32;
@@ -774,71 +836,15 @@ pub(super) fn widen_subword_range_checks(func: &mut Function) -> bool {
                 func.insts[ziid.index()].ops_len = nol;
             }
         }
-        // Also fold duplicate `Sub(b, sub_c)` -> `ZExt` inside `dom_set` (e.g. `parse_integer`'s
-        // second `b - b'0'` after `<= 9`) to reuse `d32` directly with zero `and #0xff`.
-        if let Some(dom_set) = dom_set_opt.as_ref() {
-            let mut dup_zexts: Vec<(InstId, TypeId)> = Vec::new();
-            for (ubi, &is_dom) in dom_set.iter().enumerate() {
-                if !is_dom {
-                    continue;
-                }
-                for ziid in func.block_insts(BlockId::from_usize(ubi)) {
-                    let zinst = func.insts[ziid.index()];
-                    if zinst.op != Opcode::ZExt || !zinst.result.is_valid() {
-                        continue;
-                    }
-                    let Some(dst_ty) = func.value_type(zinst.result) else {
-                        continue;
-                    };
-                    if !matches!(dst_ty, TypeId::I32 | TypeId::I64) {
-                        continue;
-                    }
-                    let Some(&src_raw) = func.inst_raw_operands(&zinst).first() else {
-                        continue;
-                    };
-                    let src_v = ValueId::new(src_raw);
-                    if func.value_type(src_v) != Some(TypeId::I8) {
-                        continue;
-                    }
-                    let Some(sdef) = defining_inst(func, src_v) else {
-                        continue;
-                    };
-                    let sops = func.inst_raw_operands(&sdef);
-                    if sops.len() < 2 {
-                        continue;
-                    }
-                    let (sl, sr) = (ValueId::new(sops[0]), ValueId::new(sops[1]));
-                    let matches_dup = match sdef.op {
-                        Opcode::Sub => {
-                            sl == c.b_val
-                                && const_int_of(func, sr).is_some_and(|(x, _)| (x & 0xff) == c.sub_c)
-                        }
-                        Opcode::Add => {
-                            (sl == c.b_val
-                                && const_int_of(func, sr)
-                                    .is_some_and(|(x, _)| ((256 - (x & 0xff)) & 0xff) == c.sub_c))
-                                || (sr == c.b_val
-                                    && const_int_of(func, sl).is_some_and(|(x, _)| {
-                                        ((256 - (x & 0xff)) & 0xff) == c.sub_c
-                                    }))
-                        }
-                        _ => false,
-                    };
-                    if matches_dup {
-                        dup_zexts.push((ziid, dst_ty));
-                    }
-                }
-            }
-            for (ziid, dst_ty) in dup_zexts {
-                if dst_ty == TypeId::I32 {
-                    let old_z = func.insts[ziid.index()].result;
-                    crate::passes::util::replace_all_uses_with(func, old_z, d32);
-                    crate::passes::util::unlink_inst_clean(func, ziid);
-                } else {
-                    let (nos, nol) = func.push_operands(&[d32.raw()]);
-                    func.insts[ziid.index()].ops_start = nos;
-                    func.insts[ziid.index()].ops_len = nol;
-                }
+        for (ziid, dst_ty) in dup_zexts {
+            if dst_ty == TypeId::I32 {
+                let old_z = func.insts[ziid.index()].result;
+                crate::passes::util::replace_all_uses_with(func, old_z, d32);
+                crate::passes::util::unlink_inst_clean(func, ziid);
+            } else {
+                let (nos, nol) = func.push_operands(&[d32.raw()]);
+                func.insts[ziid.index()].ops_start = nos;
+                func.insts[ziid.index()].ops_len = nol;
             }
         }
         crate::passes::util::unlink_inst_clean(func, c.sub_iid);
@@ -1496,5 +1502,46 @@ mod tests {
                 Interpreter::new(&m, InterpConfig::default()).run(drv, &args).unwrap().status,
             );
         }
+    }
+
+    #[test]
+    fn preserves_i8_range_predicate_without_zext_consumer_for_simd_byte_reductions() {
+        use wz_ir::{BlockId, ICmpPred};
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "is_digit_count_step",
+            vec![TypeId::I8, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let (b, acc) = (fb.param(0), fb.param(1));
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let c48 = fb.const_int(TypeId::I8, 48);
+            let d = fb.binop(Opcode::Sub, InstFlags::NONE, b, c48);
+            let c9 = fb.const_int(TypeId::I8, 9);
+            let is_d = fb.icmp(ICmpPred::Ule, d, c9);
+            let inc = fb.cast(Opcode::ZExt, is_d, TypeId::I64);
+            let out = fb.binop(Opcode::Add, InstFlags::NONE, acc, inc);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+        verify_module(&opt).unwrap();
+
+        let f = opt.defined_func(fid).unwrap();
+        assert!(
+            f.block_insts(BlockId::new(0)).any(|iid| {
+                let inst = f.insts[iid.index()];
+                inst.op == Opcode::Sub && f.value_type(inst.result) == Some(TypeId::I8)
+            }),
+            "i8 range check without ZExt(d) consumer must stay i8 so ByteReductionsPass vectorizes wz_digits"
+        );
     }
 }

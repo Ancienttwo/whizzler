@@ -19,6 +19,25 @@ use wz_ir::{
 use crate::passes::util::const_int_of;
 use crate::pipeline::{AnalysisCache, PreservedAnalyses};
 
+/// Counts live direct `Call`/`Invoke` sites in `call_insts` grouped by callee `FuncId`
+/// so `inline_into_caller` can query `same_caller_sites` in `O(1)` instead of `O(C^2)`.
+pub(super) fn count_direct_call_sites(
+    caller: &Function,
+    call_insts: &[wz_ir::InstId],
+) -> FxHashMap<FuncId, usize> {
+    let mut counts: FxHashMap<FuncId, usize> = FxHashMap::default();
+    for &ci in call_insts {
+        if caller.inst_links[ci.index()].block.is_valid()
+            && matches!(caller.insts[ci.index()].op, Opcode::Call | Opcode::Invoke)
+            && let Some(cd) = caller.aux_calls.get(caller.insts[ci.index()].aux as usize)
+            && let CallTarget::Direct(cid) = cd.target
+        {
+            *counts.entry(cid).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 /// Sums `func.slots[s].size` only over slots referenced by at least one live
 /// `Opcode::AddrOfSlot` instruction in `func`.
 pub(super) fn compute_live_stack_bytes(func: &Function) -> u64 {
