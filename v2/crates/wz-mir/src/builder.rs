@@ -28,9 +28,9 @@ use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, PanicStrategy, Target};
 use wz_ir::{
-    AsmData, AsmOperandKind, AsmOptions, AtomicOrder, BlockId, CallData, CallTarget, ConstData,
-    EhAux, EhClause, FuncId, GlobalRef, ICmpPred, Inst, InstFlags, InstId, Opcode, ShuffleMask,
-    Signature, StackSlot, SwitchData, TypeId, ValueFlags, ValueId,
+    AsmData, AtomicOrder, BlockId, CallData, CallTarget, ConstData, EhAux, EhClause, FuncId,
+    GlobalRef, ICmpPred, Inst, InstFlags, InstId, Opcode, ShuffleMask, Signature, StackSlot,
+    SwitchData, TypeId, ValueFlags, ValueId,
 };
 use wz_target::{Arch, Os};
 
@@ -1450,105 +1450,11 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
     }
 
-    /// Lowers a `#[link_name = "llvm.*"]` direct call/invoke/tail-call before
-    /// external call emission so recognized LLVM intrinsics never leak to the linker.
     #[allow(clippy::too_many_arguments)]
-    fn try_lower_llvm_link_name_call(
-        &mut self,
-        name: &str,
-        ir_args: &[ValueId],
-        ret_ty: Option<TypeId>,
-        invoke_targets: Option<(WzBasicBlock, WzBasicBlock)>,
-        is_tail: bool,
-    ) -> Option<WzValue> {
-        let finish_val = |bx: &mut Self, v: WzValue| -> WzValue {
-            if is_tail {
-                if v == WzValue::Zst {
-                    bx.ret_void();
-                } else {
-                    bx.ret(v);
-                }
-            } else if let Some((then_bb, _)) = invoke_targets {
-                bx.br(then_bb);
-            }
-            v
-        };
-        match name {
-            "llvm.x86.ssse3.pshuf.b.128" if ir_args.len() == 2 => {
-                let tbl = self.coerce_ir_value(ir_args[0], TypeId::V128_I8);
-                let idx = self.coerce_ir_value(ir_args[1], TypeId::V128_I8);
-                let res = self.emit_inline_asm(
-                    TypeId::V128_I8,
-                    AsmData {
-                        template: "pshufb {0}, {1}".to_owned(),
-                        operands: vec![
-                            AsmOperandKind::InOut {
-                                constraint: "xmm_reg".to_owned(),
-                                in_value: tbl,
-                                out_ty: TypeId::V128_I8,
-                            },
-                            AsmOperandKind::In {
-                                constraint: "xmm_reg".to_owned(),
-                                value: idx,
-                            },
-                        ],
-                        clobbers: Vec::new(),
-                        options: AsmOptions {
-                            pure_asm: true,
-                            nomem: true,
-                            nostack: true,
-                            preserves_flags: true,
-                            ..AsmOptions::default()
-                        },
-                    },
-                )?;
-                return Some(finish_val(self, self.ssa(res, TypeId::V128_I8)));
-            }
-            "llvm.x86.avx2.pshuf.b" if ir_args.len() == 2 => {
-                let tbl = self.coerce_ir_value(ir_args[0], TypeId::V256_I8);
-                let idx = self.coerce_ir_value(ir_args[1], TypeId::V256_I8);
-                let res = self.emit_inline_asm(
-                    TypeId::V256_I8,
-                    AsmData {
-                        template: "vpshufb {0}, {1}, {2}".to_owned(),
-                        operands: vec![
-                            AsmOperandKind::LateOut {
-                                constraint: "ymm_reg".to_owned(),
-                                ty: TypeId::V256_I8,
-                            },
-                            AsmOperandKind::In {
-                                constraint: "ymm_reg".to_owned(),
-                                value: tbl,
-                            },
-                            AsmOperandKind::In {
-                                constraint: "ymm_reg".to_owned(),
-                                value: idx,
-                            },
-                        ],
-                        clobbers: Vec::new(),
-                        options: AsmOptions {
-                            pure_asm: true,
-                            nomem: true,
-                            nostack: true,
-                            preserves_flags: true,
-                            ..AsmOptions::default()
-                        },
-                    },
-                )?;
-                return Some(finish_val(self, self.ssa(res, TypeId::V256_I8)));
-            }
-            _ => {}
-        }
-        match crate::llvm_intrinsics::try_lower_common_llvm_intrinsic(self, name, ir_args, ret_ty)?
-        {
-            crate::llvm_intrinsics::CommonLlvmResult::Value(v) => Some(finish_val(self, v)),
-            crate::llvm_intrinsics::CommonLlvmResult::Diverged => Some(WzValue::Zst),
-        }
-    }
-
     fn emit_call_or_invoke(
         &mut self,
         llty: WzFnSig,
+        fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         fn_val: WzValue,
         return_slot: Option<WzValue>,
         args: &[WzValue],
@@ -1697,8 +1603,9 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             let llvm_ret_ty = target_sig.returns.first().copied().filter(|t| !t.is_void());
             let llvm_name = direct_callee.and_then(|callee_fid| {
                 let name = st.module.func_name(callee_fid)?;
-                if name.starts_with("llvm.") {
-                    Some(name.to_owned())
+                let clean = name.strip_prefix('\x01').unwrap_or(name);
+                if clean.starts_with("llvm.") {
+                    Some(clean.to_owned())
                 } else {
                     None
                 }
@@ -1715,13 +1622,20 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
 
         // 2b. Intercept `#[link_name = "llvm.*"]` target intrinsics (e.g. `llvm.x86.sse2.pause`
-        // from `core::hint::spin_loop`) before emitting an external call so they never leak to
-        // the linker. Unknown `llvm.*` intrinsics fail closed rather than emitting unresolved symbols.
+        // from `core::hint::spin_loop` or `extern "C" { #[link_name = "llvm.x86.*"] }`) before
+        // emitting an external call so they never leak to the linker. Unknown `llvm.*` intrinsics
+        // fail closed rather than emitting unresolved symbols.
         if let Some(ref name) = llvm_intrinsic_name {
-            if let Some(val) = self.try_lower_llvm_link_name_call(
+            if let Some(val) = crate::llvm_intrinsics::try_lower_llvm_link_name_call(
+                self,
                 name,
+                fn_abi,
+                callee_instance,
+                return_slot,
+                args,
                 ir_args.as_slice(),
                 llvm_ret_ty,
+                logical_ret_ty,
                 invoke_targets,
                 is_tail,
             ) {
@@ -4467,7 +4381,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         &mut self,
         llty: Self::FunctionSignature,
         _caller_attrs: Option<&CodegenFnAttrs>,
-        _fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
+        fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         fn_val: Self::Value,
         return_slot: ReturnSlot<Self::Value>,
         args: &[Self::Value],
@@ -4478,7 +4392,17 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             ReturnSlot::Indirect(p) => Some(p),
             ReturnSlot::Direct => None,
         };
-        self.emit_call_or_invoke(llty, fn_val, sret, args, None, false, funclet, callee_instance)
+        self.emit_call_or_invoke(
+            llty,
+            fn_abi,
+            fn_val,
+            sret,
+            args,
+            None,
+            false,
+            funclet,
+            callee_instance,
+        )
     }
 
     #[cfg(not(wz_rustc_1_100_plus))]
@@ -4486,13 +4410,23 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         &mut self,
         llty: Self::FunctionSignature,
         _caller_attrs: Option<&CodegenFnAttrs>,
-        _fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
+        fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         fn_val: Self::Value,
         args: &[Self::Value],
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
-        self.emit_call_or_invoke(llty, fn_val, None, args, None, false, funclet, callee_instance)
+        self.emit_call_or_invoke(
+            llty,
+            fn_abi,
+            fn_val,
+            None,
+            args,
+            None,
+            false,
+            funclet,
+            callee_instance,
+        )
     }
 
     #[cfg(wz_rustc_1_100_plus)]
@@ -4500,7 +4434,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         &mut self,
         llty: Self::FunctionSignature,
         _caller_attrs: Option<&CodegenFnAttrs>,
-        _fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+        fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
         llfn: Self::Value,
         return_slot: ReturnSlot<Self::Value>,
         args: &[Self::Value],
@@ -4511,7 +4445,17 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             ReturnSlot::Indirect(p) => Some(p),
             ReturnSlot::Direct => None,
         };
-        self.emit_call_or_invoke(llty, llfn, sret, args, None, true, funclet, callee_instance);
+        self.emit_call_or_invoke(
+            llty,
+            Some(fn_abi),
+            llfn,
+            sret,
+            args,
+            None,
+            true,
+            funclet,
+            callee_instance,
+        );
     }
 
     #[cfg(not(wz_rustc_1_100_plus))]
@@ -4519,13 +4463,23 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         &mut self,
         llty: Self::FunctionSignature,
         _caller_attrs: Option<&CodegenFnAttrs>,
-        _fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+        fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
         llfn: Self::Value,
         args: &[Self::Value],
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
     ) {
-        self.emit_call_or_invoke(llty, llfn, None, args, None, true, funclet, callee_instance);
+        self.emit_call_or_invoke(
+            llty,
+            Some(fn_abi),
+            llfn,
+            None,
+            args,
+            None,
+            true,
+            funclet,
+            callee_instance,
+        );
     }
 
     fn apply_attrs_to_cleanup_callsite(&mut self, _llret: Self::Value) {}

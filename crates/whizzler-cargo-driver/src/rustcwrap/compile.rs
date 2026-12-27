@@ -97,18 +97,16 @@ impl DiagSink for DiagRelay<'_> {
 }
 
 /// Conservative UTF-16 length threshold below Windows' 32,767-char `CreateProcessW` cap
-/// (`ERROR_FILENAME_EXCED_RANGE`, os error 206). When a spawned `rustc` command line reaches
-/// this length on Windows, arguments are spilled to a temporary `@response-file` (UTF-8,
-/// one verbatim argument per `\n`-terminated line, as supported by `rustc`/`clippy-driver`).
-#[cfg_attr(not(windows), allow(dead_code))]
-const WIN_CMDLINE_SPILL_THRESHOLD: usize = 24_000;
+/// (`ERROR_FILENAME_EXCED_RANGE`, os error 206). When a spawned `rustc`/`rustdoc` command line
+/// reaches this length on Windows, arguments are spilled to a temporary `@response-file` (UTF-8,
+/// one verbatim argument per `\n`-terminated line, as supported by `rustc`/`rustdoc`/`clippy-driver`).
+pub(crate) const WIN_CMDLINE_SPILL_THRESHOLD: usize = 24_000;
 
-#[cfg_attr(not(windows), allow(dead_code))]
 static RSP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Removes temporary `@response-file`s once the spawned compiler process has exited.
 #[derive(Debug, Default)]
-struct TempRspGuard {
+pub(crate) struct TempRspGuard {
     paths: Vec<PathBuf>,
 }
 
@@ -120,14 +118,12 @@ impl Drop for TempRspGuard {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn estimate_windows_arg_len(arg: &OsStr) -> usize {
     let text = arg.to_string_lossy();
     let esc_overhead = text.bytes().filter(|b| matches!(*b, b'"' | b'\\')).count();
     text.encode_utf16().count() + esc_overhead + 3
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn estimate_windows_cmdline_len<'a>(
     program: &Path,
     tail_programs: &[PathBuf],
@@ -143,7 +139,6 @@ fn estimate_windows_cmdline_len<'a>(
     total
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn can_spill_to_rsp(arg: &OsStr) -> Option<&str> {
     let s = arg.to_str()?;
     if s.starts_with('@') || s.contains('\n') || s.contains('\r') {
@@ -152,7 +147,6 @@ fn can_spill_to_rsp(arg: &OsStr) -> Option<&str> {
     Some(s)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn write_rsp_chunk(lines: &[&str], guard: &mut TempRspGuard) -> Option<OsString> {
     let seq = RSP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("wz-rustc-{}-{seq}.rsp", std::process::id()));
@@ -170,8 +164,7 @@ fn write_rsp_chunk(lines: &[&str], guard: &mut TempRspGuard) -> Option<OsString>
     Some(at)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn spill_args_if_needed(
+pub(crate) fn spill_args_if_needed(
     program: &Path,
     tail_programs: &[PathBuf],
     args: &[&OsStr],

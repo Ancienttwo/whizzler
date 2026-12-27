@@ -238,7 +238,10 @@ pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
     };
     let abi = match os {
         Os::MacOs | Os::Unknown => Abi::Default,
-        Os::Windows => Abi::Msvc,
+        Os::Windows => match target.env {
+            RustcEnv::Gnu => Abi::Gnu,
+            _ => Abi::Msvc,
+        },
         Os::Wasi => Abi::WasiP1,
         Os::Linux => match target.env {
             RustcEnv::Musl => Abi::Musl,
@@ -261,24 +264,47 @@ pub fn target_spec_from_sess(sess: &Session) -> TargetSpec {
     spec
 }
 
-/// Parses a `wz_target::TargetSpec` from an architecture string and platform hints
-/// (used in worker paths that only have [`rustc_codegen_ssa::back::write::CodegenContext`]).
+/// Parses a `wz_target::TargetSpec` from an architecture string, platform hints,
+/// and optional target triple (used in worker paths that only have
+/// [`rustc_codegen_ssa::back::write::CodegenContext`]).
 pub fn target_spec_from_cgcx(
     arch_name: &str,
     is_like_darwin: bool,
     is_pe_coff: bool,
+    target_triple: Option<&str>,
 ) -> TargetSpec {
     let arch = match arch_name {
         "aarch64" | "arm64" => Arch::AArch64,
         "wasm32" => Arch::Wasm32,
         _ => Arch::X86_64,
     };
+    let has_env = |predicate: fn(&str) -> bool| {
+        target_triple.is_some_and(|triple| triple.split('-').any(predicate))
+    };
     let (os, abi) = if arch == Arch::Wasm32 {
-        (Os::Unknown, Abi::Default)
+        if has_env(|p| {
+            p.as_bytes()
+                .get(..4)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"wasi"))
+        }) {
+            (Os::Wasi, Abi::WasiP1)
+        } else {
+            (Os::Unknown, Abi::Default)
+        }
     } else if is_like_darwin {
         (Os::MacOs, Abi::Default)
     } else if is_pe_coff {
-        (Os::Windows, Abi::Msvc)
+        if has_env(|p| p.eq_ignore_ascii_case("gnu") || p.eq_ignore_ascii_case("gnullvm")) {
+            (Os::Windows, Abi::Gnu)
+        } else {
+            (Os::Windows, Abi::Msvc)
+        }
+    } else if has_env(|p| {
+        p.as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"musl"))
+    }) {
+        (Os::Linux, Abi::Musl)
     } else {
         (Os::Linux, Abi::Gnu)
     };
@@ -990,5 +1016,64 @@ mod tests {
             panic!("expected x86_64 features");
         };
         assert!(avx10.avx512f && avx10.avx512vl && avx10.avx512_vnni && !avx10.avx512_ifma);
+    }
+
+    #[test]
+    fn target_spec_from_rustc_and_cgcx_preserve_windows_gnu_and_linux_musl_abis() {
+        use rustc_target::spec::TargetTuple;
+
+        let win_gnu_x86 =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "x86_64-pc-windows-gnu",
+            )));
+        assert_eq!((win_gnu_x86.arch, win_gnu_x86.os, win_gnu_x86.abi), (Arch::X86_64, Os::Windows, Abi::Gnu));
+
+        // Builtin ARM64 MinGW target (`aarch64-pc-windows-gnullvm`) uses `Env::Gnu`
+        // and `llvm_target = "aarch64-pc-windows-gnu"`.
+        let win_gnu_arm =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "aarch64-pc-windows-gnullvm",
+            )));
+        assert_eq!((win_gnu_arm.arch, win_gnu_arm.os, win_gnu_arm.abi), (Arch::AArch64, Os::Windows, Abi::Gnu));
+
+        let win_msvc_x86 =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "x86_64-pc-windows-msvc",
+            )));
+        assert_eq!((win_msvc_x86.arch, win_msvc_x86.os, win_msvc_x86.abi), (Arch::X86_64, Os::Windows, Abi::Msvc));
+
+        let linux_musl_x86 =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "x86_64-unknown-linux-musl",
+            )));
+        assert_eq!((linux_musl_x86.arch, linux_musl_x86.os, linux_musl_x86.abi), (Arch::X86_64, Os::Linux, Abi::Musl));
+
+        let linux_musl_arm =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "aarch64-unknown-linux-musl",
+            )));
+        assert_eq!((linux_musl_arm.arch, linux_musl_arm.os, linux_musl_arm.abi), (Arch::AArch64, Os::Linux, Abi::Musl));
+
+        // Verify `target_spec_from_cgcx` preserves the same ABIs across all triples.
+        let cgcx_cases = [
+            ("x86_64", false, true, Some("x86_64-pc-windows-gnu"), Arch::X86_64, Os::Windows, Abi::Gnu),
+            ("aarch64", false, true, Some("aarch64-pc-windows-gnu"), Arch::AArch64, Os::Windows, Abi::Gnu),
+            ("aarch64", false, true, Some("aarch64-pc-windows-gnullvm"), Arch::AArch64, Os::Windows, Abi::Gnu),
+            ("x86_64", false, true, Some("x86_64-pc-windows-msvc"), Arch::X86_64, Os::Windows, Abi::Msvc),
+            ("x86_64", false, true, None, Arch::X86_64, Os::Windows, Abi::Msvc),
+            ("x86_64", false, false, Some("x86_64-unknown-linux-musl"), Arch::X86_64, Os::Linux, Abi::Musl),
+            ("aarch64", false, false, Some("aarch64-unknown-linux-musl"), Arch::AArch64, Os::Linux, Abi::Musl),
+            ("x86_64", false, false, Some("x86_64-unknown-linux-gnu"), Arch::X86_64, Os::Linux, Abi::Gnu),
+            ("aarch64", true, false, Some("aarch64-apple-darwin"), Arch::AArch64, Os::MacOs, Abi::Default),
+            ("wasm32", false, false, Some("wasm32-wasip1"), Arch::Wasm32, Os::Wasi, Abi::WasiP1),
+        ];
+        for (arch_s, darwin, pe, triple, exp_arch, exp_os, exp_abi) in cgcx_cases {
+            let spec = target_spec_from_cgcx(arch_s, darwin, pe, triple);
+            assert_eq!(
+                (spec.arch, spec.os, spec.abi),
+                (exp_arch, exp_os, exp_abi),
+                "target_spec_from_cgcx mismatch for {triple:?}"
+            );
+        }
     }
 }

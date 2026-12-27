@@ -772,6 +772,56 @@ fn compile_non_seh_one(
     Ok(one)
 }
 
+/// Collects every callee-saved register clobbered across `lowered`:
+/// - registers written by regalloc defs/edits (`alloc.clobbered_callee_saved`),
+/// - ABI callee-saved registers clobbered by any `Operand::CallClobberSet` (e.g. a
+///   `Cold`/`PreserveMost`/`PreserveAll` function calling a `C` helper, a cross-ABI call,
+///   or a `SwitchJumpTable` clobbering `r10`), and
+/// - `xmm15` (`SCRATCH_VEC_IDX`) whenever it is callee-saved for `(abi, cc)` and the
+///   function uses vector/FP registers.
+///
+/// When `strip_returns` is set, physical registers carrying the function's own return
+/// value (`lowered.func_abi.ret`) are removed so epilogue restores never overwrite live
+/// return values (e.g., `xmm0` or `rdx` under `Cold`/`PreserveMost`/`PreserveAll`).
+pub(crate) fn collect_clobbered_callee_saved(
+    lowered: &isel::LoweredFunc,
+    alloc: &AllocOutput,
+    cc: wz_target::CallingConv,
+    strip_returns: bool,
+) -> wz_regalloc::PRegSet {
+    let mut clobbered = alloc.clobbered_callee_saved;
+    let abi_cs = regs::callee_saved_reg_set(lowered.abi, cc);
+    for op in &lowered.vcode.ops {
+        if let wz_regalloc::Operand::CallClobberSet(mask) = *op {
+            clobbered = clobbered.union(mask.intersection(abi_cs));
+        }
+    }
+    let scratch_xmm = regs::preg_xmm(regs::SCRATCH_VEC_IDX);
+    if abi_cs.contains(scratch_xmm)
+        && lowered
+            .vcode
+            .classes
+            .iter()
+            .any(|c| matches!(c, RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512))
+    {
+        // `xmm15` (`SCRATCH_VEC_IDX`) is used as emission/regalloc scratch by FP/SIMD
+        // sequences; save & restore it whenever `(abi, cc)` treats `xmm15` as callee-saved.
+        clobbered.insert(scratch_xmm);
+    }
+    if strip_returns && let abi::RetLoc::Regs(ret_regs) = &lowered.func_abi.ret {
+        for &p in ret_regs {
+            clobbered.remove(p);
+            if let Some((vr, _)) = regs::vec_reg_of(p) {
+                let n = vr.enc();
+                clobbered.remove(regs::preg_xmm(n));
+                clobbered.remove(regs::preg_ymm(n));
+                clobbered.remove(regs::preg_zmm(n));
+            }
+        }
+    }
+    clobbered
+}
+
 fn compile_one(
     mi: &ModuleInfo<'_>,
     f: &wz_ir::Function,
@@ -781,10 +831,8 @@ fn compile_one(
     external_const_pool: bool,
 ) -> Result<CompiledOne, CodegenError> {
     let lowered = lower_function(mi, f)?;
-    let env = match lowered.abi {
-        AbiKind::Win64 => regs::win64_env(lowered.features, lowered.force_fp),
-        AbiKind::SysV64 => regs::sysv64_env(lowered.features, lowered.force_fp),
-    };
+    let cc = lowered.func_abi.calling_conv;
+    let env = regs::env_for_func(lowered.abi, cc, lowered.features, lowered.force_fp);
     wz_regalloc::allocate_into(&lowered.vcode, &env, ra_opts, alloc)
         .map_err(|e| CodegenError::new(format!("wz-x86_64 regalloc failed: {e}")))?;
 
@@ -798,10 +846,7 @@ fn compile_one(
             .clobbered_callee_saved
             .contains(regs::preg_gpr(crate::enc::regs::Gpr::Rbp))
     {
-        let fp_env = match lowered.abi {
-            AbiKind::Win64 => regs::win64_env(lowered.features, true),
-            AbiKind::SysV64 => regs::sysv64_env(lowered.features, true),
-        };
+        let fp_env = regs::env_for_func(lowered.abi, cc, lowered.features, true);
         wz_regalloc::allocate_into(&lowered.vcode, &fp_env, ra_opts, alloc)
             .map_err(|e| CodegenError::new(format!("wz-x86_64 regalloc (realign) failed: {e}")))?;
         effective_force_fp = true;
@@ -816,21 +861,11 @@ fn compile_one(
             lowered.has_inline_asm,
             false,
         );
-    let mut clobbered = alloc.clobbered_callee_saved;
-    if lowered.abi == AbiKind::Win64
-        && lowered
-            .vcode
-            .classes
-            .iter()
-            .any(|c| matches!(c, RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512))
-    {
-        // `xmm15` (`SCRATCH_VEC_IDX`) is callee-saved on Win64 and used as emission/regalloc
-        // scratch by FP/SIMD sequences; save & restore it in prologue/epilogue + `.xdata`.
-        clobbered.insert(regs::preg_xmm(regs::SCRATCH_VEC_IDX));
-    }
+    let clobbered = collect_clobbered_callee_saved(&lowered, alloc, cc, true);
     let used_ir_slots = lowered.vcode.collect_used_ir_slots(alloc, f.slots.len());
-    let mut frame = FrameLayout::compute_for_vcode(
+    let mut frame = FrameLayout::compute_for_vcode_with_cc(
         lowered.abi,
+        cc,
         &f.slots,
         &used_ir_slots,
         &alloc.spill_slots,
@@ -1283,6 +1318,278 @@ mod parallel_tests {
             bytes.windows(3).any(|w| w == [0x0F, 0x3A, 0x0F]),
             "expected native palignr (0F 3A 0F) under sse41_ssse3"
         );
+    }
+
+    #[test]
+    fn cold_preserve_most_and_preserve_all_save_and_restore_callee_saved_regs() {
+        use crate::enc::regs::Gpr;
+        use crate::regs::{call_clobbers_for_target, preg_gpr, preg_xmm};
+        use wz_ir::{Signature, verify_module};
+        use wz_obj::{CfiOp, Win64UnwindCode};
+        use wz_target::X86_64Features;
+
+        let feats = X86_64Features::baseline();
+
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let target = TargetSpec::parse(triple).unwrap();
+            let c_clobbers = call_clobbers_for_target(&target, CallingConv::C, feats);
+
+            for cc in [
+                CallingConv::Cold,
+                CallingConv::PreserveMost,
+                CallingConv::PreserveAll,
+            ] {
+                let cc_clobbers = call_clobbers_for_target(&target, cc, feats);
+                let mut mb = ModuleBuilder::new(target);
+                let helper = mb.declare_extern(
+                    "c_helper",
+                    Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+                );
+                let fid = mb.declare_function(
+                    "cc_clobber_test",
+                    vec![TypeId::I64, TypeId::F64],
+                    vec![TypeId::I64],
+                    cc,
+                );
+                {
+                    let mut fb = mb.build_function(fid);
+                    let bb = fb.create_block();
+                    fb.switch_to_block(bb);
+                    let x = fb.param(0);
+                    let y = fb.param(1);
+                    let called = fb
+                        .call(helper, &[x], TypeId::I64, None, None)
+                        .expect("helper returns i64");
+                    let one = fb.const_float_bits(TypeId::F64, u128::from(1.0f64.to_bits()));
+                    let fy = fb.binop(Opcode::FAdd, InstFlags::NONE, y, one);
+                    let fbits = fb.cast(Opcode::Bitcast, fy, TypeId::I64);
+                    let sum = fb.add(called, fbits);
+                    fb.ret(&[sum]);
+                    fb.finish();
+                }
+                let m = mb.finish();
+                verify_module(&m).expect("valid IR");
+
+                let func_syms: Vec<SymRef> =
+                    (0..m.func_index.len()).map(|i| SymRef(i as u32)).collect();
+                let ctx = ModuleCtx {
+                    func_syms: &func_syms,
+                    data_syms: &[],
+                    extern_data: &[],
+                    first_free_sym: func_syms.len() as u32,
+                    pic: true,
+                    emit_debug: false,
+                    verify_regalloc: true,
+                    patchable_min_prefix: 0,
+                };
+                let compiled = compile_module(&m, &ctx).expect("compile_module");
+                let cf = &compiled.functions[0];
+
+                // Inspect the exact computed FrameLayout as well as emitted unwind metadata.
+                let mi = ModuleInfo::new(&m, func_syms.clone(), vec![], vec![], ctx.first_free_sym)
+                    .with_pic(true);
+                let lowered = lower_function(&mi, &m.functions[0]).unwrap();
+                let mut alloc = AllocOutput::default();
+                let env = regs::env_for_func(lowered.abi, cc, lowered.features, lowered.force_fp);
+                wz_regalloc::allocate_into(
+                    &lowered.vcode,
+                    &env,
+                    &RegallocOptions {
+                        verify: true,
+                        ..RegallocOptions::default()
+                    },
+                    &mut alloc,
+                )
+                .unwrap();
+                let clobbered = collect_clobbered_callee_saved(&lowered, &alloc, cc, true);
+                let frame = FrameLayout::compute_with_cc(
+                    lowered.abi,
+                    cc,
+                    &m.functions[0].slots,
+                    &alloc.spill_slots,
+                    clobbered,
+                    lowered.has_calls,
+                    lowered.max_out_stack,
+                    lowered.force_fp,
+                    false,
+                );
+
+                // Every GPR clobbered by `c_helper` that is preserved by `cc` MUST be saved!
+                for g in Gpr::ALL {
+                    if g == Gpr::Rsp {
+                        continue;
+                    }
+                    let p = preg_gpr(g);
+                    if c_clobbers.contains(p) && !cc_clobbers.contains(p) {
+                        assert!(
+                            frame.saved_gprs.contains(&g),
+                            "{triple} {cc:?}: clobbered preserved GPR {g} missing from saved_gprs={:?}",
+                            frame.saved_gprs
+                        );
+                    }
+                }
+                // Every XMM clobbered by `c_helper` that is preserved by `cc` MUST be saved!
+                for n in 0..16u8 {
+                    let p = preg_xmm(n);
+                    if c_clobbers.contains(p) && !cc_clobbers.contains(p) {
+                        assert!(
+                            frame.saved_xmms.iter().any(|&(r, _)| r == n),
+                            "{triple} {cc:?}: clobbered preserved xmm{n} missing from saved_xmms={:?}",
+                            frame.saved_xmms
+                        );
+                    }
+                }
+                // Verify emitted bytes & unwind records reflect all saved GPRs/XMMs.
+                if !frame.saved_xmms.is_empty() {
+                    assert!(
+                        cf.bytes.windows(2).any(|w| w == [0x0F, 0x29]),
+                        "{triple} {cc:?}: missing movaps prologue save"
+                    );
+                    assert!(
+                        cf.bytes.windows(2).any(|w| w == [0x0F, 0x28]),
+                        "{triple} {cc:?}: missing movaps epilogue restore"
+                    );
+                }
+                match &cf.unwind {
+                    UnwindRecord::Win64Unwind { codes, .. } => {
+                        for &g in &frame.saved_gprs {
+                            assert!(
+                                codes.iter().any(|c| matches!(
+                                    c,
+                                    Win64UnwindCode::PushNonVol { reg, .. } if *reg == g.enc()
+                                )),
+                                "{triple} {cc:?}: missing Win64 PushNonVol for {g}"
+                            );
+                        }
+                        for &(xmm, _) in &frame.saved_xmms {
+                            assert!(
+                                codes.iter().any(|c| matches!(
+                                    c,
+                                    Win64UnwindCode::SaveXmm128 { reg, .. } if *reg == xmm
+                                )),
+                                "{triple} {cc:?}: missing Win64 SaveXmm128 for xmm{xmm}"
+                            );
+                        }
+                    }
+                    UnwindRecord::DwarfCfi { cfi_ops, .. } => {
+                        for &g in &frame.saved_gprs {
+                            let dreg = unwind::dwarf_reg_x86_64(g);
+                            assert!(
+                                cfi_ops
+                                    .iter()
+                                    .any(|op| matches!(op, CfiOp::Offset { reg, .. } if *reg == dreg)),
+                                "{triple} {cc:?}: missing DWARF CFI Offset for {g}"
+                            );
+                        }
+                    }
+                    other => panic!("unexpected unwind record: {other:?}"),
+                }
+            }
+
+            // Return registers (`xmm0` for `f64`, `rdx` for `i128`) must NEVER be restored in
+            // the epilogue of a `PreserveAll` function (otherwise the return value is overwritten!).
+            {
+                let mut mb = ModuleBuilder::new(target);
+                let f_f64 = mb.declare_function(
+                    "pa_ret_f64",
+                    vec![TypeId::F64, TypeId::F64],
+                    vec![TypeId::F64],
+                    CallingConv::PreserveAll,
+                );
+                {
+                    let mut fb = mb.build_function(f_f64);
+                    let bb = fb.create_block();
+                    fb.switch_to_block(bb);
+                    let a = fb.param(0);
+                    let b = fb.param(1);
+                    let s = fb.binop(Opcode::FAdd, InstFlags::NONE, a, b);
+                    fb.ret(&[s]);
+                    fb.finish();
+                }
+                let f_i128 = mb.declare_function(
+                    "pa_ret_i128",
+                    vec![TypeId::I128, TypeId::I128],
+                    vec![TypeId::I128],
+                    CallingConv::PreserveAll,
+                );
+                {
+                    let mut fb = mb.build_function(f_i128);
+                    let bb = fb.create_block();
+                    fb.switch_to_block(bb);
+                    let a = fb.param(0);
+                    let b = fb.param(1);
+                    let s = fb.add(a, b);
+                    fb.ret(&[s]);
+                    fb.finish();
+                }
+                let m = mb.finish();
+                verify_module(&m).unwrap();
+                let func_syms = vec![SymRef(0), SymRef(1)];
+                let mi = ModuleInfo::new(&m, func_syms.clone(), vec![], vec![], 2).with_pic(true);
+                let ra_opts = RegallocOptions {
+                    verify: true,
+                    ..RegallocOptions::default()
+                };
+
+                // f64 return in xmm0 -> xmm0 must NOT be saved/restored.
+                let l0 = lower_function(&mi, &m.functions[0]).unwrap();
+                let mut a0 = AllocOutput::default();
+                let e0 = regs::env_for_func(l0.abi, CallingConv::PreserveAll, l0.features, l0.force_fp);
+                wz_regalloc::allocate_into(&l0.vcode, &e0, &ra_opts, &mut a0).unwrap();
+                let c0 = collect_clobbered_callee_saved(&l0, &a0, CallingConv::PreserveAll, true);
+                let fl0 = FrameLayout::compute_with_cc(
+                    l0.abi,
+                    CallingConv::PreserveAll,
+                    &[],
+                    &a0.spill_slots,
+                    c0,
+                    l0.has_calls,
+                    l0.max_out_stack,
+                    l0.force_fp,
+                    false,
+                );
+                assert!(
+                    !fl0.saved_xmms.iter().any(|&(r, _)| r == 0),
+                    "{triple}: PreserveAll f64 return must not save/restore xmm0: {:?}",
+                    fl0.saved_xmms
+                );
+
+                // i128 return in (rax, rdx) -> rdx must NOT be saved/restored.
+                let l1 = lower_function(&mi, &m.functions[1]).unwrap();
+                let mut a1 = AllocOutput::default();
+                let e1 = regs::env_for_func(l1.abi, CallingConv::PreserveAll, l1.features, l1.force_fp);
+                wz_regalloc::allocate_into(&l1.vcode, &e1, &ra_opts, &mut a1).unwrap();
+                let c1 = collect_clobbered_callee_saved(&l1, &a1, CallingConv::PreserveAll, true);
+                let fl1 = FrameLayout::compute_with_cc(
+                    l1.abi,
+                    CallingConv::PreserveAll,
+                    &[],
+                    &a1.spill_slots,
+                    c1,
+                    l1.has_calls,
+                    l1.max_out_stack,
+                    l1.force_fp,
+                    false,
+                );
+                assert!(
+                    !fl1.saved_gprs.contains(&Gpr::Rdx),
+                    "{triple}: PreserveAll i128 return must not save/restore rdx: {:?}",
+                    fl1.saved_gprs
+                );
+
+                let ctx = ModuleCtx {
+                    func_syms: &func_syms,
+                    data_syms: &[],
+                    extern_data: &[],
+                    first_free_sym: 2,
+                    pic: true,
+                    emit_debug: false,
+                    verify_regalloc: true,
+                    patchable_min_prefix: 0,
+                };
+                let _ = compile_module(&m, &ctx).expect("compile PreserveAll return funcs");
+            }
+        }
     }
 }
 

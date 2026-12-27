@@ -26,6 +26,7 @@ use wz_regalloc::{AllocOutput, Inst, InstPoint, PReg, RegClass};
 use wz_target::{ObjectFormat, X86_64Features};
 
 use crate::CodegenError;
+use crate::abi::AbiKind;
 use crate::enc::asm::{ConstantPoolEntry, ExternalConstPoolFixup};
 use crate::enc::encode::{AluOp as EncAluOp, EvexConfig};
 use crate::enc::regs::{Gpr, GprRm, GprSize, KReg, LabelId, Mem, SymRef, SymReloc, VecReg, VecRm, VecWidth};
@@ -1149,6 +1150,23 @@ fn emit_prologue(
                 } else if frame.stack_alloc > 0 {
                     emit_rsp_adjust(asm, EncAluOp::Sub, frame.stack_alloc)?;
                 }
+            } else if frame.uses_fp
+                && (frame.abi == AbiKind::Win64 || cfg.format == ObjectFormat::Coff)
+            {
+                // Win64 `.xdata` EstablisherFrame order (`RtlVirtualUnwind` with
+                // `FrameRegister = RBP, FrameOffset = 0`): emit `mov rbp, rsp` (`SetFpReg`)
+                // strictly AFTER `saved_gprs`, `stack_alloc`, and `SaveXmm128` so every
+                // `UWOP_SAVE_XMM128` offset matches `[rbp + off]` == `[rsp + off]`.
+                asm.push(Gpr::Rbp);
+                events.push(PrologEvent::PushGpr {
+                    end_offset: asm.offset(),
+                    reg: Gpr::Rbp,
+                });
+                emit_prologue_saves_and_alloc(asm, frame, cfg, &mut events)?;
+                asm.mov_rr(GprSize::B64, Gpr::Rbp, Gpr::Rsp)?;
+                events.push(PrologEvent::SetFpReg {
+                    end_offset: asm.offset(),
+                });
             } else {
                 if frame.uses_fp {
                     asm.push(Gpr::Rbp);

@@ -23,8 +23,11 @@
 //! spills live at negative offsets `[rsp - 128 .. rsp)` with `stack_alloc == 0`.
 
 use wz_ir::StackSlot;
-use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, PRegSet, RegClass, RematKind, SpillSlotTable};
-use wz_target::ObjectFormat;
+use wz_regalloc::{
+    AllocOutput, Block, Edit, Inst, InstPoint, Operand, PRegSet, RegClass, RematKind,
+    SpillSlotTable,
+};
+use wz_target::{CallingConv, ObjectFormat};
 
 use crate::abi::{AbiKind, SYSV64_RED_ZONE_SIZE, WIN64_CHKSTK_THRESHOLD, WIN64_SHADOW_SPACE};
 use crate::enc::regs::Gpr;
@@ -115,8 +118,39 @@ impl FrameLayout {
         force_fp: bool,
         allow_red_zone: bool,
     ) -> Self {
+        let cc = default_cc_for_abi(abi);
         Self::compute_internal(
             abi,
+            cc,
+            ir_slots,
+            None,
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+            force_fp,
+            allow_red_zone,
+            false,
+            false,
+        )
+    }
+
+    /// Computes the frame layout for a function with an explicit [`CallingConv`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_cc(
+        abi: AbiKind,
+        cc: CallingConv,
+        ir_slots: &[StackSlot],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+        force_fp: bool,
+        allow_red_zone: bool,
+    ) -> Self {
+        Self::compute_internal(
+            abi,
+            cc,
             ir_slots,
             None,
             spills,
@@ -145,8 +179,41 @@ impl FrameLayout {
         force_fp: bool,
         allow_red_zone: bool,
     ) -> Self {
+        let cc = default_cc_for_abi(abi);
         Self::compute_internal(
             abi,
+            cc,
+            ir_slots,
+            Some(used_ir_slots),
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+            force_fp,
+            allow_red_zone,
+            false,
+            false,
+        )
+    }
+
+    /// Computes the frame layout after `wz-regalloc` for an explicit [`CallingConv`],
+    /// allocating stack space only for IR stack slots marked `true` in `used_ir_slots`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_for_vcode_with_cc(
+        abi: AbiKind,
+        cc: CallingConv,
+        ir_slots: &[StackSlot],
+        used_ir_slots: &[bool],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+        force_fp: bool,
+        allow_red_zone: bool,
+    ) -> Self {
+        Self::compute_internal(
+            abi,
+            cc,
             ir_slots,
             Some(used_ir_slots),
             spills,
@@ -172,6 +239,7 @@ impl FrameLayout {
     ) -> Self {
         Self::compute_internal(
             AbiKind::Win64,
+            CallingConv::Win64,
             ir_slots,
             None,
             spills,
@@ -196,8 +264,31 @@ impl FrameLayout {
         has_calls: bool,
         max_outgoing_stack_bytes: u32,
     ) -> Self {
+        Self::compute_seh_parent_used_with_cc(
+            CallingConv::Win64,
+            ir_slots,
+            used_ir_slots,
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+        )
+    }
+
+    /// Computes a Win64 MSVC SEH parent frame layout with an explicit [`CallingConv`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_seh_parent_used_with_cc(
+        cc: CallingConv,
+        ir_slots: &[StackSlot],
+        used_ir_slots: &[bool],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+    ) -> Self {
         Self::compute_internal(
             AbiKind::Win64,
+            cc,
             ir_slots,
             Some(used_ir_slots),
             spills,
@@ -223,6 +314,7 @@ impl FrameLayout {
     ) -> Self {
         let mut fl = Self::compute_internal(
             AbiKind::Win64,
+            CallingConv::Win64,
             &[],
             None,
             spills,
@@ -242,6 +334,7 @@ impl FrameLayout {
     #[allow(clippy::too_many_arguments)]
     fn compute_internal(
         abi: AbiKind,
+        cc: CallingConv,
         ir_slots: &[StackSlot],
         used_ir_slots: Option<&[bool]>,
         spills: &SpillSlotTable,
@@ -255,40 +348,39 @@ impl FrameLayout {
     ) -> Self {
         let is_slot_used =
             |idx: usize| used_ir_slots.is_none_or(|u| u.get(idx).copied().unwrap_or(false));
-        // 1. Collect clobbered callee-saved GPRs (sorted in deterministic ABI order) and Win64 XMM6..15.
-        let gpr_order: &[Gpr] = match abi {
-            AbiKind::Win64 => &[
-                Gpr::Rbx,
-                Gpr::Rdi,
-                Gpr::Rsi,
-                Gpr::R12,
-                Gpr::R13,
-                Gpr::R14,
-                Gpr::R15,
-            ],
-            AbiKind::SysV64 => &[Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15],
-        };
+        // 1. Collect clobbered callee-saved GPRs and XMMs for `(abi, cc)` in deterministic ABI order.
+        let abi_cs_gprs = crate::regs::callee_saved_gprs(abi, cc);
         let mut saved_gprs = Vec::new();
-        for &g in gpr_order {
-            if clobbered_callee_saved.contains(crate::regs::preg_gpr(g)) {
+        for &g in abi_cs_gprs {
+            if g != Gpr::Rbp && clobbered_callee_saved.contains(crate::regs::preg_gpr(g)) {
                 saved_gprs.push(g);
             }
         }
         let rbp_clobbered = clobbered_callee_saved.contains(crate::regs::preg_gpr(Gpr::Rbp));
 
+        let abi_cs_xmms = crate::regs::callee_saved_xmm_idxs(abi, cc);
+        let mut allowed_xmm_mask: u16 = 0;
+        for &n in abi_cs_xmms {
+            if n < 16 {
+                allowed_xmm_mask |= 1u16 << n;
+            }
+        }
         let mut xmm_mask: u16 = 0;
-        if abi == AbiKind::Win64 {
+        if allowed_xmm_mask != 0 {
             for p in clobbered_callee_saved.iter() {
                 if let Some((vr, _)) = vec_reg_of(p)
-                    && (6..=15).contains(&vr.enc())
+                    && vr.enc() < 16
                 {
-                    xmm_mask |= 1u16 << vr.enc();
+                    let bit = 1u16 << vr.enc();
+                    if (allowed_xmm_mask & bit) != 0 {
+                        xmm_mask |= bit;
+                    }
                 }
             }
         }
         let mut xmm_nums = Vec::new();
-        for n in 6..=15u8 {
-            if (xmm_mask & (1u16 << n)) != 0 {
+        for &n in abi_cs_xmms {
+            if n < 16 && (xmm_mask & (1u16 << n)) != 0 {
                 xmm_nums.push(n);
             }
         }
@@ -319,6 +411,7 @@ impl FrameLayout {
             && !has_calls
             && !uses_fp
             && saved_gprs.is_empty()
+            && xmm_nums.is_empty()
             && max_outgoing_stack_bytes == 0
             && max_slot_align <= 16;
 
@@ -690,6 +783,13 @@ fn block_is_fast_path_clean(
                 return false;
             }
         }
+        for op in vcode.inst_ops(inst_id) {
+            if let Operand::CallClobberSet(mask) = *op
+                && mask.intersects(saved_set)
+            {
+                return false;
+            }
+        }
         for pt in [InstPoint::use_pt(inst_id), InstPoint::def_pt(inst_id)] {
             for pe in alloc.edits_at(pt) {
                 match pe.edit {
@@ -709,6 +809,14 @@ fn block_is_fast_path_clean(
         }
     }
     true
+}
+
+#[inline]
+const fn default_cc_for_abi(abi: AbiKind) -> CallingConv {
+    match abi {
+        AbiKind::Win64 => CallingConv::Win64,
+        AbiKind::SysV64 => CallingConv::SysV64,
+    }
 }
 
 #[inline]

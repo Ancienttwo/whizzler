@@ -2624,9 +2624,8 @@ impl WriteBackendMethods for WzCodegenBackend {
     ) -> CompiledModule {
         let tm = tm_factory(sess.dcx(), TargetMachineFactoryConfig::new(cgcx, "fat-lto"));
         let target = target_spec_from_cgcx(
-            &cgcx.target_arch,
-            cgcx.target_is_like_darwin,
-            cgcx.is_pe_coff,
+            &cgcx.target_arch, cgcx.target_is_like_darwin, cgcx.is_pe_coff,
+            Some(sess.target.llvm_target.as_ref()),
         );
         let mut blob = Vec::new();
         blob.extend_from_slice(&(modules.len() as u32).to_le_bytes());

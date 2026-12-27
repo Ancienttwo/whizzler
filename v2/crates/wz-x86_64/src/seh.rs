@@ -23,8 +23,8 @@ use wz_obj::{
     MSVC_EH_MAGIC_NUMBER, MsvcHandlerType, MsvcIpToStateEntry, MsvcSehFuncInfo,
     MsvcTryBlockMapEntry, MsvcUnwindMapEntry, ObjSymbolId,
 };
-use wz_regalloc::{AllocOutput, RegClass, RegallocOptions};
-use wz_target::ObjectFormat;
+use wz_regalloc::{AllocOutput, RegallocOptions};
+use wz_target::{CallingConv, ObjectFormat};
 
 use crate::abi::AbiKind;
 use crate::cfg::{CfgError, MBlockInfo, MachCfg, ir_succs};
@@ -149,19 +149,14 @@ pub(crate) fn compile_seh_function(
         ));
     }
 
-    let parent_env = regs::win64_env(parent_lowered.features, true);
+    let parent_cc = parent_lowered.func_abi.calling_conv;
+    let parent_env =
+        regs::env_for_func(parent_lowered.abi, parent_cc, parent_lowered.features, true);
     wz_regalloc::allocate_into(&parent_lowered.vcode, &parent_env, ra_opts, alloc)
         .map_err(|e| CodegenError::new(format!("wz-x86_64 SEH parent regalloc failed: {e}")))?;
 
-    let mut parent_clobbered = alloc.clobbered_callee_saved;
-    if parent_lowered
-        .vcode
-        .classes
-        .iter()
-        .any(|c| matches!(c, RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512))
-    {
-        parent_clobbered.insert(regs::preg_xmm(regs::SCRATCH_VEC_IDX));
-    }
+    let parent_clobbered =
+        crate::collect_clobbered_callee_saved(&parent_lowered, alloc, parent_cc, true);
 
     // Collect every IR stack slot actually referenced by the parent VCode, any live
     // block in `func` (including outlined funclets), or any SEH catch-object descriptor.
@@ -189,7 +184,8 @@ pub(crate) fn compile_seh_function(
         }
     }
 
-    let parent_frame = FrameLayout::compute_seh_parent_used(
+    let parent_frame = FrameLayout::compute_seh_parent_used_with_cc(
+        parent_cc,
         &func.slots,
         &used_ir_slots,
         &alloc.spill_slots,
@@ -255,15 +251,8 @@ pub(crate) fn compile_seh_function(
             ))
         })?;
 
-        let mut f_clobbered = alloc.clobbered_callee_saved;
-        if f_lowered
-            .vcode
-            .classes
-            .iter()
-            .any(|c| matches!(c, RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512))
-        {
-            f_clobbered.insert(regs::preg_xmm(regs::SCRATCH_VEC_IDX));
-        }
+        let f_clobbered =
+            crate::collect_clobbered_callee_saved(&f_lowered, alloc, CallingConv::Win64, false);
 
         let f_frame = FrameLayout::compute_seh_funclet(
             &parent_frame.ir_slot_offsets,

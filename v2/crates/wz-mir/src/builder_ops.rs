@@ -27,6 +27,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         if cannot_unwind {
             let ret = self.emit_call_or_invoke(
                 llty,
+                fn_abi,
                 llfn,
                 return_slot,
                 args,
@@ -40,6 +41,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
         self.emit_call_or_invoke(
             llty,
+            fn_abi,
             llfn,
             return_slot,
             args,

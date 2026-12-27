@@ -196,4 +196,50 @@ mod msvc_linker_discovery {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn auto_lld_link_preserves_windows_msvc_splice_while_explicit_lld_disables_it() {
+        let dir = crate::chores::burrow::scratch_den("splice-auto-lld-link");
+        let link_exe = dir.join("bin").join("Hostx64").join("x64").join("link.exe");
+        std::fs::create_dir_all(link_exe.parent().unwrap()).unwrap();
+        std::fs::write(&link_exe, b"stub").unwrap();
+
+        let shape = UnitShape {
+            target: "x86_64-pc-windows-msvc",
+            host: "x86_64-pc-windows-msvc",
+            dev_exe: true,
+            user_linker: false,
+            opt: false,
+            stripped: false,
+        };
+        let make_env = |extra: &[(&str, &str)]| {
+            let mut pairs: Vec<(OsString, OsString)> = vec![
+                (OsString::from("VCToolsInstallDir"), dir.clone().into_os_string()),
+                (OsString::from(names::SPLICE_OFF), OsString::from("0")),
+            ];
+            for (k, v) in extra {
+                pairs.push((OsString::from(k), OsString::from(v)));
+            }
+            ConductorEnv::seeded_with(pairs)
+        };
+
+        // `auto:lld-link` keeps PE64 splice enabled using MSVC `link.exe`.
+        let auto_env = make_env(&[(names::FAST_LINKER, names::FAST_LINKER_AUTO_LLD_LINK)]);
+        let redirect = redirect_for_with_ld64(&shape, &auto_env, None).expect("auto:lld-link keeps splice");
+        assert!(redirect.rustc_args.contains(&"-Clinker-flavor=msvc".to_string()));
+        assert!(redirect.env.contains(&(OsString::from(names::REAL_LINKER), link_exe.into_os_string())));
+
+        // Explicit `lld-link` or `WHIZZLER_LINKER=lld|lld-link` disables PE64 splice.
+        for extra in [
+            &[(names::FAST_LINKER, "lld-link")][..],
+            &[(names::LINKER, "lld")][..],
+            &[(names::LINKER, "lld-link")][..],
+            &[(names::FAST_LINKER, names::FAST_LINKER_AUTO_LLD_LINK), (names::LINKER, "lld-link")][..],
+        ] {
+            let env = make_env(extra);
+            assert!(redirect_for_with_ld64(&shape, &env, None).is_none(), "expected splice disabled for {extra:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

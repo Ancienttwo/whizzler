@@ -3,13 +3,15 @@
 //! can use whizzler, plus cross-linker flags, and the real rustdoc runs without the
 //! wrapper's markers.
 
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::rustcwrap::backend_choice::plugin_compiles_target;
+use crate::rustcwrap::compile::{TempRspGuard, WIN_CMDLINE_SPILL_THRESHOLD, spill_args_if_needed};
+use crate::rustcwrap::invocation::unfold_response_files;
 use crate::seams::{BuildPlan, Ctx, RunCode};
 use crate::voice::{Voice, lines};
 
@@ -126,32 +128,65 @@ pub fn dress_doc_words(words: &[String], setting: &DocSetting) -> (Vec<String>, 
     (out, plugin && setting.stable)
 }
 
+/// Prepares outgoing `rustdoc` arguments: unfolds incoming `@file` response files before
+/// [`dress_doc_words`] (falling back to untouched raw args on non-UTF-8 or unreadable `@file`),
+/// and spills long command lines to temporary `@response-file`s when `spill_threshold` is set.
+fn prepare_doc_args(
+    real: &Path,
+    raw_args: &[OsString],
+    setting: &DocSetting,
+    spill_threshold: Option<usize>,
+) -> (Vec<OsString>, bool, TempRspGuard) {
+    let (outgoing, bootstrap) = match unfold_response_files(raw_args) {
+        Some(words) => {
+            let (dressed, bootstrap) = dress_doc_words(&words, setting);
+            (dressed.into_iter().map(OsString::from).collect::<Vec<_>>(), bootstrap)
+        }
+        // Words that are not UTF-8 (or an unreadable `@file`) pass through untouched (no plugin flag).
+        None => (raw_args.to_vec(), false),
+    };
+    if let Some(threshold) = spill_threshold {
+        let refs: Vec<&OsStr> = outgoing.iter().map(OsString::as_os_str).collect();
+        let (spilled, guard) = spill_args_if_needed(real, &[], &refs, threshold);
+        (spilled, bootstrap, guard)
+    } else {
+        (outgoing, bootstrap, TempRspGuard::default())
+    }
+}
+
 /// Runs one rustdoc invocation.
 pub fn run(args: Vec<OsString>) -> RunCode {
     let voice = Voice::for_stderr();
     let env = ConductorEnv::inherit();
-    let Some(real) = env.present_value(names::DOC_TOOL).map(PathBuf::from) else {
-        return voice.failure(&lines::real_tool_missing("rustdoc"));
+    let (real, doc_args): (PathBuf, &[OsString]) = match args.first() {
+        Some(first) if crate::routing::names_rustdoc(first) => {
+            let tool = env
+                .present_value(names::DOC_TOOL)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(first));
+            (tool, &args[1..])
+        }
+        _ => {
+            let Some(real) = env.present_value(names::DOC_TOOL).map(PathBuf::from) else {
+                return voice.failure(&lines::real_tool_missing("rustdoc"));
+            };
+            (real, &args[..])
+        }
     };
     let setting = DocSetting::read(&env);
+    let threshold = cfg!(windows).then_some(WIN_CMDLINE_SPILL_THRESHOLD);
+    let (final_args, bootstrap, rsp_guard) = prepare_doc_args(&real, doc_args, &setting, threshold);
     let mut cmd = Command::new(&real);
-    match args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() {
-        Some(words) => {
-            let (dressed, bootstrap) = dress_doc_words(&words, &setting);
-            cmd.args(dressed);
-            if bootstrap {
-                cmd.env(names::RUSTC_BOOTSTRAP, "1");
-            }
-        }
-        // Words that are not UTF-8 are passed through untouched (no plugin flag).
-        None => {
-            cmd.args(&args);
-        }
+    cmd.args(final_args);
+    if bootstrap {
+        cmd.env(names::RUSTC_BOOTSTRAP, "1");
     }
     for marker in DOC_MARKERS {
         cmd.env_remove(marker);
     }
-    match cmd.status() {
+    let status = cmd.status();
+    drop(rsp_guard);
+    match status {
         Ok(status) => RunCode::from_child_exit(status),
         Err(e) => {
             voice.say_error(&lines::spawn_failed(&real, &e.to_string()));
@@ -233,5 +268,60 @@ mod tests {
             let (words, _) = dress(&asked, &mac);
             assert_eq!(words, [asked.as_slice(), appended].concat(), "{target:?}");
         }
+    }
+
+    #[test]
+    fn doctool_unfolds_response_files_before_dressing_and_spills_long_cmdlines() {
+        let dir = crate::chores::burrow::scratch_den("doctool-rsp");
+        let rsp1 = dir.join("one.rsp");
+        let rsp2 = dir.join("two.rsp");
+        std::fs::write(&rsp1, "--test\n-Zcodegen-backend=/stale.dll\n--crate-name\ndemo\n").unwrap();
+        std::fs::write(&rsp2, "src/lib.rs\n-C\npanic=abort\n").unwrap();
+        let mut at1 = OsString::from("@");
+        at1.push(&rsp1);
+        let mut at2 = OsString::from("@");
+        at2.push(&rsp2);
+
+        let stable_msvc = DocSetting {
+            host: "x86_64-pc-windows-msvc".into(),
+            codegen: Some("/p/plugin.dll".into()),
+            stable: true,
+            ..DocSetting::default()
+        };
+        let real = Path::new("rustdoc.exe");
+
+        // Unfolding multiple `@rsp` files exposes `--test`, `-C panic=abort`, and strips stale `-Zcodegen-backend`.
+        let (dressed, bootstrap, guard) = prepare_doc_args(real, &[at1.clone(), at2.clone()], &stable_msvc, None);
+        assert!(bootstrap);
+        let as_str: Vec<String> = dressed.iter().map(|w| w.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            as_str,
+            s(&["--test", "--crate-name", "demo", "src/lib.rs", "-C", "panic=abort", "-Zcodegen-backend=/p/plugin.dll"])
+        );
+        drop(guard);
+
+        // When outgoing args exceed threshold, `prepare_doc_args` spills them into a temporary `@rsp`
+        // file that stays alive until the guard drops.
+        let (spilled, bootstrap2, guard2) = prepare_doc_args(real, &[at1.clone(), at2], &stable_msvc, Some(20));
+        assert!(bootstrap2);
+        assert_eq!(spilled.len(), 1, "expected single spilled @rsp: {spilled:?}");
+        let spilled_str = spilled[0].to_string_lossy().into_owned();
+        let spilled_path = PathBuf::from(spilled_str.strip_prefix('@').expect("starts with @"));
+        assert!(spilled_path.is_file(), "temp rsp must exist while guard is alive");
+        let body = std::fs::read_to_string(&spilled_path).unwrap();
+        assert!(body.contains("--test\n"), "{body}");
+        assert!(body.contains("-Zcodegen-backend=/p/plugin.dll\n"), "{body}");
+        assert!(!body.contains("/stale.dll"), "{body}");
+        drop(guard2);
+        assert!(!spilled_path.exists(), "temp rsp must be deleted when guard drops");
+
+        // Unreadable `@rsp` fails closed (raw args untouched, no plugin flag, no bootstrap).
+        let bad = vec![at1, OsString::from("@/no/such/doc.rsp")];
+        let (fallback, bootstrap3, guard3) = prepare_doc_args(real, &bad, &stable_msvc, None);
+        assert!(!bootstrap3);
+        assert_eq!(fallback, bad);
+        drop(guard3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

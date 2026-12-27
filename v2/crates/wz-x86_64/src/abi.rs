@@ -26,7 +26,7 @@ use wz_target::{Arch, CallingConv, TargetSpec, X86_64Features};
 use crate::enc::regs::{Gpr, VecWidth};
 use crate::regs::{
     SYSV64_ARG_GPRS, SYSV64_ARG_XMM_IDXS, WIN64_ARG_GPRS, WIN64_ARG_XMM_IDXS,
-    call_clobbers_for_target, preg_gpr, preg_vec, preg_xmm,
+    call_clobbers_for_target, preg_gpr, preg_vec, preg_xmm, vec_reg_of,
 };
 
 /// Required stack alignment in bytes at every call boundary (`rsp % 16 == 0` before `call`).
@@ -780,12 +780,23 @@ pub fn plan_call_abi(
 ) -> Result<CallAbiLayout, AbiError> {
     let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
     let fixed = fixed_arg_count.unwrap_or(sig.params.len());
-    let clobbers = call_clobbers_for_target(target, sig.calling_conv, features);
+    let mut clobbers = call_clobbers_for_target(target, sig.calling_conv, features);
+    let add_ret_clobbers = |set: &mut PRegSet, ret: &RetLoc| {
+        if let RetLoc::Regs(regs) = ret {
+            for &p in regs {
+                set.insert(p);
+                if let Some((vr, _)) = vec_reg_of(p) {
+                    set.insert(preg_xmm(vr.enc()));
+                }
+            }
+        }
+    };
 
     match abi {
         AbiKind::Win64 => {
             let (args, outgoing_arg_bytes, sret_info) = plan_win64_args(sig, arg_tys, fixed)?;
             let ret = plan_ret(abi, sig, sret_info)?;
+            add_ret_clobbers(&mut clobbers, &ret);
             Ok(CallAbiLayout {
                 abi,
                 calling_conv: sig.calling_conv,
@@ -800,6 +811,7 @@ pub fn plan_call_abi(
         AbiKind::SysV64 => {
             let (args, outgoing_arg_bytes, nxmm, sret_info) = plan_sysv64_args(sig, arg_tys)?;
             let ret = plan_ret(abi, sig, sret_info)?;
+            add_ret_clobbers(&mut clobbers, &ret);
             let al_xmm_count = if sig.variadic { Some(nxmm) } else { None };
             Ok(CallAbiLayout {
                 abi,

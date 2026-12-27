@@ -89,17 +89,17 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         }
         match norm.as_str() {
             "cc" | "memory" | "dirflag" | "fpsr" | "flags" => {}
-            "c" | "system" => {
+            "c" | "c-unwind" | "system" | "system-unwind" => {
                 clobber_set = clobber_set.union(call_clobbers_for_target(
                     &ctx.mi.module.target,
                     CallingConv::C,
                     ctx.features,
                 ));
             }
-            "sysv64" => {
+            "sysv64" | "sysv64-unwind" => {
                 clobber_set = clobber_set.union(call_clobbers(CallingConv::SysV64, ctx.features));
             }
-            "win64" => {
+            "win64" | "win64-unwind" | "efiapi" => {
                 clobber_set = clobber_set.union(call_clobbers(CallingConv::Win64, ctx.features));
             }
             other => {
@@ -152,14 +152,13 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     let mut arg_slots: Vec<ArgSlot> = Vec::with_capacity(asm.operands.len());
     let mut out_cursor = 0usize;
 
-    let mut take_out_vreg = |class: RegClass, ctx: &mut LowerCtx<'_>| -> VReg {
-        if let Some(&v) = result_vregs.get(out_cursor) {
-            out_cursor += 1;
-            v
-        } else {
-            out_cursor += 1;
-            ctx.vcode.new_vreg(class)
+    let mut take_out_vreg = |class: RegClass, ty: TypeId, ctx: &mut LowerCtx<'_>| -> VReg {
+        if ty == TypeId::VOID {
+            return ctx.vcode.new_vreg(class);
         }
+        let idx = out_cursor;
+        out_cursor += 1;
+        result_vregs.get(idx).copied().unwrap_or_else(|| ctx.vcode.new_vreg(class))
     };
 
     let template_has_cmpxchg = template_mentions_cmpxchg(&asm.template);
@@ -263,8 +262,8 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                         (cls, Constraint::Fixed(p), GprSize::B64)
                     }
                 };
-                let out_v = take_out_vreg(class, ctx);
-                if is_token_multi_out {
+                let out_v = take_out_vreg(class, *ty, ctx);
+                if is_token_multi_out && *ty != TypeId::VOID {
                     token_out_vregs.push((out_v, *ty));
                 }
                 let idx = m_ops.len() as u16;
@@ -298,16 +297,17 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                 let is_in_late_out = matches!(op, AsmOperandKind::InLateOut { .. });
                 let parsed = parse_constraint(constraint, ctx)?;
                 let in_v = ctx.val_reg(*in_value)?;
+                let slot_ty = if *out_ty == TypeId::VOID { ctx.val_ty(*in_value) } else { *out_ty };
                 let (class, use_c, default_size) = match parsed {
                     ParsedConstraint::AnyReg(cls) => {
-                        (cls, Constraint::AnyReg, type_default_gpr_size(*out_ty))
+                        (cls, Constraint::AnyReg, type_default_gpr_size(slot_ty))
                     }
                     ParsedConstraint::RegAbcd => {
                         let g = pick_abcd(&mut fixed_gprs_used, explicit_clobber_gprs)?;
                         (
                             RegClass::Gpr64,
                             Constraint::Fixed(preg_gpr(g)),
-                            type_default_gpr_size(*out_ty),
+                            type_default_gpr_size(slot_ty),
                         )
                     }
                     ParsedConstraint::FixedGpr(g, sz) => {
@@ -327,8 +327,8 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                         .push_inst(MKind::Copy, &[use_any(in_v), def_any(copy_v)]);
                     copy_v
                 };
-                let out_v = take_out_vreg(class, ctx);
-                if is_token_multi_out {
+                let out_v = take_out_vreg(class, *out_ty, ctx);
+                if is_token_multi_out && *out_ty != TypeId::VOID {
                     token_out_vregs.push((out_v, *out_ty));
                 }
                 let use_idx = m_ops.len();

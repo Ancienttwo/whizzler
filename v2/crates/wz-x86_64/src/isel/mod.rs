@@ -2,10 +2,13 @@
 //! (`07-wz-x86_64.md` §2–§4, Gates G2–G3 & G5).
 
 mod asm;
+#[cfg(test)]
+mod asm_tests;
 pub(crate) mod asm_x86_ext;
 mod asm_x86_sys;
 mod scalar;
 mod simd;
+mod tail_call;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -22,8 +25,8 @@ use crate::cfg::MachCfg;
 use crate::enc::regs::{Cc, Gpr, GprSize, Scale, SymRef, SymReloc, VecWidth};
 use crate::regs::{preg_gpr, vec_reg_of};
 use crate::vcode::{
-    AluOp, BitMemOp, FlagToken, MBlock, MKind, ScalarCvtKind, Switch128Data, SwitchJumpTableData,
-    VAddr, VCode, def_any, def_fixed, def_tied, use_any, use_fixed,
+    AluOp, BitMemOp, FlagToken, MBlock, MKind, Switch128Data, SwitchJumpTableData, VAddr, VCode,
+    def_any, def_fixed, def_tied, use_any, use_fixed,
 };
 
 /// Standard runtime helper names potentially referenced by instruction selection or frame emission.
@@ -2767,7 +2770,6 @@ impl<'a> LowerCtx<'a> {
             self.features,
         )?;
         self.has_calls = true;
-        let mut out_cursor = layout.outgoing_arg_bytes;
 
         let mut call_ops = Vec::new();
         if let Some(ptr_v) = callee_ptr {
@@ -2775,153 +2777,8 @@ impl<'a> LowerCtx<'a> {
             call_ops.push(use_any(r));
         }
 
-        let mut touches_wide_avx = false;
-        for (i, slot) in layout.args.iter().enumerate() {
-            let v = args[i];
-            let ty = arg_tys[i];
-            if let ParamKind::ByVal { size, align } = slot.kind {
-                let src_ptr = self.val_reg(v)?;
-                let Some(&loc) = slot.locs.first() else {
-                    continue;
-                };
-                match loc {
-                    ArgLoc::Indirect(p) => {
-                        let a = align.max(8);
-                        let copy_off = out_cursor.next_multiple_of(a);
-                        out_cursor = copy_off + size.next_multiple_of(8);
-                        self.emit_copy_ptr_to_out_arg(src_ptr, copy_off as i32, size)?;
-                        let copy_ptr = self.vcode.new_vreg(RegClass::Gpr64);
-                        self.vcode.push_inst(
-                            MKind::LeaMem {
-                                addr: VAddr::OutArg {
-                                    disp: copy_off as i32,
-                                },
-                            },
-                            &[def_any(copy_ptr)],
-                        );
-                        call_ops.push(use_fixed(copy_ptr, p));
-                    }
-                    ArgLoc::IndirectStack(disp) => {
-                        let a = align.max(8);
-                        let copy_off = out_cursor.next_multiple_of(a);
-                        out_cursor = copy_off + size.next_multiple_of(8);
-                        self.emit_copy_ptr_to_out_arg(src_ptr, copy_off as i32, size)?;
-                        let copy_ptr = self.vcode.new_vreg(RegClass::Gpr64);
-                        self.vcode.push_inst(
-                            MKind::LeaMem {
-                                addr: VAddr::OutArg {
-                                    disp: copy_off as i32,
-                                },
-                            },
-                            &[def_any(copy_ptr)],
-                        );
-                        self.emit_store_typed(copy_ptr, TypeId::PTR, VAddr::OutArg { disp }, &[])?;
-                    }
-                    ArgLoc::Reg(p) => {
-                        let load_ty = match size {
-                            1 => TypeId::I8,
-                            2 => TypeId::I16,
-                            4 => TypeId::I32,
-                            _ => TypeId::I64,
-                        };
-                        let val_r = self.vcode.new_vreg(RegClass::Gpr64);
-                        self.emit_load_typed(
-                            val_r,
-                            load_ty,
-                            VAddr::BaseDisp {
-                                base_op: 0,
-                                disp: 0,
-                                seg: None,
-                            },
-                            &[use_any(src_ptr)],
-                        )?;
-                        call_ops.push(use_fixed(val_r, p));
-                    }
-                    ArgLoc::Stack(disp) => {
-                        if layout.abi == AbiKind::Win64 && matches!(size, 1 | 2 | 4 | 8) {
-                            let load_ty = match size {
-                                1 => TypeId::I8,
-                                2 => TypeId::I16,
-                                4 => TypeId::I32,
-                                _ => TypeId::I64,
-                            };
-                            let val_r = self.vcode.new_vreg(RegClass::Gpr64);
-                            self.emit_load_typed(
-                                val_r,
-                                load_ty,
-                                VAddr::BaseDisp {
-                                    base_op: 0,
-                                    disp: 0,
-                                    seg: None,
-                                },
-                                &[use_any(src_ptr)],
-                            )?;
-                            self.emit_store_typed(val_r, load_ty, VAddr::OutArg { disp }, &[])?;
-                        } else {
-                            self.emit_copy_ptr_to_out_arg(src_ptr, disp, size)?;
-                        }
-                    }
-                }
-                continue;
-            }
-            let parts: Vec<(VReg, TypeId)> = match self.val_reps[v.index()] {
-                ValRep::None => Vec::new(),
-                ValRep::Single(_) => {
-                    let r = self.val_reg(v)?;
-                    let r = self.apply_abi_ext(r, ty, slot.ext);
-                    vec![(r, ty)]
-                }
-                ValRep::Pair(_, _) => {
-                    let (a, b) = self.val_pair(v)?;
-                    if ty == TypeId::I128 {
-                        vec![(a, TypeId::I64), (b, TypeId::I64)]
-                    } else if let Some((t0, t1)) = ty.pair_elements() {
-                        vec![(a, t0), (b, t1)]
-                    } else {
-                        vec![(a, TypeId::I64), (b, TypeId::I64)]
-                    }
-                }
-                ValRep::Triple(_, _, _) => {
-                    let (a, b, c) = self.val_triple(v)?;
-                    let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
-                    vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
-                }
-            };
-
-            for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {
-                match loc {
-                    ArgLoc::Reg(p) | ArgLoc::Indirect(p) => {
-                        if matches!(vec_reg_of(p), Some((_, VecWidth::V256 | VecWidth::V512))) {
-                            touches_wide_avx = true;
-                        }
-                        call_ops.push(use_fixed(vr, p));
-                        // Win64 variadic FP mirroring: duplicate xmm{i} bits into matching GPR!
-                        if let Some(mirror) = slot.mirror_gpr {
-                            let tmp = self.vcode.new_vreg(RegClass::Gpr64);
-                            let kind = if pty == TypeId::F32 {
-                                ScalarCvtKind::XmmToGpr32
-                            } else {
-                                ScalarCvtKind::XmmToGpr64
-                            };
-                            self.vcode
-                                .push_inst(MKind::ScalarCvt { kind }, &[use_any(vr), def_any(tmp)]);
-                            call_ops.push(use_fixed(tmp, preg_gpr(mirror)));
-                        }
-                    }
-                    ArgLoc::Stack(disp) | ArgLoc::IndirectStack(disp) => {
-                        self.emit_store_typed(vr, pty, VAddr::OutArg { disp }, &[])?;
-                    }
-                }
-            }
-        }
-
-        self.max_out_stack = self.max_out_stack.max(out_cursor);
-
-        // SysV64 variadic calls set `al` to the number of XMM argument registers (`0..=8`).
-        if let Some(nxmm) = layout.al_xmm_count {
-            let v_al = self.materialize_const(GprSize::B32, u64::from(nxmm));
-            call_ops.push(use_fixed(v_al, preg_gpr(Gpr::Rax)));
-        }
+        let mut touches_wide_avx =
+            tail_call::lower_call_args(self, &layout, args, &arg_tys, &mut call_ops)?;
 
         // Return value fixed defs (attached directly to Call, or deferred as EarlyClobber
         // FixedDefs at the head of `normal_m` for multi-successor Invoke terminators).
@@ -2992,256 +2849,6 @@ impl<'a> LowerCtx<'a> {
             (None, None) => self.vcode.push_inst(MKind::CallIndirect { cc }, &call_ops),
         };
         Ok(inst_id)
-    }
-
-    fn emit_copy_ptr_to_out_arg(
-        &mut self,
-        src_ptr: VReg,
-        out_disp: i32,
-        size: u32,
-    ) -> Result<(), CodegenError> {
-        let mut off: i32 = 0;
-        let total = size as i32;
-        while off < total {
-            let rem = total - off;
-            let (chunk, ty) = if rem >= 8 {
-                (8, TypeId::I64)
-            } else if rem >= 4 {
-                (4, TypeId::I32)
-            } else if rem >= 2 {
-                (2, TypeId::I16)
-            } else {
-                (1, TypeId::I8)
-            };
-            let tmp = self.vcode.new_vreg(RegClass::Gpr64);
-            self.emit_load_typed(
-                tmp,
-                ty,
-                VAddr::BaseDisp {
-                    base_op: 0,
-                    disp: off,
-                    seg: None,
-                },
-                &[use_any(src_ptr)],
-            )?;
-            self.emit_store_typed(tmp, ty, VAddr::OutArg { disp: out_disp + off }, &[])?;
-            off += chunk;
-        }
-        Ok(())
-    }
-
-    /// Lowers a guaranteed `Opcode::TailCall` terminator (register-args direct tail jump,
-    /// with safe `Call` + `Ret` fallback when stack arguments exceed direct tail-jump safety).
-    pub(super) fn lower_tail_call(&mut self, inst: Inst) -> Result<(), CodegenError> {
-        self.flush_carry_before_clobber();
-        let cd: CallData = self
-            .func
-            .aux_calls
-            .get(inst.aux as usize)
-            .cloned()
-            .ok_or_else(|| CodegenError::new("wz-x86_64: invalid TailCall CallData".to_owned()))?;
-        let raw_ops = self.func.inst_raw_operands(&inst);
-        let (callee_ptr, arg_words, sig, direct_sym) = match &cd.target {
-            CallTarget::Direct(fid) => {
-                let sig = self
-                    .mi
-                    .module
-                    .func_signature(*fid)
-                    .cloned()
-                    .ok_or_else(|| CodegenError::new(format!("wz-x86_64: unknown callee {fid}")))?;
-                let sym = self.mi.func_sym(*fid)?;
-                (None, raw_ops, sig, Some(sym))
-            }
-            CallTarget::Indirect(sig) => {
-                if raw_ops.is_empty() {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: indirect tail call missing callee pointer".to_owned(),
-                    ));
-                }
-                (Some(ValueId::new(raw_ops[0])), &raw_ops[1..], sig.clone(), None)
-            }
-        };
-        let args: Vec<ValueId> = arg_words.iter().map(|&w| ValueId::new(w)).collect();
-        let arg_tys: Vec<TypeId> = args.iter().map(|&v| self.val_ty(v)).collect();
-        let layout = plan_call_abi(
-            &self.mi.module.target,
-            &sig,
-            &arg_tys,
-            cd.fixed_arg_count.map(usize::from),
-            self.features,
-        )?;
-
-        let has_stack_args = layout.args.iter().any(|a| {
-            a.locs
-                .iter()
-                .any(|l| matches!(l, ArgLoc::Stack(_) | ArgLoc::IndirectStack(_)))
-                || matches!(a.kind, ParamKind::ByVal { .. })
-        });
-        let can_direct_tail = !has_stack_args && layout.al_xmm_count.is_none();
-
-        if can_direct_tail {
-            let mut fixed_uses = Vec::new();
-            if let Some(ptr_v) = callee_ptr {
-                let r = self.val_reg(ptr_v)?;
-                fixed_uses.push(use_fixed(r, preg_gpr(Gpr::Rax)));
-            }
-            let mut passes_wide_avx = false;
-            for (i, slot) in layout.args.iter().enumerate() {
-                let v = args[i];
-                let ty = arg_tys[i];
-                let parts: Vec<(VReg, TypeId)> = match self.val_reps[v.index()] {
-                    ValRep::None => Vec::new(),
-                    ValRep::Single(_) => {
-                        let r = self.val_reg(v)?;
-                        vec![(self.apply_abi_ext(r, ty, slot.ext), ty)]
-                    }
-                    ValRep::Pair(_, _) => {
-                        let (a, b) = self.val_pair(v)?;
-                        vec![(a, TypeId::I64), (b, TypeId::I64)]
-                    }
-                    ValRep::Triple(_, _, _) => {
-                        let (a, b, c) = self.val_triple(v)?;
-                        vec![(a, TypeId::I64), (b, TypeId::I64), (c, TypeId::I64)]
-                    }
-                };
-                for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {
-                    if let ArgLoc::Reg(p) | ArgLoc::Indirect(p) = loc {
-                        if matches!(vec_reg_of(p), Some((_, VecWidth::V256 | VecWidth::V512))) {
-                            passes_wide_avx = true;
-                        }
-                        fixed_uses.push(use_fixed(vr, p));
-                        if let Some(mirror) = slot.mirror_gpr {
-                            let tmp = self.vcode.new_vreg(RegClass::Gpr64);
-                            let kind = if pty == TypeId::F32 {
-                                ScalarCvtKind::XmmToGpr32
-                            } else {
-                                ScalarCvtKind::XmmToGpr64
-                            };
-                            self.vcode
-                                .push_inst(MKind::ScalarCvt { kind }, &[use_any(vr), def_any(tmp)]);
-                            fixed_uses.push(use_fixed(tmp, preg_gpr(mirror)));
-                        }
-                    }
-                }
-            }
-            if !fixed_uses.is_empty() {
-                self.vcode.push_inst(MKind::FixedUses, &fixed_uses);
-            }
-            let cc = sig.calling_conv;
-            if let Some(sym) = direct_sym {
-                self.vcode.push_inst(
-                    MKind::TailCallDirect {
-                        sym,
-                        cc,
-                        passes_wide_avx,
-                    },
-                    &[],
-                );
-            } else {
-                self.vcode.push_inst(
-                    MKind::TailCallIndirect {
-                        cc,
-                        target_reg: Gpr::Rax,
-                        passes_wide_avx,
-                    },
-                    &[],
-                );
-            }
-            return Ok(());
-        }
-
-        // Fallback when stack arguments or SysV variadic `al` are present: emit normal call + ret.
-        let mut ret_vregs: Vec<(VReg, PReg)> = Vec::new();
-        let ret_locs = match &layout.ret {
-            RetLoc::Regs(regs) => regs.clone(),
-            RetLoc::Void | RetLoc::Indirect { .. } => Vec::new(),
-        };
-        let mut call_ops = Vec::new();
-        if let Some(ptr_v) = callee_ptr {
-            call_ops.push(use_any(self.val_reg(ptr_v)?));
-        }
-        self.has_calls = true;
-        self.max_out_stack = self.max_out_stack.max(layout.outgoing_arg_bytes);
-        for (i, slot) in layout.args.iter().enumerate() {
-            let v = args[i];
-            let ty = arg_tys[i];
-            if matches!(slot.kind, ParamKind::ByVal { .. }) {
-                return Err(CodegenError::unsupported("byval tail call argument"));
-            }
-            let parts: Vec<(VReg, TypeId)> = match self.val_reps[v.index()] {
-                ValRep::None => Vec::new(),
-                ValRep::Single(_) => {
-                    let r = self.val_reg(v)?;
-                    vec![(self.apply_abi_ext(r, ty, slot.ext), ty)]
-                }
-                ValRep::Pair(_, _) => {
-                    let (a, b) = self.val_pair(v)?;
-                    if ty == TypeId::I128 {
-                        vec![(a, TypeId::I64), (b, TypeId::I64)]
-                    } else if let Some((t0, t1)) = ty.pair_elements() {
-                        vec![(a, t0), (b, t1)]
-                    } else {
-                        vec![(a, TypeId::I64), (b, TypeId::I64)]
-                    }
-                }
-                ValRep::Triple(_, _, _) => {
-                    let (a, b, c) = self.val_triple(v)?;
-                    let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
-                    vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
-                }
-            };
-            for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {
-                match loc {
-                    ArgLoc::Reg(p) | ArgLoc::Indirect(p) => {
-                        call_ops.push(use_fixed(vr, p));
-                        if let Some(mirror) = slot.mirror_gpr {
-                            let tmp = self.vcode.new_vreg(RegClass::Gpr64);
-                            let kind = if pty == TypeId::F32 {
-                                ScalarCvtKind::XmmToGpr32
-                            } else {
-                                ScalarCvtKind::XmmToGpr64
-                            };
-                            self.vcode
-                                .push_inst(MKind::ScalarCvt { kind }, &[use_any(vr), def_any(tmp)]);
-                            call_ops.push(use_fixed(tmp, preg_gpr(mirror)));
-                        }
-                    }
-                    ArgLoc::Stack(disp) | ArgLoc::IndirectStack(disp) => {
-                        self.emit_store_typed(vr, pty, VAddr::OutArg { disp }, &[])?;
-                    }
-                }
-            }
-        }
-        if let Some(nxmm) = layout.al_xmm_count {
-            let v_al = self.materialize_const(GprSize::B32, u64::from(nxmm));
-            call_ops.push(use_fixed(v_al, preg_gpr(Gpr::Rax)));
-        }
-        for &p in &ret_locs {
-            let class = crate::regs::preg_class(p).unwrap_or(RegClass::Gpr64);
-            let tmp = self.vcode.new_vreg(class);
-            call_ops.push(def_fixed(tmp, p));
-            ret_vregs.push((tmp, p));
-        }
-        call_ops.push(Operand::CallClobberSet(layout.clobbers));
-        let cc = sig.calling_conv;
-        if let Some(sym) = direct_sym {
-            self.vcode
-                .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
-        } else {
-            self.vcode.push_inst(MKind::CallIndirect { cc }, &call_ops);
-        }
-        if self.vcode.uses_wide_avx && !self.returns_wide_avx {
-            self.vcode.push_inst(MKind::Vzeroupper, &[]);
-        }
-        if !ret_vregs.is_empty() {
-            let uses: Vec<Operand> = ret_vregs.iter().map(|&(v, p)| use_fixed(v, p)).collect();
-            self.vcode.push_inst(MKind::FixedUses, &uses);
-        } else if let Some(sv) = self.sret_vreg {
-            self.vcode
-                .push_inst(MKind::FixedUses, &[use_fixed(sv, preg_gpr(Gpr::Rax))]);
-        }
-        self.vcode.push_inst(MKind::Ret, &[]);
-        Ok(())
     }
 
     /// Lowers `Opcode::Switch` with peeled-outlier PIC jump-table detection (`07-wz-x86_64.md` §3.4).

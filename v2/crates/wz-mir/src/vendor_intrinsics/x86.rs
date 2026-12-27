@@ -174,18 +174,17 @@ fn eval_const_int_ssa(f: &wz_ir::Function, val: ValueId, depth: u8) -> Option<u1
         return None;
     }
     let meta = f.value_meta(val)?;
+    if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+        return None;
+    }
     let inst = f.insts.get(meta.def as usize)?;
-    let ops = f.inst_raw_operands(inst);
     match inst.op {
-        Opcode::ConstInt => f.aux_consts.get(inst.aux as usize).and_then(|c| match *c {
+        Opcode::ConstInt => f.aux_consts.get(inst.ops_start as usize).and_then(|c| match *c {
             wz_ir::ConstData::Int(v) => Some(v),
             _ => None,
         }),
         Opcode::ConstZero => Some(0),
-        Opcode::ZExt | Opcode::SExt | Opcode::Trunc | Opcode::Bitcast if !ops.is_empty() => {
-            eval_const_int_ssa(f, ValueId::new(ops[0]), depth - 1)
-        }
-        _ => None,
+        _ => crate::simd::eval_ssa_const_u128(f, val, depth),
     }
 }
 
@@ -363,5 +362,47 @@ mod tests {
             uncovered.len(),
             required.len()
         );
+    }
+
+    #[test]
+    fn eval_const_int_ssa_reads_nonzero_pool_index_and_rejects_params() {
+        use super::eval_const_int_ssa;
+        use wz_ir::{CallingConv, InstFlags, ModuleBuilder, Opcode, TypeId};
+        use wz_target::TargetSpec;
+
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").expect("parse target");
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "x86_imm_const_test",
+            vec![TypeId::I32],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        let (param_v, c0, c1, c_zero, zext_c1, non_const);
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            param_v = fb.param(0);
+            // Put `c0` at `aux_consts[0]` (inst 0, colliding with `param_v.def == 0`)
+            // and `c1` at `aux_consts[1]` so reading `inst.aux` (0) instead of
+            // `inst.ops_start` (1) would return 11 instead of 0x5a.
+            c0 = fb.const_int(TypeId::I32, 11);
+            c1 = fb.const_int(TypeId::I8, 0x5a);
+            c_zero = fb.const_zero(TypeId::I32);
+            zext_c1 = fb.cast(Opcode::ZExt, c1, TypeId::I32);
+            non_const = fb.binop(Opcode::Add, InstFlags::NONE, param_v, zext_c1);
+            fb.ret(&[non_const]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        let f = m.defined_func(fid).expect("defined func");
+
+        assert_eq!(eval_const_int_ssa(f, param_v, 8), None);
+        assert_eq!(eval_const_int_ssa(f, c0, 8), Some(11));
+        assert_eq!(eval_const_int_ssa(f, c1, 8), Some(0x5a));
+        assert_eq!(eval_const_int_ssa(f, c_zero, 8), Some(0));
+        assert_eq!(eval_const_int_ssa(f, zext_c1, 8), Some(0x5a));
+        assert_eq!(eval_const_int_ssa(f, non_const, 8), None);
     }
 }

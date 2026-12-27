@@ -112,6 +112,26 @@ impl<'tcx> AsmCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
     }
 }
 
+/// Wraps a rendered `global_asm!` body with x86-64 syntax switching directives
+/// when `InlineAsmOptions::ATT_SYNTAX` is set, restoring `.intel_syntax noprefix`
+/// afterward so AT&T mode never leaks into subsequent `global_asm!` blocks in the same CGU.
+fn wrap_global_asm_syntax(arch: Arch, options: InlineAsmOptions, body: &str) -> String {
+    if arch == Arch::X86_64 && options.contains(InlineAsmOptions::ATT_SYNTAX) {
+        let mut out = String::with_capacity(
+            ".att_syntax\n".len() + body.len() + "\n.intel_syntax noprefix\n".len(),
+        );
+        out.push_str(".att_syntax\n");
+        out.push_str(body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(".intel_syntax noprefix\n");
+        out
+    } else {
+        body.to_owned()
+    }
+}
+
 impl<'tcx> WzCodegenCx<'tcx> {
     fn codegen_global_asm_inner(
         &mut self,
@@ -121,9 +141,6 @@ impl<'tcx> WzCodegenCx<'tcx> {
         _line_spans: &[Span],
     ) {
         let mut rendered = String::new();
-        if options.contains(InlineAsmOptions::ATT_SYNTAX) {
-            rendered.push_str(".att_syntax\n");
-        }
         for piece in template {
             match piece {
                 InlineAsmTemplatePiece::String(s) => rendered.push_str(s),
@@ -163,7 +180,8 @@ impl<'tcx> WzCodegenCx<'tcx> {
                 }
             }
         }
-        self.push_global_asm(rendered);
+        let wrapped = wrap_global_asm_syntax(self.target.arch, options, &rendered);
+        self.push_global_asm(wrapped);
     }
 
     fn mangled_name_inner(&self, instance: Instance<'tcx>) -> String {
@@ -1472,5 +1490,58 @@ leaq 2b(%rip), ${0}";
         }];
         let valid = "lea ${0}, [rip + 2f]\n.pushsection .rdata,\"dr\"\n2:\n.long 0\n.popsection";
         assert!(parse_rodata_table_asm(valid, &xmm_ops, &[], Arch::X86_64).is_none());
+    }
+
+    #[test]
+    fn global_asm_att_syntax_restores_intel_syntax_for_subsequent_blocks() {
+        let att_block = wrap_global_asm_syntax(
+            Arch::X86_64,
+            InlineAsmOptions::ATT_SYNTAX,
+            "movq %rdi, %rax",
+        );
+        let intel_block = wrap_global_asm_syntax(
+            Arch::X86_64,
+            InlineAsmOptions::empty(),
+            "mov rax, rdi",
+        );
+
+        assert_eq!(
+            att_block,
+            ".att_syntax\nmovq %rdi, %rax\n.intel_syntax noprefix\n"
+        );
+        assert_eq!(intel_block, "mov rax, rdi");
+
+        // When concatenated in one CGU, the active syntax directive entering the
+        // second block must be `.intel_syntax noprefix`, never leaked `.att_syntax`.
+        let combined = format!("{att_block}\n{intel_block}");
+        let mut active_att = false;
+        let mut intel_seen_in_intel_mode = false;
+        for line in combined.lines().map(str::trim) {
+            if line == ".att_syntax" || line.starts_with(".att_syntax ") {
+                active_att = true;
+            } else if line == ".intel_syntax noprefix" {
+                active_att = false;
+            } else if line == "mov rax, rdi" {
+                assert!(!active_att, "ATT syntax leaked into subsequent Intel global_asm block");
+                intel_seen_in_intel_mode = true;
+            }
+        }
+        assert!(intel_seen_in_intel_mode);
+
+        // Trailing newline in AT&T body must not break directive placement.
+        let att_with_nl = wrap_global_asm_syntax(
+            Arch::X86_64,
+            InlineAsmOptions::ATT_SYNTAX,
+            "nop\n",
+        );
+        assert_eq!(att_with_nl, ".att_syntax\nnop\n.intel_syntax noprefix\n");
+
+        // Non-x86-64 architectures must never emit x86 `.att_syntax`/`.intel_syntax`.
+        let arm_block = wrap_global_asm_syntax(
+            Arch::AArch64,
+            InlineAsmOptions::ATT_SYNTAX,
+            "ret",
+        );
+        assert_eq!(arm_block, "ret");
     }
 }

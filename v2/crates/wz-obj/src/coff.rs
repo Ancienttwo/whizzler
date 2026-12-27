@@ -295,44 +295,45 @@ fn plan_coff_comdats(
         vec![None; module.functions.len()];
     let mut data_groups: Vec<Option<(ComdatGroupKey, ComdatKind)>> = vec![None; module.data.len()];
 
-    // Priority 1: Mandatory explicit COMDATs (`Linkage::Weak` or caller-specified `comdat`).
-    let mut explicit_func_members: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Priority 1: Mandatory COMDATs (`Linkage::Weak` or caller-specified `comdat`).
+    let mut p1_func_members: BTreeMap<ComdatGroupKey, Vec<usize>> = BTreeMap::new();
     for (idx, func) in module.functions.iter().enumerate() {
-        if let Some(ref group_name) = func.comdat {
-            func_groups[idx] = Some((
-                ComdatGroupKey::Explicit(group_name.clone()),
-                ComdatKind::Any,
-            ));
-            explicit_func_members
-                .entry(group_name.clone())
-                .or_default()
-                .push(idx);
-        }
-    }
-    // Attach ungrouped SEH funclets/chained children to their parent's explicit COMDAT group
-    // so an explicit COMDAT discard can never leave a dangling chained unwind reference.
-    for (idx, func) in module.functions.iter().enumerate() {
-        if func_groups[idx].is_some() {
-            continue;
-        }
-        if let Some(&root_sym) = child_to_parent.get(&func.symbol.id)
-            && let Some(&root_idx) = func_idx_by_sym.get(&root_sym)
-            && let Some(ref group_name) = module.functions[root_idx].comdat
+        let key = if let Some(ref group_name) = func.comdat {
+            Some(ComdatGroupKey::Explicit(group_name.clone()))
+        } else if func.symbol.linkage == Linkage::Weak
+            && !child_to_parent
+                .get(&func.symbol.id)
+                .and_then(|root| func_idx_by_sym.get(root))
+                .is_some_and(|&ridx| {
+                    let rf = &module.functions[ridx];
+                    rf.comdat.is_some() || rf.symbol.linkage == Linkage::Weak
+                })
         {
-            func_groups[idx] = Some((
-                ComdatGroupKey::Explicit(group_name.clone()),
-                ComdatKind::Any,
-            ));
-            explicit_func_members
-                .entry(group_name.clone())
-                .or_default()
-                .push(idx);
+            Some(ComdatGroupKey::Func(func.symbol.id))
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            func_groups[idx] = Some((key.clone(), ComdatKind::Any));
+            p1_func_members.entry(key).or_default().push(idx);
         }
     }
-    // Elect the leader for every explicit group: prefer a non-child parent over a funclet
+    // Attach ungrouped SEH funclets/chained children to their parent's Priority 1 COMDAT
+    // so a COMDAT discard can never leave a dangling chained unwind reference.
+    for (idx, func) in module.functions.iter().enumerate() {
+        if func_groups[idx].is_none()
+            && let Some(&root_sym) = child_to_parent.get(&func.symbol.id)
+            && let Some(&root_idx) = func_idx_by_sym.get(&root_sym)
+            && let Some((key, kind)) = func_groups[root_idx].clone()
+        {
+            func_groups[idx] = Some((key.clone(), kind));
+            p1_func_members.entry(key).or_default().push(idx);
+        }
+    }
+    // Elect the leader for every Priority 1 group: prefer a non-child parent over a funclet
     // (avoiding alphabetical `'?' < '_'` leader inversion), then prefer external linkage.
     let mut group_leaders: BTreeMap<ComdatGroupKey, usize> = BTreeMap::new();
-    for (group_name, members) in &explicit_func_members {
+    for (group_key, members) in &p1_func_members {
         let leader_idx = members
             .iter()
             .copied()
@@ -342,20 +343,16 @@ fn plan_coff_comdats(
                     .get(&f.symbol.id)
                     .and_then(|root| func_idx_by_sym.get(root))
                     .is_some_and(|&ridx| {
-                        matches!(
-                            func_groups[ridx].as_ref(),
-                            Some((ComdatGroupKey::Explicit(g), _)) if g == group_name
-                        )
+                        func_groups[ridx].as_ref().is_some_and(|(g, _)| g == group_key)
                     });
-                let is_local = f.symbol.linkage == Linkage::Local;
-                (is_child, is_local, idx)
+                (is_child, f.symbol.linkage == Linkage::Local, idx)
             })
-            .expect("explicit COMDAT group is non-empty");
-        group_leaders.insert(ComdatGroupKey::Explicit(group_name.clone()), leader_idx);
+            .expect("Priority 1 COMDAT group is non-empty");
+        group_leaders.insert(group_key.clone(), leader_idx);
     }
 
     let mut priority1_sections: usize = 0;
-    for members in explicit_func_members.values() {
+    for members in p1_func_members.values() {
         let mut needs_xdata = false;
         for &idx in members {
             let f = &module.functions[idx];
@@ -365,12 +362,7 @@ fn plan_coff_comdats(
                 if func_needs_pdata(target.arch, f.unwind.as_ref(), is_cp) {
                     priority1_sections += 1;
                 }
-                if func_needs_per_comdat_xdata(
-                    target.arch,
-                    f.unwind.as_ref(),
-                    is_cp,
-                    module.personality,
-                ) {
+                if func_needs_per_comdat_xdata(target.arch, f.unwind.as_ref(), is_cp, module.personality) {
                     needs_xdata = true;
                 }
             }
@@ -381,13 +373,18 @@ fn plan_coff_comdats(
     }
 
     for (idx, data) in module.data.iter().enumerate() {
-        if data.symbol.linkage != Linkage::Common
-            && let Some(ref group_name) = data.comdat
-        {
-            data_groups[idx] = Some((
-                ComdatGroupKey::Explicit(group_name.clone()),
-                ComdatKind::Any,
-            ));
+        if data.symbol.linkage == Linkage::Common {
+            continue;
+        }
+        let key = if let Some(ref group_name) = data.comdat {
+            Some(ComdatGroupKey::Explicit(group_name.clone()))
+        } else if data.symbol.linkage == Linkage::Weak {
+            Some(ComdatGroupKey::Data(data.symbol.id))
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            data_groups[idx] = Some((key, ComdatKind::Any));
             priority1_sections += 1;
         }
     }
@@ -770,16 +767,16 @@ fn build_coff_object(
 
         let sec_id = if in_comdat {
             let (base, kind) = coff_data_section_base(&data.section);
-            let sec_name = data.section_override.clone().unwrap_or_else(|| {
-                if matches!(data.section, SectionKind::TlsData | SectionKind::TlsBss) {
-                    // PE/COFF TLS sections must sort strictly between `.tls` and `.tls$ZZZ`
-                    // (MSVC's `tlssup` sentinels); a `$<symbol>` suffix starting with `_`
-                    // (`0x5F > 'Z'`) would sort past `.tls$ZZZ`. Multiple COMDAT sections
-                    // may share the exact `.tls$` name.
-                    ".tls$".to_owned()
-                } else {
-                    format!("{base}$r")
-                }
+            let sec_name = data.section_override.clone().unwrap_or_else(|| match &data.section {
+                // PE/COFF TLS sections must sort strictly between `.tls` and `.tls$ZZZ`
+                // (MSVC's `tlssup` sentinels); a `$<symbol>` suffix starting with `_`
+                // (`0x5F > 'Z'`) would sort past `.tls$ZZZ`. Multiple COMDAT sections
+                // may share the exact `.tls$` name.
+                SectionKind::TlsData | SectionKind::TlsBss => ".tls$".to_owned(),
+                SectionKind::InitArray => ".CRT$XCU".to_owned(),
+                SectionKind::FiniArray => ".CRT$XTA".to_owned(),
+                SectionKind::Custom(name) => name.clone(),
+                _ => format!("{base}$r"),
             });
             let id = obj.add_section(Vec::new(), sec_name.into_bytes(), kind);
             section_ids.insert(id);
@@ -2140,7 +2137,9 @@ fn coff_data_section_base(section: &SectionKind) -> (&'static str, ObjSectionKin
         | SectionKind::Literal4
         | SectionKind::Literal8
         | SectionKind::Literal16
-        | SectionKind::DataRelRo => (".rdata", ObjSectionKind::ReadOnlyData),
+        | SectionKind::DataRelRo
+        | SectionKind::InitArray
+        | SectionKind::FiniArray => (".rdata", ObjSectionKind::ReadOnlyData),
         SectionKind::Bss => (".bss", ObjSectionKind::UninitializedData),
         SectionKind::TlsData | SectionKind::TlsBss => (".tls$", ObjSectionKind::Tls),
         _ => (".data", ObjSectionKind::Data),
