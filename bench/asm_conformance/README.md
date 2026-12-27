@@ -109,4 +109,4 @@ The assembler workflow checks the cache at each pushed commit that contains
 the suite, runs the full corpus on push and PR tips, exercises two million
 cases nightly and runs the dependency checks weekly. The existing macOS ARM64
 backend job also runs the native fixture. The self-hosted runner needs LLVM MC
-and objcopy. Local commit and pre-push benchmark hooks are unchanged.
+and objcopy. The local pre-commit hook is unchanged.
