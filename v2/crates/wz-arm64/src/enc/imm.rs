@@ -49,6 +49,60 @@ fn half(value: u64, i: u32) -> u16 {
     (value >> (16 * i)) as u16
 }
 
+/// Attempts to decompose a 64-bit constant into `imm1 | imm2` where both are
+/// valid AArch64 logical immediates (e.g. repeated-byte SWAR constants like
+/// `0x5c5c_5c5c_5c5c_5c5c = 0x1c1c... | 0x4040...`), reducing 4-instruction
+/// `movz + 3*movk` sequences to 2 `orr` instructions.
+fn split_two_bitmasks(value: u64, size: Size) -> Option<(BitmaskImm, BitmaskImm)> {
+    if size != Size::X || value == 0 || value == u64::MAX {
+        return None;
+    }
+    let (v1, v2) = if value == u64::from(value as u8) * 0x0101_0101_0101_0101 {
+        let b = value as u8;
+        let z = (!b).trailing_zeros();
+        let rot = b.rotate_right(z);
+        let r1 = (rot.wrapping_add(rot.isolate_lowest_one()) ^ rot) & rot;
+        let b1 = r1.rotate_left(z);
+        let b2 = b ^ b1;
+        (
+            u64::from(b1) * 0x0101_0101_0101_0101,
+            u64::from(b2) * 0x0101_0101_0101_0101,
+        )
+    } else if value == u64::from(value as u16) * 0x0001_0001_0001_0001 {
+        let h = value as u16;
+        let z = (!h).trailing_zeros();
+        let rot = h.rotate_right(z);
+        let r1 = (rot.wrapping_add(rot.isolate_lowest_one()) ^ rot) & rot;
+        let h1 = r1.rotate_left(z);
+        let h2 = h ^ h1;
+        (
+            u64::from(h1) * 0x0001_0001_0001_0001,
+            u64::from(h2) * 0x0001_0001_0001_0001,
+        )
+    } else if value == u64::from(value as u32) * 0x0000_0001_0000_0001 {
+        let w = value as u32;
+        let z = (!w).trailing_zeros();
+        let rot = w.rotate_right(z);
+        let r1 = (rot.wrapping_add(rot.isolate_lowest_one()) ^ rot) & rot;
+        let w1 = r1.rotate_left(z);
+        let w2 = w ^ w1;
+        (
+            u64::from(w1) * 0x0000_0001_0000_0001,
+            u64::from(w2) * 0x0000_0001_0000_0001,
+        )
+    } else {
+        let z = (!value).trailing_zeros();
+        let rot = value.rotate_right(z);
+        let r1 = (rot.wrapping_add(rot.isolate_lowest_one()) ^ rot) & rot;
+        let v1 = r1.rotate_left(z);
+        (v1, value ^ v1)
+    };
+    if v1 == 0 || v2 == 0 || (v1 | v2) != value {
+        return None;
+    }
+    Some((BitmaskImm::new(v1, size)?, BitmaskImm::new(v2, size)?))
+}
+
 /// Returns a minimal-length sequence (1–4 instructions) of
 /// `movz`/`movn`/`movk`/`orr #bitmask` that sets `rd` to `value`.
 ///
@@ -61,7 +115,9 @@ fn half(value: u64, i: u32) -> u16 {
 /// 2. `movn` + `movk` for each non-`0xffff` halfword,
 /// 3. `orr rd, zr, #bitmask` (single instruction),
 /// 4. `orr #bitmask` + one `movk` (when replacing one halfword yields a
-///    bitmask immediate).
+///    bitmask immediate),
+/// 5. `orr rd, zr, #bitmask1` + `orr rd, rd, #bitmask2` (2-run periodic or
+///    64-bit bitmask decompositions).
 pub fn materialize_imm64(rd: Gpr, value: u64, size: Size) -> InstSeq {
     debug_assert!(!rd.is_sp() && !rd.is_zr(), "materialize_imm64: rd must be a general register");
     let halves: u32 = match size {
@@ -117,6 +173,24 @@ pub fn materialize_imm64(rd: Gpr, value: u64, size: Size) -> InstSeq {
                     return seq;
                 }
             }
+        }
+        if let Some((imm1, imm2)) = split_two_bitmasks(value, size) {
+            let mut seq = InstSeq::new();
+            seq.push(A64Inst::LogicalImm {
+                op: LogicImmOp::Orr,
+                size,
+                rd,
+                rn: Gpr::ZR,
+                imm: imm1,
+            });
+            seq.push(A64Inst::LogicalImm {
+                op: LogicImmOp::Orr,
+                size,
+                rd,
+                rn: rd,
+                imm: imm2,
+            });
+            return seq;
         }
     }
 

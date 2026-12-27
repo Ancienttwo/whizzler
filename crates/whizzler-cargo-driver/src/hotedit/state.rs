@@ -434,6 +434,19 @@ pub fn adopt_ancestor_hot_state(
     true
 }
 
+/// Removes orphaned `hot-state.job.*.json` files left behind if a detached indexer
+/// was killed before its drop guard ran (for example by a parent Job Object on Windows).
+pub(crate) fn sweep_stale_job_files(delta_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(delta_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        if text.starts_with("hot-state.job.") && text.ends_with(".json") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,6 +515,26 @@ mod tests {
 
         let fixed_out = gear_outputs(GearRole::Fixed, &[uplifted, rmeta]);
         assert!(!fixed_out.contains(&hashed_rlib));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_stale_job_files_removes_only_orphaned_job_jsons() {
+        let dir = std::env::temp_dir().join(format!("wzhot-sweep-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orphan1 = dir.join("hot-state.job.abc123.json");
+        let orphan2 = dir.join("hot-state.job.def456.json");
+        let kept_state = dir.join("hot-state.json");
+        let kept_other = dir.join("other.json");
+        for p in [&orphan1, &orphan2, &kept_state, &kept_other] {
+            std::fs::write(p, b"{}").unwrap();
+        }
+        sweep_stale_job_files(&dir);
+        assert!(!orphan1.exists());
+        assert!(!orphan2.exists());
+        assert!(kept_state.is_file());
+        assert!(kept_other.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

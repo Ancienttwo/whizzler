@@ -28,7 +28,7 @@ use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAna
 /// Maximum cold regions outlined out of any single caller function.
 const MAX_SPLITS_PER_FN: usize = 4;
 /// Maximum total cold regions outlined across one module run (guards release compile time).
-const MAX_TOTAL_SPLITS: usize = 64;
+const MAX_TOTAL_SPLITS: usize = 192;
 /// Minimum basic block count for a function to be eligible for hot-fast-path splitting.
 const MIN_CALLER_BLOCKS: usize = 4;
 /// Minimum live instruction count for a function to be eligible for hot-fast-path splitting.
@@ -38,12 +38,8 @@ const MIN_CALLER_LIVE_INSTS: usize = 60;
 /// struct fields + metadata) outline cleanly; argument marshaling executes only inside the
 /// out-of-line trampoline block.
 const MAX_LIVE_IN: usize = 16;
-/// Minimum live instructions in an explicitly cold or allocator/growth region.
-const MIN_COLD_REGION_INSTS: usize = 8;
 /// Minimum non-meta (non-const, non-lifetime) instructions in any outlined region.
 const MIN_REGION_SUBSTANTIVE_INSTS: usize = 6;
-/// Minimum net instructions saved in the caller for explicitly cold / growth regions.
-const MIN_COLD_NET_SAVED: usize = 6;
 /// Minimum live instructions for a heavy fallback arm opposite a lighter fast path.
 const HEAVY_FALLBACK_MIN_INSTS: usize = 24;
 /// Minimum caller live instructions for criterion (c) large-caller heavy-arm splitting.
@@ -69,75 +65,82 @@ impl ModulePass for HotFastPathSplitPass {
         analyses: &mut AnalysisCache,
         _wfc6_cache: Option<&ContentCache>,
     ) -> Result<PreservedAnalyses, String> {
-        if crate::optimize_for_size(cfg.level) {
-            return Ok(PreservedAnalyses::ALL);
-        }
-        let pgo_use = cfg.pgo_mode == crate::pipeline::PgoMode::Use;
-        if cfg.level != OptLevel::Aggressive && !(cfg.level == OptLevel::Default && pgo_use) {
-            return Ok(PreservedAnalyses::ALL);
-        }
-        if module.functions.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
-        }
+        run_hot_split(module, cfg, analyses, false)
+    }
+}
 
-        // Fast pre-scan: identify candidate caller FuncIds without computing heavy analyses
-        // when no function passes the cheap structural gates.
-        let mut candidate_fids: Vec<FuncId> = Vec::new();
-        for func in &module.functions {
-            if func_passes_fast_gate(func) {
-                candidate_fids.push(func.id);
-            }
+pub(crate) fn run_hot_split(
+    module: &mut Module,
+    cfg: &OptPipelineConfig,
+    analyses: &mut AnalysisCache,
+    skip_small_sret: bool,
+) -> Result<PreservedAnalyses, String> {
+    let pgo_use = cfg.pgo_mode == crate::pipeline::PgoMode::Use;
+    if crate::optimize_for_size(cfg.level) || module.functions.is_empty()
+        || !(cfg.level == OptLevel::Aggressive || (cfg.level == OptLevel::Default && pgo_use))
+    {
+        return Ok(PreservedAnalyses::ALL);
+    }
+
+    let mut candidate_fids: Vec<FuncId> = Vec::new();
+    for func in &module.functions {
+        if func_passes_fast_gate(func) {
+            candidate_fids.push(func.id);
         }
-        if candidate_fids.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
+    }
+    if candidate_fids.is_empty() {
+        return Ok(PreservedAnalyses::ALL);
+    }
+
+    let mut cold_or_noreturn: FxHashSet<FuncId> =
+        (*analyses.cold_or_noreturn_arc(module)).clone();
+    let effects = analyses.effects_arc(module);
+    let mut used_names: Option<FxHashSet<String>> = None;
+    let mut total_splits = 0usize;
+    let mut changed = false;
+
+    for caller_id in candidate_fids {
+        if total_splits >= MAX_TOTAL_SPLITS {
+            break;
         }
-
-        // Lazily compute module-level cold/noreturn set and effects only when at least
-        // one function passes the fast pre-scan.
-        let mut cold_or_noreturn: FxHashSet<FuncId> =
-            (*analyses.cold_or_noreturn_arc(module)).clone();
-        let effects = analyses.effects_arc(module);
-
-        let mut used_names: Option<FxHashSet<String>> = None;
-        let mut total_splits = 0usize;
-        let mut changed = false;
-
-        for caller_id in candidate_fids {
-            if total_splits >= MAX_TOTAL_SPLITS {
+        // Only -O3 has another splitting pass after inlining.
+        if skip_small_sret && cfg.level == OptLevel::Aggressive
+            && module
+                .defined_func(caller_id)
+                .is_some_and(|f| super::hot_split_sig::should_defer_pre_inline_sret(f, &cold_or_noreturn))
+        {
+            continue;
+        }
+        let mut splits_in_fn = 0usize;
+        while splits_in_fn < MAX_SPLITS_PER_FN && total_splits < MAX_TOTAL_SPLITS {
+            let Some(mut plan) = select_best_split_candidate(
+                module,
+                caller_id,
+                &cold_or_noreturn,
+                Some(effects.as_ref()),
+            ) else {
                 break;
+            };
+            let names = used_names.get_or_insert_with(|| collect_cold_symbol_names(module));
+            let new_fid = apply_split_plan(module, caller_id, &mut plan, names);
+            if plan.is_cold {
+                cold_or_noreturn.insert(new_fid);
             }
-            let mut splits_in_fn = 0usize;
-            while splits_in_fn < MAX_SPLITS_PER_FN && total_splits < MAX_TOTAL_SPLITS {
-                let Some(mut plan) = select_best_split_candidate(
-                    module,
-                    caller_id,
-                    &cold_or_noreturn,
-                    Some(effects.as_ref()),
-                ) else {
-                    break;
-                };
-
-                let names = used_names.get_or_insert_with(|| collect_cold_symbol_names(module));
-                let new_fid = apply_split_plan(module, caller_id, &mut plan, names);
-                if plan.is_cold {
-                    cold_or_noreturn.insert(new_fid);
-                }
-                splits_in_fn += 1;
-                total_splits += 1;
-                changed = true;
-            }
+            splits_in_fn += 1;
+            total_splits += 1;
+            changed = true;
         }
+    }
 
-        if changed {
-            debug_assert!(
-                verify_cold_fragment_invariants(module).is_ok(),
-                "hot-fast-path-split violated .cold single-parent invariant: {:?}",
-                verify_cold_fragment_invariants(module)
-            );
-            Ok(PreservedAnalyses::NONE)
-        } else {
-            Ok(PreservedAnalyses::ALL)
-        }
+    if changed {
+        debug_assert!(
+            verify_cold_fragment_invariants(module).is_ok(),
+            "hot-fast-path-split violated .cold single-parent invariant: {:?}",
+            verify_cold_fragment_invariants(module)
+        );
+        Ok(PreservedAnalyses::NONE)
+    } else {
+        Ok(PreservedAnalyses::ALL)
     }
 }
 
@@ -453,7 +456,7 @@ struct FnPrecomp {
     subtree_insts: Vec<usize>,
     subtree_substantive: Vec<usize>,
     subtree_has_forbidden: Vec<bool>,
-    subtree_has_call: Vec<bool>,
+    subtree_call_blocks: Vec<u32>,
     subtree_has_cold_call: Vec<bool>,
     subtree_has_return: Vec<bool>,
     subtree_max_loop_depth: Vec<u16>,
@@ -489,7 +492,7 @@ impl FnPrecomp {
         let mut block_insts = vec![0usize; n_blocks];
         let mut block_substantive = vec![0usize; n_blocks];
         let mut block_has_forbidden = vec![false; n_blocks];
-        let mut block_has_call = vec![false; n_blocks];
+        let mut block_call_blocks = vec![0u32; n_blocks];
         let mut block_has_cold_call = vec![false; n_blocks];
         let mut block_ends_return = vec![false; n_blocks];
         let mut val_def_block = vec![BlockId::INVALID; func.values.len()];
@@ -531,8 +534,8 @@ impl FnPrecomp {
                 {
                     block_has_forbidden[bi] = true;
                 }
-                if matches!(inst.op, Opcode::Call | Opcode::IndirectCall) {
-                    block_has_call[bi] = true;
+                if matches!(inst.op, Opcode::Call | Opcode::IndirectCall | Opcode::Invoke) {
+                    block_call_blocks[bi] = 1;
                     if let Some(cd) = func.aux_calls.get(inst.aux as usize) {
                         if cd.funclet.is_some() {
                             block_has_forbidden[bi] = true;
@@ -638,7 +641,7 @@ impl FnPrecomp {
         let mut subtree_insts = block_insts;
         let mut subtree_substantive = block_substantive;
         let mut subtree_has_forbidden = block_has_forbidden;
-        let mut subtree_has_call = block_has_call;
+        let mut subtree_call_blocks = block_call_blocks;
         let mut subtree_has_cold_call = block_has_cold_call.clone();
         let mut subtree_has_return = block_ends_return;
         let mut subtree_max_loop_depth: Vec<u16> = (0..n_blocks)
@@ -653,7 +656,7 @@ impl FnPrecomp {
                 subtree_substantive[bi] =
                     subtree_substantive[bi].saturating_add(subtree_substantive[ci]);
                 subtree_has_forbidden[bi] |= subtree_has_forbidden[ci];
-                subtree_has_call[bi] |= subtree_has_call[ci];
+                subtree_call_blocks[bi] = subtree_call_blocks[bi].saturating_add(subtree_call_blocks[ci]);
                 subtree_has_cold_call[bi] |= subtree_has_cold_call[ci];
                 subtree_has_return[bi] |= subtree_has_return[ci];
                 subtree_max_loop_depth[bi] =
@@ -677,7 +680,7 @@ impl FnPrecomp {
             subtree_insts,
             subtree_substantive,
             subtree_has_forbidden,
-            subtree_has_call,
+            subtree_call_blocks,
             subtree_has_cold_call,
             subtree_has_return,
             subtree_max_loop_depth,
@@ -796,10 +799,10 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
     let region_substantive = pre.subtree_substantive[ei];
 
     // O(1) fast rejections using precomputed dominator-subtree summaries.
-    if region_insts < MIN_COLD_REGION_INSTS
-        || region_substantive < MIN_REGION_SUBSTANTIVE_INSTS
-        || pre.subtree_has_forbidden[ei]
-    {
+    let enables_leaf = pre.subtree_call_blocks[ei] > 0
+        && pre.subtree_call_blocks[ei] == pre.subtree_call_blocks[0];
+    let (min_insts, min_sub, _) = super::hot_split_sig::cold_region_thresholds(enables_leaf);
+    if region_insts < min_insts || region_substantive < min_sub || pre.subtree_has_forbidden[ei] {
         return None;
     }
 
@@ -922,8 +925,11 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
         0
     };
     let trampoline_cost = 2 + extra_tramp_insts;
+    let merge_is_void_ret = merge_bb.is_some_and(|m| super::hot_split_sig::is_pure_void_return_block(func, m));
+    let leaf_tail = enables_leaf && ((merge_bb.is_none() && has_return) || merge_is_void_ret);
+    let (req_insts, req_sub, req_saved) = super::hot_split_sig::cold_region_thresholds(leaf_tail);
     let net_saved = region_insts.saturating_sub(trampoline_cost);
-    if net_saved < MIN_COLD_NET_SAVED {
+    if region_insts < req_insts || region_substantive < req_sub || net_saved < req_saved {
         return None;
     }
 
@@ -934,15 +940,8 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
         .unwrap_or(0);
 
     let cold_class = classify_cold_or_heavy(
-        func,
-        pre,
-        entry_bb,
-        &outside_preds,
-        &in_region,
-        merge_bb,
-        pred_max_loop_depth,
-        region_insts,
-        net_saved,
+        func, pre, entry_bb, &outside_preds, &in_region, merge_bb,
+        pred_max_loop_depth, region_insts, net_saved, leaf_tail,
     )?;
 
     // Analyze `merge_bb` `Phi` nodes and live-out values (for `SingleExit`).
@@ -1089,6 +1088,7 @@ fn classify_cold_or_heavy(
     pred_max_loop_depth: u16,
     region_insts: usize,
     net_saved: usize,
+    leaf_tail: bool,
 ) -> Option<ColdClassification> {
     let ei = entry_bb.index();
 
@@ -1207,30 +1207,26 @@ fn classify_cold_or_heavy(
 
     // Compute loop-context and sibling-arm metrics for heuristic criteria (b2) and (c).
     let region_has_inner_loop = pre.subtree_max_loop_depth[ei] > pred_max_loop_depth;
-    let region_has_call_or_loop = pre.subtree_has_call[ei] || region_has_inner_loop;
+    let region_has_call_or_loop = pre.subtree_call_blocks[ei] > 0 || region_has_inner_loop;
 
-    // Safe `Switch` default fallback: `>= 2` explicit cases and `>= 2` non-bypass case targets.
+    // Safe `Switch` default fallback: `>= 2` non-bypass case targets, and either `>= 4`
+    // explicit cases or every fast case arm is at least 2x lighter than `default` (prevents
+    // splitting a hot variant out of a symmetric 3-way enum dispatch like `Number::serialize`).
     let is_switch_default_safe = outside_preds.len() == 1 && {
         let p = outside_preds[0];
         let term = func.insts[func.blocks[p.index()].last_inst.index()];
-        if term.op == Opcode::Switch
-            && func.inst_raw_operands(&term).get(1).copied() == Some(entry_bb.raw())
-            && let Some(sw) = func.aux_switches.get(term.aux as usize)
-            && sw.cases.len() >= 2
+        if term.op == Opcode::Switch && func.inst_raw_operands(&term).get(1).copied() == Some(entry_bb.raw())
+            && let Some(sw) = func.aux_switches.get(term.aux as usize) && sw.cases.len() >= 2
         {
-            let mut non_bypass_cases: Vec<BlockId> = Vec::new();
+            let (mut non_bypass_cases, mut max_case_insts) = (Vec::new(), 0usize);
             for &(_, tgt) in &sw.cases {
-                if tgt != entry_bb
-                    && !is_trivial_bypass_sibling(pre, p, tgt, merge_bb)
-                    && !non_bypass_cases.contains(&tgt)
-                {
+                if tgt != entry_bb && !is_trivial_bypass_sibling(pre, p, tgt, merge_bb) && !non_bypass_cases.contains(&tgt) {
+                    max_case_insts = max_case_insts.max(pre.subtree_insts[tgt.index()]);
                     non_bypass_cases.push(tgt);
                 }
             }
-            non_bypass_cases.len() >= 2
-        } else {
-            false
-        }
+            non_bypass_cases.len() >= 2 && (sw.cases.len() >= 4 || max_case_insts.saturating_mul(2) <= region_insts)
+        } else { false }
     };
 
     // Safe chained-`match` multi-predecessor fallback (e.g. `match (a, b) { (1,1) => f1, (1,2) => f2, _ => fb }`):
@@ -1295,6 +1291,9 @@ fn classify_cold_or_heavy(
     if sib_is_trivial_early_return && merge_bb.is_none() {
         return None;
     }
+    if leaf_tail && (is_switch_default_safe || is_multi_pred_fallback_safe) {
+        return Some(ColdClassification { bonus: 700, is_cold: true });
+    }
 
     // Criterion (b2): heavy loop/call fallback (`>= 24` insts) opposite lighter fast path(s).
     if region_insts >= HEAVY_FALLBACK_MIN_INSTS && region_has_call_or_loop {
@@ -1312,7 +1311,7 @@ fn classify_cold_or_heavy(
                     && if region_has_inner_loop {
                         sib_has_inner_loop && sib_insts.saturating_mul(2) <= region_insts
                     } else {
-                        pre.subtree_has_call[ei]
+                        pre.subtree_call_blocks[ei] > 0
                             && region_insts >= 48
                             && sib_insts.saturating_mul(3) <= region_insts
                     });
@@ -1323,17 +1322,16 @@ fn classify_cold_or_heavy(
                 });
             }
         } else {
-            // Outside loops: safe multi-pred/`Switch` fallback, 1-sided non-loop slow-path guard
-            // (`if slow { heavy_call(); }`), or 2-sided branch where sibling is a non-trivial
-            // lighter fast path (requiring a sibling loop if `R` contains an inner loop).
+            // Outside loops: safe multi-pred/`Switch` fallback or very heavy (>=160 insts, 8x+).
             let outside_loop_fallback = is_multi_pred_fallback_safe
                 || is_switch_default_safe
-                || (sib_is_direct_merge && !region_has_inner_loop)
-                || (!sib_is_bypass
-                    && single_branch_sibling.is_some()
-                    && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
-                    && (!region_has_inner_loop || sib_has_inner_loop)
-                    && sib_insts.saturating_mul(2) <= region_insts);
+                || (region_insts >= 160
+                    && ((sib_is_direct_merge && !region_has_inner_loop)
+                        || (!sib_is_bypass
+                            && single_branch_sibling.is_some()
+                            && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
+                            && (!region_has_inner_loop || sib_has_inner_loop)
+                            && sib_insts.saturating_mul(8) <= region_insts)));
             if outside_loop_fallback {
                 return Some(ColdClassification {
                     bonus: 500,
@@ -1368,12 +1366,13 @@ fn classify_cold_or_heavy(
         } else {
             let safe_outside_loop = is_multi_pred_fallback_safe
                 || is_switch_default_safe
-                || (sib_is_direct_merge && !region_has_inner_loop)
-                || (!sib_is_bypass
-                    && single_branch_sibling.is_some()
-                    && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
-                    && (!region_has_inner_loop || sib_has_inner_loop)
-                    && sib_insts <= region_insts);
+                || (region_insts >= 160
+                    && ((sib_is_direct_merge && !region_has_inner_loop)
+                        || (!sib_is_bypass
+                            && single_branch_sibling.is_some()
+                            && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
+                            && (!region_has_inner_loop || sib_has_inner_loop)
+                            && sib_insts.saturating_mul(8) <= region_insts)));
             if safe_outside_loop {
                 return Some(ColdClassification {
                     bonus: 200,

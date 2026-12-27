@@ -34,7 +34,7 @@ use crate::pipeline::{
 
 /// Zero-allocation pre-scan: both `analyze_scan_loop` and `analyze_fast_skip_subloop`
 /// require at least 3 blocks, a byte (`I8`/`I1`) `Load`, and a `Branch`/`Switch` terminator.
-fn has_scan_unroll_candidate(func: &Function) -> bool {
+pub(super) fn has_scan_unroll_candidate(func: &Function) -> bool {
     if func.blocks.len() < 3 {
         return false;
     }
@@ -155,7 +155,7 @@ impl FunctionPass for ScanUnrollPass {
                 }
                 LoopTransformPlan::FastSkipSubloop(p) => {
                     claimed.insert(p.hdr);
-                    emit_fast_skip_subloop(func, &p);
+                    match super::scan_unroll_short::try_fold_const_rodata_fast_skip(func, module, &p, &analyses.loop_forest(func).loops) { Some(true) => {} Some(false) => continue, None => emit_fast_skip_subloop(func, &p) }
                 }
             }
             func.recompute_cfg();
@@ -281,15 +281,15 @@ enum FastBackedgeKind {
     CommonLatch(BlockId),
 }
 
-struct FastSkipIdxCounter {
-    idx_phi_id: InstId,
-    idx_phi: ValueId,
-    idx_ty: TypeId,
-    outer_incomings: Vec<(BlockId, ValueId)>,
+pub(super) struct FastSkipIdxCounter {
+    pub(super) idx_phi_id: InstId,
+    pub(super) idx_phi: ValueId,
+    pub(super) idx_ty: TypeId,
+    pub(super) outer_incomings: Vec<(BlockId, ValueId)>,
     fast_next: Option<ValueId>,
 }
 
-enum FastSkipIvKind {
+pub(super) enum FastSkipIvKind {
     IntIndex {
         iv_phi_id: InstId,
         iv_phi: ValueId,
@@ -309,19 +309,19 @@ enum FastSkipIvKind {
     },
 }
 
-struct FastSkipPlan {
-    hdr: BlockId,
-    body: BlockId,
-    loop_exit: BlockId,
+pub(super) struct FastSkipPlan {
+    pub(super) hdr: BlockId,
+    pub(super) body: BlockId,
+    pub(super) loop_exit: BlockId,
     hcmp_id: InstId,
-    hdr_term_id: InstId,
+    pub(super) hdr_term_id: InstId,
     fast_backedge: FastBackedgeKind,
-    iv_kind: FastSkipIvKind,
+    pub(super) iv_kind: FastSkipIvKind,
     iv_ty: TypeId,
-    ptr_base: Option<ValueId>,
-    const_byte_off: i64,
+    pub(super) ptr_base: Option<ValueId>,
+    pub(super) const_byte_off: i64,
     addr_ext: AddrIndexExt,
-    pred: BytePred,
+    pub(super) pred: BytePred,
     vec_width_bytes: u32,
     vec_ty: TypeId,
     movemask_ty: TypeId,
@@ -1193,7 +1193,7 @@ fn is_fast_cycle_invariant(
 /// (including 256B `.rodata` LUTs) while leaving non-IV Phis invariant, returning a plan
 /// to inject an inner NEON fast-skip sub-loop jumping into `scalar_hdr`.
 #[allow(clippy::too_many_arguments)]
-fn analyze_fast_skip_subloop(
+pub(super) fn analyze_fast_skip_subloop(
     func: &Function,
     module: Option<&Module>,
     cfg_info: &CfgInfo,
@@ -3307,9 +3307,9 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
 
     let done_off = if use_short_v16 {
         super::scan_unroll_short::emit_short_v16_tail_and_done(
-            &mut em, plan.iv_ty, plan.addr_ext, &plan.pred, &env, plan.movemask_ty,
-            neon_wide, post_vec4_check, cleanup1w_latch, neon_tail_check, short_check, neon_done,
-            vec_iv_start, rem, base_ptr, zero_mask, v4_idx_next, v4_rem_next, v1_idx_next, v1_rem_next,
+            &mut em, plan.iv_ty, plan.addr_ext, &plan.pred, &env, plan.movemask_ty, neon_wide, post_vec4_check,
+            cleanup1w_latch, neon_tail_check, short_check, neon_done, vec_iv_start, rem, base_ptr, zero_mask,
+            v4_idx_next, v4_rem_next, v1_idx_next, v1_rem_next, plan.hdr, plan.loop_exit, scalar_hdr, &plan.iv_kind, plan.hcmp_id, iv_outer, idx_outer,
         )
     } else {
         em.bb = neon_done;
@@ -3351,7 +3351,7 @@ fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
     }
 }
 
-fn reconstruct_fast_skip_iv(
+pub(super) fn reconstruct_fast_skip_iv(
     em: &mut BlockEmitter<'_>,
     iv_kind: &FastSkipIvKind,
     iv_outer: ValueId,
@@ -3921,7 +3921,7 @@ fn insert_phi_before(
     (actual, val)
 }
 
-fn add_phi_incoming(func: &mut Function, phi_id: InstId, pred: BlockId, val: ValueId) {
+pub(super) fn add_phi_incoming(func: &mut Function, phi_id: InstId, pred: BlockId, val: ValueId) {
     let inst = func.insts[phi_id.index()];
     let mut words = func.inst_raw_operands(&inst).to_vec();
     words.push(pred.raw());

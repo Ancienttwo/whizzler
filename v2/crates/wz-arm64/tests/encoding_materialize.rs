@@ -23,11 +23,15 @@ fn run(seq: &[A64Inst], size: Size) -> u64 {
                     MovWideOp::Movk => (reg & !(0xffffu64 << shift)) | v,
                 };
             }
-            A64Inst::LogicalImm { op: LogicImmOp::Orr, size: s, rn, imm, .. } => {
+            A64Inst::LogicalImm { op: LogicImmOp::Orr, size: s, rd, rn, imm } => {
                 assert_eq!(s, size);
-                assert!(rn.is_zr());
-                assert_eq!(i, 0);
-                reg = imm.value(size);
+                if i == 0 {
+                    assert!(rn.is_zr());
+                    reg = imm.value(size);
+                } else {
+                    assert_eq!(rn, rd);
+                    reg |= imm.value(size);
+                }
             }
             other => panic!("unexpected instruction {other:?}"),
         }
@@ -97,6 +101,12 @@ fn edge_values() {
     assert_eq!(materialize_imm64(x(0), 0xffff_1234_ffff_ffff, Size::X).len(), 1); // movn
     // orr #bitmask + movk
     assert_eq!(materialize_imm64(x(0), 0x5555_5555_1234_5555, Size::X).len(), 2);
+    // orr #bitmask1 + orr #bitmask2 (repeated-byte SWAR & wrap-around 2-run masks)
+    assert_eq!(materialize_imm64(x(0), 0x5c5c_5c5c_5c5c_5c5c, Size::X).len(), 2);
+    assert_eq!(materialize_imm64(x(0), 0xa3a3_a3a3_a3a3_a3a3, Size::X).len(), 2);
+    for b in 0u8..=255 {
+        check(u64::from(b) * 0x0101_0101_0101_0101, Size::X);
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use wz_runtime::conductor::env_registry::{class_of, EnvClass};
-use whizzler_depot::{digest_file, Depot, Duplication, FoundUnit, HexKey, UnitOutput, UnitRecord, WriteOutcome};
+use whizzler_depot::{digest_file, Depot, Duplication, FoundUnit, HexKey, InodeStamp, UnitOutput, UnitRecord, WriteOutcome};
 
 use crate::envplan::names;
 use crate::keys::flagfiles::{files_in_value, option_value, takes_value};
@@ -23,45 +23,18 @@ use crate::toolfacts::cargo_layout::canonical_clean;
 /// Smaller files are cheap enough to hash directly without extra memo file I/O.
 const SESSION_DIGEST_MEMO_MIN_BYTES: u64 = 64 * 1024;
 
-/// Stat stamp `(dev, ino, len, mtime_ns, ctime_ns)` for memoizing file SHA-256 digests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct DigestStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mod_ns: i128,
-    chg_ns: i128,
-}
+type DigestStamp = InodeStamp;
 
-impl DigestStamp {
-    fn of(meta: &Metadata) -> DigestStamp {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            DigestStamp {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                len: meta.len(),
-                mod_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-                chg_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            fn since_epoch_ns(when: std::io::Result<SystemTime>) -> i128 {
-                match when.map(|t| t.duration_since(SystemTime::UNIX_EPOCH)) {
-                    Ok(Ok(span)) => span.as_nanos() as i128,
-                    _ => 0,
-                }
-            }
-            DigestStamp {
-                dev: 0,
-                ino: 0,
-                len: meta.len(),
-                mod_ns: since_epoch_ns(meta.modified()),
-                chg_ns: since_epoch_ns(meta.created()),
-            }
-        }
+fn stamp_regular(path: &Path, meta: &Metadata) -> std::io::Result<DigestStamp> {
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        InodeStamp::at(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(InodeStamp::of(meta))
     }
 }
 
@@ -82,12 +55,12 @@ fn session_digest_memo_dir() -> Option<&'static Path> {
 }
 
 fn read_session_memo(memo_dir: &Path, stamp: DigestStamp) -> Option<HexKey> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (memo_dir, stamp);
         None
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let path = memo_dir.join(format!("{:x}-{:x}.sha", stamp.dev, stamp.ino));
         let text = std::fs::read_to_string(path).ok()?;
@@ -96,7 +69,7 @@ fn read_session_memo(memo_dir: &Path, stamp: DigestStamp) -> Option<HexKey> {
         let mod_ns: i128 = parts.next()?.parse().ok()?;
         let chg_ns: i128 = parts.next()?.parse().ok()?;
         let hex = parts.next()?;
-        if parts.next().is_some() || len != stamp.len || mod_ns != stamp.mod_ns || chg_ns != stamp.chg_ns {
+        if parts.next().is_some() || len != stamp.len || mod_ns != stamp.mtime_ns || chg_ns != stamp.ctime_ns {
             return None;
         }
         HexKey::parse(hex)
@@ -104,14 +77,14 @@ fn read_session_memo(memo_dir: &Path, stamp: DigestStamp) -> Option<HexKey> {
 }
 
 fn write_session_memo(memo_dir: &Path, stamp: DigestStamp, sha: &HexKey) {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (memo_dir, stamp, sha);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let path = memo_dir.join(format!("{:x}-{:x}.sha", stamp.dev, stamp.ino));
-        let body = format!("{} {} {} {}\n", stamp.len, stamp.mod_ns, stamp.chg_ns, sha.as_str());
+        let body = format!("{} {} {} {}\n", stamp.len, stamp.mtime_ns, stamp.ctime_ns, sha.as_str());
         let _ = whizzler_depot::swap_in_owner_note(&path, body.as_bytes());
     }
 }
@@ -173,7 +146,9 @@ fn digest_file_memoized_in(path: &Path, memo_dir: Option<&Path>, min_disk_bytes:
     if !meta.file_type().is_file() {
         return digest_file(path);
     }
-    let stamp = DigestStamp::of(&meta);
+    let Ok(stamp) = stamp_regular(path, &meta) else {
+        return digest_file(path);
+    };
     if stamp.ino == 0 {
         return digest_file(path);
     }
@@ -192,7 +167,13 @@ fn digest_file_memoized_in(path: &Path, memo_dir: Option<&Path>, min_disk_bytes:
         let (sha, len, open_stamp, after_stamp) = digest_regular_unfollowed(path)?;
         (sha, len, len == stamp.len && open_stamp == stamp && after_stamp == stamp)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (sha, len, stable) = {
+        let (sha, len) = digest_file(path)?;
+        let stable = len == stamp.len && InodeStamp::at(path).is_ok_and(|after| after == stamp);
+        (sha, len, stable)
+    };
+    #[cfg(not(any(unix, windows)))]
     let (sha, len, stable) = {
         let (sha, len) = digest_file(path)?;
         (sha, len, len == stamp.len)
@@ -1510,7 +1491,7 @@ mod tests {
         assert_ne!(key_of(&depinfo("a")), base, "source content");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn digest_file_memoized_persists_in_session_dir_and_invalidates_on_change() {
         let base = crate::chores::burrow::scratch_den("digest-memo");
@@ -1522,7 +1503,7 @@ mod tests {
             digest_file_memoized_in(&small, Some(&memo_dir), SESSION_DIGEST_MEMO_MIN_BYTES).unwrap();
         assert_eq!(small_len, 16 * 1024);
         assert_eq!(small_sha, digest_file(&small).unwrap().0);
-        let small_stamp = DigestStamp::of(&std::fs::metadata(&small).unwrap());
+        let small_stamp = InodeStamp::at(&small).unwrap();
         assert_eq!(
             read_session_memo(&memo_dir, small_stamp),
             None,
@@ -1535,7 +1516,7 @@ mod tests {
             digest_file_memoized_in(&big, Some(&memo_dir), SESSION_DIGEST_MEMO_MIN_BYTES).unwrap();
         assert_eq!(big_len, SESSION_DIGEST_MEMO_MIN_BYTES);
         assert_eq!(big_sha, digest_file(&big).unwrap().0);
-        let big_stamp = DigestStamp::of(&std::fs::metadata(&big).unwrap());
+        let big_stamp = InodeStamp::at(&big).unwrap();
         assert_eq!(
             read_session_memo(&memo_dir, big_stamp),
             Some(big_sha),
@@ -1551,8 +1532,7 @@ mod tests {
         assert_eq!(sha1, digest_file(&file).unwrap().0);
 
         // Clear process-local map to verify the on-disk session memo is hit.
-        let meta = std::fs::metadata(&file).unwrap();
-        let stamp = DigestStamp::of(&meta);
+        let stamp = InodeStamp::at(&file).unwrap();
         process_digest_memo().lock().unwrap().remove(&stamp);
         assert_eq!(read_session_memo(&memo_dir, stamp), Some(sha1));
         let (sha1_again, _) = digest_file_memoized_in(&file, Some(&memo_dir), 0).unwrap();
@@ -1568,17 +1548,20 @@ mod tests {
         assert_eq!(sha2, digest_file(&file).unwrap().0);
 
         // A symlink to an already-memoized file must NEVER bypass `digest_file`'s O_NOFOLLOW rejection.
-        let link = base.join("link-to-libbig.a");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(
-            digest_file_memoized_in(&link, Some(&memo_dir), 0).is_err(),
-            "symlinks must fall through to digest_file and be rejected even when target is memoized"
-        );
+        #[cfg(unix)]
+        {
+            let link = base.join("link-to-libbig.a");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(
+                digest_file_memoized_in(&link, Some(&memo_dir), 0).is_err(),
+                "symlinks must fall through to digest_file and be rejected even when target is memoized"
+            );
+        }
 
         // Process-only memo skips on-disk `.sha` writes even for large freshly produced outputs.
         let fresh_out = base.join("fresh-lib.rlib");
         std::fs::write(&fresh_out, vec![b'F'; SESSION_DIGEST_MEMO_MIN_BYTES as usize]).unwrap();
-        let fresh_stamp = DigestStamp::of(&std::fs::metadata(&fresh_out).unwrap());
+        let fresh_stamp = InodeStamp::at(&fresh_out).unwrap();
         let (fresh_sha, fresh_len) = digest_file_process_memoized(&fresh_out).unwrap();
         assert_eq!(fresh_len, SESSION_DIGEST_MEMO_MIN_BYTES);
         assert_eq!(fresh_sha, digest_file(&fresh_out).unwrap().0);

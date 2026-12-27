@@ -84,7 +84,12 @@ fn clone_capable_fs(path: &Path) -> Option<bool> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn clone_capable_fs(path: &Path) -> Option<bool> {
+    crate::fsguard::win_path_supports_block_refcounting(path)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn clone_capable_fs(_path: &Path) -> Option<bool> {
     Some(false)
 }
@@ -147,7 +152,9 @@ mod tests {
         let probe = root.parent().unwrap().join("target");
         let answer = depot.clones_supported(&probe);
         assert!(!probe.exists(), "no probe file or directory is created");
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        assert!(matches!(answer, Some(true) | Some(false)));
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         assert_eq!(answer, Some(false));
         let _ = answer;
         let _guard = crate::testkit::EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, Some("1"));
