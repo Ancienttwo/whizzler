@@ -1,0 +1,50 @@
+namespace dive
+
+fn frame(cx: f64, cy: f64, step: f64) -> i64 {
+    let h: i64 = 0
+    for row in 0i64..360 {
+        for col in 0i64..640 {
+            let a = cx + (col.to_f64() - 319.5) * step
+            let b = cy - (row.to_f64() - 179.5) * step
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let k: i64 = 0
+            while k < 192 && x * x + y * y <= 4.0 {
+                let t = x * x - y * y + a
+                y = 2.0 * x * y + b
+                x = t
+                k += 1
+            }
+            h = ((h * 1000003) ^ k) & 4294967295
+        }
+    }
+    h
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = Vec.new<i64>()
+        for arg in std.os.args() {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let out = std.bytes.Bytes.new()
+        for i in 0u64..(args.len()/3u64) {
+            let j = 3u64 * i
+            let cx = args[j].to_f64() / 100000000000000000.0
+            let cy = args[j+1u64].to_f64() / 100000000000000000.0
+            let step = args[j+2u64].to_f64() / 100000000000000000.0
+            let timer = std.time.Timer.start()
+            let result = frame(cx, cy, step)
+            let elapsed = timer.elapsed_ns()
+            out.push_i64(result)
+            out.push_byte(32u8)
+            out.push_u64(elapsed)
+            out.push_byte(10u8)
+        }
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}
