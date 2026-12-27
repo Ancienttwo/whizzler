@@ -1,12 +1,12 @@
-> [!IMPORTANT]
-> **New in v1.0.6 · Beta preview** · [Full changelog and benchmarks](CHANGELOG.md)
+> [!NOTE]
+> **[We’re still in Beta]**
+> **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
 >
-> - **3,606 ARM64 assembly gaps closed.** The [newly supported cases](CHANGELOG.md#arm64-assembly) span **425 mnemonics**, including NEON vector operations, atomics, FP16 and selected SVE and SME instructions.
-> - **Faster binaries.** Compared with Cargo/LLVM builds, the BFS maze solver ran **1.83×** as fast and Levenshtein ran **2.83×** as fast. Both produced identical results.
-> - **Hot reload.** The counter demo picked up edits in **37 ms** with `whizzler live --hot` and kept counting. Restarting took **575 ms**.
-> - **Run and test changes sooner.** After small edits, Whizzler can [update your app or test binary in place](docs/usage-and-store.md#fast-edits), skipping a full relink.
+> - **3,606 ARM64 assembly gaps closed.** The [newly supported cases](CHANGELOG.md#arm64-assembly) span **425 mnemonics**, including NEON vector operations, atomics, FP16, and selected SVE and SME instructions.
+> - **Faster binaries.** Compared with Cargo/LLVM builds on Apple M4 Pro, the BFS maze solver ran **1.83×** as fast and Levenshtein ran **2.83×** as fast with identical outputs.
+> - **Hot reload & in-place fast edits.** The counter demo picked up edits in **37 ms** with `whizzler live --hot` (vs **575 ms** restarting), and small edits can [update your app or test binary in place](docs/usage-and-store.md#fast-edits) without a full relink.
 >
-> Timings are medians on an Apple M4 Pro. The preview is on `main`. [Download v1.0.5](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5) for the latest published build.
+> **Still in progress / missing coverage:** Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 `stdarch` intrinsics** and passes **5,798 / 5,798 (100.0%)** host-compatible Top-3,000 crates.io builds with `0` LLVM fallbacks ([Top 3,000 Crates Report](docs/benchmarks-top3000.md)). Remaining niche platform intrinsics (**SVE, AVX-512, AMX**) continue to be ported toward **v1.1**, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for **v1.2**.
 
 <p align="center">
   <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
