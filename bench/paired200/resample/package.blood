@@ -1,0 +1,4 @@
+Package {
+    name: "resample",
+    entry: "bench.main",
+}

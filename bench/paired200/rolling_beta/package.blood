@@ -1,0 +1,4 @@
+Package {
+    name: "rolling_beta",
+    entry: "bench.main",
+}

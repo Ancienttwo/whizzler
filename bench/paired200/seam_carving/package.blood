@@ -1,0 +1,4 @@
+Package {
+    name: "seam_carving",
+    entry: "bench.main",
+}

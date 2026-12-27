@@ -1,0 +1,4 @@
+Package {
+    name: "perceptron",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "greedy_coloring",
+    entry: "bench.main",
+}

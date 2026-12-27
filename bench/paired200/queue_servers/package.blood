@@ -1,0 +1,4 @@
+Package {
+    name: "queue_servers",
+    entry: "bench.main",
+}

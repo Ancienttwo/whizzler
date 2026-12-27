@@ -1,0 +1,4 @@
+Package {
+    name: "fibonacci",
+    entry: "bench.main",
+}

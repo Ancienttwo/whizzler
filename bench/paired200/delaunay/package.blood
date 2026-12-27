@@ -1,0 +1,4 @@
+Package {
+    name: "delaunay",
+    entry: "bench.main",
+}

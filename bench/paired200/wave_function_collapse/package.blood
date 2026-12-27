@@ -1,0 +1,4 @@
+Package {
+    name: "wave_function_collapse",
+    entry: "bench.main",
+}

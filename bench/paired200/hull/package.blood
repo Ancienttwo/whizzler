@@ -1,0 +1,4 @@
+Package {
+    name: "hull",
+    entry: "bench.main",
+}

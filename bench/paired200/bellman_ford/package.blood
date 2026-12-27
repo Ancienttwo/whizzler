@@ -1,0 +1,4 @@
+Package {
+    name: "bellman_ford",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "gray_scott",
+    entry: "bench.main",
+}

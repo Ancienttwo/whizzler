@@ -1,0 +1,4 @@
+Package {
+    name: "marching_cubes",
+    entry: "bench.main",
+}

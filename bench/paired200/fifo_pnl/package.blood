@@ -1,0 +1,4 @@
+Package {
+    name: "fifo_pnl",
+    entry: "bench.main",
+}

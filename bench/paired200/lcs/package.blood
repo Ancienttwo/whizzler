@@ -1,0 +1,4 @@
+Package {
+    name: "lcs",
+    entry: "bench.main",
+}

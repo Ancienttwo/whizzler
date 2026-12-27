@@ -1,0 +1,4 @@
+Package {
+    name: "matrix_factor",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "ising",
+    entry: "bench.main",
+}

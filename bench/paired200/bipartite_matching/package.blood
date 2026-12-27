@@ -1,0 +1,4 @@
+Package {
+    name: "bipartite_matching",
+    entry: "bench.main",
+}

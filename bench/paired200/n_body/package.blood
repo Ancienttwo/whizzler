@@ -1,0 +1,4 @@
+Package {
+    name: "n_body",
+    entry: "bench.main",
+}

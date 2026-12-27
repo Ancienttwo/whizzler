@@ -1,0 +1,4 @@
+Package {
+    name: "strong_components",
+    entry: "bench.main",
+}

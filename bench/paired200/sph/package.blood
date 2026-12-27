@@ -1,0 +1,4 @@
+Package {
+    name: "sph",
+    entry: "bench.main",
+}

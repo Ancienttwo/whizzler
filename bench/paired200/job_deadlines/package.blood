@@ -1,0 +1,4 @@
+Package {
+    name: "job_deadlines",
+    entry: "bench.main",
+}

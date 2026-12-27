@@ -1,0 +1,4 @@
+Package {
+    name: "alpha_beta",
+    entry: "bench.main",
+}

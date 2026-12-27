@@ -1,0 +1,4 @@
+Package {
+    name: "recursive_maze",
+    entry: "bench.main",
+}

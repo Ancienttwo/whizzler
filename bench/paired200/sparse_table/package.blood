@@ -1,0 +1,4 @@
+Package {
+    name: "sparse_table",
+    entry: "bench.main",
+}

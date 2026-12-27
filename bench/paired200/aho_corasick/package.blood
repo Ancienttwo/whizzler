@@ -1,0 +1,4 @@
+Package {
+    name: "aho_corasick",
+    entry: "bench.main",
+}

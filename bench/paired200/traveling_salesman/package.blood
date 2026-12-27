@@ -1,0 +1,4 @@
+Package {
+    name: "traveling_salesman",
+    entry: "bench.main",
+}

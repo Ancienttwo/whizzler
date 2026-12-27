@@ -1,0 +1,4 @@
+Package {
+    name: "hydraulic_erosion",
+    entry: "bench.main",
+}

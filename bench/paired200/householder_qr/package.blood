@@ -1,0 +1,4 @@
+Package {
+    name: "householder_qr",
+    entry: "bench.main",
+}

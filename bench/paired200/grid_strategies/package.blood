@@ -1,0 +1,4 @@
+Package {
+    name: "grid_strategies",
+    entry: "bench.main",
+}

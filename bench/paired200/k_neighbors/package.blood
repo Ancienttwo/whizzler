@@ -1,0 +1,4 @@
+Package {
+    name: "k_neighbors",
+    entry: "bench.main",
+}

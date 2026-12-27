@@ -1,0 +1,4 @@
+Package {
+    name: "rasterization",
+    entry: "bench.main",
+}

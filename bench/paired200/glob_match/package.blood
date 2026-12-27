@@ -1,0 +1,4 @@
+Package {
+    name: "glob_match",
+    entry: "bench.main",
+}

@@ -1,0 +1,119 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn floats(n: i64, v: f64) -> Vec<f64> { Vec.filled<f64>(n.to_u64(), v) }
+fn real(v: i64) -> f64 { v.to_f64() }
+fn bits(v: f64) -> i64 { v.to_bits().to_i64() }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn unit(s: i64) -> f64 {
+    real(s) / 2147483647.0
+}
+
+fn fingerprint(a: Vec<f64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, bits(a[idx(i)]))
+    }
+    h
+}
+
+fn case_diamond_square(seed: i64) -> i64 {
+    let a = floats(66049, 0.0)
+    let s = seed
+    for k in 0i64..4 {
+        s = next(s)
+        a[idx((k / 2) * 65792 + (k % 2) * 256)] = unit(s)
+    }
+    let size: i64 = 256
+    let scale: f64 = 1.0
+    while size > 1 {
+        let d = size / 2
+        let y = d
+        while y < 256 {
+            let x = d
+            while x < 256 {
+                let i = y * 257 + x
+                s = next(s)
+                a[idx(i)] = (a[idx(i - d * 258)] + a[idx(i - d * 256)] + a[idx(i + d * 256)] + a[idx(i + d * 258)]) * 0.25
+                    + scale * (unit(s) - 0.5)
+                x += size
+            }
+            y += size
+        }
+        y = 0
+        while y <= 256 {
+            let x = (y + d) % size
+            while x <= 256 {
+                let i = y * 257 + x
+                let sum: f64 = 0.0
+                let n: i64 = 0
+                if x >= d {
+                    sum += a[idx(i - d)]
+                    n += 1
+                }
+                if x + d <= 256 {
+                    sum += a[idx(i + d)]
+                    n += 1
+                }
+                if y >= d {
+                    sum += a[idx(i - d * 257)]
+                    n += 1
+                }
+                if y + d <= 256 {
+                    sum += a[idx(i + d * 257)]
+                    n += 1
+                }
+                s = next(s)
+                a[idx(i)] = sum / real(n) + scale * (unit(s) - 0.5)
+                x += size
+            }
+            y += d
+        }
+        size = d
+        scale *= 0.5
+    }
+    fingerprint(a, 66049)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_diamond_square(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

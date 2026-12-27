@@ -1,0 +1,4 @@
+Package {
+    name: "trailing_stop",
+    entry: "bench.main",
+}

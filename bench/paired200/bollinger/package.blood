@@ -1,0 +1,4 @@
+Package {
+    name: "bollinger",
+    entry: "bench.main",
+}

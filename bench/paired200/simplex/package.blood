@@ -1,0 +1,4 @@
+Package {
+    name: "simplex",
+    entry: "bench.main",
+}

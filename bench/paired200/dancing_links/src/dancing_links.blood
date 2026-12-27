@@ -1,0 +1,127 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+// Exact cover of a strip by monomers and dominoes. Each row has one or
+// two nodes. The first 5 slots per node store left, right, up, down, column.
+fn cover(mut a: Vec<i64>, c: i64, undo: bool) {
+    let l = a[idx(5 * c)]
+    let r = a[idx(5 * c + 1)]
+    if undo {
+        a[idx(5 * l + 1)] = c
+        a[idx(5 * r)] = c
+    } else {
+        a[idx(5 * l + 1)] = r
+        a[idx(5 * r)] = l
+    }
+    let dir = if undo { 2 } else { 3 }
+    let i = a[idx(5 * c + dir)]
+    while i != c {
+        let j = a[idx(5 * i + 1)]
+        if i != j {
+            let u = a[idx(5 * j + 2)]
+            let v = a[idx(5 * j + 3)]
+            if undo {
+                a[idx(5 * u + 3)] = j
+                a[idx(5 * v + 2)] = j
+            } else {
+                a[idx(5 * u + 3)] = v
+                a[idx(5 * v + 2)] = u
+            }
+        }
+        i = a[idx(5 * i + dir)]
+    }
+}
+
+fn dlx(mut a: Vec<i64>) -> i64 {
+    let c = a[idx(1)]
+    if c == 0 {
+        return 1
+    }
+    cover(mut a, c, false)
+    let i = a[idx(5 * c + 3)]
+    let n: i64 = 0
+    while i != c {
+        let j = a[idx(5 * i + 1)]
+        let col = a[idx(5 * j + 4)]
+        if j != i {
+            cover(mut a, col, false)
+        }
+        n += dlx(mut a)
+        if j != i {
+            cover(mut a, col, true)
+        }
+        i = a[idx(5 * i + 3)]
+    }
+    cover(mut a, c, true)
+    n
+}
+
+fn case_dancing_links(seed: i64) -> i64 {
+    let n = 19 + seed % 3
+    let a = ints(5 * (4 * n + 1), 0)
+    for i in 0i64..n + 1 {
+        a[idx(5 * i)] = (i + n) % (n + 1)
+        a[idx(5 * i + 1)] = (i + 1) % (n + 1)
+        a[idx(5 * i + 2)] = i
+        a[idx(5 * i + 3)] = i
+    }
+    let node = n + 1
+    for width in 1i64..3 {
+        for start in 1i64..n + 2 - width {
+            for j in 0i64..width {
+                let c = start + j
+                let u = a[idx(5 * c + 2)]
+                let v = node + j
+                a[idx(5 * v + 1)] = node + (j + 1) % width
+                a[idx(5 * v + 2)] = u
+                a[idx(5 * v + 3)] = c
+                a[idx(5 * v + 4)] = c
+                a[idx(5 * u + 3)] = v
+                a[idx(5 * c + 2)] = v
+            }
+            node += width
+        }
+    }
+    dlx(mut a)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_dancing_links(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

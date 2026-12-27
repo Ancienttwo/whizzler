@@ -1,0 +1,4 @@
+Package {
+    name: "bidirectional_bfs",
+    entry: "bench.main",
+}

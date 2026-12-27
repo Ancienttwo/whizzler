@@ -1,0 +1,96 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn digest(a: Vec<i64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, a[idx(i)])
+    }
+    h
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+fn augment(v: i64, g: Vec<i64>, mut seen: Vec<i64>, mut mate: Vec<i64>) -> i64 {
+    if seen[idx(v)] == 1 {
+        return 0
+    }
+    seen[idx(v)] = 1
+    for j in 0i64..96 {
+        if g[idx(v * 96 + j)] == 0 {
+            let prior = mate[idx(j)]
+            if prior < 0 || augment(prior, g, mut seen, mut mate) == 1 {
+                mate[idx(j)] = v
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn case_bipartite_matching(seed: i64) -> i64 {
+    let g = samples(seed, 9216, 17)
+    let mate = ints(96, -1)
+    let seen = ints(96, 0)
+    let total: i64 = 0
+    for i in 0i64..96 {
+        for j in 0i64..96 {
+            seen[idx(j)] = 0
+        }
+        total += augment(i, g, mut seen, mut mate)
+    }
+    mix(total, digest(mate, 96))
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_bipartite_matching(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

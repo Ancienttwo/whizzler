@@ -1,0 +1,4 @@
+Package {
+    name: "euler_circuit",
+    entry: "bench.main",
+}

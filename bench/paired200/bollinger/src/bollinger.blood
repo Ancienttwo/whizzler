@@ -1,0 +1,83 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+fn real(v: i64) -> f64 { v.to_f64() }
+fn bits(v: f64) -> i64 { v.to_bits().to_i64() }
+fn root(v: f64) -> f64 { v.sqrt() }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+// Synthetic tick streams only. Calculate 20-sample population bands.
+fn case_bollinger(seed: i64) -> i64 {
+    let n: i64 = 8192
+    let a = samples(seed, n, 401)
+    let total: i64 = 0
+    let sum2: i64 = 0
+    let h: i64 = 0
+    for i in 0i64..n {
+        total += a[idx(i)]
+        sum2 += a[idx(i)] * a[idx(i)]
+        if i >= 20 {
+            total -= a[idx(i - 20)]
+            sum2 -= a[idx(i - 20)] * a[idx(i - 20)]
+        }
+        if i >= 19 {
+            let mean = real(total) / 20.0
+            let spread = root(real(20 * sum2 - total * total)) / 10.0
+            h = mix(mix(h, bits(mean - spread)), bits(mean + spread))
+        }
+    }
+    h
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_bollinger(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

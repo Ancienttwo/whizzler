@@ -1,0 +1,91 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+// Build quoted fields including escaped double quotes and embedded delimiters.
+fn case_csv_scan(seed: i64) -> i64 {
+    let buf = ints(40960, 0)
+    let p: i64 = 0
+    let s = seed
+    for f in 0i64..2048 {
+        buf[idx(p)] = 34
+        p += 1
+        for _j in 0i64..8 {
+            s = next(s)
+            let c = 32 + s % 32
+            if c == 34 {
+                buf[idx(p)] = 34
+                p += 1
+            }
+            buf[idx(p)] = c
+            p += 1
+        }
+        buf[idx(p)] = 34
+        buf[idx(p + 1)] = if f % 8 == 7 { 10 } else { 44 }
+        p += 2
+    }
+    let inside: i64 = 0
+    let i: i64 = 0
+    let h: i64 = 0
+    while i < p {
+        let c = buf[idx(i)]
+        i += 1
+        if c == 34 {
+            if inside == 1 && i < p && buf[idx(i)] == 34 {
+                i += 1
+                h = mix(h, 34)
+            } else {
+                inside = 1 - inside
+            }
+        } else if inside == 0 && (c == 44 || c == 10) {
+            h = mix(h, -c)
+        } else {
+            h = mix(h, c)
+        }
+    }
+    h
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_csv_scan(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

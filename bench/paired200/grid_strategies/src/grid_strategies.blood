@@ -1,0 +1,77 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+// Parallel independent inventory strategies on a single shared price path.
+fn case_grid_strategies(seed: i64) -> i64 {
+    let anchor = ints(64, 100000)
+    let pos = ints(64, 0)
+    let cash = ints(64, 0)
+    let s = seed
+    let price: i64 = 100000
+    for _i in 0i64..4096 {
+        s = next(s)
+        price += s % 81 - 40
+        for k in 0i64..64 {
+            let gap = k + 12
+            if price >= anchor[idx(k)] + gap && pos[idx(k)] > -10 {
+                pos[idx(k)] -= 1
+                cash[idx(k)] += price - 1
+                anchor[idx(k)] = price
+            } else if price <= anchor[idx(k)] - gap && pos[idx(k)] < 10 {
+                pos[idx(k)] += 1
+                cash[idx(k)] -= price + 1
+                anchor[idx(k)] = price
+            }
+        }
+    }
+    let h: i64 = 0
+    for j in 0i64..64 {
+        h = mix(h, cash[idx(j)] + pos[idx(j)] * price)
+    }
+    h
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_grid_strategies(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

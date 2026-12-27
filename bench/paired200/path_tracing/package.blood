@@ -1,0 +1,4 @@
+Package {
+    name: "path_tracing",
+    entry: "bench.main",
+}

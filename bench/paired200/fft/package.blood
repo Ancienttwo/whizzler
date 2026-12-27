@@ -1,0 +1,4 @@
+Package {
+    name: "fft",
+    entry: "bench.main",
+}

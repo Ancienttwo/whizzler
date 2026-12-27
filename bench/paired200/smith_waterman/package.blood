@@ -1,0 +1,4 @@
+Package {
+    name: "smith_waterman",
+    entry: "bench.main",
+}

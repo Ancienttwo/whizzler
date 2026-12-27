@@ -1,0 +1,4 @@
+Package {
+    name: "event_heap",
+    entry: "bench.main",
+}
