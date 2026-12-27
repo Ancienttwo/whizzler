@@ -4,6 +4,7 @@
 pub mod aliases;
 mod analysis;
 pub mod cargo_facts;
+mod cast_helpers;
 pub mod config_layers;
 pub mod install_fast;
 pub mod plan;
@@ -23,22 +24,30 @@ use std::{
 use wz_runtime::conductor::env_registry::flag_is_on;
 use whizzler_depot::{CastRequest, CastTry, Depot, DepotError, Lister};
 
-use crate::budget::{choose_budget, plan_cpu, plan_cpu_for_build, read_host_load_in, SeatBoard};
+use crate::budget::{
+    apply_frontend_jobs_override, apply_memory_ceiling, choose_budget, plan_cpu, plan_cpu_for_build,
+    probe_host_memory, read_host_load_in, SeatBoard,
+};
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::frontdesk::aliases::{cargo_home_of, classify_subcommand, untangle_alias, ErrandKind, ResolvedCommand};
+use crate::frontdesk::cast_helpers::{
+    apply_cast_pgo_state, capture_cast_listing, clock_build, clock_frontend_phase, ensure_git_optional_locks,
+};
 use crate::frontdesk::config_layers::{build_flag_words, profile_chooses_incremental, ConfigLayers};
 use crate::keys::flagfiles::files_in_flags;
 use crate::frontdesk::install_fast::FastInstall;
 use crate::frontdesk::plan::{
-    has_flag, hand_depot, host_macros_by_default, is_no_run_test_build, jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, option_values,
-    path_with_first, profile_env_prefix, profile_folder, profile_lto_in, profile_of, manifest_home, hands_out_rlib, quiet_of,
-    release_like_in, silence_cargo_lto, targets_of, wholelib_note_text, with_jobs,
+    dev_dylib_eligible_for_build, hand_depot, hands_out_rlib, has_flag, host_macros_by_default, is_no_run_test_build,
+    jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, manifest_home, option_values, path_with_first,
+    profile_env_prefix, profile_folder, profile_lto_in, profile_of, quiet_of, release_like_in, resolve_fast_linker,
+    silence_cargo_lto, sync_shelf_config_id, targets_of, user_lto_is_active, wholelib_note_text, with_jobs,
+    DevDylibBuildInputs,
 };
 use crate::frontdesk::retry::{failed_crates, next_retry, note_retry, RetryCause, RetryLedger, RETRY_LIMIT_COUNT};
 use crate::keys::{setup_print, wholelib_name, SetupFacts, LLVM_ENGINE};
 use crate::rustcwrap::route::{nightly_gate_value, NightlyGate};
-use crate::seams::{Backend, BuildFlags, BuildPlan, CargoRun, ClockLog, ClockRow, Ctx, HotOutcome, RunCode};
+use crate::seams::{Backend, BuildFlags, BuildPlan, CargoRun, Ctx, HotOutcome, LinkerChoice, RunCode};
 use crate::session::{read_journal, session_tmp_dir, spawn_crash_leftover_sweep, InterruptGuard, RunDir};
 use crate::toolchain::{EngineVerdict, ToolchainPick};
 use crate::voice::lines;
@@ -905,6 +914,7 @@ impl BuildErrand<'_> {
         };
         let project = manifest_home(&words, &ctx.cwd);
         let cargo_home = cargo_home_of(&env);
+        let layout_started_us = crate::session::epoch_micros();
         let (layout, mut root_manifest, layout_configs) =
             crate::toolfacts::cargo_layout::cargo_layout_for_build_full(
                 &project,
@@ -915,6 +925,7 @@ impl BuildErrand<'_> {
                 self.pick.name.as_deref(),
                 LAYOUT_WAIT,
             );
+        clock_frontend_phase("cargo-layout", layout_started_us);
         let tree_top = layout.as_ref().map(|l| l.tree_top.clone());
         let same_cwd = effective_cwd == ctx.cwd;
         let mut ctx_configs = layout_configs.filter(|_| same_cwd);
@@ -1039,6 +1050,7 @@ impl BuildErrand<'_> {
                 .as_ref()
                 .is_some_and(|d| d.canon_cwd != ctx.cwd && has_git_ancestor(&d.canon_cwd));
         let cast_eligible = (self.class == ErrandKind::Codegen
+            || matches!(sub.as_str(), "check" | "c")
             || (self.class == ErrandKind::Tests && is_no_run_test_build(&words)))
             && (in_git_tree || flag_is_on(env.get(names::REPLAY_TRACE)));
         let mut layers = if cast_eligible && depot.is_some() {
@@ -1057,8 +1069,42 @@ impl BuildErrand<'_> {
 
         let is_v2_engine = v2 || engine_id.starts_with(crate::toolchain::V2_PREFIX);
 
+        // Zero-knob auto fast linker resolution (`--linker` > `WHIZZLER_LINKER` > `auto`).
+        let linker_choice = self
+            .flags
+            .linker
+            .or_else(|| knobs.linker.as_deref().and_then(LinkerChoice::parse))
+            .unwrap_or(LinkerChoice::Auto);
+        if let Some(choice_flag) = self.flags.linker {
+            env.set(names::LINKER, choice_flag.as_str());
+        }
+        if let Some(resolved_linker) =
+            resolve_fast_linker(linker_choice, &host, &targets, env.get(names::PATH), env.get(names::PATHEXT))
+        {
+            env.set(names::FAST_LINKER, resolved_linker);
+        } else {
+            env.remove(names::FAST_LINKER);
+        }
+
+        // Fail-closed auto dev-dylib eligibility for third-party `-O0` registry crates.
+        if self.flags.no_dev_dylib {
+            env.remove(names::DEV_DYLIB);
+        }
+        let dev_dylib_ok = dev_dylib_eligible_for_build(&DevDylibBuildInputs {
+            host: &host,
+            targets: &targets,
+            release,
+            no_dev_dylib_flag: self.flags.no_dev_dylib,
+            env_dev_dylib: knobs.dev_dylib,
+            has_custom_linker: linker_choice != LinkerChoice::Auto && linker_choice != LinkerChoice::Ld64,
+            publishes_rlib: hands_out_rlib(&sub, &words, &project),
+        });
+        put_switch(&mut env, names::DEV_DYLIB_ACTIVE, dev_dylib_ok);
+
         if plugin.is_some() {
-            let user_lto = env.present_value(names::LTO).is_some();
+            let user_lto_text = env.text(names::LTO).map(str::to_string);
+            let user_lto = user_lto_text.as_deref().is_some_and(|v| !v.trim().is_empty());
+            let user_lto_active = user_lto_is_active(user_lto_text.as_deref());
             let lto_setting = if env.text(&format!("{}LTO", profile_env_prefix(&profile))).is_some() {
                 profile_lto_in(&env, None, &profile)
             } else {
@@ -1072,7 +1118,9 @@ impl BuildErrand<'_> {
             if !user_lto && let Some(value) = mapped {
                 env.set(names::LTO, value);
             }
-            if user_lto || mapped.is_some() {
+            // Explicit `WHIZZLER_LTO=local|thin|fat|auto|1` overrides Cargo's `lto = "off"`
+            // via `silence_cargo_lto()`; mapped LTO also silences Cargo's own LTO.
+            if user_lto_active || (!user_lto && mapped.is_some()) {
                 silence_cargo_lto(&mut env, &profile);
             }
         }
@@ -1147,6 +1195,7 @@ impl BuildErrand<'_> {
             && analysis::supports_build_dir(&self.pick.release)
             && analysis::isolate(&mut plan, &mut ctx_configs, cargo_home.as_deref());
         refresh_setup(&mut plan, &policy);
+        clock_frontend_phase("plan", build_started_us);
 
         let quiet = quiet_of(&words);
         let (config_paths_for_cast, config_contents_for_cast, canon_cwd_for_cast) =
@@ -1171,7 +1220,7 @@ impl BuildErrand<'_> {
         }
         // Files named by the build's flags are keyed by content; one that cannot be read
         // makes whole-tree restore not applicable (never keyed around).
-        let flag_files = if let Some(layers) = layers.as_ref()
+        let mut flag_files = if let Some(layers) = layers.as_ref()
             && (cast_eligible || fast_edit_eligible || analysis_eligible)
             && plan.depot.is_some()
         {
@@ -1188,6 +1237,12 @@ impl BuildErrand<'_> {
         } else {
             None
         };
+        let pgo_cast_bypass = if let (Some(layers), Some(depot)) = (layers.as_ref(), plan.depot.as_ref()) {
+            !apply_cast_pgo_state(&plan, depot, tree_top.as_deref(), &ctx.cwd, layers, &mut flag_files)
+        } else {
+            false
+        };
+        let cast_eligible = cast_eligible && !pgo_cast_bypass;
         // Fast edit compares this print with the one of the last successful build (§3.10);
         // it is taken again after the build (Cargo may have written the lock file).
         let hot_shape = |plan: &BuildPlan, shape_env: &ConductorEnv, inc_hinted: bool| match (&flag_files, &tree_top) {
@@ -1252,30 +1307,60 @@ impl BuildErrand<'_> {
                 cargo_config_contents: config_contents_for_cast.as_deref(),
                 canonical_cwd: canon_cwd_for_cast.as_deref(),
             };
+            let cast_plan_us = crate::session::epoch_micros();
             cast = depot.plan_cast(&request);
+            clock_frontend_phase("cast-plan", cast_plan_us);
             early_cast_planned = true;
-            if let Some(found) = cast.as_ref().filter(|c| c.holds_record() && !c.record_watches_ccache())
-                && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
-                    depot.try_cast(found, started, quiet)
+            if let Some(found) = cast
+                .as_ref()
+                .filter(|c| (c.holds_record() || c.holds_noop_seal()) && !c.record_watches_ccache())
             {
-                if hot_state_restored {
-                    maybe_adopt_restored_hot_shape(
-                        &plan.shelf,
-                        restored_hot_shape.as_deref(),
-                        || hot_shape(&plan, &plan.env, false),
-                    );
+                let cast_restore_us = crate::session::epoch_micros();
+                let outcome = depot.try_cast(found, started, quiet);
+                clock_frontend_phase("cast-restore", cast_restore_us);
+                match outcome {
+                    CastTry::NoOpSealed { .. } => {
+                        clock_build(build_started_us, 0);
+                        return RunCode::OK;
+                    }
+                    CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } => {
+                        if hot_state_restored {
+                            maybe_adopt_restored_hot_shape(
+                                &plan.shelf,
+                                restored_hot_shape.as_deref(),
+                                || hot_shape(&plan, &plan.env, false),
+                            );
+                        }
+                        clock_build(build_started_us, 0);
+                        if !release && !cfg!(test) && !knobs.pool_off && plan.plugin.is_some() {
+                            let mut warm_cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load_in(&plan.env, &ctx.home));
+                            apply_frontend_jobs_override(&mut warm_cpu, self.flags.jobs_frontend);
+                            let warm_lane = if warm_cpu.frontend_threads > 1 {
+                                crate::poolmap::Lane::Many
+                            } else {
+                                crate::poolmap::Lane::One
+                            };
+                            crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
+                        }
+                        return RunCode::OK;
+                    }
+                    CastTry::DirtySeeded { hot_state_restored, dirty_paths, .. } => {
+                        let adopted = hot_state_restored
+                            && hot_shape(&plan, &plan.env, false).is_some_and(|shape| {
+                                crate::hotedit::state::adopt_ancestor_hot_state(
+                                    &plan.shelf,
+                                    found.checkout_top(),
+                                    &shape,
+                                    &dirty_paths,
+                                )
+                            });
+                        if !adopted {
+                            let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+                            let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file(&delta_dir));
+                        }
+                    }
+                    CastTry::NotRestored => {}
                 }
-                clock_build(build_started_us, 0);
-                if !release && !cfg!(test) && !knobs.pool_off && plan.plugin.is_some() {
-                    let warm_cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load_in(&plan.env, &ctx.home));
-                    let warm_lane = if warm_cpu.frontend_threads > 1 {
-                        crate::poolmap::Lane::Many
-                    } else {
-                        crate::poolmap::Lane::One
-                    };
-                    crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
-                }
-                return RunCode::OK;
             }
             // Only snapshot the shaped replay env and PATH once early replay misses and a plan exists.
             let shaped_path = plan.env.get(names::PATH).map(OsString::from);
@@ -1337,16 +1422,20 @@ impl BuildErrand<'_> {
         }
 
         // Plan CPU budget early (fast sysctl/env check) so both early fast-patch and normal
-        // builds share consistent `CPU_ZTHREADS` / `--cpu` scaling.
+        // builds share consistent `CPU_ZTHREADS` / `--cpu` / `--jobs-frontend` scaling.
         let budget = choose_budget(self.flags.cpu, knobs);
         let host_load = read_host_load_in(&plan.env, &ctx.home);
-        let warm_cpu = plan_cpu(budget, knobs, &host_load);
+        let mut warm_cpu = plan_cpu(budget, knobs, &host_load);
+        apply_frontend_jobs_override(&mut warm_cpu, self.flags.jobs_frontend);
         let warm_lane = if warm_cpu.frontend_threads > 1 {
             crate::poolmap::Lane::Many
         } else {
             crate::poolmap::Lane::One
         };
-        let cpu = plan_cpu_for_build(budget, knobs, &host_load, cold);
+        let mut cpu = plan_cpu_for_build(budget, knobs, &host_load, cold);
+        apply_frontend_jobs_override(&mut cpu, self.flags.jobs_frontend);
+        let explicit_jobs = jobs_given(&words) || plan.env.present_value(names::CARGO_BUILD_JOBS).is_some();
+        let _ = apply_memory_ceiling(&mut cpu, probe_host_memory(), explicit_jobs);
         cpu.export(&mut plan.env);
 
         // Fast-patch runs before session setup, SeatBoard, native C/C++ alias creation, or the
@@ -1387,7 +1476,9 @@ impl BuildErrand<'_> {
                     apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref(), layers.as_ref());
                 }
                 let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: SystemTime::now() };
+                let hot_started_us = crate::session::epoch_micros();
                 let (outcome, kept_candidate, unchanged_clean) = crate::hotedit::attempt_and_capture_fast(ctx, &plan, &early_cue, preloaded);
+                clock_frontend_phase("hotedit", hot_started_us);
                 if outcome == HotOutcome::Patched || unchanged_clean {
                     clock_build(build_started_us, 0);
                     return RunCode::OK;
@@ -1487,22 +1578,43 @@ impl BuildErrand<'_> {
                     canonical_cwd: canon_cwd_for_cast.as_deref(),
                 };
                 cast = depot.plan_cast(&request);
-                if let Some(found) = cast.as_ref().filter(|c| c.holds_record())
-                    && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
-                        depot.try_cast(found, started, quiet)
-                {
-                    if hot_state_restored {
-                        maybe_adopt_restored_hot_shape(
-                            &plan.shelf,
-                            restored_hot_shape.as_deref(),
-                            || hot_shape(&plan, &plan.env, incremental_hinted),
-                        );
+                if let Some(found) = cast.as_ref().filter(|c| c.holds_record() || c.holds_noop_seal()) {
+                    match depot.try_cast(found, started, quiet) {
+                        CastTry::NoOpSealed { .. } => {
+                            clock_build(build_started_us, 0);
+                            return RunCode::OK;
+                        }
+                        CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } => {
+                            if hot_state_restored {
+                                maybe_adopt_restored_hot_shape(
+                                    &plan.shelf,
+                                    restored_hot_shape.as_deref(),
+                                    || hot_shape(&plan, &plan.env, incremental_hinted),
+                                );
+                            }
+                            clock_build(build_started_us, 0);
+                            if !release {
+                                crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
+                            }
+                            return RunCode::OK;
+                        }
+                        CastTry::DirtySeeded { hot_state_restored, dirty_paths, .. } => {
+                            let adopted = hot_state_restored
+                                && hot_shape(&plan, &plan.env, incremental_hinted).is_some_and(|shape| {
+                                    crate::hotedit::state::adopt_ancestor_hot_state(
+                                        &plan.shelf,
+                                        found.checkout_top(),
+                                        &shape,
+                                        &dirty_paths,
+                                    )
+                                });
+                            if !adopted {
+                                let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+                                let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file(&delta_dir));
+                            }
+                        }
+                        CastTry::NotRestored => {}
                     }
-                    clock_build(build_started_us, 0);
-                    if !release {
-                        crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
-                    }
-                    return RunCode::OK;
                 }
             } else if env_diff == CastEnvDiff::CcacheOnly {
                 ccache_only_cast_env_diff = true;
@@ -1558,6 +1670,29 @@ impl BuildErrand<'_> {
         if let Some(c) = cast.as_mut() {
             c.snapshot_git_index_mtime();
         }
+
+        // Purge stale `<shelf>/incremental` whenever Whizzler config (`setup_print`) changed.
+        let _ = sync_shelf_config_id(&plan.shelf, &plan.setup_print);
+
+        // When `--explain-misses` is active, rotate `<shelf>/.wz-keylogs/{previous,current}`
+        // so every unit records a key log and misses are diffed field-by-field after Cargo exits.
+        let explain_keylog_dirs = if self.flags.explain_misses {
+            let root = plan.shelf.join(".wz-keylogs");
+            let prev = root.join("previous");
+            let curr = root.join("current");
+            if curr.is_dir() {
+                let _ = std::fs::remove_dir_all(&prev);
+                let _ = std::fs::rename(&curr, &prev);
+            }
+            if std::fs::create_dir_all(&curr).is_ok() {
+                plan.env.set(names::KEYLOG_DIR, &curr);
+                Some((prev, curr))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let events = rundir.as_ref().map(|d| d.layout.events.clone());
         let hot_units_log = rundir.as_ref().map(|d| crate::hotedit::hot_units_log(&d.layout));
@@ -1664,6 +1799,18 @@ impl BuildErrand<'_> {
         if code == RunCode::OK {
             summary::speak_digest(voice, &summary::digest_records(&records), quiet, &warned);
         }
+        if let Some((prev_dir, curr_dir)) = &explain_keylog_dirs {
+            for report in crate::keys::diff_keylog_dirs(prev_dir, curr_dir).iter().take(20) {
+                let cats: Vec<&str> = report.categories.iter().map(|c| c.as_str()).collect();
+                voice.note(&format!(
+                    "miss-explain `{}`: {} ({} field diff(s))",
+                    report.krate,
+                    cats.join(", "),
+                    report.diffs.len()
+                ));
+            }
+        }
+        let _ = sync_shelf_config_id(&plan.shelf, &plan.setup_print);
         clock_build(build_started_us, code.0);
         let hot_units = rundir.as_ref().and_then(|d| crate::hotedit::read_unit_activity(&d.layout));
         drop(board);
@@ -1740,6 +1887,9 @@ impl BuildErrand<'_> {
         if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {
+            if found.is_check() {
+                let _ = depot.seal_check_noop(found);
+            } else if !found.is_dirty_seed() {
             let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
             let hot_sync = cfg!(test)
                 || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
@@ -1765,7 +1915,7 @@ impl BuildErrand<'_> {
                         crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, None);
                     }
                     let _ = depot.record_cast(found, &[]);
-                } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice) {
+                } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice, LISTING_WAIT) {
                     if let Some((cue, prepared)) = hot_pending {
                         let env_names = whizzler_depot::build_env_names(&plan.shelf).ok();
                         crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, env_names.as_ref());
@@ -1792,7 +1942,7 @@ impl BuildErrand<'_> {
                         let _ = depot.record_cast(found, &[]);
                     } else if let Some(listing) = hot_listing {
                         let _ = depot.record_cast_with_env_names(found, &listing, hot_env_names.as_ref());
-                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice) {
+                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice, LISTING_WAIT) {
                         let _ = depot.record_cast(found, &listing);
                     }
                 }
@@ -1808,10 +1958,11 @@ impl BuildErrand<'_> {
                     crate::hotedit::wait_for_pending_hot_state(&delta_dir);
                     if found.is_suppressed() {
                         let _ = depot.record_cast(found, &[]);
-                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice) {
+                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice, LISTING_WAIT) {
                         let _ = depot.record_cast(found, &listing);
                     }
                 }
+            }
             }
         } else if let Some(cue) = hot_cue_post {
             crate::hotedit::note_build_async(ctx, &plan, &cue);
@@ -1823,123 +1974,6 @@ impl BuildErrand<'_> {
             let _ = std::fs::remove_dir_all(&yard);
         }
         code
-    }
-}
-
-/// Default `GIT_OPTIONAL_LOCKS=0` when the user did not set it, so read-only Git probes
-/// inside build scripts or proc-macros (such as `git-version`) do not rewrite `.git/index`
-/// mid-build and make the post-build listing look stale.
-fn ensure_git_optional_locks(env: &mut ConductorEnv) {
-    const GIT_OPTIONAL_LOCKS: &str = "GIT_OPTIONAL_LOCKS";
-    if env.get(GIT_OPTIONAL_LOCKS).is_none() {
-        env.set(GIT_OPTIONAL_LOCKS, "0");
-    }
-}
-
-/// Formats a failed listing command exit with the prioritised stderr excerpt.
-fn format_lister_exit(status: std::process::ExitStatus, stderr: &[u8]) -> String {
-    match whizzler_depot::listing_stderr_excerpt(stderr) {
-        Some(detail) => format!("cargo exited with {status} ({detail})"),
-        None => format!("cargo exited with {status}"),
-    }
-}
-
-fn run_lister_cmd(lister: &Lister, env: &ConductorEnv) -> std::io::Result<std::process::Output> {
-    let mut listing_env = env.clone();
-    for (name, value) in &lister.env {
-        match (name.to_str(), value) {
-            (Some(n), Some(v)) => listing_env.set(n, v),
-            (Some(n), None) => listing_env.remove(n),
-            _ => {}
-        }
-    }
-    let mut cmd = Command::new(&lister.program);
-    cmd.args(&lister.args).current_dir(&lister.cwd);
-    listing_env.apply(&mut cmd);
-    crate::toolfacts::run::run_bounded(&mut cmd, LISTING_WAIT)
-}
-
-/// Runs the listing command for a synchronous whole-tree cast recording, including
-/// the single `.git/index` fallback retry when a mid-build Git probe invalidated
-/// Cargo's freshness check on an otherwise clean HEAD tree.
-fn capture_cast_listing(
-    plan: &whizzler_depot::CastPlan,
-    lister: &Lister,
-    env: &ConductorEnv,
-    voice: &crate::voice::Voice,
-) -> Option<Vec<u8>> {
-    let tracing = flag_is_on(env.get(names::REPLAY_TRACE));
-    match run_lister_cmd(lister, env) {
-        Ok(out) if out.status.success() => Some(out.stdout),
-        Ok(out) => {
-            let why = format_lister_exit(out.status, &out.stderr);
-            if whizzler_depot::listing_reports_compile(&out.stderr) && plan.index_mtime_changed() {
-                match plan.verify_clean_head_tree() {
-                    Ok(tree_before) => {
-                        if tracing {
-                            voice.note("depot cast: recorder: .git/index changed mid-build; retrying listing once without LISTING_ONLY");
-                        }
-                        let retry_lister = lister.without_listing_only();
-                        match run_lister_cmd(&retry_lister, env) {
-                            Ok(retry) if retry.status.success() => match plan.verify_clean_head_tree() {
-                                Ok(tree_after) if tree_after == tree_before => Some(retry.stdout),
-                                Ok(_) => {
-                                    if tracing {
-                                        voice.note("depot cast: recorder: listing failed (tree changed during .git/index fallback listing)");
-                                    }
-                                    None
-                                }
-                                Err(err) => {
-                                    if tracing {
-                                        voice.note(&format!("depot cast: recorder: listing failed (fallback verification failed: {err})"));
-                                    }
-                                    None
-                                }
-                            },
-                            Ok(retry) => {
-                                if tracing {
-                                    voice.note(&format!(
-                                        "depot cast: recorder: listing failed (retry after .git/index change: {})",
-                                        format_lister_exit(retry.status, &retry.stderr)
-                                    ));
-                                }
-                                None
-                            }
-                            Err(e) => {
-                                if tracing {
-                                    voice.note(&format!("depot cast: recorder: listing failed (retry after .git/index change: {e})"));
-                                }
-                                None
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if tracing {
-                            voice.note(&format!("depot cast: recorder: listing failed ({why}; fallback skipped: {err})"));
-                        }
-                        None
-                    }
-                }
-            } else {
-                if tracing {
-                    voice.note(&format!("depot cast: recorder: listing failed ({why})"));
-                }
-                None
-            }
-        }
-        Err(e) => {
-            if tracing {
-                voice.note(&format!("depot cast: recorder: listing failed ({e})"));
-            }
-            None
-        }
-    }
-}
-
-/// The per-build timing row.
-fn clock_build(start_us: u64, exit: i32) {
-    if let Some(log) = ClockLog::read_from_env() {
-        log.append(&ClockRow::Build { start_us, end_us: crate::session::epoch_micros(), exit });
     }
 }
 

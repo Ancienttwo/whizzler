@@ -190,8 +190,8 @@ pub const CHECKUP: VerbSheet = VerbSheet {
 };
 
 pub const DEPOT: VerbSheet = VerbSheet {
-    usage: &["depot [info|where|trim|audit|share|pin|unpin] [options]"],
-    subcommands: &["info", "where", "trim", "audit", "share", "pin", "unpin"],
+    usage: &["depot [info|where|trim|audit|doctor|explain|share|pin|unpin] [options]"],
+    subcommands: &["info", "where", "trim", "audit", "doctor", "explain", "share", "pin", "unpin"],
     default_sub: Some("info"),
     ..command(
         &["depot"],
@@ -225,7 +225,7 @@ pub const DEPOT_WHERE: VerbSheet = VerbSheet {
 };
 
 pub const DEPOT_TRIM: VerbSheet = VerbSheet {
-    usage: &["depot trim [--unused-for <AGE>] [--shrink-to <SIZE>]", "depot trim --all"],
+    usage: &["depot trim [--unused-for <AGE>] [--shrink-to <SIZE>] [--dry-run]", "depot trim --all [--dry-run]"],
     flags: &[
         SurfaceSwitch {
             long: "--unused-for",
@@ -240,6 +240,12 @@ pub const DEPOT_TRIM: VerbSheet = VerbSheet {
             help: "Evict least-recently-used entries until the total is at most SIZE, for example 20G",
         },
         SurfaceSwitch { long: "--all", short: None, value: None, help: "Empty the depot; must be used alone" },
+        SurfaceSwitch {
+            long: "--dry-run",
+            short: None,
+            value: None,
+            help: "Compute exact entries and bytes that would be freed without deleting anything",
+        },
     ],
     ..command(
         &["depot", "trim"],
@@ -264,6 +270,49 @@ pub const DEPOT_AUDIT: VerbSheet = VerbSheet {
         "Re-hash every depot entry and quarantine the corrupt ones.",
         "Corrupt entries are moved to the depot's sickbay. It prints one line per problem (at most 50), a summary \
          per area, and exits 1 if anything was corrupt.",
+    )
+};
+
+pub const DEPOT_DOCTOR: VerbSheet = VerbSheet {
+    usage: &["depot doctor [--format <FORMAT>]"],
+    flags: &[FORMAT_TEXT_JSON],
+    ..command(
+        &["depot", "doctor"],
+        "Diagnose depot health, CoW-deduped footprint, disk budgets and orphan worktrees.",
+        "Combines CoW-deduped footprint, read-only integrity audit checks, volume disk budget and prunable orphan \
+         Git worktree counts. It is read-only and exits 1 if integrity problems are found.",
+    )
+};
+
+pub const DEPOT_EXPLAIN: VerbSheet = VerbSheet {
+    usage: &["depot explain [--format <FORMAT>] [--dir <DIR>] [--before <FILE>] [--after <FILE>]"],
+    flags: &[
+        FORMAT_TEXT_JSON,
+        SurfaceSwitch {
+            long: "--dir",
+            short: None,
+            value: Some(("DIR", SwitchOperand::Free)),
+            help: "Keylog directory containing previous/current or timestamped .keylog files",
+        },
+        SurfaceSwitch {
+            long: "--before",
+            short: None,
+            value: Some(("FILE", SwitchOperand::Free)),
+            help: "Baseline .keylog file to diff against --after",
+        },
+        SurfaceSwitch {
+            long: "--after",
+            short: None,
+            value: Some(("FILE", SwitchOperand::Free)),
+            help: "Updated .keylog file to diff against --before",
+        },
+    ],
+    ..command(
+        &["depot", "explain"],
+        "Explain why unit cache keys missed by diffing recorded key logs.",
+        "Compares key logs field-by-field and classifies misses as moved-toolchain, rustc-upgrade, rustflags, \
+         dep-changed, source-edit, env-changed or config-changed. Reads --before/--after, --dir, WHIZZLER_KEYLOG_DIR \
+         or <target>/<profile>/.wz-keylogs.",
     )
 };
 
@@ -445,6 +494,96 @@ pub const LIVE: VerbSheet = VerbSheet {
     )
 };
 
+pub const PGO: VerbSheet = VerbSheet {
+    usage: &["pgo [record|sample|import|info|clear] [options]"],
+    subcommands: &["record", "sample", "import", "info", "clear"],
+    default_sub: Some("info"),
+    ..command(
+        &["pgo"],
+        "Record, sample, import, inspect or clear PGO (.wzpgo) profiles.",
+        "Without a subcommand it runs pgo info. Stored profiles live content-addressed in the depot and are \
+         automatically applied to release builds when WHIZZLER_PGO=auto (proc-macros, build scripts and debug \
+         builds are always excluded).",
+    )
+};
+
+const TARGET_TRIPLE_SWITCH: SurfaceSwitch = SurfaceSwitch {
+    long: "--target",
+    short: None,
+    value: Some(("TRIPLE", SwitchOperand::Free)),
+    help: "Target triple for the profile (default: host target triple)",
+};
+
+pub const PGO_RECORD: VerbSheet = VerbSheet {
+    usage: &["pgo record [--target <TRIPLE>] -- <CMD>..."],
+    flags: &[TARGET_TRIPLE_SWITCH],
+    positionals: &[OperandSheet { name: "CMD", required: true, many: true }],
+    ..command(
+        &["pgo", "record"],
+        "Run an instrumented command, merge recorded .wzpgo shards and store in the depot.",
+        "Creates a temporary shard directory, runs CMD with WHIZZLER_PGO=record and WHIZZLER_PGO_OUT set to that \
+         directory, merges all collected .wzpgo v1 shards, and stores the merged profile in the depot keyed by \
+         workspace and target.",
+    )
+};
+
+pub const PGO_SAMPLE: VerbSheet = VerbSheet {
+    usage: &["pgo sample [--target <TRIPLE>] [--duration <SECS>] -- <CMD>..."],
+    flags: &[
+        TARGET_TRIPLE_SWITCH,
+        SurfaceSwitch {
+            long: "--duration",
+            short: None,
+            value: Some(("SECS", SwitchOperand::Count)),
+            help: "Sampling duration in seconds on macOS (default: 10)",
+        },
+    ],
+    positionals: &[OperandSheet { name: "CMD", required: true, many: true }],
+    ..command(
+        &["pgo", "sample"],
+        "Collect a zero-instrumentation Auto-FDO profile using macOS sample or Linux perf.",
+        "Runs CMD under macOS `sample` or Linux `perf record` + `perf script`, converts the collected stack/LBR \
+         samples into a canonical .wzpgo v1 profile, and stores it in the depot.",
+    )
+};
+
+pub const PGO_IMPORT: VerbSheet = VerbSheet {
+    usage: &["pgo import <FILE> [--target <TRIPLE>]"],
+    flags: &[TARGET_TRIPLE_SWITCH],
+    positionals: &[OperandSheet { name: "FILE", required: true, many: false }],
+    ..command(
+        &["pgo", "import"],
+        "Validate and import a .wzpgo profile (or macOS sample / Linux perf script report) into the depot.",
+        "Reads FILE, verifies its BLAKE3 checksum if it is a .wzpgo v1 binary (or parses macOS `sample` / Linux \
+         `perf script` text output), and stores the canonical profile in the depot.",
+    )
+};
+
+pub const PGO_INFO: VerbSheet = VerbSheet {
+    usage: &["pgo info [--format <FORMAT>]"],
+    flags: &[FORMAT_TEXT_JSON],
+    ..command(
+        &["pgo", "info"],
+        "List stored depot PGO profiles with mode, target, digest, function count and size.",
+        "Reads the depot PGO index without modifying disk and prints every stored .wzpgo profile.",
+    )
+};
+
+pub const PGO_CLEAR: VerbSheet = VerbSheet {
+    usage: &["pgo clear [--all]"],
+    flags: &[SurfaceSwitch {
+        long: "--all",
+        short: None,
+        value: None,
+        help: "Remove PGO profiles for every workspace instead of only the current workspace",
+    }],
+    ..command(
+        &["pgo", "clear"],
+        "Remove stored PGO profiles for the current workspace (or all workspaces with --all).",
+        "Removes matching entries from the depot PGO index and deletes unreferenced .wzpgo blobs.",
+    )
+};
+
 pub const HELP: VerbSheet = VerbSheet {
     usage: &["help [<COMMAND>...]", "help env"],
     positionals: &[OperandSheet { name: "COMMAND", required: false, many: true }],
@@ -467,6 +606,8 @@ pub const COMMANDS: &[VerbSheet] = &[
     DEPOT_WHERE,
     DEPOT_TRIM,
     DEPOT_AUDIT,
+    DEPOT_DOCTOR,
+    DEPOT_EXPLAIN,
     DEPOT_SHARE,
     DEPOT_PIN,
     DEPOT_UNPIN,
@@ -476,6 +617,12 @@ pub const COMMANDS: &[VerbSheet] = &[
     POOL_LIST,
     POOL_SHUTDOWN,
     LIVE,
+    PGO,
+    PGO_RECORD,
+    PGO_SAMPLE,
+    PGO_IMPORT,
+    PGO_INFO,
+    PGO_CLEAR,
     HELP,
 ];
 
@@ -505,7 +652,7 @@ mod tests {
                 assert!(spec.subcommands.contains(&default));
             }
         }
-        for word in ["kit", "checkup", "depot", "footprint", "timeline", "pool", "live", "help"] {
+        for word in ["kit", "checkup", "depot", "footprint", "timeline", "pool", "live", "pgo", "help"] {
             assert!(is_utility(word), "{word}");
         }
         assert!(!is_utility("build"));

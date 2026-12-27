@@ -1279,6 +1279,8 @@ mod tests {
                 chkstk_sym: None,
                 returns_wide_avx: lowered.returns_wide_avx,
                 emit_debug: false,
+                opt_size: false,
+                external_const_pool: false,
             };
             let emitted = crate::emit::emit_function(&lowered.vcode, &alloc, &frame, &cfg)
                 .expect("emit_function on x86_64_v4 failed");

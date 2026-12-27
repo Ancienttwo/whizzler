@@ -306,6 +306,86 @@ pub(crate) fn tracked_paths(checkout_top: &Path) -> Option<HashSet<String>> {
     )
 }
 
+/// A Git linked worktree metadata entry under `<common_dir>/worktrees/<name>` whose
+/// checkout directory or `.git` pointer no longer exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OrphanGitWorktree {
+    /// `<common_dir>/worktrees/<name>` metadata directory.
+    pub admin_dir: PathBuf,
+    /// The missing worktree checkout path referenced by `gitdir`.
+    pub checkout_path: PathBuf,
+}
+
+/// Inspects `<common_dir>/worktrees/*` for the repository containing `start` (if any)
+/// and returns every linked worktree entry whose `gitdir` target no longer exists.
+/// Locked worktrees (carrying a `locked` marker file) are never flagged as orphans.
+pub(crate) fn detect_orphan_worktrees(start: &Path) -> Vec<OrphanGitWorktree> {
+    let Some(place) = discover(start) else {
+        return Vec::new();
+    };
+    detect_orphan_worktrees_in(&place.common_dir)
+}
+
+pub(crate) fn detect_orphan_worktrees_in(common_dir: &Path) -> Vec<OrphanGitWorktree> {
+    let worktrees_dir = common_dir.join("worktrees");
+    let Ok(entries) = std::fs::read_dir(&worktrees_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let admin_dir = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // Respect `git worktree lock`.
+        if admin_dir.join("locked").exists() {
+            continue;
+        }
+        let Ok(gitdir_text) = std::fs::read_to_string(admin_dir.join("gitdir")) else {
+            continue;
+        };
+        let raw_target = gitdir_text.trim();
+        if raw_target.is_empty() {
+            continue;
+        }
+        let dot_git = Path::new(raw_target);
+        let dot_git = if dot_git.is_absolute() {
+            dot_git.to_path_buf()
+        } else {
+            admin_dir.join(dot_git)
+        };
+        let checkout_path = dot_git
+            .file_name()
+            .is_some_and(|n| n == DOT_GIT)
+            .then(|| dot_git.parent().map(Path::to_path_buf))
+            .flatten()
+            .unwrap_or_else(|| dot_git.clone());
+        if !dot_git.exists() || !checkout_path.is_dir() {
+            out.push(OrphanGitWorktree { admin_dir, checkout_path });
+        }
+    }
+    out.sort_by(|a, b| a.admin_dir.cmp(&b.admin_dir));
+    out
+}
+
+/// True when `dir` is missing on disk or points to a broken `.git` `gitdir:` target.
+pub(crate) fn checkout_path_is_orphan(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return true;
+    }
+    let dot = dir.join(DOT_GIT);
+    if let Ok(meta) = std::fs::symlink_metadata(&dot)
+        && meta.is_file()
+        && let Ok(text) = std::fs::read_to_string(&dot)
+        && let Some(target) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")).map(str::trim)
+    {
+        let target = Path::new(target);
+        let resolved = if target.is_absolute() { target.to_path_buf() } else { dir.join(target) };
+        return !resolved.is_dir();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

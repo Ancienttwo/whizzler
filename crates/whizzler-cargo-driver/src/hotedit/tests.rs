@@ -1861,3 +1861,41 @@ fn source_stamp_and_macro_digest_single_read_matches_two_step() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adopt_ancestor_hot_state_accepts_tracked_rs_dirty_paths_and_rejects_pinned_or_untracked() {
+    let tree = Tree::new("adopt-ancestor");
+    tree.record_build();
+
+    // Editing a tracked `.rs` file under a nested sub-workspace (`checkout_top/ws/src/lib.rs`)
+    // resolves relative to Git `checkout_top` (`tree.root`), not Cargo `tree_top` (`tree.ws`)!
+    assert!(state::adopt_ancestor_hot_state(
+        &tree.shelf,
+        &tree.root,
+        "shape-nested",
+        &["ws/src/lib.rs".into()]
+    ));
+    let adopted = HotState::read(&tree.delta_dir).expect("adopted HotState readable");
+    assert_eq!(adopted.shape, "shape-nested");
+
+    // Editing a tracked `.rs` file directly under `tree.ws` also adopts cleanly.
+    assert!(state::adopt_ancestor_hot_state(&tree.shelf, &tree.ws, "shape-adopted", &["src/lib.rs".into()]));
+    let adopted = HotState::read(&tree.delta_dir).expect("adopted HotState readable");
+    assert_eq!(adopted.shape, "shape-adopted");
+
+    // Untracked new `.rs` file MUST return `false` AND delete `hot-state.json` (never mutate/leave it!).
+    assert!(!state::adopt_ancestor_hot_state(&tree.shelf, &tree.ws, "shape-bad", &["src/brand_new.rs".into()]));
+    assert!(
+        HotState::read(&tree.delta_dir).is_none(),
+        "rejected adopt_ancestor_hot_state must remove hot-state.json so hotedit cannot claim unchanged_clean"
+    );
+
+    // Pinned manifest (`Cargo.toml`) or empty dirty_paths also returns `false` and removes `hot-state.json`.
+    tree.record_build();
+    assert!(!state::adopt_ancestor_hot_state(&tree.shelf, &tree.ws, "shape-bad", &["Cargo.toml".into()]));
+    assert!(HotState::read(&tree.delta_dir).is_none());
+
+    tree.record_build();
+    assert!(!state::adopt_ancestor_hot_state(&tree.shelf, &tree.ws, "shape-bad", &[]));
+    assert!(HotState::read(&tree.delta_dir).is_none());
+}

@@ -146,7 +146,13 @@ impl FunctionPass for SinkColdDefsPass {
             && has_cond_branch;
         let want_post_inc =
             matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive) && has_ptr_offset;
-        if !want_addr_sink && !want_exit_sink && !want_cond_pure && !want_post_inc {
+        let want_gpr_sched = matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive);
+        if !want_addr_sink
+            && !want_exit_sink
+            && !want_cond_pure
+            && !want_post_inc
+            && !want_gpr_sched
+        {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -206,6 +212,12 @@ impl FunctionPass for SinkColdDefsPass {
             any_changed = true;
         }
 
+        if want_gpr_sched
+            && schedule_intra_block_gpr_pressure(func, opt_cfg.target.target.arch)
+        {
+            any_changed = true;
+        }
+
         if !any_changed {
             Ok(PreservedAnalyses::ALL)
         } else if split_any_edge {
@@ -216,131 +228,10 @@ impl FunctionPass for SinkColdDefsPass {
     }
 }
 
-/// Intra-block sinking of `p_next = PtrOffset(p, imm9)` immediately after the last
-/// `Load(p)` / non-self `Store(p, v)` where `p` dies, enabling post-indexed addressing
-/// modes (`ldrb w, [x], #1`, `ldr x, [x], #8`) without changing the `InstId`/`ValueId`.
-fn sink_ptr_offsets_past_loads(func: &mut Function) -> bool {
-    let mut use_counts: Option<Vec<u32>> = None;
-    let mut moved_any = false;
-    let mut candidates: Vec<InstId> = Vec::new();
+#[path = "sink_pressure.rs"]
+mod sink_pressure;
+use sink_pressure::*;
 
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        candidates.clear();
-        for iid in func.block_insts(bb) {
-            let inst = &func.insts[iid.index()];
-            if inst.op != Opcode::PtrOffset || !inst.result.is_valid() {
-                continue;
-            }
-            let ops = func.inst_raw_operands(inst);
-            if ops.len() < 2 {
-                continue;
-            }
-            let off_val = ValueId::new(ops[1]);
-            let Some((raw, bits)) = const_int_of(func, off_val) else {
-                continue;
-            };
-            let off = sign_extend_bits(raw, bits);
-            if off != 0 && (-256..=255).contains(&off) {
-                candidates.push(iid);
-            }
-        }
-        if candidates.is_empty() {
-            continue;
-        }
-        let use_counts = use_counts.get_or_insert_with(|| value_use_counts(func));
-
-        for &p_next_id in &candidates {
-            let p_next_inst = func.insts[p_next_id.index()];
-            let p_next = p_next_inst.result;
-            let p = ValueId::new(func.inst_raw_operands(&p_next_inst)[0]);
-            if p == p_next || p.is_invalid() || p.index() >= use_counts.len() {
-                continue;
-            }
-            let total_uses_of_p = use_counts[p.index()];
-            if total_uses_of_p < 2 || total_uses_of_p == u32::MAX {
-                continue;
-            }
-
-            // Count `p` uses inside `p_next` itself (normally 1, since `ops[1]` is ConstInt).
-            let mut seen_p_uses: u32 = 0;
-            for_each_inst_value_use(func, &p_next_inst, |v| {
-                if v == p {
-                    seen_p_uses = seen_p_uses.saturating_add(1);
-                }
-            });
-            let mut last_load: Option<(InstId, u32)> = None;
-            let mut cur = func.inst_links[p_next_id.index()].next;
-            while cur.is_valid() {
-                let cinst = &func.insts[cur.index()];
-                if cinst.op.is_terminator()
-                    || matches!(
-                        cinst.op,
-                        Opcode::Call
-                            | Opcode::TailCall
-                            | Opcode::IndirectCall
-                            | Opcode::Invoke
-                            | Opcode::InlineAsm
-                            | Opcode::LandingPad
-                            | Opcode::CatchPad
-                            | Opcode::CleanupPad
-                    )
-                {
-                    break;
-                }
-                let mut uses_p_next = false;
-                let mut cur_p_uses: u32 = 0;
-                for_each_inst_value_use(func, cinst, |v| {
-                    if v == p_next {
-                        uses_p_next = true;
-                    }
-                    if v == p {
-                        cur_p_uses = cur_p_uses.saturating_add(1);
-                    }
-                });
-                if uses_p_next {
-                    break;
-                }
-                seen_p_uses = seen_p_uses.saturating_add(cur_p_uses);
-                let cops = func.inst_raw_operands(cinst);
-                let is_mem_on_p = cops.first().copied() == Some(p.raw())
-                    && (cinst.op == Opcode::Load
-                        || (cinst.op == Opcode::Store && cops.get(1).copied() != Some(p.raw())));
-                if is_mem_on_p {
-                    last_load = Some((cur, seen_p_uses));
-                }
-                cur = func.inst_links[cur.index()].next;
-            }
-
-            if let Some((target_load, uses_at_load)) = last_load
-                && uses_at_load == total_uses_of_p
-            {
-                move_inst_after(func, p_next_id, target_load);
-                moved_any = true;
-            }
-        }
-    }
-
-    moved_any
-}
-
-fn move_inst_after(func: &mut Function, inst_id: InstId, after: InstId) {
-    debug_assert_ne!(inst_id, after);
-    func.unlink_inst(inst_id);
-    let bb = func.inst_links[after.index()].block;
-    let next = func.inst_links[after.index()].next;
-    func.inst_links[inst_id.index()] = InstLink {
-        prev: after,
-        next,
-        block: bb,
-    };
-    func.inst_links[after.index()].next = inst_id;
-    if next.is_valid() {
-        func.inst_links[next.index()].prev = inst_id;
-    } else {
-        func.blocks[bb.index()].last_inst = inst_id;
-    }
-}
 
 fn sink_one_round(
     func: &mut Function,

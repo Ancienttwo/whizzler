@@ -21,13 +21,14 @@ pub mod env_registry;
 pub mod hash;
 pub mod lto_envelope;
 mod mmap;
+pub mod pgo;
 pub mod rmeta_cache;
 pub mod worker_pool;
 
 pub use codegen_threads::{ThreadLease, acquire_module_threads};
 pub use content_cache::{
     ContentCache, ContentCacheConfig, ContentCacheError, MAX_SNAPSHOT_BYTES, PublishStats,
-    Wfc6Snapshot, with_function_cache, with_function_cache_at,
+    Wfc6Snapshot, max_index_entries_for_snapshot, with_function_cache, with_function_cache_at,
 };
 pub use deferred_symbols::{
     DEFERRED_SYMBOL_PREFIX, DeferredSymbolError, DefinedSymbol, SymbolBinding, SymbolInventory,
@@ -46,7 +47,12 @@ pub use env_registry::{
 pub use hash::{Blake3Hasher, Digest, HexDecodeError, Sha256Hasher};
 pub use lto_envelope::{
     LtoEnvelopeBuilder, LtoEnvelopeError, LtoEnvelopeRef, LtoRecordRef, RecordKind, WZLT_MAGIC,
-    WZLT_PREFIX_V1, WZLT_VERSION_1,
+    WZLT_PREFIX_V1, WZLT_VERSION_1, WzltStreamWriter,
+};
+pub use pgo::{
+    WZPGO_CHECKSUM_LEN, WZPGO_MAGIC, WzPgoError, WzPgoInstrRecord, WzPgoKind, WzPgoMode,
+    WzPgoProfile, WzPgoSampleRecord, merge_profiles, normalize_pgo_symbol,
+    parse_macos_sample_text, parse_perf_script_text,
 };
 pub use rmeta_cache::{RmetaCache, RmetaCacheError, RmetaCacheStats, RmetaSlice};
 pub use worker_pool::{JobserverKind, PoolScope, WorkerPool};

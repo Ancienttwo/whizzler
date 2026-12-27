@@ -60,10 +60,10 @@ pub(super) fn compute_blocks_reaching_return(func: &Function) -> Vec<bool> {
     let mut can_reach_exit = vec![false; n];
     let mut back_work: Vec<BlockId> = Vec::new();
 
-    for bi in 0..n {
+    for (bi, reach) in can_reach_exit.iter_mut().enumerate() {
         let last = func.blocks[bi].last_inst;
         if !last.is_valid() || last.index() >= func.insts.len() {
-            can_reach_exit[bi] = true;
+            *reach = true;
             back_work.push(BlockId::from_usize(bi));
             continue;
         }
@@ -72,7 +72,7 @@ pub(super) fn compute_blocks_reaching_return(func: &Function) -> Vec<bool> {
             inst.op,
             Opcode::Return | Opcode::TailCall | Opcode::Resume | Opcode::CleanupRet
         ) {
-            can_reach_exit[bi] = true;
+            *reach = true;
             back_work.push(BlockId::from_usize(bi));
         }
         let src = BlockId::from_usize(bi);
@@ -203,7 +203,7 @@ fn is_valid_exhausted_phi(
             }
             saw_latch = true;
         } else {
-            if loop_set.contains(&pred) || !const_int_of(func, val).is_some_and(|(c, _)| c == 0) {
+            if loop_set.contains(&pred) || const_int_of(func, val).is_none_or(|(c, _)| c != 0) {
                 return false;
             }
             saw_pre = true;

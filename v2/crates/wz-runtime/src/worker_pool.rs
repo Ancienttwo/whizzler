@@ -3,6 +3,7 @@
 //! Cooperates strictly with Cargo and GNU Make jobservers:
 //! - GNU Make named FIFO (`--jobserver-auth=fifo:<path>`)
 //! - Inherited Unix pipe descriptors (`--jobserver-auth=<rfd>,<wfd>` or `--jobserver-fds=<rfd>,<wfd>`)
+//! - Windows named semaphore (`--jobserver-auth=<semaphore_name>` or `--jobserver-auth=sem:<name>`)
 //! - Safe caller-only fallback (`limit() == 1`) for unknown, invalid, or unreachable jobservers.
 
 use std::any::Any;
@@ -26,6 +27,8 @@ pub enum JobserverKind {
     Fifo,
     /// Connected to inherited Unix pipe file descriptors (`<rfd>,<wfd>`).
     Pipe,
+    /// Connected to a Windows named semaphore (`<name>` or `sem:<name>`).
+    WindowsSemaphore,
     /// A jobserver directive was present but invalid/unsupported/unreachable;
     /// safely restricted to caller-only execution (`limit() == 1`).
     CallerOnlyFallback,
@@ -37,6 +40,8 @@ enum JobserverMode {
     CallerOnlyFallback,
     #[cfg(unix)]
     External(UnixJobserver),
+    #[cfg(windows)]
+    WindowsSemaphore(WindowsJobserver),
 }
 
 impl JobserverMode {
@@ -48,6 +53,99 @@ impl JobserverMode {
             Self::External(UnixJobserver::Fifo { .. }) => JobserverKind::Fifo,
             #[cfg(unix)]
             Self::External(UnixJobserver::Pipe { .. }) => JobserverKind::Pipe,
+            #[cfg(windows)]
+            Self::WindowsSemaphore(_) => JobserverKind::WindowsSemaphore,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct WindowsJobserver {
+    handle: *mut std::ffi::c_void,
+}
+
+// SAFETY: A Win32 kernel semaphore handle is thread-safe for concurrent
+// `WaitForSingleObject` / `ReleaseSemaphore` calls and closed once on `Drop`.
+#[cfg(windows)]
+unsafe impl Send for WindowsJobserver {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsJobserver {}
+
+#[cfg(windows)]
+impl Drop for WindowsJobserver {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is an owned Win32 semaphore handle opened in `open`.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WindowsJobserver {
+    fn open(name: &str) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenSemaphoreW(
+                desired_access: u32,
+                inherit_handle: i32,
+                name: *const u16,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        if name.is_empty() || name.contains('\0') {
+            return None;
+        }
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
+        wide.push(0);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+        let handle = unsafe {
+            OpenSemaphoreW(SEMAPHORE_MODIFY_STATE | SYNCHRONIZE, 0, wide.as_ptr())
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self { handle })
+        }
+    }
+
+    fn try_acquire(&self) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+        }
+
+        // SAFETY: `self.handle` is a valid open semaphore handle; timeout=0 is non-blocking.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn release(&self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReleaseSemaphore(
+                handle: *mut std::ffi::c_void,
+                release_count: i32,
+                previous_count: *mut i32,
+            ) -> i32;
+        }
+
+        // SAFETY: `self.handle` is a valid open semaphore handle; releasing 1 acquired token.
+        unsafe {
+            let _ = ReleaseSemaphore(self.handle, 1, std::ptr::null_mut());
         }
     }
 }
@@ -347,6 +445,40 @@ fn discover_jobserver_from_str(makeflags: Option<&str>) -> JobserverMode {
     }
 }
 
+/// Extracts a Windows named-semaphore identifier from a `--jobserver-auth=` spec.
+///
+/// Supports both Cargo/GNU Make's bare semaphore name (`gmake_semaphore_1234`,
+/// `cargo_jobserver_...`, `Local\...`, `Global\...`) and the explicit `sem:<name>`
+/// prefix, while rejecting Unix FIFO/pipe directives and unknown `scheme:` prefixes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_windows_semaphore_name(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains('\0') || spec.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(name) = spec.strip_prefix("sem:") {
+        let name = name.trim();
+        return (!name.is_empty() && !name.contains('\0') && !name.chars().any(char::is_whitespace))
+            .then_some(name);
+    }
+    // Reject explicit non-semaphore protocol prefixes (`fifo:`, `win32:`, `unknown:`, etc.).
+    if spec.contains(':') {
+        return None;
+    }
+    // Reject Unix `<rfd>,<wfd>` descriptor pairs.
+    if let Some((left, right)) = spec.split_once(',')
+        && !right.contains(',')
+        && left.parse::<i64>().is_ok()
+        && right.parse::<i64>().is_ok()
+    {
+        return None;
+    }
+    // Reject bare sentinel words like "invalid" when passed via `--jobserver-fds=invalid`?
+    // Cargo/gmake Windows jobserver names are passed via `--jobserver-auth=<name>` and
+    // opened via `OpenSemaphoreW`, which fails closed if no matching semaphore exists.
+    Some(spec)
+}
+
 fn parse_jobserver_spec(spec: &str) -> JobserverMode {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -373,7 +505,17 @@ fn parse_jobserver_spec(spec: &str) -> JobserverMode {
         }
     }
 
-    // Any unknown protocol (e.g. `sem:...`, `win32:...`, custom schemes) or invalid descriptor
+    #[cfg(windows)]
+    {
+        if let Some(sem_name) = parse_windows_semaphore_name(spec) {
+            return match WindowsJobserver::open(sem_name) {
+                Some(client) => JobserverMode::WindowsSemaphore(client),
+                None => JobserverMode::CallerOnlyFallback,
+            };
+        }
+    }
+
+    // Any unknown protocol (e.g. `win32:...`, custom schemes) or invalid descriptor
     // falls back cleanly to caller-only execution (`limit() == 1`).
     JobserverMode::CallerOnlyFallback
 }
@@ -484,6 +626,18 @@ impl PoolShared {
                     None
                 }
             },
+            #[cfg(windows)]
+            JobserverMode::WindowsSemaphore(ref client) => {
+                if client.try_acquire() {
+                    Some(TokenPermit {
+                        shared: Arc::clone(self),
+                        token_byte: Some(1),
+                    })
+                } else {
+                    self.release_extra_slot();
+                    None
+                }
+            }
         }
     }
 
@@ -513,7 +667,13 @@ impl Drop for TokenPermit {
         {
             client.release(byte);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        if self.token_byte.is_some()
+            && let JobserverMode::WindowsSemaphore(ref client) = self.shared.mode
+        {
+            client.release();
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = self.token_byte;
 
         self.shared.release_extra_slot();
@@ -1205,6 +1365,62 @@ mod tests {
                 if x == 3 { Err("bad-3") } else { Ok(x * 10) }
             });
         assert_eq!(err_res, Err("bad-3"));
+    }
+
+    #[test]
+    fn windows_semaphore_jobserver_spec_parser_cross_platform() {
+        // Cargo & GNU Make Windows semaphore names and explicit `sem:` scheme.
+        assert_eq!(
+            parse_windows_semaphore_name("gmake_semaphore_4242"),
+            Some("gmake_semaphore_4242")
+        );
+        assert_eq!(
+            parse_windows_semaphore_name("cargo_jobserver_0x1a2b"),
+            Some("cargo_jobserver_0x1a2b")
+        );
+        assert_eq!(
+            parse_windows_semaphore_name(r"Local\whizzler_sem_1"),
+            Some(r"Local\whizzler_sem_1")
+        );
+        assert_eq!(
+            parse_windows_semaphore_name("sem:my_named_sem"),
+            Some("my_named_sem")
+        );
+        assert_eq!(
+            parse_windows_semaphore_name("  sem:trimmed_sem  "),
+            Some("trimmed_sem")
+        );
+
+        // Reject Unix FIFO, Unix pipe pairs, unknown schemes, empty, and whitespace/NUL names.
+        for rejected in [
+            "",
+            "   ",
+            "sem:",
+            "sem: ",
+            "fifo:/tmp/make.fifo",
+            "win32:handle",
+            "unknown:proto",
+            "3,4",
+            "-2,-2",
+            "has space",
+            "bad\0name",
+        ] {
+            assert_eq!(
+                parse_windows_semaphore_name(rejected),
+                None,
+                "should reject Windows semaphore spec {rejected:?}"
+            );
+        }
+
+        // Verify extraction from MAKEFLAGS handles both bare and quoted Windows names.
+        assert_eq!(
+            extract_last_jobserver_spec("-j --jobserver-auth=gmake_semaphore_99").as_deref(),
+            Some("gmake_semaphore_99")
+        );
+        assert_eq!(
+            extract_last_jobserver_spec(r#"-j --jobserver-auth='sem:Local\cargo_sem'"#).as_deref(),
+            Some(r"sem:Local\cargo_sem")
+        );
     }
 
     #[cfg(unix)]

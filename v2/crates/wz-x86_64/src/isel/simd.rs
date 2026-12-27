@@ -13,7 +13,8 @@ use crate::enc::regs::VecWidth;
 use crate::regs::preg_xmm;
 use crate::simd::{plan_shuffle, plan_touches_eflags};
 use crate::vcode::{
-    MKind, ScalarFpOp, VecArithOp, VecCmpPred, VecReduceOp, def_any, def_tied, use_any,
+    MKind, ScalarFpOp, VecArithOp, VecCmpPred, VecReduceOp, def_any, def_tied, early_clobber_any,
+    use_any,
 };
 
 use super::LowerCtx;
@@ -112,6 +113,7 @@ pub(super) fn lower_simd_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), 
         | Opcode::FMax => lower_vec_binop(ctx, inst),
         Opcode::Neg | Opcode::FNeg | Opcode::FAbs | Opcode::FSqrt => lower_vec_unop(ctx, inst),
         Opcode::Not => lower_vec_not(ctx, inst),
+        Opcode::Clz => lower_vec_clz(ctx, inst),
         Opcode::Fma => lower_vec_fma(ctx, inst),
         Opcode::ICmp => lower_vec_icmp(ctx, inst),
         Opcode::FCmp => lower_vec_fcmp(ctx, inst),
@@ -434,18 +436,84 @@ fn lower_vec_popcnt(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
     Ok(())
 }
 
+/// Matches an unsigned byte absolute-difference pattern `|a - b|` in the same block:
+/// `Or(VecSubSatU(a, b), VecSubSatU(b, a))` or `Xor(VecSubSatU(a, b), VecSubSatU(b, a))`.
+fn match_vec_abs_diff_u8(ctx: &LowerCtx<'_>, x_val: ValueId) -> Option<(ValueId, ValueId)> {
+    let def = ctx.same_block_def(x_val)?;
+    if !matches!(def.op, Opcode::Or | Opcode::Xor | Opcode::Add) {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&def);
+    if ops.len() < 2 {
+        return None;
+    }
+    let d0 = ctx.same_block_def(ValueId::new(ops[0]))?;
+    let d1 = ctx.same_block_def(ValueId::new(ops[1]))?;
+    if d0.op != Opcode::VecSubSatU || d1.op != Opcode::VecSubSatU {
+        return None;
+    }
+    let o0 = ctx.func.inst_raw_operands(&d0);
+    let o1 = ctx.func.inst_raw_operands(&d1);
+    if o0.len() < 2 || o1.len() < 2 {
+        return None;
+    }
+    let (a0, b0) = (ValueId::new(o0[0]), ValueId::new(o0[1]));
+    let (a1, b1) = (ValueId::new(o1[0]), ValueId::new(o1[1]));
+    if a0 == b1 && b0 == a1 {
+        Some((a0, b0))
+    } else {
+        None
+    }
+}
+
 fn lower_vec_sad_zero(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
     let (width, _, _) = vec_type_info(ctx.result_ty(inst), ctx.features, true)?;
-    if width != VecWidth::V128 && width != VecWidth::V256 {
-        return Err(CodegenError::unsupported("V512 VecSadZero"));
+    if width == VecWidth::V512 && !(ctx.features.supports_avx512() && ctx.features.avx512bw) {
+        return Err(CodegenError::unsupported("V512 VecSadZero without AVX-512BW"));
     }
     let dst = ctx.val_reg(inst.result)?;
-    let use_vex = ctx.features.supports_avx2()
+    let use_vex = width == VecWidth::V512
+        || ctx.features.supports_avx2()
         || (width == VecWidth::V128 && ctx.features.supports_avx());
+    let x_val = ValueId::new(if ops.len() == 2 { ops[1] } else { ops[0] });
+    if let Some((a_val, b_val)) = match_vec_abs_diff_u8(ctx, x_val) {
+        let a = ctx.val_reg(a_val)?;
+        let b = ctx.val_reg(b_val)?;
+        let d = if use_vex {
+            def_any(dst)
+        } else {
+            def_tied(dst, 0)
+        };
+        if ops.len() == 2 {
+            let acc = ctx.val_reg(ValueId::new(ops[0]))?;
+            let rc = match width {
+                VecWidth::V128 => RegClass::Vec128,
+                VecWidth::V256 => RegClass::Vec256,
+                VecWidth::V512 => RegClass::Vec512,
+            };
+            let t1 = ctx.vcode.new_vreg(rc);
+            ctx.vcode.push_inst(
+                MKind::VecSadAbsDiff {
+                    width,
+                    accumulate: true,
+                },
+                &[use_any(acc), use_any(a), use_any(b), d, early_clobber_any(t1)],
+            );
+        } else {
+            ctx.vcode.push_inst(
+                MKind::VecSadAbsDiff {
+                    width,
+                    accumulate: false,
+                },
+                &[use_any(a), use_any(b), d],
+            );
+        }
+        return Ok(());
+    }
     if ops.len() == 2 {
         let acc = ctx.val_reg(ValueId::new(ops[0]))?;
-        let x = ctx.val_reg(ValueId::new(ops[1]))?;
+        let x = ctx.val_reg(x_val)?;
         let rc = match width {
             VecWidth::V128 => RegClass::Vec128,
             VecWidth::V256 => RegClass::Vec256,
@@ -470,7 +538,7 @@ fn lower_vec_sad_zero(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
             ],
         );
     } else {
-        let x = ctx.val_reg(ValueId::new(ops[0]))?;
+        let x = ctx.val_reg(x_val)?;
         let d = if use_vex {
             def_any(dst)
         } else {
@@ -494,10 +562,11 @@ fn lower_vec_dot(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError>
     let is_signed = inst.op == Opcode::VecSDot;
     let a_val = ValueId::new(if ops.len() == 3 { ops[1] } else { ops[0] });
     if is_signed && matches!(ctx.val_ty(a_val).vec_info(), Some((_, LaneType::I16, _))) {
-        if width != VecWidth::V128 && width != VecWidth::V256 {
-            return Err(CodegenError::unsupported("V512 VecMaddWD"));
+        if width == VecWidth::V512 && !(ctx.features.supports_avx512() && ctx.features.avx512bw) {
+            return Err(CodegenError::unsupported("V512 VecMaddWD without AVX-512BW"));
         }
-        let use_vex = ctx.features.supports_avx2()
+        let use_vex = width == VecWidth::V512
+            || ctx.features.supports_avx2()
             || (width == VecWidth::V128 && ctx.features.supports_avx());
         if ops.len() == 3 {
             let acc = ctx.val_reg(ValueId::new(ops[0]))?;
@@ -532,6 +601,14 @@ fn lower_vec_dot(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError>
             );
         }
         return Ok(());
+    }
+    if width == VecWidth::V512
+        && !(ctx.features.supports_avx512_vnni()
+            || (ctx.features.supports_avx512() && ctx.features.avx512bw))
+    {
+        return Err(CodegenError::unsupported(
+            "V512 VecUDot/VecSDot requires AVX-512 VNNI or AVX-512BW",
+        ));
     }
     let rc = match width {
         VecWidth::V128 => RegClass::Vec128,
@@ -644,9 +721,17 @@ fn lower_vec_reduce(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
             } else {
                 ctx.vcode.new_vreg(RegClass::Vec128)
             };
+            let t1 = ctx.vcode.new_vreg(RegClass::Vec128);
+            let t2 = ctx.vcode.new_vreg(RegClass::Vec128);
             ctx.vcode.push_inst(
                 MKind::ScalarFp { op: fp_op, double },
-                &[use_any(acc), use_any(elem), def_any(next)],
+                &[
+                    use_any(acc),
+                    use_any(elem),
+                    early_clobber_any(next),
+                    early_clobber_any(t1),
+                    early_clobber_any(t2),
+                ],
             );
             acc = next;
         }
@@ -680,6 +765,9 @@ fn vec_arith_scratch_count(
     lane: LaneType,
     f: X86_64Features,
 ) -> usize {
+    if lane.is_float() && matches!(op, VecArithOp::Min | VecArithOp::Max) {
+        return 2;
+    }
     if width == VecWidth::V512 {
         return match (op, lane) {
             (VecArithOp::Mul, LaneType::I64) if !f.avx512dq => 2,
@@ -729,11 +817,100 @@ fn vec_arith_scratch_count(
     }
 }
 
+/// Checks if `v` is a vector splat or `ConstVec` where every lane equals `expected` (`I8`/`I16`).
+fn is_vec_const_lane_val(ctx: &LowerCtx<'_>, v: ValueId, lane: LaneType, expected: u16) -> bool {
+    let Some(def) = ctx.same_block_def(v) else {
+        return false;
+    };
+    match def.op {
+        Opcode::VecSplat => {
+            let s = ValueId::new(ctx.func.inst_raw_operands(&def)[0]);
+            ctx.const_int_val(s) == Some(u128::from(expected))
+        }
+        Opcode::ConstVec => {
+            if let Some(ConstData::Vec { bytes, .. }) =
+                ctx.func.aux_consts.get(def.ops_start as usize)
+            {
+                let ty = ctx.val_ty(v);
+                let Some((ir_w, l, _)) = ty.vec_info() else {
+                    return false;
+                };
+                if l != lane {
+                    return false;
+                }
+                let n = ir_w.bytes() as usize;
+                match lane {
+                    LaneType::I8 => bytes[..n].iter().all(|&b| u16::from(b) == expected),
+                    LaneType::I16 => bytes[..n]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|&c| u16::from_le_bytes(c) == expected),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Matches the overflow-free SWAR unsigned rounding average `(a | b) - ((a ^ b) >> 1)`
+/// on `V*_I8` / `V*_I16` so it lowers to a single `pavgb`/`pavgw`/`vpavgb`/`vpavgw`.
+fn match_vec_pavg(
+    ctx: &LowerCtx<'_>,
+    inst: Inst,
+    width: VecWidth,
+    lane: LaneType,
+) -> Option<(ValueId, ValueId)> {
+    if inst.op != Opcode::Sub || !matches!(lane, LaneType::I8 | LaneType::I16) {
+        return None;
+    }
+    if width == VecWidth::V512 && !(ctx.features.supports_avx512() && ctx.features.avx512bw) {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let or_def = ctx.same_block_def(ValueId::new(ops[0]))?;
+    let shr_def = ctx.same_block_def(ValueId::new(ops[1]))?;
+    if or_def.op != Opcode::Or || shr_def.op != Opcode::LShr {
+        return None;
+    }
+    let shr_ops = ctx.func.inst_raw_operands(&shr_def);
+    if !is_vec_const_lane_val(ctx, ValueId::new(shr_ops[1]), lane, 1) {
+        return None;
+    }
+    let xor_def = ctx.same_block_def(ValueId::new(shr_ops[0]))?;
+    if xor_def.op != Opcode::Xor {
+        return None;
+    }
+    let or_ops = ctx.func.inst_raw_operands(&or_def);
+    let xor_ops = ctx.func.inst_raw_operands(&xor_def);
+    let (a, b) = (ValueId::new(or_ops[0]), ValueId::new(or_ops[1]));
+    let (x, y) = (ValueId::new(xor_ops[0]), ValueId::new(xor_ops[1]));
+    if (a == x && b == y) || (a == y && b == x) {
+        Some((a, b))
+    } else {
+        None
+    }
+}
+
 fn lower_vec_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
     let ty = ctx.result_ty(inst);
     let is_bitwise = matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor);
     let (width, lane, _) = vec_type_info(ty, ctx.features, !is_bitwise)?;
+    if let Some((pa, pb)) = match_vec_pavg(ctx, inst, width, lane) {
+        let a = ctx.val_reg(pa)?;
+        let b = ctx.val_reg(pb)?;
+        let dst = ctx.val_reg(inst.result)?;
+        let d = vec_binop_def(ctx, dst);
+        ctx.vcode.push_inst(
+            MKind::VecAvg { width, lane },
+            &[use_any(a), use_any(b), d],
+        );
+        return Ok(());
+    }
     let op = match inst.op {
         Opcode::Add | Opcode::FAdd => VecArithOp::Add,
         Opcode::Sub | Opcode::FSub => VecArithOp::Sub,
@@ -756,7 +933,11 @@ fn lower_vec_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
     let a = ctx.val_reg(ValueId::new(ops[0]))?;
     let b = ctx.val_reg(ValueId::new(ops[1]))?;
     let dst = ctx.val_reg(inst.result)?;
-    let d = vec_binop_def(ctx, dst);
+    let d = if lane.is_float() && matches!(op, VecArithOp::Min | VecArithOp::Max) {
+        early_clobber_any(dst)
+    } else {
+        vec_binop_def(ctx, dst)
+    };
     let scratches = vec_arith_scratch_count(op, width, lane, ctx.features);
     if scratches == 0 {
         ctx.vcode.push_inst(
@@ -780,6 +961,26 @@ fn lower_vec_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
         ctx.vcode
             .push_inst(MKind::VecArith { op, width, lane }, &mops);
     }
+    Ok(())
+}
+
+fn lower_vec_clz(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    let ty = ctx.result_ty(inst);
+    let (width, lane, _) = vec_type_info(ty, ctx.features, true)?;
+    if !(ctx.features.supports_avx512()
+        && ctx.features.avx512bw
+        && ctx.features.avx512dq
+        && ctx.features.avx512vl
+        && matches!(lane, LaneType::I32 | LaneType::I64))
+    {
+        return Err(CodegenError::unsupported("vector clz without x86-64-v4 AVX-512CD"));
+    }
+    let a = ctx.val_reg(ValueId::new(ctx.func.inst_raw_operands(&inst)[0]))?;
+    let dst = ctx.val_reg(inst.result)?;
+    ctx.vcode.push_inst(
+        MKind::VecLzcnt { width, lane },
+        &[use_any(a), def_any(dst)],
+    );
     Ok(())
 }
 

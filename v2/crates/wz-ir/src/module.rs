@@ -21,6 +21,12 @@ pub enum DataSection {
     Bss = 2,
     /// Thread-local storage (`.tdata`/`.tbss` / Darwin TLV / Win64 `.tls$`).
     Tls = 3,
+    /// Constructor / module-init function pointer table (`.init_array` / `__mod_init_func` / `.CRT$XCU`).
+    InitArray = 4,
+    /// Sharded PGO instrumentation counter section (`.wz_pgo_cnt`).
+    PgoCnt = 5,
+    /// PGO instrumentation metadata section (`.wz_pgo_meta`).
+    PgoMeta = 6,
 }
 
 impl DataSection {
@@ -32,6 +38,9 @@ impl DataSection {
             1 => Some(Self::Data),
             2 => Some(Self::Bss),
             3 => Some(Self::Tls),
+            4 => Some(Self::InitArray),
+            5 => Some(Self::PgoCnt),
+            6 => Some(Self::PgoMeta),
             _ => None,
         }
     }
@@ -44,6 +53,9 @@ impl DataSection {
             Self::Data => "data",
             Self::Bss => "bss",
             Self::Tls => "tls",
+            Self::InitArray => "init_array",
+            Self::PgoCnt => "pgo_cnt",
+            Self::PgoMeta => "pgo_meta",
         }
     }
 
@@ -54,6 +66,9 @@ impl DataSection {
             "data" => Some(Self::Data),
             "bss" => Some(Self::Bss),
             "tls" => Some(Self::Tls),
+            "init_array" => Some(Self::InitArray),
+            "pgo_cnt" => Some(Self::PgoCnt),
+            "pgo_meta" => Some(Self::PgoMeta),
             _ => None,
         }
     }
@@ -74,6 +89,9 @@ pub enum DataRelocKind {
     AbsPtr = 0,
     /// 32-bit image-base-relative RVA relocation (`IMAGE_REL_*_ADDR32NB`, `@IMGREL`).
     ImgRel32 = 1,
+    /// 32-bit PC-relative offset relocation (`target + addend - reloc_addr`, 4 bytes).
+    /// Link-time resolved in immutable `.rodata` with zero dynamic relocations.
+    PcRel32 = 2,
 }
 
 impl DataRelocKind {
@@ -83,6 +101,7 @@ impl DataRelocKind {
         match raw {
             0 => Some(Self::AbsPtr),
             1 => Some(Self::ImgRel32),
+            2 => Some(Self::PcRel32),
             _ => None,
         }
     }
@@ -93,7 +112,7 @@ impl DataRelocKind {
     pub const fn byte_width(self, ptr_bytes: u64) -> u64 {
         match self {
             Self::AbsPtr => ptr_bytes,
-            Self::ImgRel32 => 4,
+            Self::ImgRel32 | Self::PcRel32 => 4,
         }
     }
 }
@@ -132,6 +151,17 @@ impl DataReloc {
             target,
             addend,
             kind: DataRelocKind::ImgRel32,
+        }
+    }
+
+    /// Constructs a 32-bit PC-relative offset relocation ([`DataRelocKind::PcRel32`]).
+    #[inline]
+    pub const fn pc_rel32(offset: u32, target: GlobalRef, addend: i64) -> Self {
+        Self {
+            offset,
+            target,
+            addend,
+            kind: DataRelocKind::PcRel32,
         }
     }
 }
@@ -272,7 +302,7 @@ impl Module {
         bytes: Vec<u8>,
     ) -> DataId {
         let id = DataId::from_usize(self.data_objects.len());
-        let writable = !matches!(section, DataSection::Rodata);
+        let writable = !matches!(section, DataSection::Rodata | DataSection::PgoMeta);
         self.data_objects.push(DataObject {
             id,
             name: name.into(),

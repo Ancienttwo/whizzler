@@ -136,6 +136,7 @@ pub(crate) struct CastJob {
     pub yard: String,
     pub shelf: String,
     pub profile: String,
+    pub subcommand: String,
     pub test_mode: bool,
     pub head: String,
     pub git_dir: String,
@@ -242,6 +243,7 @@ impl CastJob {
             yard: utf8(&plan.yard)?,
             shelf: utf8(&plan.shelf)?,
             profile: plan.profile.clone(),
+            subcommand: plan.subcommand.clone(),
             test_mode: plan.test_mode,
             head: plan.head.clone(),
             git_dir: utf8(&plan.git_dir)?,
@@ -278,7 +280,7 @@ impl CastJob {
             "wz_cast_job": JOB_VERSION,
             "portable": self.portable.as_str(), "bound": self.bound.as_str(),
             "root": self.root, "checkout_top": self.checkout_top, "tree_top": self.tree_top,
-            "yard": self.yard, "shelf": self.shelf, "profile": self.profile, "test_mode": self.test_mode, "head": self.head,
+            "yard": self.yard, "shelf": self.shelf, "profile": self.profile, "subcommand": self.subcommand, "test_mode": self.test_mode, "head": self.head,
             "git_dir": self.git_dir,
             "pre_build_index_mtime_ns": self.pre_build_index_mtime_ns,
             "done_ns": self.done_ns,
@@ -361,6 +363,7 @@ impl CastJob {
             yard: text(top, "yard")?,
             shelf: text(top, "shelf")?,
             profile: text(top, "profile")?,
+            subcommand: text(top, "subcommand").unwrap_or_else(|| "build".to_string()),
             test_mode: top.get("test_mode")?.as_bool()?,
             head: text(top, "head")?,
             git_dir: text(top, "git_dir")?,
@@ -402,6 +405,7 @@ impl CastJob {
             tree_top: PathBuf::from(&self.tree_top),
             yard: PathBuf::from(&self.yard),
             shelf: PathBuf::from(&self.shelf),
+            subcommand: self.subcommand.clone(),
             test_mode: self.test_mode,
             head: self.head.clone(),
         }
@@ -597,6 +601,10 @@ impl Depot {
     pub(crate) fn spawn_recorder_with(&self, program: &Path, plan: &CastPlan, lister: &Lister, done: SystemTime) -> Result<Option<PathBuf>, String> {
         if plan.suppressed {
             trace(&cast_not_recorded("the configuration changed during the build"));
+            return Ok(None);
+        }
+        if !plan.dirty_paths.is_empty() {
+            trace(&cast_not_recorded("the work tree is dirty (seeded from ancestor cast)"));
             return Ok(None);
         }
         write_head_mark(&plan.shelf, &plan.head);
@@ -1297,6 +1305,7 @@ mod tests {
             yard: "/w/target".to_string(),
             shelf: "/w/target/debug".to_string(),
             profile: "dev".to_string(),
+            subcommand: "build".to_string(),
             test_mode: false,
             head: "a".repeat(40),
             git_dir: "/w/.git".to_string(),
@@ -1375,6 +1384,7 @@ mod tests {
             tree_top: root.clone(),
             yard: yard.clone(),
             shelf: shelf.clone(),
+            subcommand: "build".to_string(),
             test_mode: false,
             head: String::new(),
         };

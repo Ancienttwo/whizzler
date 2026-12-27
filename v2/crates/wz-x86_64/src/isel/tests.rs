@@ -1,0 +1,620 @@
+use super::*;
+use crate::{ModuleCtx, compile_module};
+use wz_ir::{
+    AtomicOrder, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module, verify_module,
+};
+use wz_target::{CallingConv, TargetSpec};
+
+fn lower_and_compile(m: &Module) -> LoweredFunc {
+    verify_module(m).expect("test IR must verify");
+    let n_funcs = m.func_index.len();
+    let n_data = m.data_objects.len();
+    let func_syms: Vec<SymRef> = (0..n_funcs as u32).map(SymRef).collect();
+    let data_syms: Vec<SymRef> = ((n_funcs as u32)..((n_funcs + n_data) as u32))
+        .map(SymRef)
+        .collect();
+    let ctx = ModuleCtx {
+        func_syms: &func_syms,
+        data_syms: &data_syms,
+        extern_data: &[],
+        first_free_sym: (n_funcs + n_data) as u32,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        patchable_min_prefix: 0,
+    };
+    let mi = ModuleInfo::new(
+        m,
+        func_syms.clone(),
+        data_syms.clone(),
+        Vec::new(),
+        ctx.first_free_sym,
+    )
+    .with_pic(true);
+    let lowered = lower_function(&mi, &m.functions[0]).expect("lower_function");
+    let _compiled = compile_module(m, &ctx).expect("compile_module");
+    lowered
+}
+
+#[test]
+fn dce_eliminates_dead_folded_lea_and_scaled_shift() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("folded_mem", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (p_base, p_idx) = (f.params[0], f.params[1]);
+    {
+        let mut b = FunctionBuilder::new(f);
+        let slot = b.create_slot(32, 8);
+        b.switch_to_block(bb);
+        let s_off = {
+            let base_slot = b.addr_of_slot(slot);
+            let disp = b.const_int(TypeId::I64, 16);
+            b.ptr_offset(base_slot, disp)
+        };
+        let shift3 = b.const_int(TypeId::I64, 3);
+        let scaled = b.binop(Opcode::Shl, InstFlags::NONE, p_idx, shift3);
+        let elem_ptr = b.ptr_offset(p_base, scaled);
+        let v = b.load(elem_ptr, TypeId::I64, 8);
+        b.store(s_off, v, 8);
+        let loaded = b.load(s_off, TypeId::I64, 8);
+        b.ret(&[loaded]);
+    }
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        !lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::LeaSlot { .. }
+                | MKind::LeaMem { .. }
+                | MKind::AluRI {
+                    op: AluOp::Shl,
+                    ..
+                }
+        )),
+        "dead folded LeaSlot/LeaMem/Shl must be eliminated: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn dce_preserves_flag_producing_overflow_add_and_atomic_addr() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    // Unused sum from AddOverflow: only overflow flag is returned!
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("ovf_only", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (a, b_v) = (f.params[0], f.params[1]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let pair = b.int_overflow(Opcode::AddOverflow, true, a, b_v);
+        let ovf = b.extract_result(pair, 1);
+        b.ret(&[ovf]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::AluRR {
+                    op: AluOp::Add,
+                    ..
+                }
+            )),
+            "flag-producing Add before SetCc must not be DCE'd: {:?}",
+            lowered.vcode.insts
+        );
+    }
+    // AtomicLoad preserves LeaSlot / LeaMem if needed
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::SysV64);
+        let fid = m.define_function("atomic_slot", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let p0 = f.params[0];
+        {
+            let mut b = FunctionBuilder::new(f);
+            let slot = b.create_slot(16, 8);
+            b.switch_to_block(bb);
+            let s_addr = b.addr_of_slot(slot);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let p = b.ptr_offset(s_addr, c8);
+            b.store(p, p0, 8);
+            let v = b.atomic_load(p, TypeId::I64, 8, AtomicOrder::Acquire);
+            b.ret(&[v]);
+        }
+        let _ = lower_and_compile(&m);
+    }
+}
+
+#[test]
+fn fused_icmp_select_with_intervening_sub_emits_cmp_cmov_only() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::I64, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("wrap_idx", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let x = f.params[0];
+    let cap = f.params[1];
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let cmp = b.icmp(ICmpPred::Uge, x, cap);
+    let wrapped = b.sub(x, cap);
+    let res = b.select(cmp, wrapped, x);
+    b.ret(&[res]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::CmovCc {
+                cc: Cc::Ae,
+                size: GprSize::B64
+            }
+        )),
+        "expected fused CmovCc(Ae): {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
+        "must not emit SetCc or Test for fused Select: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn fused_select_i128_and_f64_verify_and_elide_setcc_test() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    // i128 select with fused ICmp
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64, TypeId::I128, TypeId::I128],
+            vec![TypeId::I128],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("sel_i128", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (a, b_v, t, fv) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let cmp = b.icmp(ICmpPred::Slt, a, b_v);
+        let res = b.select(cmp, t, fv);
+        b.ret(&[res]);
+
+        let lowered = lower_and_compile(&m);
+        let cmov_count = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::L, .. }))
+            .count();
+        assert_eq!(cmov_count, 2, "expected 2 fused CmovCc(L) for i128");
+        assert!(
+            !lowered
+                .vcode
+                .insts
+                .iter()
+                .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
+            "must not emit SetCc or Test for fused i128 Select"
+        );
+    }
+    // f64 select with fused FCmp
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::F64, TypeId::F64, TypeId::F64, TypeId::F64],
+            vec![TypeId::F64],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("sel_f64", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (a, b_v, t, fv) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let cmp = b.fcmp(FCmpPred::Ogt, a, b_v);
+        let res = b.select(cmp, t, fv);
+        b.ret(&[res]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered
+                .vcode
+                .insts
+                .iter()
+                .any(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::A, .. })),
+            "expected fused CmovCc(A) for f64 select: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            !lowered
+                .vcode
+                .insts
+                .iter()
+                .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
+            "must not emit SetCc or Test for fused f64 Select"
+        );
+    }
+}
+
+#[test]
+fn folds_only_single_use_increments_at_the_same_address() {
+    for (same_addr, return_sum) in [(true, false), (false, false), (true, true)] {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("inc", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let src = f.params[0];
+        let dst = if same_addr { src } else { f.params[1] };
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let old = b.load(src, TypeId::I64, 8);
+        let one = b.const_int(TypeId::I64, 1);
+        let sum = b.add(old, one);
+        b.store(dst, sum, 8);
+        b.ret(&[if return_sum { sum } else { one }]);
+        let lowered = lower_and_compile(&m);
+        let folded = lowered.vcode.insts.iter().any(|mi| {
+            matches!(
+                mi.kind,
+                MKind::IncMem {
+                    size: GprSize::B64,
+                    ..
+                }
+            )
+        });
+        assert_eq!(folded, same_addr && !return_sum);
+    }
+}
+
+#[test]
+fn folds_const_interleaved_cmp_mem_imm_sext_load_and_trunc_store() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    // 1. Load(i32) -> ConstInt(-1) -> ICmp(eq) folds into CmpMemImm(B32, -1).
+    // 2. Trunc(i64 -> i32) -> Store(i32) folds directly into Store(B32) with no MovExtend copy.
+    // 3. Load(i32) -> SExt(i64) folds into Load(B32, signed: true).
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("folded_i32_ops", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb0 = f.create_block();
+    let bb_t = f.create_block();
+    let bb_f = f.create_block();
+    let (base, idx, val64) = (f.params[0], f.params[1], f.params[2]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb0);
+    let c4 = b.const_int(TypeId::I64, 4);
+    let off = b.binop(Opcode::Mul, InstFlags::NONE, idx, c4);
+    let ptr = b.ptr_offset(base, off);
+    let ld = b.load(ptr, TypeId::I32, 4);
+    let neg1 = b.const_int(TypeId::I32, u32::MAX as u128);
+    let eq = b.icmp(ICmpPred::Eq, ld, neg1);
+    b.branch(eq, bb_t, bb_f);
+    b.switch_to_block(bb_t);
+    let tr = b.cast(Opcode::Trunc, val64, TypeId::I32);
+    b.store(ptr, tr, 4);
+    b.ret(&[val64]);
+    b.switch_to_block(bb_f);
+    let ld2 = b.load(ptr, TypeId::I32, 4);
+    let sx = b.cast(Opcode::SExt, ld2, TypeId::I64);
+    b.ret(&[sx]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::CmpMemImm {
+                size: GprSize::B32,
+                imm: -1,
+                ..
+            }
+        )),
+        "expected CmpMemImm(B32, -1) across intervening ConstInt: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Load {
+                size: GprSize::B32,
+                signed: true,
+                ..
+            }
+        )),
+        "expected signed Load(B32) for SExt(Load): {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::MovExtend { .. })),
+        "expected Trunc+Store and Load+SExt to elide MovExtend: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn cmp_mem_imm_inline_fill_and_early_load_hoist_verify() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    // 1. Load + ICmp(load, -1) folds into CmpMemImm.
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("cmp_mem", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb0 = f.create_block();
+        let bb_t = f.create_block();
+        let bb_f = f.create_block();
+        let (base, idx) = (f.params[0], f.params[1]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb0);
+        let c8 = b.const_int(TypeId::I64, 8);
+        let neg1 = b.const_int(TypeId::I64, u64::MAX as u128);
+        let off = b.binop(Opcode::Mul, InstFlags::NONE, idx, c8);
+        let ptr = b.ptr_offset(base, off);
+        let val = b.load(ptr, TypeId::I64, 8);
+        let eq = b.icmp(ICmpPred::Eq, val, neg1);
+        b.branch(eq, bb_t, bb_f);
+        b.switch_to_block(bb_t);
+        let one = b.const_int(TypeId::I64, 1);
+        b.ret(&[one]);
+        b.switch_to_block(bb_f);
+        let zero = b.const_int(TypeId::I64, 0);
+        b.ret(&[zero]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered
+                .vcode
+                .insts
+                .iter()
+                .any(|mi| matches!(mi.kind, MKind::CmpMemImm { imm: -1, .. })),
+            "expected CmpMemImm(-1): {:?}",
+            lowered.vcode.insts
+        );
+    }
+
+    // 2. Dynamic Memset lowers to InlineFillDyn and compiles cleanly.
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("fill_dyn", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (dst, len) = (f.params[0], f.params[1]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let byte = b.const_int(TypeId::I8, 0xff);
+        b.memset(dst, byte, len, 8, false);
+        b.ret(&[]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered
+                .vcode
+                .insts
+                .iter()
+                .any(|mi| matches!(mi.kind, MKind::InlineFillDyn { byte: Some(0xff) })),
+            "expected InlineFillDyn(Some(0xff)): {:?}",
+            lowered.vcode.insts
+        );
+    }
+
+    // 3. Early pure-load hoisting moves load(buf[head]) ahead of wrap_add(head, 1).
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("pop_hoist", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let [buf, head, cap] = [f.params[0], f.params[1], f.params[2]];
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let h1 = {
+            let one = b.const_int(TypeId::I64, 1);
+            b.add(head, one)
+        };
+        let wrapped = {
+            let diff = b.sub(h1, cap);
+            let ge = b.icmp(ICmpPred::Uge, h1, cap);
+            b.select(ge, diff, h1)
+        };
+        let loaded = {
+            let stride = b.const_int(TypeId::I64, 8);
+            let off = b.binop(Opcode::Mul, InstFlags::NONE, head, stride);
+            let elem = b.ptr_offset(buf, off);
+            b.load(elem, TypeId::I64, 8)
+        };
+        let total = b.add(loaded, wrapped);
+        b.ret(&[total]);
+
+        let lowered = lower_and_compile(&m);
+        let load_pos = lowered
+            .vcode
+            .insts
+            .iter()
+            .position(|mi| matches!(mi.kind, MKind::Load { .. }))
+            .expect("expected Load");
+        let cmov_pos = lowered
+            .vcode
+            .insts
+            .iter()
+            .position(|mi| matches!(mi.kind, MKind::CmovCc { .. }))
+            .expect("expected CmovCc");
+        assert!(
+            load_pos < cmov_pos,
+            "pure Load should be hoisted before wrap_add CmovCc: load={load_pos}, cmov={cmov_pos}"
+        );
+    }
+}
+
+#[test]
+fn r10_allocatable_switch_clobber_and_hot_latch_diamond_verify() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    // Verify R10 is allocatable in SysV64 and Win64 environments.
+    let feats = wz_target::X86_64Features::default();
+    let sysv = crate::regs::sysv64_env(feats, false);
+    let win64 = crate::regs::win64_env(feats, false);
+    assert!(
+        !sysv.reserved.contains(preg_gpr(Gpr::R10)),
+        "R10 must be allocatable on SysV64"
+    );
+    assert!(
+        !win64.reserved.contains(preg_gpr(Gpr::R10)),
+        "R10 must be allocatable on Win64"
+    );
+
+    // Dense switch jump table with live values across the switch verifies under regalloc.
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("sw_r10", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb0 = f.create_block();
+        let bbs: Vec<_> = (0..5).map(|_| f.create_block()).collect();
+        let bb_def = f.create_block();
+        let (disc, x, y, z) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb0);
+        let cases: Vec<(u128, wz_ir::BlockId)> = bbs
+            .iter()
+            .enumerate()
+            .map(|(i, &bb)| (i as u128, bb))
+            .collect();
+        b.switch(disc, bb_def, cases);
+        for (i, &bb) in bbs.iter().enumerate() {
+            b.switch_to_block(bb);
+            let c = b.const_int(TypeId::I64, i as u128);
+            let t0 = b.add(x, y);
+            let t1 = b.add(t0, z);
+            let t2 = b.add(t1, c);
+            b.ret(&[t2]);
+        }
+        b.switch_to_block(bb_def);
+        let t0 = b.sub(x, y);
+        let t1 = b.add(t0, z);
+        b.ret(&[t1]);
+
+        let _ = lower_and_compile(&m);
+    }
+
+    // Loop with diamond (B -> T1 -> cold_grow -> T2 -> L -> hdr) compiles cleanly
+    // through hot-latch promotion and loop rotation.
+    {
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("hot_latch", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let [bb_entry, bb_hdr, bb_body, bb_t1, bb_cold, bb_t2, bb_latch, bb_exit] =
+            std::array::from_fn(|_| f.create_block());
+        let [arr, n, out] = [f.params[0], f.params[1], f.params[2]];
+        let mut b = FunctionBuilder::new(f);
+
+        b.switch_to_block(bb_entry);
+        let init_zero = b.const_int(TypeId::I64, 0);
+        let step = b.const_int(TypeId::I64, 1);
+        b.jump(bb_hdr);
+
+        b.switch_to_block(bb_hdr);
+        let (idx_phi, idx) = b.phi(TypeId::I64, &[(bb_entry, init_zero)]);
+        let (acc_phi, acc) = b.phi(TypeId::I64, &[(bb_entry, init_zero)]);
+        let done = b.icmp(ICmpPred::Eq, idx, n);
+        b.branch(done, bb_exit, bb_body);
+
+        b.switch_to_block(bb_body);
+        let elem_ptr = {
+            let stride = b.const_int(TypeId::I64, 8);
+            let byte_off = b.binop(Opcode::Mul, InstFlags::NONE, idx, stride);
+            b.ptr_offset(arr, byte_off)
+        };
+        let is_unvis = {
+            let cur = b.load(elem_ptr, TypeId::I64, 8);
+            let sentinel = b.const_int(TypeId::I64, u64::MAX as u128);
+            b.icmp(ICmpPred::Eq, cur, sentinel)
+        };
+        b.branch(is_unvis, bb_t1, bb_latch);
+
+        b.switch_to_block(bb_t1);
+        b.store(elem_ptr, acc, 8);
+        let limit = b.const_int(TypeId::I64, 100);
+        let at_cap = b.icmp(ICmpPred::Eq, acc, limit);
+        b.branch(at_cap, bb_cold, bb_t2);
+
+        b.switch_to_block(bb_cold);
+        b.store(out, acc, 8);
+        b.jump(bb_t2);
+
+        b.switch_to_block(bb_t2);
+        let bumped = b.add(acc, step);
+        b.jump(bb_latch);
+
+        b.switch_to_block(bb_latch);
+        let (_, merged_acc) = b.phi(TypeId::I64, &[(bb_body, acc), (bb_t2, bumped)]);
+        let next_idx = b.add(idx, step);
+        b.jump(bb_hdr);
+
+        b.add_phi_incoming(idx_phi, bb_latch, next_idx);
+        b.add_phi_incoming(acc_phi, bb_latch, merged_acc);
+
+        b.switch_to_block(bb_exit);
+        b.ret(&[acc]);
+
+        let _ = lower_and_compile(&m);
+    }
+}

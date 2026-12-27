@@ -227,6 +227,7 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
         Cmhs => Some((1, 0b00111, true)),
         Sqadd => Some((0, 0b00001, true)),
         Uqadd => Some((1, 0b00001, true)),
+        Urhadd => Some((1, 0b00010, false)),
         Sqsub => Some((0, 0b00101, true)),
         Uqsub => Some((1, 0b00101, true)),
         Sshl => Some((0, 0b01000, true)),
@@ -235,6 +236,8 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
         Umax => Some((1, 0b01100, false)),
         Smin => Some((0, 0b01101, false)),
         Umin => Some((1, 0b01101, false)),
+        Sabd => Some((0, 0b01110, false)),
+        Uabd => Some((1, 0b01110, false)),
         Smaxp => Some((0, 0b10100, false)),
         Umaxp => Some((1, 0b10100, false)),
         Sminp => Some((0, 0b10101, false)),
@@ -317,7 +320,7 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
         need_vec_arr(c, arr);
         return 0x0E00_0800 | (q << 30) | (size << 22) | (rm.hw() << 16) | (opcode << 12) | (rn.hw() << 5) | rd.hw();
     }
-    // Widening multiply-accumulate (`smlal`/`smlal2`/`umlal`/`umlal2`/`smlsl`/`smlsl2`).
+    // Widening multiply-accumulate (`smlal`/`umlal`/`smlsl`/`umlsl`) and widening multiply (`smull`/`umull`).
     let wide_mla = match op {
         Smlal => Some((0u32, 0u32, 0b1000u32)),
         Smlal2 => Some((1, 0, 0b1000)),
@@ -325,6 +328,12 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
         Umlal2 => Some((1, 1, 0b1000)),
         Smlsl => Some((0, 0, 0b1010)),
         Smlsl2 => Some((1, 0, 0b1010)),
+        Umlsl => Some((0, 1, 0b1010)),
+        Umlsl2 => Some((1, 1, 0b1010)),
+        Smull => Some((0, 0, 0b1100)),
+        Smull2 => Some((1, 0, 0b1100)),
+        Umull => Some((0, 1, 0b1100)),
+        Umull2 => Some((1, 1, 0b1100)),
         _ => None,
     };
     if let Some((wq, u, opcode)) = wide_mla {
@@ -407,6 +416,10 @@ fn enc_vec_unary(c: &mut Chk, op: VecUnOp, arr: VArr, rd: VReg, rn: VReg) -> u32
     use VecUnOp::*;
     let q = arr.q();
     let size = arr.size();
+    if op == Rbit {
+        need_bytes_arr(c, arr);
+        return two_misc(q, 1, 0b01, 0b00101, rd, rn);
+    }
     let int = match op {
         Cnt => Some((0, 0b00101, 0)),
         Not => Some((1, 0b00101, 0)),
@@ -483,6 +496,11 @@ fn enc_vec_unary(c: &mut Chk, op: VecUnOp, arr: VArr, rd: VReg, rn: VReg) -> u32
         Ucvtf => (1, 0, 0b11101),
         Frecpe => (0, 1, 0b11101),
         Frsqrte => (1, 1, 0b11101),
+        FcmeqZero => (0, 1, 0b01101),
+        FcmgtZero => (0, 1, 0b01100),
+        FcmgeZero => (1, 1, 0b01100),
+        FcmltZero => (0, 1, 0b01110),
+        FcmleZero => (1, 1, 0b01101),
         _ => unreachable!(),
     };
     c.req(matches!(arr, VArr::S2 | VArr::S4 | VArr::D2), "FP vector operation requires 2S/4S/2D");
@@ -505,6 +523,16 @@ fn enc_vec_shift(c: &mut Chk, op: VecShiftOp, arr: VArr, rd: VReg, rn: VReg, shi
             need_vec_arr(c, arr);
             c.req(shift >= 1 && shift <= esize, "right shift amount must be in 1..=esize");
             (u32::from(op == Ushr), 0b00000, 2 * esize - shift)
+        }
+        Ssra | Usra => {
+            need_vec_arr(c, arr);
+            c.req(shift >= 1 && shift <= esize, "shift-accumulate amount must be in 1..=esize");
+            (u32::from(op == Usra), 0b00010, 2 * esize - shift)
+        }
+        Sri => {
+            need_vec_arr(c, arr);
+            c.req(shift >= 1 && shift <= esize, "sri amount must be in 1..=esize");
+            (1, 0b01000, 2 * esize - shift)
         }
         Sshll | Ushll => {
             c.req(arr.elem() != ElemSize::D, "widening source cannot be 64-bit elements");
@@ -541,6 +569,31 @@ fn enc_movi(c: &mut Chk, arr: VArr, rd: VReg, imm8: u8, shift: u8, invert: bool)
         }
     };
     mod_imm(arr.q(), op, cmode, 0, imm8, rd)
+}
+
+fn enc_vec_orr_bic_imm(
+    c: &mut Chk,
+    arr: VArr,
+    rd: VReg,
+    imm8: u8,
+    shift: u8,
+    is_bic: bool,
+) -> u32 {
+    let cmode = match arr {
+        VArr::H4 | VArr::H8 => {
+            c.req(shift == 0 || shift == 8, "16-bit orr/bic imm shift must be 0 or 8");
+            0b1001 | (u32::from((shift / 8) & 1) << 1)
+        }
+        VArr::S2 | VArr::S4 => {
+            c.req(shift.is_multiple_of(8) && shift <= 24, "32-bit orr/bic imm shift must be 0/8/16/24");
+            (u32::from((shift / 8) & 3) << 1) | 1
+        }
+        _ => {
+            c.fail("vector orr/bic immediate requires 4H/8H/2S/4S");
+            0
+        }
+    };
+    mod_imm(arr.q(), u32::from(is_bic), cmode, 0, imm8, rd)
 }
 
 fn mod_imm(q: u32, op: u32, cmode: u32, o2: u32, imm8: u8, rd: VReg) -> u32 {
@@ -1317,6 +1370,18 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
             shift,
             invert,
         } => enc_movi(c, arr, rd, imm8, shift, invert),
+        VecOrrImm {
+            arr,
+            rd,
+            imm8,
+            shift,
+        } => enc_vec_orr_bic_imm(c, arr, rd, imm8, shift, false),
+        VecBicImm {
+            arr,
+            rd,
+            imm8,
+            shift,
+        } => enc_vec_orr_bic_imm(c, arr, rd, imm8, shift, true),
         VecFmovImm { arr, rd, imm8 } => {
             let op = match arr {
                 VArr::S2 | VArr::S4 => 0,
@@ -1347,6 +1412,48 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
                 }
             };
             let base = (arr.q() << 30) | (u32::from(load) << 22) | (opcode << 12) | (arr.size() << 10) | (c.sp(rn) << 5) | rt.hw();
+            match post {
+                None => 0x0C00_0000 | base,
+                Some(PostInc::Imm) => 0x0C80_0000 | (31 << 16) | base,
+                Some(PostInc::Reg(rm)) => 0x0C80_0000 | (c.gp(rm) << 16) | base,
+            }
+        }
+        VecLd1r { arr, rt, rn, post } => {
+            let base = (arr.q() << 30)
+                | (0b1100 << 12)
+                | (arr.size() << 10)
+                | (c.sp(rn) << 5)
+                | rt.hw();
+            match post {
+                None => 0x0D40_0000 | base,
+                Some(PostInc::Imm) => 0x0DC0_0000 | (31 << 16) | base,
+                Some(PostInc::Reg(rm)) => 0x0DC0_0000 | (c.gp(rm) << 16) | base,
+            }
+        }
+        VecLdStStruct {
+            load,
+            arr,
+            rt,
+            n,
+            rn,
+            post,
+        } => {
+            let opcode = match n {
+                2 => 0b1000,
+                3 => 0b0100,
+                4 => 0b0000,
+                _ => {
+                    c.fail("ld2..4/st2..4 structure count must be 2..=4");
+                    0
+                }
+            };
+            c.req(arr != VArr::D1, "ld2..4/st2..4 does not support 1D arrangement");
+            let base = (arr.q() << 30)
+                | (u32::from(load) << 22)
+                | (opcode << 12)
+                | (arr.size() << 10)
+                | (c.sp(rn) << 5)
+                | rt.hw();
             match post {
                 None => 0x0C00_0000 | base,
                 Some(PostInc::Imm) => 0x0C80_0000 | (31 << 16) | base,

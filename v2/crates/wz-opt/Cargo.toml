@@ -13,3 +13,7 @@ rustc-hash.workspace = true
 wz-ir.workspace = true
 wz-runtime.workspace = true
 wz-target.workspace = true
+
+[dev-dependencies]
+wz-arm64 = { path = "../wz-arm64" }
+wz-obj.workspace = true

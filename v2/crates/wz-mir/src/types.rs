@@ -34,11 +34,14 @@ pub const fn integer_to_ir(int: Integer) -> TypeId {
 pub const fn float_to_ir(fl: Float) -> TypeId {
     match fl {
         Float::F16 => TypeId::F16,
+        #[cfg(wz_rustc_1_100_plus)]
         Float::F16B => TypeId::I16,
         Float::F32 => TypeId::F32,
         Float::F64 => TypeId::F64,
-        Float::F128 | Float::PpcF128 => TypeId::F128,
-        #[cfg(wz_rustc_ge_1_102)]
+        Float::F128 => TypeId::F128,
+        #[cfg(wz_rustc_1_101_plus)]
+        Float::PpcF128 => TypeId::F128,
+        #[cfg(wz_rustc_1_102_plus)]
         Float::X87F80 => TypeId::F128,
     }
 }
@@ -114,7 +117,14 @@ pub fn reg_to_ir(reg: &Reg) -> TypeId {
             5..=8 => TypeId::I64,
             _ => TypeId::I128,
         },
-        RegKind::Float | RegKind::PpcF128 => match bytes {
+        RegKind::Float => match bytes {
+            2 => TypeId::F16,
+            4 => TypeId::F32,
+            8 => TypeId::F64,
+            _ => TypeId::F128,
+        },
+        #[cfg(wz_rustc_1_101_plus)]
+        RegKind::PpcF128 => match bytes {
             2 => TypeId::F16,
             4 => TypeId::F32,
             8 => TypeId::F64,
@@ -212,6 +222,27 @@ pub fn decompose_cast_target(
     (units, offsets, total_size, max_align)
 }
 
+impl<'tcx> WzCodegenCx<'tcx> {
+    /// Inherent helper portable across `1.99..1.102+`.
+    pub fn vector_elem_and_len(&self, ty: WzType) -> Option<(WzType, u64)> {
+        match ty {
+            WzType::Ir(ir) => ir
+                .vec_info()
+                .map(|(_, lane, count)| (WzType::Ir(lane.scalar_type()), count as u64)),
+            WzType::Agg(id) => match &self.state.borrow().agg_types[id.0 as usize] {
+                AggTypeDef::SoftVec { elem, count } => Some((WzType::Ir(*elem), *count)),
+                _ => None,
+            },
+            WzType::Void => None,
+        }
+    }
+
+    /// Inherent helper portable across `1.99..1.102+`.
+    pub fn vector_elem_ty(&self, ty: WzType) -> Option<WzType> {
+        self.vector_elem_and_len(ty).map(|(e, _)| e)
+    }
+}
+
 impl<'tcx> BaseTypeCodegenMethods for WzCodegenCx<'tcx> {
     fn type_i8(&self) -> Self::Type {
         WzType::Ir(TypeId::I8)
@@ -240,6 +271,7 @@ impl<'tcx> BaseTypeCodegenMethods for WzCodegenCx<'tcx> {
     fn type_f16(&self) -> Self::Type {
         WzType::Ir(TypeId::F16)
     }
+    #[cfg(wz_rustc_1_100_plus)]
     fn type_f16b(&self) -> Self::Type {
         WzType::Ir(TypeId::I16)
     }
@@ -252,12 +284,43 @@ impl<'tcx> BaseTypeCodegenMethods for WzCodegenCx<'tcx> {
     fn type_f128(&self) -> Self::Type {
         WzType::Ir(TypeId::F128)
     }
+    #[cfg(wz_rustc_1_101_plus)]
     fn type_ppcf128(&self) -> Self::Type {
         WzType::Ir(TypeId::F128)
     }
-    #[cfg(wz_rustc_ge_1_102)]
+    #[cfg(wz_rustc_1_102_plus)]
     fn type_x87_f80(&self) -> Self::Type {
         WzType::Ir(TypeId::F128)
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn type_array(&self, ty: Self::Type, len: u64) -> Self::Type {
+        self.state
+            .borrow_mut()
+            .intern_agg_type(AggTypeDef::Array { elem: ty, count: len })
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn type_kind(&self, ty: Self::Type) -> rustc_codegen_ssa::common::TypeKind {
+        use rustc_codegen_ssa::common::TypeKind;
+        match ty {
+            WzType::Void => TypeKind::Void,
+            WzType::Ir(ir) => match ir {
+                TypeId::F16 => TypeKind::Half,
+                TypeId::F32 => TypeKind::Float,
+                TypeId::F64 => TypeKind::Double,
+                TypeId::F128 => TypeKind::FP128,
+                TypeId::PTR => TypeKind::Pointer,
+                t if t.is_int() => TypeKind::Integer,
+                t if t.is_vec() => TypeKind::Vector,
+                _ => TypeKind::Struct,
+            },
+            WzType::Agg(id) => match &self.state.borrow().agg_types[id.0 as usize] {
+                AggTypeDef::Array { .. } => TypeKind::Array,
+                AggTypeDef::SoftVec { .. } => TypeKind::Vector,
+                AggTypeDef::Struct { .. } | AggTypeDef::Opaque { .. } => TypeKind::Struct,
+            },
+        }
     }
 
     fn type_func(&self, args: &[Self::Type], ret: Self::Type) -> Self::FunctionSignature {
@@ -334,19 +397,35 @@ impl<'tcx> BaseTypeCodegenMethods for WzCodegenCx<'tcx> {
         WzType::Ir(TypeId::PTR)
     }
 
+    #[cfg(wz_rustc_1_101_plus)]
     fn vector_element_type_and_length(&self, ty: Self::Type) -> Option<(Self::Type, u64)> {
+        self.vector_elem_and_len(ty)
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn element_type(&self, ty: Self::Type) -> Self::Type {
         match ty {
             WzType::Ir(ir) => ir
                 .vec_info()
-                .map(|(_, lane, count)| (WzType::Ir(lane.scalar_type()), count as u64)),
+                .map(|(_, lane, _)| WzType::Ir(lane.scalar_type()))
+                .unwrap_or(WzType::Ir(TypeId::I8)),
             WzType::Agg(id) => match &self.state.borrow().agg_types[id.0 as usize] {
-                AggTypeDef::SoftVec { elem, count } => Some((WzType::Ir(*elem), *count)),
-                _ => None,
+                AggTypeDef::Array { elem, .. } => *elem,
+                AggTypeDef::SoftVec { elem, .. } => WzType::Ir(*elem),
+                _ => WzType::Ir(TypeId::I8),
             },
-            WzType::Void => None,
+            WzType::Void => WzType::Void,
         }
     }
 
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn vector_length(&self, ty: Self::Type) -> usize {
+        self.vector_elem_and_len(ty)
+            .map(|(_, len)| len as usize)
+            .unwrap_or(0)
+    }
+
+    #[cfg(wz_rustc_1_101_plus)]
     fn float_type(&self, ty: Self::Type) -> Option<Float> {
         match ty {
             WzType::Ir(TypeId::F16) => Some(Float::F16),
@@ -357,10 +436,30 @@ impl<'tcx> BaseTypeCodegenMethods for WzCodegenCx<'tcx> {
         }
     }
 
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn float_width(&self, ty: Self::Type) -> usize {
+        match ty {
+            WzType::Ir(TypeId::F16) => 16,
+            WzType::Ir(TypeId::F32) => 32,
+            WzType::Ir(TypeId::F64) => 64,
+            WzType::Ir(TypeId::F128) => 128,
+            _ => 0,
+        }
+    }
+
+    #[cfg(wz_rustc_1_101_plus)]
     fn int_width(&self, ty: Self::Type) -> Option<u64> {
         match ty {
             WzType::Ir(ir) => ir.int_bits().map(u64::from),
             _ => None,
+        }
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn int_width(&self, ty: Self::Type) -> u64 {
+        match ty {
+            WzType::Ir(ir) => ir.int_bits().map(u64::from).unwrap_or(0),
+            _ => 0,
         }
     }
 

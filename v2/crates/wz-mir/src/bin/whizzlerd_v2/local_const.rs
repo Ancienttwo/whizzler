@@ -33,7 +33,7 @@ pub(super) fn dispatch() {
     };
     let argv: Vec<_> = args.collect();
     let status = rustc_driver::catch_with_exit_code(|| {
-        rustc_driver::compiler_entrypoint(&argv, &mut witness);
+        rustc_codegen_whizzler_v2::rustc_compat::run_rustc_driver_with_callbacks(&argv, &mut witness);
     });
     if status == std::process::ExitCode::SUCCESS && witness.found {
         println!("wz-local-const-v1");
@@ -60,7 +60,7 @@ impl Scope {
     fn check(&self, tcx: TyCtxt<'_>) -> Option<bool> {
         let sm = tcx.sess.source_map();
         let mut matches = tcx.hir_body_owners().filter(|&id| {
-            if tcx.def_kind(id) != DefKind::Const {
+            if !matches!(tcx.def_kind(id), DefKind::Const { .. }) {
                 return false;
             }
             let expr = tcx.hir_body_owned_by(id).value;
@@ -104,7 +104,7 @@ impl Scope {
             if child.is_top_level_module() || tcx.local_parent(child) != parent {
                 continue;
             }
-            if tcx.def_kind(child) != DefKind::Const
+            if !matches!(tcx.def_kind(child), DefKind::Const { .. })
                 || !matches!(
                     tcx.hir_body_owned_by(child).value.kind,
                     hir::ExprKind::Lit(_)

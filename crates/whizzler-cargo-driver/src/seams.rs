@@ -52,6 +52,41 @@ pub enum CpuBudget {
     Cores(std::num::NonZeroU32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkerChoice {
+    Auto,
+    Ld64,
+    Wild,
+    Mold,
+    Lld,
+    System,
+}
+
+impl LinkerChoice {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "ld64" => Some(Self::Ld64),
+            "wild" => Some(Self::Wild),
+            "mold" => Some(Self::Mold),
+            "lld" => Some(Self::Lld),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ld64 => "ld64",
+            Self::Wild => "wild",
+            Self::Mold => "mold",
+            Self::Lld => "lld",
+            Self::System => "system",
+        }
+    }
+}
+
 /// The whizzler-only build flags (Appendix A §2), already removed from the Cargo words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BuildFlags {
@@ -61,6 +96,10 @@ pub struct BuildFlags {
     pub uncached: bool,
     pub on_demand: bool,
     pub cpu: Option<CpuBudget>,
+    pub linker: Option<LinkerChoice>,
+    pub no_dev_dylib: bool,
+    pub jobs_frontend: Option<u32>,
+    pub explain_misses: bool,
 }
 
 /// A Cargo-driving command as the user typed it.

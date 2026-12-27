@@ -48,6 +48,7 @@ fn build_kitchen_sink_module(target: TargetSpec) -> Module {
             rcpc: true,
         }),
         Arch::X86_64 => CpuFeatures::X86_64(X86_64Features::x86_64_v4()),
+        Arch::Wasm32 => CpuFeatures::Wasm32(wz_ir::WasmFeatures::baseline()),
     });
     custom_meta.opt_level = OptLevel::Aggressive;
     custom_meta.calling_conv = CallingConv::PreserveMost;
@@ -1074,4 +1075,108 @@ fn data_reloc_imgrel32_verify_text_and_codec_roundtrip() {
         errs_abs.iter().any(|e| e.kind == VerifyErrorKind::OutOfBounds),
         "expected OutOfBounds, got {errs_abs:?}"
     );
+}
+
+#[test]
+fn data_reloc_pcrel32_verify_text_codec_and_interp_roundtrip() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let target_blob = mb.add_data("str_blob", 4, DataSection::Rodata, b"hello\0".to_vec());
+    let tbl = mb.add_data("offset_tbl", 4, DataSection::Rodata, vec![0u8; 8]);
+    mb.add_data_reloc_with_kind(tbl, 0, GlobalRef::Data(target_blob), 0, DataRelocKind::PcRel32);
+    mb.add_data_reloc_with_kind(tbl, 4, GlobalRef::Data(target_blob), 2, DataRelocKind::PcRel32);
+    let fid = mb.declare_function("check_pcrel", vec![], vec![TypeId::I32], CallingConv::C);
+    {
+        let mut fb = mb.build_function(fid);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let base = fb.addr_of_data(tbl);
+        let off0 = fb.load(base, TypeId::I32, 4);
+        let c4 = fb.const_int(TypeId::I64, 4);
+        let off4_ptr = fb.ptr_offset(base, c4);
+        let off4 = fb.load(off4_ptr, TypeId::I32, 4);
+        // (blob + 2 - (tbl + 4)) - (blob + 0 - (tbl + 0)) == -2
+        let diff = fb.sub(off4, off0);
+        fb.ret(&[diff]);
+        fb.finish();
+    }
+    let m = mb.finish();
+
+    verify_module(&m).expect("PcRel32 data relocs must verify");
+    let printed = print_module(&m);
+    assert!(printed.contains("@pcrel32"), "printed IR:\n{printed}");
+    let reparsed = parse_module(&printed).expect("parse @pcrel32");
+    assert_eq!(reparsed, m);
+
+    let encoded = encode_module(&m);
+    let decoded = decode_module(&encoded).expect("decode PcRel32");
+    assert_eq!(decoded, m);
+
+    let mut interp = wz_ir::Interpreter::new(&m, wz_ir::InterpConfig::default());
+    let out = interp.run(fid, &[]).expect("interpret check_pcrel");
+    assert_eq!(
+        out.status,
+        wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i32(-2)])
+    );
+}
+
+#[test]
+fn prefetch_opcode_verify_text_codec_and_non_trapping_interp() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "do_prefetch",
+        vec![TypeId::PTR],
+        vec![TypeId::I32],
+        CallingConv::C,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let p = fb.param(0);
+        fb.prefetch(p, false, 0);
+        fb.prefetch(p, false, 3);
+        fb.prefetch(p, true, 1);
+        fb.prefetch(p, true, 3);
+        let ok = fb.const_int(TypeId::I32, 42);
+        fb.ret(&[ok]);
+        fb.finish();
+    }
+    let m = mb.finish();
+
+    verify_module(&m).expect("prefetch instructions must verify");
+    let printed = print_module(&m);
+    assert!(printed.contains("prefetch.read %v0, 0"), "printed IR:\n{printed}");
+    assert!(printed.contains("prefetch.write %v0, 3"), "printed IR:\n{printed}");
+    let reparsed = parse_module(&printed).expect("parse prefetch");
+    assert_eq!(reparsed, m);
+
+    let encoded = encode_module(&m);
+    let decoded = decode_module(&encoded).expect("decode prefetch");
+    assert_eq!(decoded, m);
+
+    // Must be non-trapping even on a null pointer.
+    let mut interp = wz_ir::Interpreter::new(&m, wz_ir::InterpConfig::default());
+    let out = interp
+        .run(fid, &[wz_ir::InterpValue::Ptr(wz_ir::Pointer::NULL)])
+        .expect("prefetch on null pointer must not trap");
+    assert_eq!(
+        out.status,
+        wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i32(42)])
+    );
+
+    // Invalid aux (> 7) must be rejected by verifier and codec.
+    let mut bad = m.clone();
+    bad.functions[0].insts[0].aux = 8;
+    assert!(verify_module(&bad).is_err());
+}
+
+#[test]
+fn scaled_decode_budget_respects_base_and_scales_with_wire_size() {
+    let base = 1 << 20;
+    assert_eq!(wz_ir::scaled_decode_budget(base, 1024, 4), base);
+    assert_eq!(wz_ir::scaled_decode_budget(base, 32 << 20, 4), 8 << 20);
+    // Clamped safely at hard upper bound.
+    assert!(wz_ir::scaled_decode_budget(base, usize::MAX, 1) <= (1 << 28));
 }

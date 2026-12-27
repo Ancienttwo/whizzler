@@ -374,6 +374,9 @@ pub(crate) fn emit_copy_dyn_32_stub(
             handler: None,
             seh_func_info: None,
         },
+        ObjectFormat::Wasm => {
+            return Err(CodegenError::unsupported("Wasm object format in wz-arm64"));
+        }
     };
     Ok(OutlinedFunction {
         sym,

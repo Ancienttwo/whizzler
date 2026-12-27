@@ -230,24 +230,107 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let res = self.expect(cond, name.as_str() == "likely");
                 OperandValue::Immediate(res)
             }
+            "prefetch_read_data"
+            | "prefetch_write_data"
+            | "prefetch_read_instruction"
+            | "prefetch_write_instruction" => {
+                let write = name.as_str().contains("write");
+                let locality: u16 = fn_args
+                    .get(1)
+                    .and_then(|arg| arg.as_const())
+                    .and_then(|c| crate::rustc_compat::const_try_to_leaf(c))
+                    .map(|leaf| leaf.to_i32().clamp(0, 3) as u16)
+                    .unwrap_or(3);
+                let ptr = self.ensure_scalar(args[0].immediate(), TypeId::PTR);
+                let aux = u16::from(write) | (locality << 1);
+                self.emit_void(Opcode::Prefetch, InstFlags::NONE, &[ptr.raw()], aux);
+                OperandValue::ZeroSized
+            }
             "black_box" => {
                 if result_layout.is_zst() {
                     OperandValue::ZeroSized
                 } else {
+                    let emit_barrier = |bx: &mut Self, ptr: WzValue| {
+                        let ptr_ir = bx.ensure_scalar(ptr, TypeId::PTR);
+                        let _ = bx.emit_inline_asm(
+                            TypeId::VOID,
+                            wz_ir::AsmData {
+                                template: String::new(),
+                                operands: vec![wz_ir::AsmOperandKind::In {
+                                    constraint: "reg".to_owned(),
+                                    value: ptr_ir,
+                                }],
+                                clobbers: vec!["memory".to_owned()],
+                                options: wz_ir::AsmOptions {
+                                    pure_asm: false,
+                                    nomem: false,
+                                    readonly: false,
+                                    preserves_flags: true,
+                                    noreturn: false,
+                                    nostack: true,
+                                    att_syntax: false,
+                                    may_unwind: false,
+                                },
+                            },
+                        );
+                    };
                     match args[0].val {
                         OperandValue::Immediate(v) => {
-                            let slot = self.alloca(result_layout.size, result_layout.align);
-                            self.store(v, slot, result_layout.align);
-                            let ty = self.cx().immediate_backend_type(result_layout);
-                            let loaded = self.load(ty, slot, result_layout.align);
-                            OperandValue::Immediate(loaded)
-                        }
-                        OperandValue::Pair(a, b) => OperandValue::Pair(a, b),
-                        OperandValue::Ref(pv) => {
                             if let Some(dst) = result_place {
-                                self.typed_place_copy(dst, pv, result_layout);
+                                let dst_ref = rustc_codegen_ssa::mir::place::PlaceRef {
+                                    val: dst,
+                                    layout: result_layout,
+                                };
+                                OperandValue::Immediate(v).store(self, dst_ref);
+                                emit_barrier(self, dst.llval);
                                 return IntrinsicResult::WroteIntoPlace;
                             }
+                            let slot = self.alloca(
+                                result_layout.size,
+                                crate::rustc_compat::layout_align(result_layout.align),
+                            );
+                            let place = rustc_codegen_ssa::mir::place::PlaceRef::new_sized(
+                                slot,
+                                result_layout,
+                            );
+                            OperandValue::Immediate(v).store(self, place);
+                            emit_barrier(self, slot);
+                            self.load_operand(place).val
+                        }
+                        OperandValue::Pair(a, b) => {
+                            if let Some(dst) = result_place {
+                                let dst_ref = rustc_codegen_ssa::mir::place::PlaceRef {
+                                    val: dst,
+                                    layout: result_layout,
+                                };
+                                OperandValue::Pair(a, b).store(self, dst_ref);
+                                emit_barrier(self, dst.llval);
+                                return IntrinsicResult::WroteIntoPlace;
+                            }
+                            let slot = self.alloca(
+                                result_layout.size,
+                                crate::rustc_compat::layout_align(result_layout.align),
+                            );
+                            let place = rustc_codegen_ssa::mir::place::PlaceRef::new_sized(
+                                slot,
+                                result_layout,
+                            );
+                            OperandValue::Pair(a, b).store(self, place);
+                            emit_barrier(self, slot);
+                            self.load_operand(place).val
+                        }
+                        OperandValue::Ref(pv) => {
+                            if let Some(dst) = result_place {
+                                // Copy at most once directly into `dst`, then apply the opaque
+                                // barrier in-place on `dst` without allocating an extra stack slot.
+                                if pv.llval != dst.llval {
+                                    self.typed_place_copy(dst, pv, result_layout);
+                                }
+                                emit_barrier(self, dst.llval);
+                                return IntrinsicResult::WroteIntoPlace;
+                            }
+                            // Operate zero-copy in-place on `pv` without duplicating a stack slot.
+                            emit_barrier(self, pv.llval);
                             OperandValue::Ref(pv)
                         }
                         OperandValue::ZeroSized => OperandValue::ZeroSized,
@@ -311,7 +394,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     });
                     return IntrinsicResult::Operand(OperandValue::Immediate(self.const_u32(0)));
                 }
-                let r = self.ctpop(args[0].immediate());
+                let r = self.ctpop_value(args[0].immediate());
                 OperandValue::Immediate(r)
             }
             "bitreverse" => {
@@ -489,14 +572,13 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     let r1 = self.select(cond, a1, b1);
                     OperandValue::Pair(r0, r1)
                 } else {
-                    let dst = result_place.unwrap_or_else(|| {
-                        PlaceValue::alloca(self, result_layout.size, result_layout.align)
-                    });
+                    let res_al = crate::rustc_compat::layout_align(result_layout.align);
+                    let dst = result_place
+                        .unwrap_or_else(|| PlaceValue::alloca(self, result_layout.size, res_al));
                     let a_ptr = match args[1].val {
                         OperandValue::Ref(pv) => pv.llval,
                         _ => {
-                            let s =
-                                PlaceValue::alloca(self, result_layout.size, result_layout.align);
+                            let s = PlaceValue::alloca(self, result_layout.size, res_al);
                             args[1].val.store(self, s.with_type(result_layout));
                             s.llval
                         }
@@ -504,8 +586,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     let b_ptr = match args[2].val {
                         OperandValue::Ref(pv) => pv.llval,
                         _ => {
-                            let s =
-                                PlaceValue::alloca(self, result_layout.size, result_layout.align);
+                            let s = PlaceValue::alloca(self, result_layout.size, res_al);
                             args[2].val.store(self, s.with_type(result_layout));
                             s.llval
                         }
@@ -515,7 +596,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         dst.llval,
                         dst.align,
                         chosen,
-                        result_layout.align,
+                        res_al,
                         self.const_usize(result_layout.size.bytes()),
                         rustc_codegen_ssa::MemFlags::empty(),
                         None,
@@ -555,7 +636,11 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     );
                     return IntrinsicResult::WroteIntoPlace;
                 } else {
-                    let tmp = PlaceValue::alloca(self, result_layout.size, result_layout.align);
+                    let tmp = PlaceValue::alloca(
+                        self,
+                        result_layout.size,
+                        crate::rustc_compat::layout_align(result_layout.align),
+                    );
                     let sz = self.const_usize(result_layout.size.bytes());
                     self.memcpy(
                         tmp.llval,
@@ -573,11 +658,12 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let pointee_ty = fn_args.type_at(0);
                 let layout = self.layout_of(pointee_ty);
                 let sz = self.mul(self.const_usize(layout.size.bytes()), args[2].immediate());
+                let la = crate::rustc_compat::layout_align(layout.align);
                 self.memcpy(
                     args[1].immediate(),
-                    layout.align,
+                    la,
                     args[0].immediate(),
-                    layout.align,
+                    la,
                     sz,
                     rustc_codegen_ssa::MemFlags::empty(),
                     None,
@@ -975,7 +1061,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                             s.addr_taken = true;
                         }
                     }
-                    let res_slot = self.alloca(Size::from_bytes(4), Align::FOUR);
+                    let res_slot = self.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
 
                     let normal_bb = self.append_sibling_block("catch_unwind_ok");
                     let catchswitch_bb = self.append_sibling_block("catch_unwind_cs");
@@ -1010,7 +1096,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     // Normal return path -> result = 0.
                     self.switch_to_block(normal_bb);
                     let zero = self.const_i32(0);
-                    self.store(zero, res_slot, Align::FOUR);
+                    self.store(zero, res_slot, crate::rustc_compat::ALIGN_4);
                     self.br(merge_bb);
 
                     // CatchSwitch dispatching Rust panics first, then foreign C++ exceptions.
@@ -1063,14 +1149,14 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     // Caught continuation -> result = 1.
                     self.switch_to_block(caught_bb);
                     let one = self.const_i32(1);
-                    self.store(one, res_slot, Align::FOUR);
+                    self.store(one, res_slot, crate::rustc_compat::ALIGN_4);
                     self.br(merge_bb);
 
                     self.switch_to_block(merge_bb);
-                    let res = self.load(WzType::Ir(TypeId::I32), res_slot, Align::FOUR);
+                    let res = self.load(WzType::Ir(TypeId::I32), res_slot, crate::rustc_compat::ALIGN_4);
                     OperandValue::Immediate(res)
                 } else {
-                    let res_slot = self.alloca(Size::from_bytes(4), Align::FOUR);
+                    let res_slot = self.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
                     let normal_bb = self.append_sibling_block("catch_unwind_ok");
                     let catch_bb = self.append_sibling_block("catch_unwind_lpad");
                     let merge_bb = self.append_sibling_block("catch_unwind_merge");
@@ -1101,7 +1187,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     // Normal return path -> result = 0.
                     self.switch_to_block(normal_bb);
                     let zero = self.const_i32(0);
-                    self.store(zero, res_slot, Align::FOUR);
+                    self.store(zero, res_slot, crate::rustc_compat::ALIGN_4);
                     self.br(merge_bb);
 
                     // Unwind path -> landingpad catch-all, invoke catch_fn(data, exn_ptr), result = 1.
@@ -1129,11 +1215,11 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     );
                     self.emit_indirect_ir_call(catch_fn, catch_sig, &[data, exn_ptr]);
                     let one = self.const_i32(1);
-                    self.store(one, res_slot, Align::FOUR);
+                    self.store(one, res_slot, crate::rustc_compat::ALIGN_4);
                     self.br(merge_bb);
 
                     self.switch_to_block(merge_bb);
-                    let res = self.load(WzType::Ir(TypeId::I32), res_slot, Align::FOUR);
+                    let res = self.load(WzType::Ir(TypeId::I32), res_slot, crate::rustc_compat::ALIGN_4);
                     OperandValue::Immediate(res)
                 }
             }
@@ -1262,7 +1348,13 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         crate::llvm_intrinsics::fail_unsupported_llvm_intrinsic(self, &sym_name)
     }
 
+    #[cfg(wz_rustc_1_101_plus)]
     fn abort_immediate(&mut self) {
+        self.emit_void_inst(Opcode::Trap, &[], TrapCode::Abort as u16, InstFlags::NONE);
+    }
+
+    #[cfg(not(wz_rustc_1_101_plus))]
+    fn abort(&mut self) {
         self.emit_void_inst(Opcode::Trap, &[], TrapCode::Abort as u16, InstFlags::NONE);
     }
 
@@ -1332,12 +1424,9 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         cond
     }
 
+    #[cfg(wz_rustc_1_101_plus)]
     fn ctpop(&mut self, val: WzValue) -> WzValue {
-        let ir_ty = self.scalar_ir_ty_of(val);
-        let v = self.ensure_scalar(val, ir_ty);
-        let r = self.emit_inst(Opcode::Popcnt, ir_ty, &[v.raw()], 0, InstFlags::NONE);
-        let r_u32 = self.coerce_int_width(r, ir_ty, TypeId::I32, false);
-        self.ssa(r_u32, TypeId::I32)
+        self.ctpop_value(val)
     }
 
     fn type_checked_load(
@@ -1346,7 +1435,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         vtable_byte_offset: u64,
         _typeid: &[u8],
     ) -> WzValue {
-        let ptr_align = self.tcx().data_layout.pointer_align();
+        let ptr_align = crate::rustc_compat::layout_align(self.tcx().data_layout.pointer_align());
         let slot = self.ptradd(llvtable, self.const_usize(vtable_byte_offset));
         self.load(self.type_ptr(), slot, ptr_align)
     }
@@ -1368,6 +1457,16 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
 
     fn retag_reg(&mut self, ptr: WzValue, _info: &RetagInfo<WzValue>) -> WzValue {
         ptr
+    }
+}
+
+impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
+    pub(crate) fn ctpop_value(&mut self, val: WzValue) -> WzValue {
+        let ir_ty = self.scalar_ir_ty_of(val);
+        let v = self.ensure_scalar(val, ir_ty);
+        let r = self.emit_inst(Opcode::Popcnt, ir_ty, &[v.raw()], 0, InstFlags::NONE);
+        let r_u32 = self.coerce_int_width(r, ir_ty, TypeId::I32, false);
+        self.ssa(r_u32, TypeId::I32)
     }
 }
 

@@ -15,10 +15,13 @@ use super::{bin_dir_reachable, kit_bin_dir};
 use crate::poolmap::{HAIL_TIMEOUT, TRIAL_TIMEOUT, dismiss_crew, trial_launch};
 use crate::seams::{Ctx, RunCode};
 use crate::surface::parse::Matches;
-use crate::toolfacts::plugin_file::{BACKEND_DIR, sysroot_driver_tags, vv_marker_beside, vv_marker_text};
+use crate::toolfacts::plugin_file::{
+    AdapterManifest, BACKEND_DIR, CoreManifest, DEFAULT_CORE_ABI_VERSION, adapter_manifest_beside,
+    core_lib_name, core_lib_path, core_manifest_path, read_adapter_manifest, slot_whizzlerd_path,
+    sysroot_driver_tags, v2_dylib_leaf, vv_marker_beside, vv_marker_text,
+};
 use crate::toolfacts::run::{exe_leaf, run_bounded};
 use crate::toolfacts::rustup::{RUSTUP_ASK_SPAN, compiler_banner, installed_rustc, toolchain_for_driver, toolchain_sysroot};
-use crate::toolfacts::plugin_file::v2_dylib_leaf;
 use crate::toolfacts::{VersionMarker, driver_tag_of, host_loads_plugin, host_triple, read_vv_marker};
 use crate::voice::lines;
 
@@ -81,14 +84,14 @@ pub fn adhoc_resign(file: &Path) {
 /// Files staged as temp twins next to their destinations, renamed into place by
 /// `commit`; any twin still pending is removed when dropped.
 #[derive(Default)]
-struct Staged {
-    items: Vec<(PathBuf, PathBuf)>,
+pub(crate) struct Staged {
+    pub(crate) items: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Staged {
     /// Stages a copy of `src` for `dest` (0755 executables, 0644 otherwise; new
     /// directories 0700). Copying a file onto itself stages nothing.
-    fn copy(&mut self, home: &Path, src: &Path, dest: &Path, executable: bool) -> io::Result<()> {
+    pub(crate) fn copy(&mut self, home: &Path, src: &Path, dest: &Path, executable: bool) -> io::Result<()> {
         if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src), std::fs::canonicalize(dest))
             && a == b
         {
@@ -109,7 +112,7 @@ impl Staged {
     }
 
     /// Stages an owner-only (0600) file holding `text` for `dest`.
-    fn text(&mut self, home: &Path, text: &str, dest: &Path) -> io::Result<()> {
+    pub(crate) fn text(&mut self, home: &Path, text: &str, dest: &Path) -> io::Result<()> {
         let (_, mut file) = self.twin_for(home, dest)?;
         io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()
@@ -129,7 +132,7 @@ impl Staged {
 
     /// Renames every twin onto its destination, in staging order; twins not yet
     /// renamed when one fails are removed on drop.
-    fn commit(&mut self) -> io::Result<()> {
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
         while !self.items.is_empty() {
             let (twin, dest) = self.items.remove(0);
             if let Err(e) = swap_into_place(&twin, &dest) {
@@ -205,7 +208,56 @@ struct PluginPlan {
     source: PathBuf,
     toolchain: String,
     banner: String,
+    driver_tag: Option<String>,
     dest: PathBuf,
+    slot_daemon: Option<(PathBuf, PathBuf)>,
+    adapter_abi: Option<u32>,
+}
+
+/// Finds a built `libwhizzler_core.*` alongside the plugin(s) or running binary, if present.
+fn resolve_core_source(plugin_sources: &[PathBuf], here: &Path) -> Option<PathBuf> {
+    let leaf = core_lib_name();
+    for plugin in plugin_sources {
+        if let Some(dir) = plugin.parent() {
+            let beside = dir.join(leaf);
+            if beside.is_file() {
+                return Some(beside);
+            }
+            if let Some(parent) = dir.parent() {
+                let up = parent.join(leaf);
+                if up.is_file() {
+                    return Some(up);
+                }
+            }
+        }
+    }
+    let beside_here = here.join(leaf);
+    if beside_here.is_file() {
+        return Some(beside_here);
+    }
+    None
+}
+
+fn core_blake3_of(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = wz_runtime::hash::Blake3Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn read_source_core_abi(core_source: &Path) -> u32 {
+    core_source
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join(crate::toolfacts::plugin_file::CORE_MANIFEST_LEAF)).ok())
+        .and_then(|text| CoreManifest::parse(&text))
+        .map_or(DEFAULT_CORE_ABI_VERSION, |m| m.core_abi_version)
 }
 
 fn resolve_daemon_source(
@@ -267,9 +319,13 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
         explicit_plugins
     };
 
-    // Plan every plugin before touching the home.
+    // Plan shared core library (when built alongside the plugin) and every plugin before
+    // touching the home.
+    let core_source = resolve_core_source(&plugin_sources, &here);
+    let core_abi_version = core_source.as_deref().map(read_source_core_abi);
     let daemon_tag = daemon_skip.is_none().then(|| driver_tag_of(&daemon_source)).flatten();
     let backend = ctx.home.join(BACKEND_DIR);
+    let daemon_leaf = exe_leaf("whizzlerd-v2");
     let mut plans: Vec<PluginPlan> = Vec::new();
     let mut default_taken = false;
     for source in &plugin_sources {
@@ -284,26 +340,59 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
             (None, _) => true,
             _ => false,
         };
-        let dest = if matches_daemon && !default_taken {
+        let is_default = matches_daemon && !default_taken;
+        let dest = if is_default {
             default_taken = true;
             backend.join(v2_dylib_leaf())
         } else {
             backend.join(&toolchain).join(v2_dylib_leaf())
         };
-        plans.push(PluginPlan { source: source.clone(), toolchain, banner, dest });
+        let slot_daemon = if !is_default {
+            source
+                .parent()
+                .map(|dir| dir.join(&daemon_leaf))
+                .filter(|p| p.is_file())
+                .map(|src| (src, slot_whizzlerd_path(&ctx.home, &toolchain)))
+        } else {
+            None
+        };
+        let adapter_abi = read_adapter_manifest(source)
+            .map(|am| am.core_abi_version)
+            .or(core_abi_version);
+        plans.push(PluginPlan {
+            source: source.clone(),
+            toolchain,
+            banner,
+            driver_tag: tag,
+            dest,
+            slot_daemon,
+            adapter_abi,
+        });
     }
 
     // Pre-flight every destination: nothing is written unless all of them pass.
     let bin_dir = kit_bin_dir(&ctx.home);
     let whizzler_dest = bin_dir.join(exe_leaf("whizzler"));
     let daemon_dest = installed_whizzlerd(&ctx.home);
+    let core_dest = core_lib_path(&ctx.home);
+    let core_manifest_dest = core_manifest_path(&ctx.home);
     let mut dests = vec![ctx.home.join(KIT_LOCK_LEAF), whizzler_dest.clone()];
     if daemon_skip.is_none() {
         dests.push(daemon_dest.clone());
     }
+    if core_source.is_some() {
+        dests.push(core_dest.clone());
+        dests.push(core_manifest_dest.clone());
+    }
     for plan in &plans {
         dests.push(plan.dest.clone());
         dests.push(vv_marker_beside(&plan.dest));
+        if plan.adapter_abi.is_some() {
+            dests.push(adapter_manifest_beside(&plan.dest));
+        }
+        if let Some((_, slot_daemon_dest)) = &plan.slot_daemon {
+            dests.push(slot_daemon_dest.clone());
+        }
     }
     for dest in &dests {
         if let Err(e) = super::burrow::vet_destination(&ctx.home, dest) {
@@ -327,9 +416,43 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     let mut staged = Staged::default();
     let staging = (|| -> io::Result<()> {
         staged.copy(&ctx.home, &ctx.self_exe, &whizzler_dest, true)?;
+        if let Some(core_src) = &core_source {
+            let before = staged.items.len();
+            staged.copy(&ctx.home, core_src, &core_dest, false)?;
+            let core_hash_target = if let Some((twin, _)) = staged.items.get(before) {
+                adhoc_resign(twin);
+                twin.as_path()
+            } else {
+                core_src.as_path()
+            };
+            let manifest = CoreManifest {
+                core_abi_version: core_abi_version.unwrap_or(DEFAULT_CORE_ABI_VERSION),
+                core_blake3: core_blake3_of(core_hash_target)?,
+            };
+            staged.text(&ctx.home, &manifest.render(), &core_manifest_dest)?;
+        }
         for plan in &plans {
+            let before = staged.items.len();
             staged.copy(&ctx.home, &plan.source, &plan.dest, false)?;
+            if let Some((twin, _)) = staged.items.get(before) {
+                adhoc_resign(twin);
+            }
             staged.text(&ctx.home, &vv_marker_text(&plan.banner, &plan.toolchain)?, &vv_marker_beside(&plan.dest))?;
+            if let Some(abi) = plan.adapter_abi {
+                let am = AdapterManifest {
+                    core_abi_version: abi,
+                    toolchain: Some(plan.toolchain.clone()),
+                    driver_tag: plan.driver_tag.clone(),
+                };
+                staged.text(&ctx.home, &am.render(), &adapter_manifest_beside(&plan.dest))?;
+            }
+            if let Some((slot_daemon_src, slot_daemon_dest)) = &plan.slot_daemon {
+                let before_daemon = staged.items.len();
+                staged.copy(&ctx.home, slot_daemon_src, slot_daemon_dest, true)?;
+                if let Some((twin, _)) = staged.items.get(before_daemon) {
+                    adhoc_resign(twin);
+                }
+            }
         }
         Ok(())
     })();

@@ -229,6 +229,9 @@ pub enum Opcode {
     AtomicCmpXchg = 143,
     /// Memory fence (`aux = AtomicOrder`, flag: `SINGLE_THREAD`).
     Fence = 144,
+    /// Non-trapping cache prefetch hint (`[ptr]`, `aux = rw | (locality << 1)` where
+    /// `rw = 0` read / `1` write and `locality in 0..=3`; no result).
+    Prefetch = 145,
 
     // --- Native Wide SIMD (V128, V256, V512) (160..=189) ---
     /// Broadcast scalar to all vector lanes (`[scalar] -> Vec`).
@@ -403,6 +406,7 @@ impl Opcode {
             142 => Some(Self::AtomicRmw),
             143 => Some(Self::AtomicCmpXchg),
             144 => Some(Self::Fence),
+            145 => Some(Self::Prefetch),
 
             160 => Some(Self::VecSplat),
             161 => Some(Self::VecExtractLane),
@@ -486,6 +490,7 @@ impl Opcode {
                 | Self::LifetimeEnd
                 | Self::AtomicStore
                 | Self::Fence
+                | Self::Prefetch
                 | Self::VecMaskedStore
         )
     }
@@ -627,6 +632,7 @@ impl Opcode {
             Self::AtomicRmw => "atomic_rmw",
             Self::AtomicCmpXchg => "atomic_cmpxchg",
             Self::Fence => "fence",
+            Self::Prefetch => "prefetch",
             Self::VecSplat => "vec_splat",
             Self::VecExtractLane => "vec_extract",
             Self::VecInsertLane => "vec_insert",

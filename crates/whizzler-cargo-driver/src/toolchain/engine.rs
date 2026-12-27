@@ -15,8 +15,10 @@ use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::seams::Ctx;
 use crate::toolfacts::plugin_file::{
-    elf_driver_tag_from_open_file, read_vv_marker, scan_for_driver_tag, search_paths, sysroot_driver_tags,
-    DriverTagScanner, VersionMarker,
+    DriverTagScanner, VersionMarker, adapter_manifest_beside, core_lib_for_plugin,
+    core_manifest_path, elf_driver_tag_from_open_file, read_adapter_manifest, read_core_manifest,
+    read_vv_marker, scan_for_driver_tag, search_paths, seek_plugin_for_sysroot,
+    sysroot_driver_tags,
 };
 use crate::toolfacts::{host_loads_plugin, host_triple, trust_verdict, Trust};
 use crate::voice::lines;
@@ -24,7 +26,7 @@ use crate::voice::lines;
 const CACHE_AREA: &str = "cache";
 const MEMO_AREA: &str = "engine-memo";
 const MEMO_SUFFIX: &str = "memo";
-const MEMO_HEAD: &str = "wz-engine-memo 3";
+const MEMO_HEAD: &str = "wz-engine-memo 4";
 const MEMO_KEY_HEX_LEN: usize = 32;
 const BOOTSTRAP_REFUSED: &str = "-1";
 const READ_CHUNK_BYTES: usize = 1 << 20;
@@ -67,6 +69,8 @@ struct MemoState {
     canonical: PathBuf,
     slot: PathBuf,
     mark: FileMark,
+    core_esc: String,
+    core_mark: Option<FileMark>,
     settled: bool,
     recall: Recall,
     sysroot: Option<SysrootMemo>,
@@ -81,17 +85,64 @@ pub(super) struct Recall {
     pub blake3: String,
     /// The `rustc_driver-<hash>` the plugin links against.
     pub driver: Option<String>,
+    /// 64-character lowercase hex BLAKE3 digest of the paired `libwhizzler_core`, if present.
+    pub core_blake3: Option<String>,
 }
 
 impl Recall {
     pub fn engine_id(&self) -> String {
-        format!("{}{}", super::V2_PREFIX, self.digest)
+        match self.core_blake3.as_deref() {
+            Some(core) => format!("{}{}+core:{core}", super::V2_PREFIX, self.digest),
+            None => format!("{}{}", super::V2_PREFIX, self.digest),
+        }
+    }
+}
+
+/// Fails closed when an adapter's recorded `core_abi_version` mismatches the installed
+/// `<home>/backend/core.manifest.json`, when `adapter.manifest.json` exists but is corrupt,
+/// or when `adapter.manifest.json` declares a shared core ABI while `core.manifest.json` is absent.
+pub(crate) fn check_core_abi(plugin: &Path, home: &Path) -> Result<(), String> {
+    let adapter_path = adapter_manifest_beside(plugin);
+    let adapter = match read_adapter_manifest(plugin) {
+        Some(am) => am,
+        None if adapter_path.exists() => {
+            return Err(format!(
+                "adapter manifest `{}` is unreadable or malformed",
+                adapter_path.display()
+            ));
+        }
+        None => return Ok(()),
+    };
+    let manifest_path = core_manifest_path(home);
+    match read_core_manifest(home) {
+        Some(core) => {
+            if adapter.core_abi_version != core.core_abi_version {
+                Err(format!(
+                    "adapter core ABI v{} mismatches installed libwhizzler_core ABI v{}",
+                    adapter.core_abi_version, core.core_abi_version
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        None if manifest_path.exists() => Err(format!(
+            "installed core manifest `{}` is unreadable",
+            manifest_path.display()
+        )),
+        None => Err(format!(
+            "missing `{}` required by adapter core ABI v{}",
+            manifest_path.display(),
+            adapter.core_abi_version
+        )),
     }
 }
 
 /// The facts the judgement reads, behind a seam so the rule order can be tested.
 pub(super) trait EngineFacts {
     fn trust(&self, plugin: &Path) -> Trust;
+    fn core_abi_check(&self, _plugin: &Path) -> Result<(), String> {
+        Ok(())
+    }
     fn linked_driver(&self, plugin: &Path) -> Option<String>;
     fn sysroot_drivers(&self, sysroot: &Path) -> Vec<String>;
     fn marker(&self, plugin: &Path) -> Option<VersionMarker>;
@@ -123,6 +174,9 @@ impl EngineFacts for DiskFacts<'_> {
     fn trust(&self, plugin: &Path) -> Trust {
         trust_verdict(plugin)
     }
+    fn core_abi_check(&self, plugin: &Path) -> Result<(), String> {
+        check_core_abi(plugin, self.home)
+    }
     fn linked_driver(&self, plugin: &Path) -> Option<String> {
         self.known(plugin).and_then(|r| r.driver.clone())
     }
@@ -151,18 +205,43 @@ pub(super) struct Stance<'a> {
     pub allow_untrusted: bool,
 }
 
-pub(super) fn judge(ctx: &Ctx, _v2: bool, env: &ConductorEnv, pick: &ToolchainPick, found: Option<&Path>, searched: &[PathBuf]) -> EngineVerdict {
+pub(super) fn judge(ctx: &Ctx, v2: bool, env: &ConductorEnv, pick: &ToolchainPick, found: Option<&Path>, searched: &[PathBuf]) -> EngineVerdict {
     let host = if pick.host.is_empty() { host_triple() } else { pick.host.as_str() };
     let stance = Stance {
         host,
         bootstrap_refused: env.text(names::RUSTC_BOOTSTRAP).map(str::trim) == Some(BOOTSTRAP_REFUSED),
         allow_untrusted: ctx.knobs.plugin_allow_untrusted,
     };
-    let facts = DiskFacts { home: &ctx.home, plugin: found, memo: OnceCell::new() };
-    rule_engine(&facts, &stance, pick, found, searched)
+    let explicit = if v2 {
+        ctx.knobs.v2_plugin.as_ref()
+    } else {
+        ctx.knobs.plugin.as_ref().or(ctx.knobs.v2_plugin.as_ref())
+    };
+    let mut resolved_buf: Option<PathBuf> = None;
+    let mut resolved_searched: Vec<PathBuf> = Vec::new();
+    if explicit.is_none() && host_loads_plugin(stance.host) && !stance.bootstrap_refused {
+        let sysroot_drivers = sysroot_driver_tags(&pick.sysroot);
+        let multi = seek_plugin_for_sysroot(None, &ctx.self_exe, &ctx.home, &sysroot_drivers, Some(pick));
+        resolved_searched = multi.searched;
+        if let Some((matched, _)) = multi.found {
+            if check_core_abi(&matched, &ctx.home).is_ok() {
+                resolved_buf = Some(matched);
+            } else if let Some(fetched) = super::adapter_fetch::maybe_fetch_adapter_for_pick(ctx, env, pick, &sysroot_drivers) {
+                resolved_buf = Some(fetched);
+            } else {
+                resolved_buf = Some(matched);
+            }
+        } else if let Some(fetched) = super::adapter_fetch::maybe_fetch_adapter_for_pick(ctx, env, pick, &sysroot_drivers) {
+            resolved_buf = Some(fetched);
+        }
+    }
+    let effective_found = resolved_buf.as_deref().or(found);
+    let effective_searched = if resolved_searched.is_empty() { searched } else { &resolved_searched };
+    let facts = DiskFacts { home: &ctx.home, plugin: effective_found, memo: OnceCell::new() };
+    rule_engine(&facts, &stance, pick, effective_found, effective_searched)
 }
 
-/// Host, `RUSTC_BOOTSTRAP=-1`, presence, trust, toolchain match, then the backend ID.
+/// Host, `RUSTC_BOOTSTRAP=-1`, presence, trust, core ABI, toolchain match, then the backend ID.
 pub(super) fn rule_engine(
     facts: &dyn EngineFacts,
     stance: &Stance<'_>,
@@ -185,6 +264,9 @@ pub(super) fn rule_engine(
         Trust::Untrusted(why) if stance.allow_untrusted => Some(why),
         Trust::Untrusted(why) => return refuse(lines::reason_untrusted(plugin, &why), Some(lines::HINT_UNTRUSTED.to_string())),
     };
+    if let Err(why) = facts.core_abi_check(plugin) {
+        return refuse(why, Some("run `whizzler kit upgrade` or redeploy matching core and adapter".to_string()));
+    }
     let linked_driver = facts.linked_driver(plugin);
     let sysroot_drivers = facts.sysroot_drivers(&pick.sysroot);
     // Only read the `.rustc-version` marker when driver-tag matching cannot decide
@@ -247,18 +329,44 @@ fn recall_against(plugin: &Path, home: &Path, remember: Remember, reference: Sys
     load_or_compute_memo(plugin, home, remember, reference).map(|m| m.recall)
 }
 
+fn core_file_state(plugin: &Path, home: &Path) -> (Option<PathBuf>, String, Option<FileMark>) {
+    let Some(core_path) = core_lib_for_plugin(plugin, home) else {
+        return (None, "-".to_string(), None);
+    };
+    let canonical = std::fs::canonicalize(&core_path).unwrap_or(core_path);
+    let mark = std::fs::metadata(&canonical).ok().map(|m| FileMark::of(&m));
+    let esc = memo_escape(&canonical);
+    (Some(canonical), esc, mark)
+}
+
 fn load_or_compute_memo(plugin: &Path, home: &Path, remember: Remember, reference: SystemTime) -> Option<MemoState> {
     let canonical = std::fs::canonicalize(plugin).ok()?;
     let slot = memo_slot(home, &canonical);
     let mark = FileMark::of(&std::fs::metadata(&canonical).ok()?);
-    if let Some((known, sysroot)) = std::fs::read_to_string(&slot).ok().and_then(|text| memo_lookup_full(&text, &canonical, &mark)) {
-        return Some(MemoState { canonical, slot, mark, settled: true, recall: known, sysroot });
+    let (core_path, core_esc, core_mark) = core_file_state(&canonical, home);
+    if let Some((known, sysroot)) = std::fs::read_to_string(&slot)
+        .ok()
+        .and_then(|text| memo_lookup_full_with_core(&text, &canonical, &mark, &core_esc, core_mark))
+    {
+        return Some(MemoState { canonical, slot, mark, core_esc, core_mark, settled: true, recall: known, sysroot });
     }
-    let (known, mark, settled) = fresh_recall(&canonical, reference)?;
+    let (known, mark, final_core_mark, settled) = fresh_recall(&canonical, core_path.as_deref(), reference)?;
     if remember == Remember::Yes && settled {
-        let _ = whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &known).as_bytes());
+        let _ = whizzler_depot::swap_in_owner_note(
+            &slot,
+            memo_text_with_core(&canonical, &mark, &core_esc, final_core_mark, &known, None).as_bytes(),
+        );
     }
-    Some(MemoState { canonical, slot, mark, settled, recall: known, sysroot: None })
+    Some(MemoState {
+        canonical,
+        slot,
+        mark,
+        core_esc,
+        core_mark: final_core_mark,
+        settled,
+        recall: known,
+        sysroot: None,
+    })
 }
 
 fn sysroot_dir_mark(path: &Path) -> Option<(FileMark, std::fs::Metadata)> {
@@ -294,24 +402,61 @@ fn sysroot_tags_for(sysroot: &Path, memo: &MemoState, remember: Remember, refere
             };
             let _ = whizzler_depot::swap_in_owner_note(
                 &memo.slot,
-                memo_text_full(&memo.canonical, &memo.mark, &memo.recall, Some(&sm)).as_bytes(),
+                memo_text_with_core(&memo.canonical, &memo.mark, &memo.core_esc, memo.core_mark, &memo.recall, Some(&sm)).as_bytes(),
             );
         }
     }
     tags
 }
 
-/// Hashes the file and extracts its linked `rustc_driver-*` tag in a single streaming
-/// pass between two stats; a change in between is retried once, then given up.
-fn fresh_recall(canonical: &Path, reference: SystemTime) -> Option<(Recall, FileMark, bool)> {
+fn hash_core_blake3_settled(core: &Path, reference: SystemTime) -> Option<(String, FileMark, bool)> {
+    for _ in 0..TORN_READ_TRIES {
+        let before_meta = std::fs::metadata(core).ok()?;
+        let before = FileMark::of(&before_meta);
+        let mut file = std::fs::File::open(core).ok()?;
+        let mut hasher = wz_runtime::hash::Blake3Hasher::new();
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        loop {
+            let n = file.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
+        let hex = hasher.finalize_hex();
+        let after_meta = std::fs::metadata(core).ok()?;
+        if FileMark::of(&after_meta) == before {
+            let settled = whizzler_depot::has_quiesced(&after_meta, reference);
+            return Some((hex, before, settled));
+        }
+    }
+    None
+}
+
+/// Hashes the file (and optional paired `libwhizzler_core`) and extracts its linked
+/// `rustc_driver-*` tag in a single streaming pass between two stats; a change in between
+/// is retried once, then given up.
+fn fresh_recall(
+    canonical: &Path,
+    core_path: Option<&Path>,
+    reference: SystemTime,
+) -> Option<(Recall, FileMark, Option<FileMark>, bool)> {
     for _ in 0..TORN_READ_TRIES {
         let before_meta = std::fs::metadata(canonical).ok()?;
         let before = FileMark::of(&before_meta);
         let (digest, blake3, driver) = file_digest_and_driver(canonical)?;
         let after_meta = std::fs::metadata(canonical).ok()?;
         if FileMark::of(&after_meta) == before {
-            let settled = whizzler_depot::has_quiesced(&after_meta, reference);
-            return Some((Recall { digest, blake3, driver }, before, settled));
+            let mut settled = whizzler_depot::has_quiesced(&after_meta, reference);
+            let (core_blake3, core_mark) = match core_path {
+                Some(core) => {
+                    let (hex, cm, core_settled) = hash_core_blake3_settled(core, reference)?;
+                    settled = settled && core_settled;
+                    (Some(hex), Some(cm))
+                }
+                None => (None, None),
+            };
+            return Some((Recall { digest, blake3, driver, core_blake3 }, before, core_mark, settled));
         }
     }
     None
@@ -430,13 +575,26 @@ fn valid_driver_tag(tag: &str) -> bool {
         .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+#[cfg(test)]
 pub(super) fn memo_text(canonical: &Path, mark: &FileMark, known: &Recall) -> String {
-    memo_text_full(canonical, mark, known, None)
+    memo_text_with_core(canonical, mark, "-", None, known, None)
 }
 
+#[cfg(test)]
 pub(super) fn memo_text_full(canonical: &Path, mark: &FileMark, known: &Recall, sysroot: Option<&SysrootMemo>) -> String {
+    memo_text_with_core(canonical, mark, "-", None, known, sysroot)
+}
+
+pub(super) fn memo_text_with_core(
+    canonical: &Path,
+    mark: &FileMark,
+    core_esc: &str,
+    core_mark: Option<FileMark>,
+    known: &Recall,
+    sysroot: Option<&SysrootMemo>,
+) -> String {
     let mut out = format!(
-        "{MEMO_HEAD}\nalgo {DIGEST_ALGO}\npath {}\ndev {}\nino {}\nlen {}\nmod_ns {}\nchg_ns {}\ndigest {}\nblake3 {}\ndriver {}\n",
+        "{MEMO_HEAD}\nalgo {DIGEST_ALGO}\npath {}\ndev {}\nino {}\nlen {}\nmod_ns {}\nchg_ns {}\ndigest {}\nblake3 {}\ndriver {}\ncore_path {core_esc}\ncore_mark {}\ncore_blake3 {}\n",
         memo_escape(canonical),
         mark.dev,
         mark.ino,
@@ -446,6 +604,8 @@ pub(super) fn memo_text_full(canonical: &Path, mark: &FileMark, known: &Recall, 
         known.digest,
         known.blake3,
         known.driver.as_deref().unwrap_or("-"),
+        format_opt_mark(core_mark),
+        known.core_blake3.as_deref().unwrap_or("-"),
     );
     if let Some(sm) = sysroot {
         let tags = if sm.tags.is_empty() { "-".to_string() } else { sm.tags.join(",") };
@@ -463,11 +623,22 @@ pub(super) fn memo_text_full(canonical: &Path, mark: &FileMark, known: &Recall, 
 /// The stored entry, only when its algorithm, path and every stat field match.
 #[cfg(test)]
 pub(super) fn memo_lookup(text: &str, canonical: &Path, mark: &FileMark) -> Option<Recall> {
-    memo_lookup_full(text, canonical, mark).map(|(recall, _)| recall)
+    memo_lookup_full_with_core(text, canonical, mark, "-", None).map(|(recall, _)| recall)
 }
 
 /// Like [`memo_lookup`], also returning the optional cached sysroot driver tags when present and valid.
+#[cfg(test)]
 pub(super) fn memo_lookup_full(text: &str, canonical: &Path, mark: &FileMark) -> Option<(Recall, Option<SysrootMemo>)> {
+    memo_lookup_full_with_core(text, canonical, mark, "-", None)
+}
+
+pub(super) fn memo_lookup_full_with_core(
+    text: &str,
+    canonical: &Path,
+    mark: &FileMark,
+    core_esc: &str,
+    core_mark: Option<FileMark>,
+) -> Option<(Recall, Option<SysrootMemo>)> {
     let mut lines = text.lines();
     if lines.next()? != MEMO_HEAD {
         return None;
@@ -497,6 +668,12 @@ pub(super) fn memo_lookup_full(text: &str, canonical: &Path, mark: &FileMark) ->
     let digest = value("digest")?.trim().to_string();
     let blake3 = value("blake3")?.trim().to_string();
     let driver = value("driver")?.trim().to_string();
+    let stored_core_path = value("core_path")?.trim().to_string();
+    let stored_core_mark = parse_opt_mark(value("core_mark")?.trim())?;
+    let stored_core_blake3 = value("core_blake3")?.trim().to_string();
+    if stored_core_path != core_esc || stored_core_mark != core_mark {
+        return None;
+    }
     let digest_shape = digest.strip_prefix("blake3-").unwrap_or(&digest);
     if digest_shape.len() != 64 || !digest_shape.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -504,7 +681,23 @@ pub(super) fn memo_lookup_full(text: &str, canonical: &Path, mark: &FileMark) ->
     if blake3.len() != 64 || !blake3.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    let recall = Recall { digest, blake3, driver: (driver != "-" && !driver.is_empty()).then_some(driver) };
+    let core_blake3 = if stored_core_blake3 == "-" {
+        if core_mark.is_some() {
+            return None;
+        }
+        None
+    } else {
+        if stored_core_blake3.len() != 64 || !stored_core_blake3.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        Some(stored_core_blake3)
+    };
+    let recall = Recall {
+        digest,
+        blake3,
+        driver: (driver != "-" && !driver.is_empty()).then_some(driver),
+        core_blake3,
+    };
     let sysroot = match lines.next() {
         None => None,
         Some(sysroot_line) => {
@@ -713,6 +906,7 @@ mod tests {
             digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
             blake3: "c".repeat(64),
             driver: Some("rustc_driver-0011223344".into()),
+            core_blake3: None,
         };
         let text = memo_text(path, &mark, &known);
         assert!(text.contains("path /p/lib%25x%0Aplugin.so\n"));
@@ -754,6 +948,7 @@ mod tests {
             digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "b".repeat(64)),
             blake3: "d".repeat(64),
             driver: None,
+            core_blake3: None,
         };
         whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
         assert_eq!(recall(&plugin, &home, Remember::No), Some(planted));
@@ -823,6 +1018,7 @@ mod tests {
             digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
             blake3: "e".repeat(64),
             driver: Some("rustc_driver-0011223344".into()),
+            core_blake3: None,
         };
         let sm = SysrootMemo {
             sysroot_esc: memo_escape(sysroot),
@@ -831,7 +1027,7 @@ mod tests {
             tags: vec!["rustc_driver-0011223344".into(), "rustc_driver-aabbccddeeff".into()],
         };
         let text = memo_text_full(plugin, &mark, &known, Some(&sm));
-        assert!(text.starts_with("wz-engine-memo 3\n"));
+        assert!(text.starts_with("wz-engine-memo 4\n"));
         let (got_recall, got_sm) = memo_lookup_full(&text, plugin, &mark).unwrap();
         assert_eq!(got_recall, known);
         assert_eq!(got_sm.as_ref(), Some(&sm));
@@ -841,9 +1037,10 @@ mod tests {
         assert!(!got_sm.matches(sysroot, Some(FileMark { chg_ns: 999, ..lib_mark }), Some(bin_mark)));
         assert!(!got_sm.matches(sysroot, Some(lib_mark), Some(FileMark { mod_ns: 999, ..bin_mark })));
         assert!(!got_sm.matches(sysroot, Some(lib_mark), None));
-        // Older v2 and v1 headers are rejected cleanly.
-        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 3", "wz-engine-memo 2", 1), plugin, &mark), None);
-        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 3", "wz-engine-memo 1", 1), plugin, &mark), None);
+        // Older v3, v2, and v1 headers are rejected cleanly.
+        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 4", "wz-engine-memo 3", 1), plugin, &mark), None);
+        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 4", "wz-engine-memo 2", 1), plugin, &mark), None);
+        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 4", "wz-engine-memo 1", 1), plugin, &mark), None);
         // Invalid tag drops only the sysroot memo while preserving the plugin recall.
         let bad_tag_text = text.replace("sysroot_tags rustc_driver-0011223344", "sysroot_tags not_a_driver");
         let (got_r2, got_sm2) = memo_lookup_full(&bad_tag_text, plugin, &mark).unwrap();
@@ -938,6 +1135,7 @@ mod tests {
             digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "e".repeat(64)),
             blake3: sentinel.clone(),
             driver: Some("rustc_driver-0011223344".into()),
+            core_blake3: None,
         };
         whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
         let facts2 = DiskFacts { home: &home, plugin: Some(&plugin), memo: OnceCell::new() };
@@ -966,6 +1164,7 @@ mod tests {
             digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
             blake3: sentinel.clone(),
             driver: None,
+            core_blake3: None,
         };
         whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
 

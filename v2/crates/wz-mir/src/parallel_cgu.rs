@@ -42,7 +42,6 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_session::config::{Lto, OutputFilenames, OutputType};
 use rustc_span::Symbol;
-use rustc_structures::CrateType;
 use wz_runtime::codegen_threads::{ThreadLease, acquire_module_threads};
 use wz_target::{Arch, OptLevel};
 
@@ -53,7 +52,7 @@ use crate::driver::{
     module_parallel_eligible, resolve_artifact_kind,
 };
 use crate::pre_lto::encode_wzlt_bundle_full;
-use crate::rustc_compat::opt_level_from_rustc;
+use crate::rustc_compat::{CrateType, opt_level_from_rustc, recommended_stack_size};
 
 /// Pure-data snapshot of all eligibility preconditions for the `-O0` parallel fused path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +114,7 @@ pub(crate) fn can_use_parallel_fused_o0(
         .opts
         .incremental
         .as_deref()
-        .is_some_and(|dir| incremental_dir_matches_mode(dir, backend.env()));
+        .is_some_and(|dir| incremental_dir_matches_mode(dir, &backend.env()));
 
     // Matches `rustc_codegen_ssa::back::write::msvc_imps_needed(tcx)`.
     let msvc_imps_needed = sess.target.is_like_windows
@@ -644,7 +643,7 @@ pub(crate) fn start_parallel_fused_codegen(
     } else {
         cgu_count.min(pool_threads).max(1)
     };
-    let stack_size = tcx.sess.opts.recommended_stack_size;
+    let stack_size = recommended_stack_size(tcx.sess);
 
     let shared = Arc::new(SharedPool::new(
         Arc::clone(tcx.output_filenames(())),
@@ -691,6 +690,7 @@ pub(crate) fn start_parallel_fused_codegen(
     let shared_dyn = IntoDynSyncSend(Arc::clone(&shared));
 
     if cgu_count > 1 && is_dyn_thread_safe() {
+        #[cfg(wz_rustc_1_101_plus)]
         par_for_each_in(&cgu_names[..], |&cgu_name| {
             lower_and_enqueue_cgu(
                 &backend,
@@ -700,6 +700,18 @@ pub(crate) fn start_parallel_fused_codegen(
                 opt_time,
                 single_cgu,
                 cgu_name,
+            );
+        });
+        #[cfg(not(wz_rustc_1_101_plus))]
+        par_for_each_in(&cgu_names[..], |cgu_name| {
+            lower_and_enqueue_cgu(
+                &backend,
+                tcx,
+                &shared_dyn,
+                regular_flags,
+                opt_time,
+                single_cgu,
+                **cgu_name,
             );
         });
     } else {
@@ -901,6 +913,8 @@ mod tests {
                 code_model: "default".to_owned(),
                 debuginfo: "none".to_owned(),
                 panic_strategy: "unwind".to_owned(),
+                pgo_mode_tag: 0,
+                pgo_profile_digest: None,
             },
         }
     }

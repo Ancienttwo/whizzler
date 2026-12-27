@@ -28,19 +28,64 @@ use rustc_span::{BytePos, FileName};
 
 use wz_ir::{
     DataId, FuncEntry, Function, FunctionMeta, Linkage, Module, TypeId, ValueFlags, Visibility,
-    verify_module,
+    encode_module, verify_module,
 };
-use wz_patcher::{BaseBinarySymbols, SymbolVerifyReport, verify_patchable_symbols};
 use wz_runtime::driver_contract::delta_dir_for;
 use wz_runtime::hash::hex_of;
-use wz_target::{Arch, CallingConv};
+use wz_target::CallingConv;
 
-use crate::abi::{compute_param_deref, lower_fn_abi};
+use crate::abi::{compute_noalias_blocked_params, compute_param_deref, lower_fn_abi};
 use crate::builder::WzBuilder;
+use crate::core_ffi::{core_lib, encode_wz_module_parts_wire};
 use crate::cx::{WzCodegenCx, WzModule};
-use crate::driver::{EmitOptions, WzCodegenBackend, WzTargetMachine};
+use crate::driver::{EmitOptions, ObjectOptions, WzCodegenBackend, WzTargetMachine};
 use crate::repr::ParamAbi;
-use crate::rustc_compat::{effective_fn_features, opt_level_from_rustc};
+use crate::rustc_compat::{effective_fn_features, effective_fn_opt_level, opt_level_from_rustc};
+
+/// Raw base binary container passed to `libwhizzler_core` (`wz_patcher`) for delta verification.
+#[derive(Clone, Debug)]
+pub struct BaseBinarySymbols {
+    bytes: Vec<u8>,
+}
+
+impl BaseBinarySymbols {
+    /// Reads a base binary from disk.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read base binary `{}`: {e}", path.display()))?;
+        Ok(Self { bytes })
+    }
+
+    /// Wraps raw base binary bytes in memory.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        Ok(Self { bytes })
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Verification report mirroring `wz_patcher::SymbolVerifyReport`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolVerifyReport {
+    pub has_slack_segment: bool,
+    pub slack_capacity: usize,
+    pub present: Vec<String>,
+    pub missing: Vec<String>,
+    pub unpatchable: Vec<(String, String)>,
+    pub unresolved_externs: Vec<String>,
+}
+
+impl SymbolVerifyReport {
+    pub fn is_patchable(&self) -> bool {
+        self.has_slack_segment
+            && self.missing.is_empty()
+            && self.unpatchable.is_empty()
+            && self.unresolved_externs.is_empty()
+    }
+}
 
 /// Filename of the persisted baseline ABI/signature/layout sidecar inside a delta directory.
 pub const DELTA_ABI_SIDECAR_FILENAME: &str = ".wz-delta-abi.json";
@@ -978,8 +1023,8 @@ fn item_class_for_def(tcx: TyCtxt<'_>, local_def_id: LocalDefId, def_kind: DefKi
         | DefKind::OpaqueTy
         | DefKind::ForeignTy
         | DefKind::Static { .. }
-        | DefKind::Const
-        | DefKind::AssocConst
+        | DefKind::Const { .. }
+        | DefKind::AssocConst { .. }
         | DefKind::AnonConst => ITEM_CLASS_LAYOUT,
         DefKind::Closure | DefKind::SyntheticCoroutineBody => ITEM_CLASS_MONO,
         DefKind::Use
@@ -1111,6 +1156,7 @@ fn hash_hir_attrs(tcx: TyCtxt<'_>, attrs: &[rustc_attr_ir::Attribute]) -> String
 /// entries prepended to a speculatively pruned leaf module file. Outer attributes
 /// written in the parent file have `attr_span` outside `inner_sf_start` and are never
 /// stripped.
+#[cfg(wz_rustc_1_101_plus)]
 fn is_synthetic_prune_lint(
     tcx: TyCtxt<'_>,
     inner_sf_start: BytePos,
@@ -1129,6 +1175,7 @@ fn is_synthetic_prune_lint(
         .is_ok_and(|snip| snip == expected)
 }
 
+#[cfg(wz_rustc_1_101_plus)]
 fn hash_hir_attrs_for_pruned_mod(
     tcx: TyCtxt<'_>,
     attrs: &[rustc_attr_ir::Attribute],
@@ -1154,6 +1201,15 @@ fn hash_hir_attrs_for_pruned_mod(
         }
     }
     hash_hir_attrs(tcx, &filtered)
+}
+
+#[cfg(not(wz_rustc_1_101_plus))]
+fn hash_hir_attrs_for_pruned_mod(
+    tcx: TyCtxt<'_>,
+    attrs: &[rustc_attr_ir::Attribute],
+    _inner_sf_start: BytePos,
+) -> String {
+    hash_hir_attrs(tcx, attrs)
 }
 
 fn out_of_line_mod_info(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Option<(PathBuf, BytePos)> {
@@ -1366,7 +1422,7 @@ fn compute_item_digest<'tcx>(
                 }
             }
         }
-        DefKind::Const | DefKind::AssocConst => {
+        DefKind::Const { .. } | DefKind::AssocConst { .. } => {
             hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             let ty = tcx.type_of(def_id).skip_binder();
             hash_stable_tagged(&mut h, b"CTY:", tcx, &ty);
@@ -1399,6 +1455,7 @@ fn compute_item_digest<'tcx>(
         }
         DefKind::Use => {
             hash_stable_tagged(&mut h, b"UVIS:", tcx, &tcx.visibility(def_id));
+            #[cfg(wz_rustc_1_100_plus)]
             if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
                 && let rustc_hir::ItemKind::Use(tree) = item.kind
             {
@@ -1406,6 +1463,23 @@ fn compute_item_digest<'tcx>(
                     let mut sh = StableHasher::new();
                     hcx.while_hashing_spans(false, |hcx| {
                         tree.stable_hash(hcx, &mut sh);
+                    });
+                    sh.finish()
+                });
+                let (lo, hi) = fp.split();
+                h.update(b"UTREE:");
+                h.update(&lo.as_u64().to_le_bytes());
+                h.update(&hi.as_u64().to_le_bytes());
+            }
+            #[cfg(not(wz_rustc_1_100_plus))]
+            if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
+                && let rustc_hir::ItemKind::Use(path, kind) = item.kind
+            {
+                let fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
+                    let mut sh = StableHasher::new();
+                    hcx.while_hashing_spans(false, |hcx| {
+                        path.stable_hash(hcx, &mut sh);
+                        kind.stable_hash(hcx, &mut sh);
                     });
                     sh.finish()
                 });
@@ -1745,16 +1819,6 @@ pub fn record_delta_abi_baseline<'tcx>(
     Ok(fp)
 }
 
-fn align_up(offset: usize, align: usize) -> usize {
-    let a = align.max(1);
-    let rem = offset % a;
-    if rem == 0 {
-        offset
-    } else {
-        offset.saturating_add(a - rem)
-    }
-}
-
 fn is_implicit_extern_data(d: &wz_ir::DataObject) -> bool {
     d.bytes.is_empty()
         && d.relocs.is_empty()
@@ -1768,7 +1832,6 @@ fn collect_module_externs<'a>(
 ) -> Vec<&'a str> {
     let mut externs: Vec<&'a str> = Vec::with_capacity(module.extern_funcs.len());
     let mut seen: HashSet<&'a str> = HashSet::new();
-
     for entry in &module.func_index {
         if let FuncEntry::Extern(ei) = *entry {
             let name = module.extern_funcs[ei as usize].name.as_str();
@@ -1777,7 +1840,6 @@ fn collect_module_externs<'a>(
             }
         }
     }
-
     for d in &module.data_objects {
         let is_ext = match explicit_extern_data {
             Some(set) => set.contains(&d.id),
@@ -1787,197 +1849,109 @@ fn collect_module_externs<'a>(
             externs.push(d.name.as_str());
         }
     }
-
     externs
 }
 
-/// Conservative lower-bound footprint of defined functions and non-external data objects
-/// in a `wz_ir::Module`, respecting target alignment.
-fn estimate_module_slack_footprint(
-    module: &Module,
-    explicit_extern_data: Option<&rustc_hash::FxHashSet<DataId>>,
-) -> usize {
-    let fn_align = match module.target.arch {
-        Arch::AArch64 => 4usize,
-        Arch::X86_64 => 16usize,
+fn parse_verify_report_json(v: &serde_json::Value) -> SymbolVerifyReport {
+    let vec_str = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
     };
-    let mut total = 0usize;
-
-    for func in &module.functions {
-        total = align_up(total, fn_align);
-        let est_code = func.insts.len().max(1).saturating_mul(4);
-        total = total.saturating_add(est_code);
+    let unpatchable = v["unpatchable"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            let arr = pair.as_array()?;
+            Some((arr.first()?.as_str()?.to_owned(), arr.get(1)?.as_str()?.to_owned()))
+        })
+        .collect();
+    SymbolVerifyReport {
+        has_slack_segment: v["has_slack_segment"].as_bool().unwrap_or(false),
+        slack_capacity: v["slack_capacity"].as_u64().unwrap_or(0) as usize,
+        present: vec_str("present"),
+        missing: vec_str("missing"),
+        unpatchable,
+        unresolved_externs: vec_str("unresolved_externs"),
     }
-
-    for d in &module.data_objects {
-        let is_ext = match explicit_extern_data {
-            Some(set) => set.contains(&d.id),
-            None => is_implicit_extern_data(d),
-        };
-        if is_ext {
-            continue;
-        }
-        let align = usize::try_from(d.align.max(1))
-            .unwrap_or(1)
-            .next_power_of_two()
-            .min(4096);
-        total = align_up(total, align);
-        total = total.saturating_add(d.bytes.len());
-    }
-
-    total
-}
-
-fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
-    let end = off.checked_add(2)?;
-    let s = b.get(off..end)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
-    let end = off.checked_add(4)?;
-    let s = b.get(off..end)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
-    let end = off.checked_add(8)?;
-    let s = b.get(off..end)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
-}
-
-/// Computes the aligned allocatable code/data byte footprint of an emitted ELF64,
-/// Mach-O 64, or COFF object file using strictly checked arithmetic. Returns `None`
-/// if `obj_bytes` is not a recognized object format.
-fn emitted_object_alloc_footprint(obj_bytes: &[u8]) -> Option<usize> {
-    // ELF64 little-endian
-    if obj_bytes.len() >= 64
-        && obj_bytes.get(0..4) == Some(b"\x7fELF".as_slice())
-        && obj_bytes.get(4) == Some(&2)
-        && obj_bytes.get(5) == Some(&1)
-    {
-        const SHF_ALLOC: u64 = 0x2;
-        let e_shoff = usize::try_from(read_u64_le(obj_bytes, 40)?).ok()?;
-        let e_shentsize = usize::from(read_u16_le(obj_bytes, 58)?);
-        let e_shnum = usize::from(read_u16_le(obj_bytes, 60)?);
-        if e_shentsize < 64 {
-            return None;
-        }
-        let table_end = e_shnum
-            .checked_mul(e_shentsize)
-            .and_then(|n| e_shoff.checked_add(n))?;
-        if table_end > obj_bytes.len() {
-            return None;
-        }
-        let mut total = 0usize;
-        for i in 0..e_shnum {
-            let hdr_off = i.checked_mul(e_shentsize)?.checked_add(e_shoff)?;
-            let hdr = obj_bytes.get(hdr_off..hdr_off.checked_add(64)?)?;
-            let sh_flags = read_u64_le(hdr, 8)?;
-            if (sh_flags & SHF_ALLOC) != 0 {
-                let sh_size = usize::try_from(read_u64_le(hdr, 32)?).ok()?;
-                let sh_align = usize::try_from(read_u64_le(hdr, 48)?)
-                    .ok()
-                    .unwrap_or(1)
-                    .clamp(1, 4096);
-                total = align_up(total, sh_align).saturating_add(sh_size);
-            }
-        }
-        return Some(total);
-    }
-
-    // Mach-O 64 little-endian
-    if obj_bytes.len() >= 32 && obj_bytes.get(0..4) == Some(0xFEED_FACFu32.to_le_bytes().as_slice())
-    {
-        const LC_SEGMENT_64: u32 = 0x19;
-        let ncmds = usize::try_from(read_u32_le(obj_bytes, 16)?).ok()?;
-        let max_cmds = obj_bytes.len().saturating_sub(32) / 8;
-        if ncmds > max_cmds {
-            return None;
-        }
-        let mut off = 32usize;
-        let mut total = 0usize;
-        for _ in 0..ncmds {
-            let lc_hdr = obj_bytes.get(off..off.checked_add(8)?)?;
-            let cmd = read_u32_le(lc_hdr, 0)?;
-            let cmdsize = usize::try_from(read_u32_le(lc_hdr, 4)?).ok()?;
-            if cmdsize < 8 {
-                return None;
-            }
-            let lc_end = off.checked_add(cmdsize)?;
-            let lc = obj_bytes.get(off..lc_end)?;
-            if cmd == LC_SEGMENT_64 && lc.len() >= 72 {
-                let nsects = usize::try_from(read_u32_le(lc, 64)?).ok()?;
-                let max_sects = lc.len().saturating_sub(72) / 80;
-                if nsects > max_sects {
-                    return None;
-                }
-                let mut soff = 72usize;
-                for _ in 0..nsects {
-                    let send = soff.checked_add(80)?;
-                    let sect = lc.get(soff..send)?;
-                    let segname = sect.get(16..32)?;
-                    if !segname.starts_with(b"__DWARF") {
-                        let size = usize::try_from(read_u64_le(sect, 40)?).ok()?;
-                        let align_pow2 = read_u32_le(sect, 52)?.min(12);
-                        let align = 1usize << align_pow2;
-                        total = align_up(total, align).saturating_add(size);
-                    }
-                    soff = send;
-                }
-            }
-            off = lc_end;
-        }
-        return Some(total);
-    }
-
-    // PE/COFF x86-64 / AArch64 object
-    if obj_bytes.len() >= 20 {
-        let machine = read_u16_le(obj_bytes, 0)?;
-        if machine == 0x8664 || machine == 0xAA64 {
-            const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
-            const IMAGE_SCN_LNK_INFO: u32 = 0x0000_0200;
-            let nsects = usize::from(read_u16_le(obj_bytes, 2)?);
-            let opt_hdr_size = usize::from(read_u16_le(obj_bytes, 16)?);
-            let mut off = 20usize.checked_add(opt_hdr_size)?;
-            let mut total = 0usize;
-            for _ in 0..nsects {
-                let end = off.checked_add(40)?;
-                let sect = obj_bytes.get(off..end)?;
-                let chars = read_u32_le(sect, 36)?;
-                if (chars & (IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_LNK_INFO)) == 0 {
-                    let vsize = usize::try_from(read_u32_le(sect, 8)?).ok()?;
-                    let raw_sz = usize::try_from(read_u32_le(sect, 16)?).ok()?;
-                    total = align_up(total, 16).saturating_add(vsize.max(raw_sz));
-                }
-                off = end;
-            }
-            return Some(total);
-        }
-    }
-
-    None
 }
 
 /// Verifies that an emitted delta object's allocatable code/data footprint fits
 /// within `base.slack_capacity()`. Fails closed on overflow.
+fn emitted_object_alloc_footprint(obj_bytes: &[u8]) -> Option<usize> {
+    let ru16 = |o: usize| -> Option<u16> { Some(u16::from_le_bytes(obj_bytes.get(o..o.checked_add(2)?)?.try_into().ok()?)) };
+    let ru32 = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(obj_bytes.get(o..o.checked_add(4)?)?.try_into().ok()?)) };
+    let ru64 = |o: usize| -> Option<u64> { Some(u64::from_le_bytes(obj_bytes.get(o..o.checked_add(8)?)?.try_into().ok()?)) };
+    let align_up = |v: usize, a: usize| -> usize { let m = a.saturating_sub(1); v.saturating_add(m) & !m };
+    if obj_bytes.len() >= 64 && obj_bytes.get(0..4) == Some(b"\x7fELF".as_slice()) && obj_bytes[4] == 2 && obj_bytes[5] == 1 {
+        let (e_shoff, e_shentsize, e_shnum) = (usize::try_from(ru64(40)?).ok()?, usize::from(ru16(58)?), usize::from(ru16(60)?));
+        if e_shentsize < 64 || e_shnum.checked_mul(e_shentsize).and_then(|n| e_shoff.checked_add(n))? > obj_bytes.len() { return None; }
+        let mut total = 0usize;
+        for i in 0..e_shnum {
+            let h = i.checked_mul(e_shentsize)?.checked_add(e_shoff)?;
+            if (ru64(h.checked_add(8)?)? & 0x2) != 0 {
+                let sz = usize::try_from(ru64(h.checked_add(32)?)?).ok()?;
+                let al = usize::try_from(ru64(h.checked_add(48)?)?).ok().unwrap_or(1).clamp(1, 4096);
+                total = align_up(total, al).saturating_add(sz);
+            }
+        }
+        return Some(total);
+    }
+    if obj_bytes.len() >= 32 && obj_bytes.get(0..4) == Some(0xFEED_FACFu32.to_le_bytes().as_slice()) {
+        let ncmds = usize::try_from(ru32(16)?).ok()?;
+        if ncmds > obj_bytes.len().saturating_sub(32) / 8 { return None; }
+        let (mut off, mut total) = (32usize, 0usize);
+        for _ in 0..ncmds {
+            let (cmd, cmdsize) = (ru32(off)?, usize::try_from(ru32(off.checked_add(4)?)?).ok()?);
+            if cmdsize < 8 || off.checked_add(cmdsize)? > obj_bytes.len() { return None; }
+            if cmd == 0x19 && cmdsize >= 72 {
+                let nsects = usize::try_from(ru32(off.checked_add(64)?)?).ok()?;
+                let mut so = off.checked_add(72)?;
+                for _ in 0..nsects {
+                    if so.checked_add(80)? > off.checked_add(cmdsize)? { return None; }
+                    let sz = usize::try_from(ru64(so.checked_add(40)?)?).ok()?;
+                    let al = 1usize.checked_shl(ru32(so.checked_add(52)?)?.min(12)).unwrap_or(1);
+                    if (ru32(so.checked_add(64)?)? & 0x0200_0000) == 0 { total = align_up(total, al).saturating_add(sz); }
+                    so = so.checked_add(80)?;
+                }
+            }
+            off = off.checked_add(cmdsize)?;
+        }
+        return Some(total);
+    }
+    if obj_bytes.len() >= 20 && matches!(ru16(0)?, 0x8664 | 0xAA64) {
+        let (nsects, mut off, mut total) = (usize::from(ru16(2)?), 20usize.checked_add(usize::from(ru16(16)?))?, 0usize);
+        for _ in 0..nsects {
+            let end = off.checked_add(40)?;
+            if end > obj_bytes.len() { return None; }
+            if (ru32(off.checked_add(36)?)? & 0x0200_0200) == 0 {
+                let sz = usize::try_from(ru32(off.checked_add(8)?)?.max(ru32(off.checked_add(16)?)?)).ok()?;
+                total = align_up(total, 16).saturating_add(sz);
+            }
+            off = end;
+        }
+        return Some(total);
+    }
+    None
+}
+
 pub fn verify_emitted_delta_fits_slack(
     obj_bytes: &[u8],
-    base: &BaseBinarySymbols,
+    _base: &BaseBinarySymbols,
     report: &mut SymbolVerifyReport,
 ) -> Result<(), DeltaFallbackReason> {
     let footprint = emitted_object_alloc_footprint(obj_bytes).unwrap_or(obj_bytes.len());
-    if base.has_slack_segment() && footprint > base.slack_capacity() {
+    if report.has_slack_segment && footprint > report.slack_capacity {
         report.unpatchable.push((
             "<delta-object>".to_string(),
             format!(
                 "emitted code/data footprint ({footprint}B) exceeds slack capacity ({}B)",
-                base.slack_capacity()
+                report.slack_capacity
             ),
         ));
-        return Err(DeltaFallbackReason::SymbolNotPatchable(report.clone()));
     }
     if !report.is_patchable() {
         return Err(DeltaFallbackReason::SymbolNotPatchable(report.clone()));
@@ -1990,52 +1964,42 @@ fn verify_delta_ir_impl(
     explicit_extern_data: Option<&rustc_hash::FxHashSet<DataId>>,
     base: &BaseBinarySymbols,
 ) -> Result<SymbolVerifyReport, DeltaFallbackReason> {
-    let mut dirty_names: Vec<&str> = Vec::with_capacity(module.functions.len());
-    for entry in &module.func_index {
-        if let FuncEntry::Defined(fi) = *entry {
-            dirty_names.push(module.functions[fi as usize].name.as_str());
-        }
+    let lib = core_lib().map_err(DeltaFallbackReason::BaseBinaryUnreadable)?;
+    let (is_wzcm, mod_bytes) = if let Some(ext_data) = explicit_extern_data {
+        let b = encode_wz_module_parts_wire(
+            "delta",
+            module,
+            ext_data,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &[],
+            &[],
+            None,
+            false,
+            false,
+        )
+        .map_err(DeltaFallbackReason::BaseBinaryUnreadable)?;
+        (true, b)
+    } else {
+        (false, encode_module(module))
+    };
+    let v = lib
+        .verify_delta(is_wzcm, &mod_bytes, base.as_bytes(), &[])
+        .map_err(DeltaFallbackReason::BaseBinaryUnreadable)?;
+    match v["status"].as_str().unwrap_or("") {
+        "patchable" => Ok(parse_verify_report_json(&v["report"])),
+        "no_dirty_functions" => Err(DeltaFallbackReason::NoDirtyFunctions),
+        "base_binary_unreadable" => Err(DeltaFallbackReason::BaseBinaryUnreadable(
+            v["error"].as_str().unwrap_or("unreadable base binary").to_owned(),
+        )),
+        "symbol_not_patchable" => Err(DeltaFallbackReason::SymbolNotPatchable(
+            parse_verify_report_json(&v["report"]),
+        )),
+        other => Err(DeltaFallbackReason::BaseBinaryUnreadable(format!(
+            "unexpected wz_core_verify_delta status `{other}`"
+        ))),
     }
-
-    if dirty_names.is_empty() {
-        return Err(DeltaFallbackReason::NoDirtyFunctions);
-    }
-
-    let extern_names = collect_module_externs(module, explicit_extern_data);
-    let mut report = verify_patchable_symbols(
-        base,
-        &dirty_names,
-        &extern_names,
-        base.min_trampoline_bytes(),
-    );
-
-    if base.arch() != module.target.arch {
-        report.unpatchable.push((
-            "<delta-module>".to_string(),
-            format!(
-                "base binary architecture {:?} does not match delta target architecture {:?}",
-                base.arch(),
-                module.target.arch
-            ),
-        ));
-    }
-
-    let est_footprint = estimate_module_slack_footprint(module, explicit_extern_data);
-    if report.has_slack_segment && est_footprint > report.slack_capacity {
-        report.unpatchable.push((
-            "<delta-module>".to_string(),
-            format!(
-                "estimated code/data footprint ({est_footprint}B) exceeds slack capacity ({}B)",
-                report.slack_capacity
-            ),
-        ));
-    }
-
-    if !report.is_patchable() {
-        return Err(DeltaFallbackReason::SymbolNotPatchable(report));
-    }
-
-    Ok(report)
 }
 
 /// Verifies a lowered `wz_ir::Module` against an existing prepared base binary
@@ -2738,9 +2702,9 @@ fn compile_verified_delta<'tcx>(
         opt_level: tm.opt_level,
         pic: tm.pic,
         emit_debug: false,
-        object_options: wz_obj::ObjectOptions {
+        object_options: ObjectOptions {
             emit_per_symbol_comdats: false,
-            ..wz_obj::ObjectOptions::default()
+            ..ObjectOptions::default()
         },
     };
     let obj_bytes = tm
@@ -3378,9 +3342,9 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
         opt_level: tm.opt_level,
         pic: tm.pic,
         emit_debug: false,
-        object_options: wz_obj::ObjectOptions {
+        object_options: ObjectOptions {
             emit_per_symbol_comdats: false,
-            ..wz_obj::ObjectOptions::default()
+            ..ObjectOptions::default()
         },
     };
     let obj_bytes = tm
@@ -3504,11 +3468,15 @@ fn promote_or_predefine_internal_fn<'tcx>(
     let fn_abi = cx.fn_abi_of_instance(inst, ty::List::empty());
     let sig_def = lower_fn_abi(cx, fn_abi);
     let param_deref = compute_param_deref(cx, fn_abi, &sig_def);
+    let blocked_noalias = compute_noalias_blocked_params(cx, fn_abi, &sig_def);
     let ir_sig = sig_def.ir_sig.clone();
 
     let target_features = effective_fn_features(&cx.target, cx.tcx.sess, attrs_ref);
     let mut meta = FunctionMeta::new(target_features);
-    meta.opt_level = opt_level_from_rustc(cx.tcx.sess.opts.optimize);
+    meta.opt_level = effective_fn_opt_level(
+        opt_level_from_rustc(cx.tcx.sess.opts.optimize),
+        attrs_ref,
+    );
     meta.calling_conv = ir_sig.calling_conv;
     meta.linkage = Linkage::Internal;
     meta.visibility = Visibility::Default;
@@ -3554,7 +3522,7 @@ fn promote_or_predefine_internal_fn<'tcx>(
                     && let Some(&vid) = f.params.get(ir_idx)
                 {
                     let flags = &mut f.values[vid.index()].flags;
-                    if *noalias {
+                    if *noalias && !blocked_noalias.get(ir_idx).copied().unwrap_or(false) {
                         *flags = flags.union(ValueFlags::NO_ALIAS);
                     }
                     if *nonnull {

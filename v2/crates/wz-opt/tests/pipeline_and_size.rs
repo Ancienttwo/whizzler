@@ -1109,3 +1109,441 @@ fn multiversion_x86_creates_v3_clone_and_falls_back_in_interp() {
         );
     }
 }
+
+#[test]
+fn per_function_opt_level_none_minsize_and_speed_override() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+
+    // 1. Callee with `OptLevel::None` must NEVER be optimized or inlined.
+    let noopt_callee = mb.declare_function(
+        "noopt_callee",
+        vec![TypeId::I32],
+        vec![TypeId::I32],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(noopt_callee);
+        fb.func_mut().meta.opt_level = OptLevel::None;
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let z = fb.const_int(TypeId::I32, 0);
+        let y = fb.add(x, z); // Would fold away if InstCombine ran!
+        fb.ret(&[y]);
+        fb.finish();
+    }
+
+    // 2. Caller calling `noopt_callee` under `-O3` must keep the call.
+    let caller = mb.declare_function(
+        "caller_of_noopt",
+        vec![TypeId::I32],
+        vec![TypeId::I32],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(caller);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let r = fb
+            .call(noopt_callee, &[x], TypeId::I32, None, None)
+            .unwrap();
+        fb.ret(&[r]);
+        fb.finish();
+    }
+
+    // 3. `div10_oz` (default/MinSize under `-Oz` crate): must keep `UDiv` (no magic mul).
+    let div10_oz = mb.declare_function(
+        "div10_oz",
+        vec![TypeId::I32],
+        vec![TypeId::I32],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(div10_oz);
+        fb.func_mut().meta.opt_level = OptLevel::MinSize;
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c10 = fb.const_int(TypeId::I32, 10);
+        let q = fb.binop(Opcode::UDiv, InstFlags::NONE, x, c10);
+        fb.ret(&[q]);
+        fb.finish();
+    }
+
+    // 4. `div10_speed` (`#[optimize(speed)]` = `Aggressive` overriding `-Oz` crate!):
+    //    must strength-reduce `UDiv(x, 10)` to magic multiply + shift!
+    let div10_speed = mb.declare_function(
+        "div10_speed",
+        vec![TypeId::I32],
+        vec![TypeId::I32],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(div10_speed);
+        fb.func_mut().meta.opt_level = OptLevel::Aggressive;
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c10 = fb.const_int(TypeId::I32, 10);
+        let q = fb.binop(Opcode::UDiv, InstFlags::NONE, x, c10);
+        fb.ret(&[q]);
+        fb.finish();
+    }
+
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+
+    // Run under `-Oz` (`MinSize`) crate root!
+    let mut oz_pipe = OptPipeline::for_level(OptLevel::MinSize, target);
+    oz_pipe.config_mut().verify_each = true;
+    let mut after = module.clone();
+    oz_pipe.run_module(&mut after, None).unwrap();
+
+    // `noopt_callee` must still have its `Add(x, 0)` untouched.
+    let f_noopt = after.defined_func(noopt_callee).unwrap();
+    assert!(
+        f_noopt
+            .block_insts(BlockId::new(0))
+            .any(|iid| f_noopt.insts[iid.index()].op == Opcode::Add),
+        "OptLevel::None function must skip InstCombine"
+    );
+    // `caller_of_noopt` must NOT inline `noopt_callee` (may lower to sibling `TailCall`).
+    let f_caller = after.defined_func(caller).unwrap();
+    assert!(
+        f_caller.block_insts(BlockId::new(0)).any(|iid| matches!(
+            f_caller.insts[iid.index()].op,
+            Opcode::Call | Opcode::TailCall
+        )),
+        "InlinePass must never inline OptLevel::None callee"
+    );
+    // `div10_oz` under `-Oz` must retain compact `UDiv`.
+    let f_oz = after.defined_func(div10_oz).unwrap();
+    assert!(
+        f_oz.block_insts(BlockId::new(0))
+            .any(|iid| f_oz.insts[iid.index()].op == Opcode::UDiv),
+        "MinSize (-Oz) must skip const UDiv magic-multiply expansion"
+    );
+    // `div10_speed` (`Aggressive`) must override `-Oz` and eliminate `UDiv` with magic multiply!
+    let f_speed = after.defined_func(div10_speed).unwrap();
+    assert!(
+        !f_speed
+            .block_insts(BlockId::new(0))
+            .any(|iid| f_speed.insts[iid.index()].op == Opcode::UDiv),
+        "#[optimize(speed)] (Aggressive) must override -Oz and strength-reduce UDiv"
+    );
+
+    // Bit-exact verification across edge inputs including 0, 9, 10, u32::MAX.
+    for probe in [0u32, 1, 9, 10, 19, 100, 123_456_789, u32::MAX - 1, u32::MAX] {
+        diff_check_pipeline(
+            &module,
+            &oz_pipe,
+            div10_speed,
+            &[InterpValue::int(u128::from(probe), 32)],
+            InterpConfig::default(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn icf_blocks_merging_cold_fragments_from_distinct_parents() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+
+    for name in ["parent_a.__wz_cold_0", "parent_b.__wz_cold_0", "fn_x.cold", "fn_y.cold"] {
+        let fid = mb.declare_function(name, vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let mut fb = mb.build_function(fid);
+        fb.func_mut().meta.cold = true;
+        fb.func_mut().meta.no_inline = true;
+        fb.func_mut().meta.linkage = Linkage::Internal;
+        fb.func_mut().meta.address_significant = false;
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c = fb.const_int(TypeId::I64, 42);
+        let y = fb.add(x, c);
+        fb.ret(&[y]);
+        fb.finish();
+    }
+
+    let mut module = mb.finish();
+    verify_module(&module).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    let mut cache = AnalysisCache::new();
+    let pres = wz_opt::passes::BisimulationIcfPass
+        .run(&mut module, &cfg, &mut cache, None)
+        .unwrap();
+    assert_eq!(
+        pres,
+        wz_opt::PreservedAnalyses::ALL,
+        "ICF must never merge .cold / .__wz_cold_ fragments belonging to distinct parents"
+    );
+    assert_eq!(module.functions.len(), 4);
+}
+
+#[test]
+fn sroa_escape_cleared_retriggers_sroa_and_preserves_flag_bits() {
+    use wz_opt::PreservedAnalyses;
+    assert_eq!(PreservedAnalyses::SROA_ESCAPE_CLEARED.union(PreservedAnalyses::NONE), PreservedAnalyses::SROA_ESCAPE_CLEARED);
+    assert!(PreservedAnalyses::ALL.contains(PreservedAnalyses::SROA_ESCAPE_CLEARED));
+    assert_ne!(PreservedAnalyses::NONE, PreservedAnalyses::SROA_ESCAPE_CLEARED);
+
+    // Build a function with a stack slot whose address is stored into a dead temporary
+    // slot (making it appear escaped until DSE removes the dead store) -> DSE signals
+    // `SROA_ESCAPE_CLEARED` -> pipeline immediately re-triggers SROA and promotes the slot!
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let f = mb.declare_function("escape_cleared_fn", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let s_val = fb.create_slot(8, 8);
+        let s_dead_holder = fb.create_slot(8, 8);
+        let pv = fb.addr_of_slot(s_val);
+        let ph = fb.addr_of_slot(s_dead_holder);
+        // Storing `pv` into `s_dead_holder` marks `s_val` as GlobalEscape until DSE removes it.
+        fb.store(ph, pv, 8);
+        fb.store(pv, x, 8);
+        let r = fb.load(pv, TypeId::I64, 8);
+        fb.ret(&[r]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+
+    // Pipeline with ONLY `DseAdcePass`: `SROA_ESCAPE_CLEARED` must automatically re-trigger
+    // `SroaMem2RegPass` and promote `s_val` so zero `Load` remains!
+    let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    cfg.verify_each = true;
+    let mut pipe = OptPipeline::empty(cfg);
+    pipe.add_function_pass(wz_opt::passes::DseAdcePass);
+    let after = diff_check_pipeline(
+        &module,
+        &pipe,
+        f,
+        &[InterpValue::i64(777)],
+        InterpConfig::default(),
+    )
+    .unwrap();
+    let rf = after.defined_func(f).unwrap();
+    let has_load = rf
+        .block_insts(BlockId::new(0))
+        .any(|iid| rf.insts[iid.index()].op == Opcode::Load);
+    assert!(
+        !has_load,
+        "SROA_ESCAPE_CLEARED from DseAdcePass must immediately re-trigger SROA and promote s_val"
+    );
+}
+
+#[test]
+fn instcombine_zext_trunc_packed_flags_redundant_zero_and_reassoc() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+
+    // 1. ZExt(Trunc(x: i64, i8), i64) -> And(x, 0xff)
+    let f_zt = mb.declare_function("zext_trunc", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_zt);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let t = fb.cast(Opcode::Trunc, x, TypeId::I8);
+        let z = fb.cast(Opcode::ZExt, t, TypeId::I64);
+        fb.ret(&[z]);
+        fb.finish();
+    }
+
+    // 2. Shared packed-flag word: ((w & 4) != 0) | ((w & 16) != 0) -> (w & 20) != 0
+    let f_pf = mb.declare_function("packed_flags", vec![TypeId::I64], vec![TypeId::I1], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_pf);
+        let w = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c4 = fb.const_int(TypeId::I64, 4);
+        let c16 = fb.const_int(TypeId::I64, 16);
+        let a1 = fb.binop(Opcode::And, InstFlags::NONE, w, c4);
+        let a2 = fb.binop(Opcode::And, InstFlags::NONE, w, c16);
+        let n1 = fb.icmp(ICmpPred::Ne, a1, c0);
+        let n2 = fb.icmp(ICmpPred::Ne, a2, c0);
+        let both = fb.binop(Opcode::Or, InstFlags::NONE, n1, n2);
+        fb.ret(&[both]);
+        fb.finish();
+    }
+
+    // 3. Redundant zero test: (x != 0) & (x == 7) -> x == 7
+    let f_rz = mb.declare_function("redundant_zero", vec![TypeId::I64], vec![TypeId::I1], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_rz);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c7 = fb.const_int(TypeId::I64, 7);
+        let nz = fb.icmp(ICmpPred::Ne, x, c0);
+        let eq7 = fb.icmp(ICmpPred::Eq, x, c7);
+        let both = fb.binop(Opcode::And, InstFlags::NONE, nz, eq7);
+        fb.ret(&[both]);
+        fb.finish();
+    }
+
+    // 4. Safe (x + 3) + 5 -> x + 8, while wide arena base (x + 8192) + 8 stays separate.
+    let f_ra = mb.declare_function("reassoc_small", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f_ra);
+        let x = fb.param(0);
+        let b0 = fb.create_block();
+        fb.switch_to_block(b0);
+        let c3 = fb.const_int(TypeId::I64, 3);
+        let c5 = fb.const_int(TypeId::I64, 5);
+        let s1 = fb.add(x, c3);
+        let s2 = fb.add(s1, c5);
+        fb.ret(&[s2]);
+        fb.finish();
+    }
+
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+    let after_zt = diff_check_pass(
+        &module,
+        &InstCombinePass,
+        f_zt,
+        &[InterpValue::i64(0x1234_56AB)],
+        cfg.clone(),
+        InterpConfig::default(),
+    )
+    .unwrap();
+    let zt_fn = after_zt.defined_func(f_zt).unwrap();
+    assert!(
+        zt_fn
+            .block_insts(BlockId::new(0))
+            .any(|iid| zt_fn.insts[iid.index()].op == Opcode::And),
+        "ZExt(Trunc(x, 8), I64) should fold to And(x, 0xff)"
+    );
+
+    for probe in [0i64, 4, 16, 20, 7] {
+        let after_pf = diff_check_pass(
+            &module,
+            &InstCombinePass,
+            f_pf,
+            &[InterpValue::i64(probe)],
+            cfg.clone(),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let pf_fn = after_pf.defined_func(f_pf).unwrap();
+        assert!(
+            !pf_fn
+                .block_insts(BlockId::new(0))
+                .any(|iid| pf_fn.insts[iid.index()].op == Opcode::Or),
+            "packed flag Or of two masked Ne-zero checks should fold into single masked ICmp"
+        );
+    }
+
+    for probe in [0i64, 1, 7, 99] {
+        let after_rz = diff_check_pass(
+            &module,
+            &InstCombinePass,
+            f_rz,
+            &[InterpValue::i64(probe)],
+            cfg.clone(),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let rz_fn = after_rz.defined_func(f_rz).unwrap();
+        assert!(
+            !rz_fn
+                .block_insts(BlockId::new(0))
+                .any(|iid| rz_fn.insts[iid.index()].op == Opcode::And),
+            "redundant (x != 0) & (x == 7) should drop the And and keep x == 7"
+        );
+    }
+
+    let after_ra = diff_check_pass(
+        &module,
+        &InstCombinePass,
+        f_ra,
+        &[InterpValue::i64(100)],
+        cfg,
+        InterpConfig::default(),
+    )
+    .unwrap();
+    let ra_fn = after_ra.defined_func(f_ra).unwrap();
+    let ret_inst = &ra_fn.insts[ra_fn.blocks[0].last_inst.index()];
+    let ret_val = wz_ir::ValueId::new(ra_fn.inst_raw_operands(ret_inst)[0]);
+    let ret_def = &ra_fn.insts[ra_fn.value_meta(ret_val).unwrap().def as usize];
+    assert_eq!(ret_def.op, Opcode::Add);
+    let ret_ops = ra_fn.inst_raw_operands(ret_def);
+    assert_eq!(
+        wz_ir::ValueId::new(ret_ops[0]),
+        ra_fn.params[0],
+        "(x + 3) + 5 should fold to Add(x, 8) referencing param x directly"
+    );
+}
+
+#[test]
+fn cfg_simplify_two_way_unreachable_switch_becomes_range_test() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let f = mb.declare_function("two_way_sw", vec![TypeId::I32], vec![TypeId::I32], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(f);
+        let k = fb.param(0);
+        let entry = fb.create_block();
+        let arm_a = fb.create_block();
+        let arm_b = fb.create_block();
+        let unreach = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.switch(
+            k,
+            unreach,
+            vec![
+                (10, arm_a),
+                (11, arm_a),
+                (12, arm_a),
+                (13, arm_b),
+                (14, arm_b),
+                (15, arm_b),
+            ],
+        );
+        fb.switch_to_block(arm_a);
+        let c1 = fb.const_int(TypeId::I32, 100);
+        fb.ret(&[c1]);
+        fb.switch_to_block(arm_b);
+        let c2 = fb.const_int(TypeId::I32, 200);
+        fb.ret(&[c2]);
+        fb.switch_to_block(unreach);
+        fb.unreachable();
+        fb.finish();
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    for probe in [10u128, 11, 12, 13, 14, 15] {
+        let after = diff_check_pass(
+            &module,
+            &wz_opt::passes::CfgSimplifyPass,
+            f,
+            &[InterpValue::int(probe, 32)],
+            cfg.clone(),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let rf = after.defined_func(f).unwrap();
+        let has_switch = (0..rf.blocks.len()).any(|bi| {
+            rf.block_insts(BlockId::from_usize(bi))
+                .any(|iid| rf.insts[iid.index()].op == Opcode::Switch)
+        });
+        assert!(
+            !has_switch,
+            "general 2-way switch with unreachable default should lower to unsigned range test"
+        );
+    }
+}

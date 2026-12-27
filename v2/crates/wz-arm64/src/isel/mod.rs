@@ -20,6 +20,7 @@ mod fconst_hoist;
 mod float;
 mod int;
 mod mem;
+mod peephole;
 mod select_opt;
 mod simd;
 mod simd_bsl;
@@ -169,7 +170,7 @@ impl<'a> ModuleInfo<'a> {
         let mut next = ctx.first_free_sym;
         let chkstk_name = match m.target.os {
             Os::MacOs => "__chkstk_darwin",
-            Os::Windows | Os::Linux => "__chkstk",
+            Os::Windows | Os::Linux | Os::Wasi | Os::Unknown => "__chkstk",
         };
         let mut found: [Option<wz_ir::FuncId>; HELPER_NAMES.len()] = [None; HELPER_NAMES.len()];
         let mut match_helper = |name: &str, fid: wz_ir::FuncId| {
@@ -315,6 +316,8 @@ pub(crate) struct Lower<'a> {
     /// (e.g. `Store` value, same-width `Add`/`Sub`/`Mul`, or narrower `Trunc`), so
     /// redundant subword `and #0xff`/`#0xffff` masks can be elided.
     pub(crate) low_bits_only: Vec<bool>,
+    /// Single-use non-volatile `Load(I8|I16|I32)` values whose sole use is `SExt` to `I32`/`I64`.
+    pub(crate) sext_load_dst: Vec<Option<TypeId>>,
     /// `v16i8` `VecMovemask` results (and their widening `ZExt`s) whose every live use
     /// across reachable blocks is `ICmp(Eq|Ne, _, 0)` or `Ctz`, allowing them to share a
     /// single 64-bit 4-bit-per-lane `shrn.8b + fmov x` representation cross-block.
@@ -361,6 +364,12 @@ pub(crate) struct Lower<'a> {
     pub opt_level: wz_target::OptLevel,
     /// Count of reachable non-cold, non-volatile dynamic `Opcode::Memcpy` sites.
     pub(crate) dyn_memcpy_count: u32,
+    /// Planned NEON interleaving structure loads (`ld3`/`ld4`), keyed by first load `InstId`.
+    pub(crate) vec_struct_loads: FxHashMap<InstId, simd::VecStructLoadPlan>,
+    /// Planned NEON interleaving structure stores (`st3`/`st4`), keyed by last store `InstId`.
+    pub(crate) vec_struct_stores: FxHashMap<InstId, simd::VecStructStorePlan>,
+    /// Void instructions (e.g. earlier stores in a `st3`/`st4` group) skipped during lowering.
+    pub(crate) fused_void_insts: crate::FxHashSet<InstId>,
     /// Tracks the most recent scalar `ICmp` in the current basic block whose NZCV flags may
     /// still be live: `(cond_val, cc, vc_insts_len_after_emit)`. Reset to `None` at every
     /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
@@ -382,6 +391,7 @@ pub struct LowerScratch {
     reg_off_mem_only: Vec<bool>,
     reg_off_no_same_block_fold: Vec<bool>,
     low_bits_only: Vec<bool>,
+    sext_load_dst: Vec<Option<TypeId>>,
     shrn_movemask_vals: Vec<bool>,
     hoisted_imms_plan: FxHashMap<MBlock, Vec<u64>>,
     hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
@@ -529,6 +539,9 @@ pub fn lower_function_with_opt_and_scratch(
     let mut low_bits_only = std::mem::take(&mut scratch.low_bits_only);
     low_bits_only.clear();
     low_bits_only.resize(nv, false);
+    let mut sext_load_dst = std::mem::take(&mut scratch.sext_load_dst);
+    sext_load_dst.clear();
+    sext_load_dst.resize(nv, None);
     let mut shrn_movemask_vals = std::mem::take(&mut scratch.shrn_movemask_vals);
     shrn_movemask_vals.clear();
     shrn_movemask_vals.resize(nv, false);
@@ -577,6 +590,7 @@ pub fn lower_function_with_opt_and_scratch(
         reg_off_mem_only,
         reg_off_no_same_block_fold,
         low_bits_only,
+        sext_load_dst,
         shrn_movemask_vals,
         hoisted_imms_plan,
         hoisted_imms,
@@ -599,6 +613,9 @@ pub fn lower_function_with_opt_and_scratch(
         has_v128: false,
         opt_level,
         dyn_memcpy_count: 0,
+        vec_struct_loads: FxHashMap::default(),
+        vec_struct_stores: FxHashMap::default(),
+        fused_void_insts: crate::FxHashSet::default(),
         live_flags_state: None,
     };
     l.has_v128 = function_has_v128(f);
@@ -615,6 +632,7 @@ pub fn lower_function_with_opt_and_scratch(
     scratch.reg_off_mem_only = l.reg_off_mem_only;
     scratch.reg_off_no_same_block_fold = l.reg_off_no_same_block_fold;
     scratch.low_bits_only = l.low_bits_only;
+    scratch.sext_load_dst = l.sext_load_dst;
     scratch.shrn_movemask_vals = l.shrn_movemask_vals;
     scratch.hoisted_imms_plan = l.hoisted_imms_plan;
     scratch.hoisted_imms = l.hoisted_imms;
@@ -753,9 +771,8 @@ impl<'a> Lower<'a> {
                             }
                         } else if ops.len() >= 2 {
                             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-                            if let Some((is_sub, signed, mul_v, e1, e2, _, _, _, _, _)) =
+                            if let Some((_, _, mul_v, e1, e2, _, _, _, _, _)) =
                                 self.match_vec_widening_mla(bb, inst.op, a, b)
-                                && !(is_sub && !signed)
                             {
                                 self.fused[mul_v.index()] = true;
                                 if self.uses[e1.index()] == 1 && self.in_block(e1, bb) {
@@ -764,10 +781,36 @@ impl<'a> Lower<'a> {
                                 if self.uses[e2.index()] == 1 && self.in_block(e2, bb) {
                                     self.fused[e2.index()] = true;
                                 }
-                            } else if let Some((_, mul_v, _, _, _)) =
+                            } else if let Some((_, mul_v, m1, m2, _)) =
                                 self.match_vec_mla_mls(bb, inst.op, a, b)
                             {
                                 self.fused[mul_v.index()] = true;
+                                if let Ok((arr, lane, _, _, _)) = simd::vec_neon_info(self.ty(a))
+                                    && let Some(ix) = self
+                                        .match_vec_indexed_src(bb, m2, arr, lane)
+                                        .or_else(|| self.match_vec_indexed_src(bb, m1, arr, lane))
+                                {
+                                    for fv in ix.fused.into_iter().flatten() {
+                                        self.fused[fv.index()] = true;
+                                    }
+                                }
+                            } else if inst.op == Opcode::Add
+                                && let Some((_, sh_v, _, _, _)) =
+                                    self.match_vec_sra(bb, inst.op, a, b)
+                            {
+                                self.fused[sh_v.index()] = true;
+                            } else if inst.op == Opcode::Sub
+                                && let Some((_, _, fvs)) = self.match_vec_urhadd(bb, inst.op, a, b)
+                            {
+                                for fv in fvs.into_iter().flatten() {
+                                    self.fused[fv.index()] = true;
+                                }
+                            } else if let Some((_, _, _, fvs)) =
+                                self.match_vec_abd(bb, inst.op, a, b)
+                            {
+                                for fv in fvs.into_iter().flatten() {
+                                    self.fused[fv.index()] = true;
+                                }
                             } else if let Some((_, mul_v, _, _, _)) =
                                 self.match_madd_msub(bb, inst.op, a, b)
                             {
@@ -777,6 +820,118 @@ impl<'a> Lower<'a> {
                             {
                                 self.fused[sh_v.index()] = true;
                             }
+                        }
+                    }
+                    Opcode::Mul => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        if ops.len() >= 2 {
+                            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                            if self.ty(a).is_vec() {
+                                if let Some((_, e1, e2, _, _, _, _)) =
+                                    self.match_vec_widening_mul(a, b)
+                                {
+                                    if self.uses[e1.index()] == 1 && self.in_block(e1, bb) {
+                                        self.fused[e1.index()] = true;
+                                    }
+                                    if self.uses[e2.index()] == 1 && self.in_block(e2, bb) {
+                                        self.fused[e2.index()] = true;
+                                    }
+                                } else if let Ok((arr, lane, _, _, _)) =
+                                    simd::vec_neon_info(self.ty(a))
+                                    && matches!(arr, crate::enc::VArr::H8 | crate::enc::VArr::S4)
+                                    && let Some(ix) = self
+                                        .match_vec_indexed_src(bb, b, arr, lane)
+                                        .or_else(|| self.match_vec_indexed_src(bb, a, arr, lane))
+                                {
+                                    for fv in ix.fused.into_iter().flatten() {
+                                        self.fused[fv.index()] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Opcode::FMul => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        if ops.len() >= 2 {
+                            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                            if self.ty(a).is_vec()
+                                && let Ok((arr, lane, _, _, _)) = simd::vec_neon_info(self.ty(a))
+                                && matches!(arr, crate::enc::VArr::S4 | crate::enc::VArr::D2)
+                                && let Some(ix) = self
+                                    .match_vec_indexed_src(bb, b, arr, lane)
+                                    .or_else(|| self.match_vec_indexed_src(bb, a, arr, lane))
+                            {
+                                for fv in ix.fused.into_iter().flatten() {
+                                    self.fused[fv.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Fma => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        if ops.len() >= 3 {
+                            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                            if self.ty(a).is_vec()
+                                && let Ok((arr, lane, _, _, _)) = simd::vec_neon_info(self.ty(a))
+                                && matches!(arr, crate::enc::VArr::S4 | crate::enc::VArr::D2)
+                                && let Some(ix) = self
+                                    .match_vec_indexed_src(bb, b, arr, lane)
+                                    .or_else(|| self.match_vec_indexed_src(bb, a, arr, lane))
+                            {
+                                for fv in ix.fused.into_iter().flatten() {
+                                    self.fused[fv.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::FDiv => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        if let Some((sqrt_v, _, _)) = self.match_fast_fdiv_sqrt(bb, inst) {
+                            self.fused[sqrt_v.index()] = true;
+                        }
+                    }
+                    Opcode::Neg => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        if !ops.is_empty() {
+                            let a = ValueId::new(ops[0]);
+                            if let Some((mul_v, _, _)) = self.match_neg_mul(bb, a) {
+                                self.fused[mul_v.index()] = true;
+                            } else if let Some((sh_v, _, _, _)) = self.match_neg_shift(bb, a) {
+                                self.fused[sh_v.index()] = true;
+                            }
+                        }
+                    }
+                    Opcode::SExt => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        if !ops.is_empty()
+                            && res.is_valid()
+                            && let Some((ashr_v, _, _, _)) =
+                                self.match_sext_ashr(bb, ValueId::new(ops[0]), res)
+                        {
+                            self.fused[ashr_v.index()] = true;
+                        }
+                    }
+                    Opcode::VecSplat => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        if !ops.is_empty()
+                            && let Some((load_v, _)) =
+                                self.match_vec_ld1r(bb, inst, ValueId::new(ops[0]))
+                        {
+                            self.fused[load_v.index()] = true;
                         }
                     }
                     Opcode::PtrOffset => {
@@ -794,7 +949,20 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        self.fuse_icmp_operands(bb, inst, false);
+                        if ops.len() >= 2
+                            && self.ty(ValueId::new(ops[0])).is_vec()
+                            && let Some(pred) = wz_ir::ICmpPred::from_u16(inst.aux)
+                            && let Some((_, _, _, _, Some(and_v))) = self.match_vec_cmtst(
+                                bb,
+                                pred,
+                                ValueId::new(ops[0]),
+                                ValueId::new(ops[1]),
+                            )
+                        {
+                            self.fused[and_v.index()] = true;
+                        } else {
+                            self.fuse_icmp_operands(bb, inst, false);
+                        }
                     }
                     Opcode::Ctz => {
                         if ops.len() == 1
@@ -832,12 +1000,40 @@ impl<'a> Lower<'a> {
                             for fv in m.fused_vals() {
                                 self.fused[fv.index()] = true;
                             }
+                        } else if inst.op == Opcode::Or
+                            && ops.len() >= 2
+                            && self.ty(ValueId::new(ops[0])).is_vec()
+                            && let Some((_, _, _, fvs)) = self.match_vec_abd(
+                                bb,
+                                inst.op,
+                                ValueId::new(ops[0]),
+                                ValueId::new(ops[1]),
+                            )
+                        {
+                            for fv in fvs.into_iter().flatten() {
+                                self.fused[fv.index()] = true;
+                            }
+                        } else if inst.op == Opcode::Or
+                            && ops.len() >= 2
+                            && self.ty(ValueId::new(ops[0])).is_vec()
+                            && let Some((_, _, fvs)) = self.match_vec_or_rotate(
+                                bb,
+                                ValueId::new(ops[0]),
+                                ValueId::new(ops[1]),
+                            )
+                        {
+                            for fv in fvs.into_iter().flatten() {
+                                self.fused[fv.index()] = true;
+                            }
                         } else if matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor)
                             && ops.len() >= 2
-                            && let Some((_, _, _, not_v)) =
+                            && let Some(nm) =
                                 self.match_not_logic(bb, inst.op, ValueId::new(ops[0]), ValueId::new(ops[1]))
                         {
-                            self.fused[not_v.index()] = true;
+                            self.fused[nm.not_v.index()] = true;
+                            if let Some(sh_v) = nm.shift_v {
+                                self.fused[sh_v.index()] = true;
+                            }
                         } else if matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor)
                             && ops.len() >= 2
                             && let Some((sh_v, _, _, _, _)) =
@@ -850,7 +1046,15 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        if let Some((mask, _, _, _)) = self.match_vec_minmax(bb, inst)
+                        if let Some((_, fvs)) = self.match_vec_abs(bb, inst) {
+                            for fv in fvs.into_iter().flatten() {
+                                self.fused[fv.index()] = true;
+                            }
+                        } else if let Some((_, _, _, fvs)) = self.match_vec_select_abd(bb, inst) {
+                            for fv in fvs.into_iter().flatten() {
+                                self.fused[fv.index()] = true;
+                            }
+                        } else if let Some((mask, _, _, _)) = self.match_vec_minmax(bb, inst)
                             && self.uses[mask.index()] == 1
                             && self.in_block(mask, bb)
                         {
@@ -861,11 +1065,13 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        self.plan_vec_struct_ops();
         self.fuse_folded_addr_ops();
         if !self.is_o0 {
             self.plan_hoisted_loop_consts();
             self.compute_low_bits_only();
             self.fuse_select_bitflags();
+            self.compute_sext_loads();
         }
     }
 
@@ -1067,7 +1273,8 @@ impl<'a> Lower<'a> {
                         note_if_reg_const(ValueId::new(ops[0]), false, true);
                         let bv = ValueId::new(ops[1]);
                         let bits_w = int_bits(self.ty(bv)).unwrap_or(0);
-                        if let Some(c) = self.ir_const_int(bv)
+                        if self.opt_level != wz_ir::OptLevel::MinSize
+                            && let Some(c) = self.ir_const_int(bv)
                             && matches!(bits_w, 32 | 64)
                         {
                             let raw_d = c as u64;
@@ -1096,7 +1303,8 @@ impl<'a> Lower<'a> {
                         note_if_reg_const(ValueId::new(ops[0]), false, true);
                         let bv = ValueId::new(ops[1]);
                         let bits_w = int_bits(self.ty(bv)).unwrap_or(0);
-                        if let Some(c) = self.ir_const_int(bv)
+                        if self.opt_level != wz_ir::OptLevel::MinSize
+                            && let Some(c) = self.ir_const_int(bv)
                             && matches!(bits_w, 32 | 64)
                         {
                             let raw_d = c as u64;
@@ -1125,6 +1333,23 @@ impl<'a> Lower<'a> {
                             }
                         }
                         note_if_reg_const(bv, false, true);
+                    }
+                    Opcode::Neg if !ops.is_empty() => {
+                        if let Some((_, m1, m2)) =
+                            self.match_neg_mul(BlockId::from_usize(b), ValueId::new(ops[0]))
+                        {
+                            note_if_reg_const(m1, false, true);
+                            note_if_reg_const(m2, false, true);
+                        }
+                    }
+                    Opcode::PtrOffset if ops.len() >= 2 => {
+                        let off_v = ValueId::new(ops[1]);
+                        if let Some(c) = self.const_offset(off_v)
+                            && c != 0
+                            && int::addsub_imm(c.unsigned_abs()).is_none()
+                        {
+                            record_imm(c as u64, Size::X, true);
+                        }
                     }
                     Opcode::ICmp if ops.len() >= 2 => {
                         let a = ValueId::new(ops[0]);
@@ -1520,7 +1745,7 @@ impl<'a> Lower<'a> {
         for (idx, meta) in f.values.iter().enumerate() {
             if !needs_zext[idx]
                 && self.uses[idx] > 0
-                && matches!(meta.ty, TypeId::I8 | TypeId::I16)
+                && matches!(meta.ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
             {
                 self.low_bits_only[idx] = true;
             }
@@ -1697,13 +1922,26 @@ impl<'a> Lower<'a> {
                 match inst.op {
                     Opcode::Load if !ops.is_empty() => {
                         let ptr = ValueId::new(ops[0]);
-                        if let Some(base) = self.addr_chain_reg_base(ptr) {
-                            reg_needed[base.index()] = true;
-                        }
-                        if !inst.result.is_valid() || !is_scalar_mem_ty(self.ty(inst.result)) {
+                        if (inst.result.is_valid() && self.is_fused(inst.result))
+                            || self.vec_struct_loads.contains_key(&iid)
+                        {
+                            // Fused loads (e.g. `VecSplat(Load)` -> `ld1r [rn]`) and `ld3`/`ld4`
+                            // structure loads require a materialized base GPR directly rather than
+                            // folding `PtrOffset`/`AddrOfSlot` chains into `[base, #off]`.
+                            reg_needed[ptr.index()] = true;
                             non_scalar_mem_use[ptr.index()] = true;
                             if self.in_block(ptr, bb) {
                                 self.reg_off_no_same_block_fold[ptr.index()] = true;
+                            }
+                        } else {
+                            if let Some(base) = self.addr_chain_reg_base(ptr) {
+                                reg_needed[base.index()] = true;
+                            }
+                            if !inst.result.is_valid() || !is_scalar_mem_ty(self.ty(inst.result)) {
+                                non_scalar_mem_use[ptr.index()] = true;
+                                if self.in_block(ptr, bb) {
+                                    self.reg_off_no_same_block_fold[ptr.index()] = true;
+                                }
                             }
                         }
                     }
@@ -1819,6 +2057,15 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+
+        for plan in self.vec_struct_loads.values() {
+            reg_needed[plan.base_ptr.index()] = true;
+            non_scalar_mem_use[plan.base_ptr.index()] = true;
+        }
+        for plan in self.vec_struct_stores.values() {
+            reg_needed[plan.base_ptr.index()] = true;
+            non_scalar_mem_use[plan.base_ptr.index()] = true;
         }
 
         for v in reg_off_candidates {
@@ -2122,8 +2369,11 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A fresh vector register holding all-zero bits.
+    /// A vector register holding all-zero bits, reusing a loop-hoisted register when planned.
     pub(crate) fn vzero(&mut self) -> VReg {
+        if let Some(r) = self.lookup_hoisted_vconst([0u8; 16]) {
+            return r;
+        }
         let d = self.new_f();
         self.vc.remat[d.index()] = Some(RematKind::ConstVecByte(0));
         self.real(|o| A64Inst::VecMovi {
@@ -2136,13 +2386,34 @@ impl<'a> Lower<'a> {
         d
     }
 
+    #[inline]
+    pub(crate) fn lookup_hoisted_vconst(&self, bytes: [u8; 16]) -> Option<VReg> {
+        if self.is_o0 || self.hoisted_vconsts.is_empty() || self.cfg.blocks[self.cur as usize].cold {
+            return None;
+        }
+        let entries = self.hoisted_vconsts.get(&bytes)?;
+        entries
+            .iter()
+            .find(|(def_mb, _, allowed)| {
+                (self.cur == *def_mb || allowed.contains(&self.cur))
+                    && self.cfg.dominates(*def_mb, self.cur)
+            })
+            .map(|&(_, r, _)| r)
+    }
+
     // ------------------------------------------------------------------ values
 
     /// Registers holding `v` (materializing constants at the current point, or reusing
     /// a loop-hoisted rematerializable `VReg` when planned).
     pub(crate) fn regs(&mut self, v: ValueId) -> Result<Vec<VReg>, CodegenError> {
-        if let Some(hr) = self.lookup_hoisted_vconst_for_val(v) {
-            return Ok(vec![hr]);
+        if !self.is_o0
+            && !self.hoisted_vconsts.is_empty()
+            && !self.cfg.blocks[self.cur as usize].cold
+            && self.cfg.blocks[self.cur as usize].loop_depth > 0
+            && self.ty(v).is_vec()
+            && let Some(r) = self.try_hoisted_vec_const_for_val(v)
+        {
+            return Ok(r);
         }
         match self.vals.get(v.index()) {
             Some(&ValState::Reg1(r)) => Ok(vec![r]),
@@ -2625,7 +2896,19 @@ impl<'a> Lower<'a> {
         if pure_unused || (res.is_valid() && self.is_fused(res)) {
             return Ok(());
         }
-        let _ = iid;
+        if !self.fused_void_insts.is_empty() && self.fused_void_insts.contains(&iid) {
+            return Ok(());
+        }
+        if !self.vec_struct_loads.is_empty()
+            && let Some(plan) = self.vec_struct_loads.get(&iid).cloned()
+        {
+            return self.lower_vec_struct_load(&plan);
+        }
+        if !self.vec_struct_stores.is_empty()
+            && let Some(plan) = self.vec_struct_stores.get(&iid).cloned()
+        {
+            return self.lower_vec_struct_store(&plan);
+        }
         match inst.op {
             Opcode::ConstInt => {
                 let wz_ir::ConstData::Int(bits) = f.aux_consts[inst.ops_start as usize] else {
@@ -2854,6 +3137,27 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+                Ok(())
+            }
+            Opcode::Prefetch => {
+                let ptr = self.reg(v(0))?;
+                let write = (inst.aux & 1) != 0;
+                let loc = (inst.aux >> 1) & 3;
+                let prfop: u8 = match (write, loc) {
+                    (false, 0) => 1,  // pldl1strm
+                    (false, 1) => 4,  // pldl3keep
+                    (false, 2) => 2,  // pldl2keep
+                    (false, _) => 0,  // pldl1keep
+                    (true, 0) => 17,  // pstl1strm
+                    (true, 1) => 20,  // pstl3keep
+                    (true, 2) => 18,  // pstl2keep
+                    (true, _) => 16,  // pstl1keep
+                };
+                self.real(|o| A64Inst::Prfm {
+                    prfop,
+                    rn: o.ug(ptr),
+                    mode: crate::enc::AddrMode::Scaled(0),
+                });
                 Ok(())
             }
             Opcode::InlineAsm => self.lower_inline_asm(inst),
@@ -3287,7 +3591,12 @@ impl<'a> Lower<'a> {
             let n = mcases.len();
             let full_span = mcases[n - 1].0 - mcases[0].0 + 1;
             let mut best: Option<(usize, usize, usize, u128)> = None;
-            for peel in 0..=3usize {
+            let max_peel = if self.opt_level == wz_ir::OptLevel::MinSize {
+                0
+            } else {
+                3
+            };
+            for peel in 0..=max_peel {
                 if n < min_cases + peel {
                     break;
                 }
@@ -3557,6 +3866,7 @@ impl<'a> Lower<'a> {
                         Ok(r)
                     }
                     ObjectFormat::Coff => Err(CodegenError::unsupported("Windows ARM64 TLS")),
+                    ObjectFormat::Wasm => Err(CodegenError::unsupported("Wasm TLS in wz-arm64")),
                 };
             }
             (sym, self.mi.data_is_extern(idx) && fmt != ObjectFormat::Coff)
@@ -4180,8 +4490,12 @@ fn a64_preserves_nzcv(inst: &A64Inst) -> bool {
         | A64Inst::VecExt { .. }
         | A64Inst::VecTbl { .. }
         | A64Inst::VecMovi { .. }
+        | A64Inst::VecOrrImm { .. }
+        | A64Inst::VecBicImm { .. }
         | A64Inst::VecFmovImm { .. }
         | A64Inst::VecLdSt1 { .. }
+        | A64Inst::VecLd1r { .. }
+        | A64Inst::VecLdStStruct { .. }
         | A64Inst::Nop => true,
         _ => false,
     }
@@ -8153,1039 +8467,5 @@ mod tests {
         );
     }
 
-    #[test]
-    fn brbit0_unwraps_trunc_i1_and_and_one_without_redundant_mask() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-
-        // 1. Direct `Branch(Trunc(x, i1))` skips `and wR, wS, #1`.
-        let mut m1 = Module::new(target);
-        let fid1 = m1.define_function(
-            "br_trunc_i1",
-            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m1.defined_func_mut(fid1).unwrap();
-            let [entry, t, e] = [f.create_block(), f.create_block(), f.create_block()];
-            let x = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(entry);
-            let b = fb.cast(Opcode::Trunc, x, TypeId::I1);
-            fb.branch(b, t, e);
-            fb.switch_to_block(t);
-            let c1 = fb.const_int(TypeId::I64, 10);
-            fb.ret(&[c1]);
-            fb.switch_to_block(e);
-            let c2 = fb.const_int(TypeId::I64, 20);
-            fb.ret(&[c2]);
-        }
-        let (_, ws1) = compile_and_lower(&m1);
-        assert!(
-            !ws1.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1200_0000),
-            "expected no `and w, w, #1` before tbz/tbnz for Trunc(x, i1): {ws1:#x?}"
-        );
-        assert!(
-            ws1.iter().any(|&w| (w & 0x7E00_0000) == 0x3600_0000),
-            "expected tbz/tbnz bit-0 branch: {ws1:#x?}"
-        );
-
-        // 2. Direct `Branch(And(x, 1))` skips `and wR, wS, #1`.
-        let mut m2 = Module::new(target);
-        let fid2 = m2.define_function(
-            "br_and_one",
-            Signature::new(vec![TypeId::I32], vec![TypeId::I64], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m2.defined_func_mut(fid2).unwrap();
-            let [entry, t, e] = [f.create_block(), f.create_block(), f.create_block()];
-            let x = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(entry);
-            let one = fb.const_int(TypeId::I32, 1);
-            let masked = fb.binop(Opcode::And, InstFlags::NONE, x, one);
-            let b = fb.cast(Opcode::Trunc, masked, TypeId::I1);
-            fb.branch(b, t, e);
-            fb.switch_to_block(t);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            fb.ret(&[c1]);
-            fb.switch_to_block(e);
-            let c2 = fb.const_int(TypeId::I64, 2);
-            fb.ret(&[c2]);
-        }
-        let (_, ws2) = compile_and_lower(&m2);
-        assert!(
-            !ws2.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1200_0000),
-            "expected no `and w, w, #1` before tbz/tbnz for And(x, 1): {ws2:#x?}"
-        );
-        assert!(
-            ws2.iter().any(|&w| (w & 0x7E00_0000) == 0x3600_0000),
-            "expected tbz/tbnz bit-0 branch: {ws2:#x?}"
-        );
-
-        // 3. `ICmp(Eq, Trunc(x, i1), 0)` also branches directly on bit 0 of `x`.
-        let mut m3 = Module::new(target);
-        let fid3 = m3.define_function(
-            "br_icmp_trunc_i1",
-            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m3.defined_func_mut(fid3).unwrap();
-            let [entry, t, e] = [f.create_block(), f.create_block(), f.create_block()];
-            let x = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(entry);
-            let b = fb.cast(Opcode::Trunc, x, TypeId::I1);
-            let zero = fb.const_int(TypeId::I1, 0);
-            let cmp = fb.icmp(ICmpPred::Eq, b, zero);
-            fb.branch(cmp, t, e);
-            fb.switch_to_block(t);
-            let c1 = fb.const_int(TypeId::I64, 7);
-            fb.ret(&[c1]);
-            fb.switch_to_block(e);
-            let c2 = fb.const_int(TypeId::I64, 9);
-            fb.ret(&[c2]);
-        }
-        let (_, ws3) = compile_and_lower(&m3);
-        assert!(
-            !ws3.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1200_0000),
-            "expected no `and w, w, #1` for ICmp(Eq, Trunc(x, i1), 0): {ws3:#x?}"
-        );
-        assert!(
-            ws3.iter().any(|&w| (w & 0x7E00_0000) == 0x3600_0000),
-            "expected tbz/tbnz bit-0 branch: {ws3:#x?}"
-        );
-    }
-
-    #[test]
-    fn neon_shuffle_lowers_rev64_rev32_rev16_and_ext_without_tbl() {
-        use crate::enc::{A64Inst, VArr, VReg as PhysVReg, VecUnOp, encode};
-
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let make_shuf = |name: &str, ty: TypeId, mask: &[u8]| {
-            let mut m = Module::new(target);
-            let fid = m.define_function(
-                name,
-                Signature::new(vec![ty, ty], vec![ty], CallingConv::AppleAapcs64),
-                Some(FunctionMeta::new(target.features)),
-            );
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let (a, b) = (f.params[0], f.params[1]);
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(bb);
-            let out = fb.vec_shuffle(a, b, mask);
-            fb.ret(&[out]);
-            m
-        };
-
-        let v0 = PhysVReg::new(0);
-        let cases: &[(&str, TypeId, &[u8], u32)] = &[
-            (
-                "rev64_16b",
-                TypeId::V128_I8,
-                &[7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8],
-                encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::B16, v0, v0)),
-            ),
-            (
-                "rev32_16b",
-                TypeId::V128_I8,
-                &[3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12],
-                encode(&A64Inst::vec_un(VecUnOp::Rev32, VArr::B16, v0, v0)),
-            ),
-            (
-                "rev16_16b",
-                TypeId::V128_I8,
-                &[1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14],
-                encode(&A64Inst::vec_un(VecUnOp::Rev16, VArr::B16, v0, v0)),
-            ),
-            (
-                "rev64_8h",
-                TypeId::V128_I16,
-                &[3, 2, 1, 0, 7, 6, 5, 4],
-                encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::H8, v0, v0)),
-            ),
-            (
-                "rev32_8h",
-                TypeId::V128_I16,
-                &[1, 0, 3, 2, 5, 4, 7, 6],
-                encode(&A64Inst::vec_un(VecUnOp::Rev32, VArr::H8, v0, v0)),
-            ),
-            (
-                "rev64_4s",
-                TypeId::V128_I32,
-                &[1, 0, 3, 2],
-                encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::S4, v0, v0)),
-            ),
-        ];
-
-        for &(name, ty, mask, want_word) in cases {
-            let m = make_shuf(name, ty, mask);
-            let (_, ws) = compile_and_lower(&m);
-            assert!(
-                ws.iter().any(|&w| (w & 0xFFFF_FC00) == want_word),
-                "{name}: expected {want_word:#010x} (ignoring rd/rn) in {ws:#x?}"
-            );
-            // Must not emit `tbl` (0x0E00_0000 / 0x4E00_0000 mask 0xBF20_8C00)
-            assert!(
-                !ws.iter().any(|&w| (w & 0xBF20_8C00) == 0x0E00_0000),
-                "{name}: must not fall back to tbl: {ws:#x?}"
-            );
-        }
-
-        // Full 128-bit reverse on V128_I32: rev64.4s + ext #8 (no tbl).
-        let m_rev128 = make_shuf("rev128_4s", TypeId::V128_I32, &[3, 2, 1, 0]);
-        let (_, ws_rev128) = compile_and_lower(&m_rev128);
-        let rev64_4s = encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::S4, v0, v0));
-        let ext_8 = encode(&A64Inst::VecExt {
-            q: true,
-            rd: v0,
-            rn: v0,
-            rm: v0,
-            index: 8,
-        });
-        assert!(
-            ws_rev128.iter().any(|&w| (w & 0xFFFF_FC00) == rev64_4s),
-            "rev128_4s: expected rev64.4s: {ws_rev128:#x?}"
-        );
-        assert!(
-            ws_rev128.iter().any(|&w| (w & 0xFFE0_FC00) == ext_8),
-            "rev128_4s: expected ext.16b #8: {ws_rev128:#x?}"
-        );
-
-        // `dup` from `VecExtractLane` and `movi.4s` for splatted immediate avoid GPR bounce.
-        let mut m_splat = Module::new(target);
-        let fid_s = m_splat.define_function(
-            "splat_extract_and_movi",
-            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::AppleAapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m_splat.defined_func_mut(fid_s).unwrap();
-            let bb = f.create_block();
-            let v = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(bb);
-            let lane2 = fb.vec_extract_lane(v, 2);
-            let d = fb.vec_splat(lane2, TypeId::V128_I32);
-            let c100 = fb.const_int(TypeId::I32, 100);
-            let k = fb.vec_splat(c100, TypeId::V128_I32);
-            let sum = fb.add(d, k);
-            fb.ret(&[sum]);
-        }
-        let (_, ws_splat) = compile_and_lower(&m_splat);
-        // `dup v.4s, v.s[2]` has opcode 0x4E14_0400 (Q=1, imm5=0b10100 for S index 2).
-        assert!(
-            ws_splat.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4E14_0400),
-            "expected direct `dup v.4s, v.s[2]` without umov bounce: {ws_splat:#x?}"
-        );
-        // `movi v.4s, #100`
-        assert!(
-            ws_splat.iter().any(|&w| (w & 0xFFFF_FFE0) == encode(&A64Inst::VecMovi {
-                arr: VArr::S4,
-                rd: v0,
-                imm8: 100,
-                shift: 0,
-                invert: false,
-            })),
-            "expected `movi v.4s, #100` without GPR bounce: {ws_splat:#x?}"
-        );
-    }
-
-    #[test]
-    fn hoisted_vconsts_pin_loop_vec_splats_outside_loop() {
-        use crate::enc::{VArr, encode};
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut m = Module::new(target);
-        let fid = m.define_function(
-            "memchr2_hoist_test",
-            Signature::new(
-                vec![TypeId::PTR, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Aapcs64,
-            ),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m.defined_func_mut(fid).unwrap();
-            let entry = f.create_block();
-            let hdr = f.create_block();
-            let exit = f.create_block();
-            let (ptr, len) = (f.params[0], f.params[1]);
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(entry);
-            let zero = fb.const_int(TypeId::I64, 0);
-            fb.jump(hdr);
-
-            fb.switch_to_block(hdr);
-            let (phi_i, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
-            let p = fb.ptr_offset(ptr, i);
-            let v = fb.load(p, TypeId::V128_I8, 1);
-            let cq = fb.const_int(TypeId::I8, 0x22);
-            let cb = fb.const_int(TypeId::I8, 0x5c);
-            let vq = fb.vec_splat(cq, TypeId::V128_I8);
-            let vb = fb.vec_splat(cb, TypeId::V128_I8);
-            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
-            let eq2 = fb.icmp(wz_ir::ICmpPred::Eq, v, vb);
-            let any = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, eq1, eq2);
-            let mm = fb.vec_movemask(any, TypeId::I16);
-            let c16 = fb.const_int(TypeId::I64, 16);
-            let c0_16 = fb.const_int(TypeId::I16, 0);
-            let ni = fb.binop(Opcode::Add, wz_ir::InstFlags::NONE, i, c16);
-            let mz = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
-            let oob = fb.icmp(wz_ir::ICmpPred::Uge, ni, len);
-            let done = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, mz, oob);
-            fb.branch(done, exit, hdr);
-            fb.add_phi_incoming(phi_i, hdr, ni);
-
-            fb.switch_to_block(exit);
-            fb.ret(&[ni]);
-        }
-        let ctx = ModuleCtx {
-            func_syms: &[SymRef(0)],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 1,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = ModuleInfo::new(&m, &ctx);
-        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
-            .expect("lower memchr2_hoist_test");
-        let entry_blk = &lowered.vcode.blocks[0];
-        let hdr_blk = &lowered.vcode.blocks[1];
-        let count_vconst = |blk: &crate::vcode::VBlock, byte: u8| {
-            lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                .iter()
-                .filter(|vi| {
-                    matches!(vi.kind, MKind::VConst { idx } if lowered.vcode.vconsts[idx as usize] == [byte; 16])
-                })
-                .count()
-        };
-        assert_eq!(count_vconst(entry_blk, 0x22), 1, "0x22 must be hoisted into entry");
-        assert_eq!(count_vconst(entry_blk, 0x5c), 1, "0x5c must be hoisted into entry");
-        assert_eq!(count_vconst(hdr_blk, 0x22), 0, "0x22 must not remain inside loop");
-        assert_eq!(count_vconst(hdr_blk, 0x5c), 0, "0x5c must not remain inside loop");
-        let compiled = crate::compile_module_with_opt(&m, &ctx, OptLevel::Default)
-            .expect("compile memchr2_hoist_test");
-        let ws: Vec<u32> = compiled.functions[0]
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let movi_22 = encode(&A64Inst::VecMovi {
-            arr: VArr::B16,
-            rd: crate::enc::VReg::new(0),
-            imm8: 0x22,
-            shift: 0,
-            invert: false,
-        });
-        let movi_5c = encode(&A64Inst::VecMovi {
-            arr: VArr::B16,
-            rd: crate::enc::VReg::new(0),
-            imm8: 0x5c,
-            shift: 0,
-            invert: false,
-        });
-        assert_eq!(
-            ws.iter().filter(|&&w| (w & 0xFFFF_FFE0) == movi_22).count(),
-            1,
-            "movi.16b #0x22 must appear exactly once (not duplicated or rematted): {ws:#x?}"
-        );
-        assert_eq!(
-            ws.iter().filter(|&&w| (w & 0xFFFF_FFE0) == movi_5c).count(),
-            1,
-            "movi.16b #0x5c must appear exactly once (not duplicated or rematted): {ws:#x?}"
-        );
-    }
-
-    #[test]
-    fn hoisted_vconsts_hoist_call_free_inner_loop_inside_call_outer_loop() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut m = Module::new(target);
-        let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
-        let ext_fn = m.declare_extern_func("parse_unicode_escape_stub", ext_sig.clone());
-        let fid = m.define_function(
-            "nested_vec_loop_with_outer_call",
-            Signature::new(
-                vec![TypeId::PTR, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Aapcs64,
-            ),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m.defined_func_mut(fid).unwrap();
-            let entry = f.create_block();
-            let outer_hdr = f.create_block();
-            let inner_pre = f.create_block();
-            let inner_hdr = f.create_block();
-            let inner_call_if = f.create_block();
-            let outer_call = f.create_block();
-            let exit = f.create_block();
-            let (ptr, len) = (f.params[0], f.params[1]);
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(entry);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c16 = fb.const_int(TypeId::I64, 16);
-            let c0_16 = fb.const_int(TypeId::I16, 0);
-            fb.jump(outer_hdr);
-
-            fb.switch_to_block(outer_hdr);
-            let (phi_o, oi) = fb.phi(TypeId::I64, &[(entry, c0)]);
-            let go_inner = fb.icmp(wz_ir::ICmpPred::Ult, oi, len);
-            fb.branch(go_inner, inner_pre, exit);
-
-            fb.switch_to_block(inner_pre);
-            fb.jump(inner_hdr);
-
-            // Call-free inner loop using 0x22 and 0x5c vector splats.
-            fb.switch_to_block(inner_hdr);
-            let (phi_i, i) = fb.phi(TypeId::I64, &[(inner_pre, oi)]);
-            let p = fb.ptr_offset(ptr, i);
-            let v = fb.load(p, TypeId::V128_I8, 1);
-            let cq = fb.const_int(TypeId::I8, 0x22);
-            let cb = fb.const_int(TypeId::I8, 0x5c);
-            let vq = fb.vec_splat(cq, TypeId::V128_I8);
-            let vb = fb.vec_splat(cb, TypeId::V128_I8);
-            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
-            let eq2 = fb.icmp(wz_ir::ICmpPred::Eq, v, vb);
-            let any = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, eq1, eq2);
-            let mm = fb.vec_movemask(any, TypeId::I16);
-            let ni = fb.binop(Opcode::Add, wz_ir::InstFlags::NONE, i, c16);
-            let mz = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
-            let oob = fb.icmp(wz_ir::ICmpPred::Uge, ni, len);
-            let done_inner = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, mz, oob);
-            fb.branch(done_inner, outer_call, inner_call_if);
-
-            fb.switch_to_block(inner_call_if);
-            fb.add_phi_incoming(phi_i, inner_call_if, ni);
-            fb.jump(inner_hdr);
-
-            // Outer-loop call (must NOT block hoisting out of the call-free inner loop!).
-            fb.switch_to_block(outer_call);
-            let esc_val = fb.call(ext_fn, &[ni], TypeId::I64, None, None).unwrap();
-            fb.add_phi_incoming(phi_o, outer_call, esc_val);
-            fb.jump(outer_hdr);
-
-            fb.switch_to_block(exit);
-            fb.ret(&[oi]);
-        }
-        let ctx = ModuleCtx {
-            func_syms: &[SymRef(0), SymRef(1)],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 2,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = ModuleInfo::new(&m, &ctx);
-        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
-            .expect("lower nested_vec_loop_with_outer_call");
-        let inner_hdr_m = lowered
-            .vcode
-            .blocks
-            .iter()
-            .position(|blk| {
-                lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                    .iter()
-                    .any(|vi| {
-                        matches!(
-                            vi.kind,
-                            MKind::Real(A64Inst::VecBinary {
-                                op: crate::enc::VecBinOp::Cmeq,
-                                ..
-                            })
-                        )
-                    })
-            })
-            .expect("inner_hdr block");
-        let inner_hdr_vconsts = lowered.vcode.insts[lowered.vcode.blocks[inner_hdr_m].start as usize
-            ..lowered.vcode.blocks[inner_hdr_m].end as usize]
-            .iter()
-            .filter(|vi| {
-                matches!(vi.kind, MKind::VConst { idx } if {
-                    let b = lowered.vcode.vconsts[idx as usize];
-                    b == [0x22; 16] || b == [0x5c; 16]
-                })
-            })
-            .count();
-        assert_eq!(
-            inner_hdr_vconsts, 0,
-            "0x22/0x5c must be hoisted out of the call-free inner loop despite the outer call"
-        );
-        let total_vconsts = lowered
-            .vcode
-            .insts
-            .iter()
-            .filter(|vi| {
-                matches!(vi.kind, MKind::VConst { idx } if {
-                    let b = lowered.vcode.vconsts[idx as usize];
-                    b == [0x22; 16] || b == [0x5c; 16]
-                })
-            })
-            .count();
-        assert_eq!(total_vconsts, 2, "expected exactly 1 hoisted VConst each for 0x22 and 0x5c");
-
-        // Negative guard: when a call sits INSIDE the inner loop itself (on a backedge path),
-        // neither 0x22 nor 0x5c may be hoisted above the call (kept out of hoisted_vconsts_plan).
-        let mut m_bad = Module::new(target);
-        let ext_bad = m_bad.declare_extern_func("inner_call_stub", ext_sig);
-        let fid_bad = m_bad.define_function(
-            "inner_loop_with_call_backedge",
-            Signature::new(
-                vec![TypeId::PTR, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Aapcs64,
-            ),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m_bad.defined_func_mut(fid_bad).unwrap();
-            let entry = f.create_block();
-            let hdr = f.create_block();
-            let call_arm = f.create_block();
-            let exit = f.create_block();
-            let (ptr, len) = (f.params[0], f.params[1]);
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(entry);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c16 = fb.const_int(TypeId::I64, 16);
-            let c0_16 = fb.const_int(TypeId::I16, 0);
-            fb.jump(hdr);
-            fb.switch_to_block(hdr);
-            let (phi_i, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
-            let p = fb.ptr_offset(ptr, i);
-            let v = fb.load(p, TypeId::V128_I8, 1);
-            let cq = fb.const_int(TypeId::I8, 0x22);
-            let vq = fb.vec_splat(cq, TypeId::V128_I8);
-            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
-            let mm = fb.vec_movemask(eq1, TypeId::I16);
-            let ni = fb.binop(Opcode::Add, wz_ir::InstFlags::NONE, i, c16);
-            let mz = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
-            fb.branch(mz, call_arm, exit);
-            fb.switch_to_block(call_arm);
-            let rv = fb.call(ext_bad, &[ni], TypeId::I64, None, None).unwrap();
-            fb.add_phi_incoming(phi_i, call_arm, rv);
-            fb.jump(hdr);
-            fb.switch_to_block(exit);
-            fb.ret(&[ni]);
-            let _ = len;
-        }
-        let mi_bad = ModuleInfo::new(&m_bad, &ctx);
-        let l_bad = lower_function_with_opt(&mi_bad, &m_bad.functions[0], OptLevel::Default)
-            .expect("lower inner_loop_with_call_backedge");
-        let entry_bad = &l_bad.vcode.blocks[0];
-        let hoisted_bad = l_bad.vcode.insts[entry_bad.start as usize..entry_bad.end as usize]
-            .iter()
-            .filter(|vi| {
-                matches!(vi.kind, MKind::VConst { idx } if l_bad.vcode.vconsts[idx as usize] == [0x22; 16])
-            })
-            .count();
-        assert_eq!(hoisted_bad, 0, "call on inner backedge must block VConst hoisting");
-    }
-
-    #[test]
-    fn hoisted_vconsts_allows_pure_inline_asm_and_blocks_impure_or_fixed_vec_asm() {
-        use wz_ir::{AsmData, AsmOperandKind, AsmOptions};
-
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let build_loop =
-            |template: &str, c_out: &str, c_in1: &str, c_in2: &str, clobbers: Vec<String>, options: AsmOptions| {
-                let mut m = Module::new(target);
-                let fid = m.define_function(
-                    "vec_asm_loop",
-                    Signature::new(
-                        vec![TypeId::PTR, TypeId::I64],
-                        vec![TypeId::I64],
-                        CallingConv::Aapcs64,
-                    ),
-                    Some(FunctionMeta::new(target.features)),
-                );
-                {
-                    let f = m.defined_func_mut(fid).unwrap();
-                    let entry = f.create_block();
-                    let hdr = f.create_block();
-                    let exit = f.create_block();
-                    let (ptr, len) = (f.params[0], f.params[1]);
-                    let mut fb = FunctionBuilder::new(f);
-                    fb.switch_to_block(entry);
-                    let c0 = fb.const_int(TypeId::I64, 0);
-                    let c16 = fb.const_int(TypeId::I64, 16);
-                    let c0_16 = fb.const_int(TypeId::I16, 0);
-                    fb.jump(hdr);
-
-                    fb.switch_to_block(hdr);
-                    let (phi_i, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
-                    let p = fb.ptr_offset(ptr, i);
-                    let v = fb.load(p, TypeId::V128_I8, 1);
-                    let cq = fb.const_int(TypeId::I8, 0x22);
-                    let vq = fb.vec_splat(cq, TypeId::V128_I8);
-                    let eq = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
-                    let reduced = fb
-                        .inline_asm(
-                            AsmData {
-                                template: template.to_string(),
-                                operands: vec![
-                                    AsmOperandKind::LateOut {
-                                        constraint: c_out.to_string(),
-                                        ty: TypeId::V128_I8,
-                                    },
-                                    AsmOperandKind::In {
-                                        constraint: c_in1.to_string(),
-                                        value: eq,
-                                    },
-                                    AsmOperandKind::In {
-                                        constraint: c_in2.to_string(),
-                                        value: v,
-                                    },
-                                ],
-                                clobbers,
-                                options,
-                            },
-                            TypeId::V128_I8,
-                        )
-                        .expect("inline_asm output");
-                    let mm = fb.vec_movemask(reduced, TypeId::I16);
-                    let ni = fb.binop(Opcode::Add, InstFlags::NONE, i, c16);
-                    let done = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
-                    let oob = fb.icmp(wz_ir::ICmpPred::Uge, ni, len);
-                    let stop = fb.binop(Opcode::Or, InstFlags::NONE, done, oob);
-                    fb.add_phi_incoming(phi_i, hdr, ni);
-                    fb.branch(stop, exit, hdr);
-
-                    fb.switch_to_block(exit);
-                    fb.ret(&[ni]);
-                }
-                let ctx = ModuleCtx {
-                    func_syms: &[SymRef(0)],
-                    data_syms: &[],
-                    extern_data: &[],
-                    first_free_sym: 1,
-                    pic: true,
-                    emit_debug: false,
-                    verify_regalloc: true,
-                    force_dwarf_unwind: false,
-                    patchable_min_prefix: 0,
-                    outline_size_opt: false,
-                };
-                let mi = ModuleInfo::new(&m, &ctx);
-                lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
-                    .expect("lower vec_asm_loop")
-            };
-        let has_hoisted_vconst = |lowered: &Lowered, byte: u8| -> bool {
-            let want = [byte; 16];
-            lowered.vcode.blocks.iter().any(|blk| {
-                blk.loop_depth == 0
-                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                        .iter()
-                        .any(|vi| {
-                            matches!(vi.kind, MKind::VConst { idx } if lowered.vcode.vconsts[idx as usize] == want)
-                        })
-            })
-        };
-        let pure_opts = AsmOptions {
-            pure_asm: true,
-            nomem: true,
-            nostack: true,
-            ..AsmOptions::default()
-        };
-
-        // Pure `umaxp.16b` with `vreg` operands and empty clobbers MUST allow hoisting `0x22`.
-        let ok = build_loop(
-            "umaxp {0:v}.16b, {1:v}.16b, {2:v}.16b",
-            "vreg",
-            "vreg",
-            "vreg",
-            Vec::new(),
-            pure_opts,
-        );
-        assert!(
-            has_hoisted_vconst(&ok, 0x22),
-            "pure nomem nostack vreg InlineAsm must not block VConst hoisting"
-        );
-
-        // Explicit vector clobber MUST block hoisting.
-        let clob = build_loop(
-            "umaxp {0:v}.16b, {1:v}.16b, {2:v}.16b",
-            "vreg",
-            "vreg",
-            "vreg",
-            vec!["v0".to_string()],
-            pure_opts,
-        );
-        assert!(
-            !has_hoisted_vconst(&clob, 0x22),
-            "InlineAsm with explicit vector clobber must block VConst hoisting"
-        );
-
-        // Fixed physical vector register constraints MUST block hoisting.
-        let fixed = build_loop(
-            "umaxp {0:v}.16b, {1:v}.16b, {2:v}.16b",
-            "v0",
-            "v1",
-            "v2",
-            Vec::new(),
-            pure_opts,
-        );
-        assert!(
-            !has_hoisted_vconst(&fixed, 0x22),
-            "InlineAsm with fixed physical vector register must block VConst hoisting"
-        );
-    }
-
-    #[test]
-    fn hoisted_imms_per_loop_swar_masks_hoist_in_call_free_loop_only() {
-        const MASK_20: u64 = 0x2020_2020_2020_2020;
-        const MASK_01: u64 = 0x0101_0101_0101_0101;
-        const MASK_5C: u64 = 0x5c5c_5c5c_5c5c_5c5c;
-        const MASK_7F: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut m = Module::new(target);
-        let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
-        let ext_fn = m.declare_extern_func("escape_helper", ext_sig);
-        let fid = m.define_function(
-            "per_loop_swar_hoist",
-            Signature::new(
-                vec![TypeId::I64, TypeId::I64, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Aapcs64,
-            ),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m.defined_func_mut(fid).unwrap();
-            let entry = f.create_block();
-            let call_pre = f.create_block();
-            let call_hdr = f.create_block();
-            let swar_pre = f.create_block();
-            let swar_hdr = f.create_block();
-            let exit = f.create_block();
-            let (flag, n, x) = (f.params[0], f.params[1], f.params[2]);
-            let mut fb = FunctionBuilder::new(f);
-
-            fb.switch_to_block(entry);
-            let z = fb.const_int(TypeId::I64, 0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let is_call = fb.icmp(ICmpPred::Eq, flag, z);
-            fb.branch(is_call, call_pre, swar_pre);
-
-            fb.switch_to_block(call_pre);
-            fb.jump(call_hdr);
-
-            // Sibling loop WITH a call: must NOT block SWAR hoisting in `swar_hdr`, and must
-            // NOT hoist its own `cost == 1` mask `MASK_7F`.
-            fb.switch_to_block(call_hdr);
-            let (p_ci, ci) = fb.phi(TypeId::I64, &[(call_pre, n)]);
-            let (p_ca, ca) = fb.phi(TypeId::I64, &[(call_pre, x)]);
-            let m7f = fb.const_int(TypeId::I64, u128::from(MASK_7F));
-            let s_c = fb.sub(ca, m7f);
-            let called = fb.call(ext_fn, &[s_c], TypeId::I64, None, None).unwrap();
-            let ci_n = fb.sub(ci, c1);
-            let ca_again = fb.icmp(ICmpPred::Ne, ci_n, z);
-            fb.add_phi_incoming(p_ci, call_hdr, ci_n);
-            fb.add_phi_incoming(p_ca, call_hdr, called);
-            fb.branch(ca_again, call_hdr, exit);
-
-            fb.switch_to_block(swar_pre);
-            fb.jump(swar_hdr);
-
-            // Call-free SWAR loop using `MASK_20`, `MASK_01`, `MASK_5C` (all MUST hoist to `swar_pre`).
-            fb.switch_to_block(swar_hdr);
-            let (p_si, si) = fb.phi(TypeId::I64, &[(swar_pre, n)]);
-            let (p_sa, sa) = fb.phi(TypeId::I64, &[(swar_pre, x)]);
-            let m20 = fb.const_int(TypeId::I64, u128::from(MASK_20));
-            let m01 = fb.const_int(TypeId::I64, u128::from(MASK_01));
-            let m5c = fb.const_int(TypeId::I64, u128::from(MASK_5C));
-            let t1 = fb.sub(sa, m20);
-            let t2 = fb.add(t1, m01);
-            let t3 = fb.binop(Opcode::Xor, InstFlags::NONE, t2, m5c);
-            let si_n = fb.sub(si, c1);
-            let sw_again = fb.icmp(ICmpPred::Ne, si_n, z);
-            fb.add_phi_incoming(p_si, swar_hdr, si_n);
-            fb.add_phi_incoming(p_sa, swar_hdr, t3);
-            fb.branch(sw_again, swar_hdr, exit);
-
-            fb.switch_to_block(exit);
-            let (_, ret_v) = fb.phi(TypeId::I64, &[(call_hdr, called), (swar_hdr, t3)]);
-            fb.ret(&[ret_v]);
-        }
-        let ctx = ModuleCtx {
-            func_syms: &[SymRef(0), SymRef(1)],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 2,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = ModuleInfo::new(&m, &ctx);
-        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
-            .expect("lower per_loop_swar_hoist");
-        let block_consts = |blk: &crate::vcode::VBlock| -> Vec<u64> {
-            lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                .iter()
-                .filter_map(|vi| match vi.kind {
-                    MKind::Const { bits } => Some(bits),
-                    _ => None,
-                })
-                .collect()
-        };
-        let swar_hdr_consts: Vec<u64> = lowered
-            .vcode
-            .blocks
-            .iter()
-            .filter(|blk| {
-                blk.loop_depth > 0
-                    && !lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                        .iter()
-                        .any(|vi| matches!(vi.kind, MKind::Call { .. }))
-            })
-            .flat_map(block_consts)
-            .collect();
-        for mask in [MASK_20, MASK_01, MASK_5C] {
-            assert!(
-                !swar_hdr_consts.contains(&mask),
-                "SWAR mask {mask:#x} must hoist out of call-free loop: {swar_hdr_consts:?}"
-            );
-        }
-        let pre_consts: Vec<u64> = lowered
-            .vcode
-            .blocks
-            .iter()
-            .filter(|blk| blk.loop_depth == 0)
-            .flat_map(block_consts)
-            .collect();
-        assert!(
-            !pre_consts.contains(&MASK_7F),
-            "cost-1 MASK_7F in call-containing loop must NOT hoist: {pre_consts:?}"
-        );
-    }
-
-    #[test]
-    fn hoisted_vconsts_sibling_loops_and_intrablock_dedup() {
-        use wz_ir::{AsmData, AsmOperandKind, AsmOptions};
-
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut m = Module::new(target);
-        let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
-        let ext_fn = m.declare_extern_func("escape_vec_stub", ext_sig);
-        let fid = m.define_function(
-            "sibling_vec_loops_hoist",
-            Signature::new(
-                vec![TypeId::PTR, TypeId::I64, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::Aapcs64,
-            ),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m.defined_func_mut(fid).unwrap();
-            let entry = f.create_block();
-            let call_pre = f.create_block();
-            let call_hdr = f.create_block();
-            let fast_pre = f.create_block();
-            let fast_hdr = f.create_block();
-            let exit = f.create_block();
-            let (ptr, len, flag) = (f.params[0], f.params[1], f.params[2]);
-            let mut fb = FunctionBuilder::new(f);
-
-            fb.switch_to_block(entry);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c16 = fb.const_int(TypeId::I64, 16);
-            let c32 = fb.const_int(TypeId::I64, 32);
-            let c0_16 = fb.const_int(TypeId::I16, 0);
-            let go_call = fb.icmp(ICmpPred::Eq, flag, c0);
-            fb.branch(go_call, call_pre, fast_pre);
-
-            // Sibling loop 1: WITH a call (must NOT hoist 0x22 or 0x5c into `call_pre`).
-            fb.switch_to_block(call_pre);
-            fb.jump(call_hdr);
-            fb.switch_to_block(call_hdr);
-            let (p_ci, ci) = fb.phi(TypeId::I64, &[(call_pre, c0)]);
-            let cp = fb.ptr_offset(ptr, ci);
-            let cv = fb.load(cp, TypeId::V128_I8, 1);
-            let cq1 = fb.const_int(TypeId::I8, 0x22);
-            let cvq1 = fb.vec_splat(cq1, TypeId::V128_I8);
-            let ceq1 = fb.icmp(ICmpPred::Eq, cv, cvq1);
-            let cmm1 = fb.vec_movemask(ceq1, TypeId::I16);
-            let cmm64 = fb.cast(Opcode::ZExt, cmm1, TypeId::I64);
-            let crv = fb.call(ext_fn, &[cmm64], TypeId::I64, None, None).unwrap();
-            let cni = fb.add(ci, c16);
-            let cdone = fb.icmp(ICmpPred::Uge, cni, len);
-            fb.add_phi_incoming(p_ci, call_hdr, cni);
-            fb.branch(cdone, exit, call_hdr);
-
-            // Sibling loop 2: call-free 32B scan using 0x22 twice and 0x5c twice (BOTH must hoist
-            // into `fast_pre` and leave 0 VConst instructions inside `fast_hdr`).
-            fb.switch_to_block(fast_pre);
-            fb.jump(fast_hdr);
-            fb.switch_to_block(fast_hdr);
-            let (p_fi, fi) = fb.phi(TypeId::I64, &[(fast_pre, c0)]);
-            let fp0 = fb.ptr_offset(ptr, fi);
-            let fp1 = fb.ptr_offset(fp0, c16);
-            let fv0 = fb.load(fp0, TypeId::V128_I8, 1);
-            let fv1 = fb.load(fp1, TypeId::V128_I8, 1);
-            let q = fb.const_int(TypeId::I8, 0x22);
-            let bs = fb.const_int(TypeId::I8, 0x5c);
-            let vq_a = fb.vec_splat(q, TypeId::V128_I8);
-            let vq_b = fb.vec_splat(q, TypeId::V128_I8);
-            let vb_a = fb.vec_splat(bs, TypeId::V128_I8);
-            let vb_b = fb.vec_splat(bs, TypeId::V128_I8);
-            let eq0_q = fb.icmp(ICmpPred::Eq, fv0, vq_a);
-            let eq0_b = fb.icmp(ICmpPred::Eq, fv0, vb_a);
-            let m0 = fb.binop(Opcode::Or, InstFlags::NONE, eq0_q, eq0_b);
-            let eq1_q = fb.icmp(ICmpPred::Eq, fv1, vq_b);
-            let eq1_b = fb.icmp(ICmpPred::Eq, fv1, vb_b);
-            let m1 = fb.binop(Opcode::Or, InstFlags::NONE, eq1_q, eq1_b);
-            let both = fb.binop(Opcode::Or, InstFlags::NONE, m0, m1);
-            let mm = fb.vec_movemask(both, TypeId::I16);
-            let fni = fb.add(fi, c32);
-            let hit = fb.icmp(ICmpPred::Ne, mm, c0_16);
-            let oob = fb.icmp(ICmpPred::Uge, fni, len);
-            let stop = fb.binop(Opcode::Or, InstFlags::NONE, hit, oob);
-            fb.add_phi_incoming(p_fi, fast_hdr, fni);
-            fb.branch(stop, exit, fast_hdr);
-
-            fb.switch_to_block(exit);
-            let (_, ret_v) = fb.phi(TypeId::I64, &[(call_hdr, crv), (fast_hdr, fni)]);
-            fb.ret(&[ret_v]);
-        }
-        let ctx = ModuleCtx {
-            func_syms: &[SymRef(0), SymRef(1)],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 2,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = ModuleInfo::new(&m, &ctx);
-        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
-            .expect("lower sibling_vec_loops_hoist");
-        let count_blk = |blk: &crate::vcode::VBlock, byte: u8| {
-            lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                .iter()
-                .filter(|vi| {
-                    matches!(vi.kind, MKind::VConst { idx } if lowered.vcode.vconsts[idx as usize] == [byte; 16])
-                })
-                .count()
-        };
-        let fast_hdr_blk = lowered
-            .vcode
-            .blocks
-            .iter()
-            .find(|blk| {
-                blk.loop_depth > 0
-                    && !lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                        .iter()
-                        .any(|vi| matches!(vi.kind, MKind::Call { .. }))
-            })
-            .expect("fast_hdr block");
-        assert_eq!(count_blk(fast_hdr_blk, 0x22), 0, "0x22 must hoist out of call-free sibling loop");
-        assert_eq!(count_blk(fast_hdr_blk, 0x5c), 0, "0x5c must hoist out of call-free sibling loop");
-        let call_hdr_blk = lowered
-            .vcode
-            .blocks
-            .iter()
-            .find(|blk| {
-                blk.loop_depth > 0
-                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
-                        .iter()
-                        .any(|vi| matches!(vi.kind, MKind::Call { .. }))
-            })
-            .expect("call_hdr block");
-        assert_eq!(count_blk(call_hdr_blk, 0x22), 1, "0x22 in call-containing sibling loop stays inside loop");
-
-        // Intra-block dedup: 0x22 twice with pure asm between -> 1 VConst; with clobbering asm -> 2 VConsts.
-        let build_dedup = |clobbers: Vec<String>| -> usize {
-            let mut dm = Module::new(target);
-            let dfid = dm.define_function(
-                "vconst_asm_dedup",
-                Signature::new(vec![TypeId::V128_I8], vec![TypeId::V128_I8], CallingConv::Aapcs64),
-                Some(FunctionMeta::new(target.features)),
-            );
-            {
-                let f = dm.defined_func_mut(dfid).unwrap();
-                let b0 = f.create_block();
-                let v = f.params[0];
-                let mut fb = FunctionBuilder::new(f);
-                fb.switch_to_block(b0);
-                let pat = [0x22u8; 16];
-                let k1 = fb.const_vec(TypeId::V128_I8, &pat);
-                let t1 = fb.add(v, k1);
-                let t2 = fb
-                    .inline_asm(
-                        AsmData {
-                            template: "umaxp ${0:v}.16b, ${1:v}.16b, ${1:v}.16b".to_owned(),
-                            operands: vec![
-                                AsmOperandKind::LateOut {
-                                    constraint: "vreg".to_owned(),
-                                    ty: TypeId::V128_I8,
-                                },
-                                AsmOperandKind::In {
-                                    constraint: "vreg".to_owned(),
-                                    value: t1,
-                                },
-                            ],
-                            clobbers,
-                            options: AsmOptions {
-                                pure_asm: true,
-                                nomem: true,
-                                nostack: true,
-                                ..AsmOptions::default()
-                            },
-                        },
-                        TypeId::V128_I8,
-                    )
-                    .unwrap();
-                let k2 = fb.const_vec(TypeId::V128_I8, &pat);
-                let out = fb.add(t2, k2);
-                fb.ret(&[out]);
-            }
-            let dmi = ModuleInfo::new(&dm, &ModuleCtx {
-                func_syms: &[SymRef(0)],
-                data_syms: &[],
-                extern_data: &[],
-                first_free_sym: 1,
-                pic: true,
-                emit_debug: false,
-                verify_regalloc: false,
-                force_dwarf_unwind: false,
-                patchable_min_prefix: 0,
-                outline_size_opt: false,
-            });
-            let dl = lower_function_with_opt(&dmi, &dm.functions[0], OptLevel::Default).unwrap();
-            dl.vcode
-                .insts
-                .iter()
-                .filter(|vi| {
-                    matches!(vi.kind, MKind::VConst { idx } if dl.vcode.vconsts[idx as usize] == [0x22u8; 16])
-                })
-                .count()
-        };
-        assert_eq!(build_dedup(Vec::new()), 1, "pure vreg asm must preserve intra-block VConst cache");
-        assert_eq!(
-            build_dedup(vec!["v0".to_owned()]),
-            2,
-            "vec-clobbering asm must invalidate intra-block VConst cache"
-        );
-    }
+    mod tests_ext;
 }

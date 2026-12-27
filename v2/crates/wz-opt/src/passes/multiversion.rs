@@ -29,7 +29,8 @@ use crate::passes::sccp::SccpPass;
 use crate::passes::simd_loop_vec::{
     SimdLoopVecPass, can_vectorize_simd_loop_v3, run_simd_loop_vec_on_v3_clone,
 };
-use crate::passes::util::operand_pool_span;
+use crate::passes::util::{const_int_of, operand_pool_span, replace_use_in_inst};
+use crate::passes::x86_vec_ext::{X86VecExtPass, can_vectorize_x86_ext};
 use crate::pipeline::{
     AnalysisCache, FunctionAnalysisCache, FunctionPass, ModulePass, OptPipelineConfig,
     PreservedAnalyses, TargetCostModel,
@@ -97,7 +98,8 @@ impl ModulePass for MultiversionX86Pass {
             let mut fc = FunctionAnalysisCache::new();
             let wants_v3 = can_vectorize_prefix_scan(f, Some(module), &v3_cfg, &mut fc)
                 || can_vectorize_byte_reduction(f, Some(module), &v3_cfg, &mut fc)
-                || can_vectorize_scan_unroll(f, Some(module), &v3_cfg, &mut fc);
+                || can_vectorize_scan_unroll(f, Some(module), &v3_cfg, &mut fc)
+                || can_vectorize_x86_ext(f, Some(module), &v3_cfg, &mut fc);
             if wants_v3 {
                 candidates.push(f.id);
             }
@@ -138,9 +140,12 @@ impl ModulePass for MultiversionX86Pass {
             v3_cache.invalidate(p2);
             let p3 = ScanUnrollPass.run(&mut v3_fn, Some(module), &v3_cfg, &mut v3_cache)?;
             v3_cache.invalidate(p3);
+            let p3b = X86VecExtPass.run(&mut v3_fn, Some(module), &v3_cfg, &mut v3_cache)?;
+            v3_cache.invalidate(p3b);
             if p1 == PreservedAnalyses::ALL
                 && p2 == PreservedAnalyses::ALL
                 && p3 == PreservedAnalyses::ALL
+                && p3b == PreservedAnalyses::ALL
             {
                 continue;
             }
@@ -149,8 +154,20 @@ impl ModulePass for MultiversionX86Pass {
             v3_cache.invalidate(p4);
             let p5 = GvnPass.run(&mut v3_fn, None, &v3_cfg, &mut v3_cache)?;
             v3_cache.invalidate(p5);
+            if prune_dead_avx2_tails(&mut v3_fn) {
+                v3_fn.recompute_cfg();
+                v3_cache.invalidate(PreservedAnalyses::NONE);
+            }
+            let p5b = SccpPass.run(&mut v3_fn, None, &v3_cfg, &mut v3_cache)?;
+            v3_cache.invalidate(p5b);
             let p6 = CfgSimplifyPass.run(&mut v3_fn, None, &v3_cfg, &mut v3_cache)?;
             v3_cache.invalidate(p6);
+            if prune_dead_avx2_tails(&mut v3_fn) {
+                v3_fn.recompute_cfg();
+                v3_cache.invalidate(PreservedAnalyses::NONE);
+                let p6b = CfgSimplifyPass.run(&mut v3_fn, None, &v3_cfg, &mut v3_cache)?;
+                v3_cache.invalidate(p6b);
+            }
             let p7 = DseAdcePass.run(&mut v3_fn, None, &v3_cfg, &mut v3_cache)?;
             v3_cache.invalidate(p7);
             v3_fn.recompute_cfg();
@@ -914,530 +931,501 @@ fn emit_void(
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use wz_ir::{
-        DataSection, ICmpPred, InstFlags, InterpConfig, InterpStatus, InterpValue, LaneType,
-        Module, ModuleBuilder, Opcode, TargetSpec, TypeId, VecWidth, verify_module,
-    };
-    use wz_target::{CallingConv, CpuFeatures, OptLevel, X86_64Features};
+#[inline]
+fn const_u128(func: &Function, v: ValueId) -> Option<u128> {
+    const_int_of(func, v).map(|(c, _)| c)
+}
 
-    use super::*;
-    use crate::pipeline::{AnalysisCache, FunctionAnalysisCache, OptPipelineConfig};
-
-    fn x86_portable_target() -> TargetSpec {
-        TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap()
-    }
-
-    fn i16_bytes(vals: &[i16]) -> Vec<u8> {
-        vals.iter().flat_map(|x| x.to_le_bytes()).collect()
-    }
-
-    fn func_has_inst(
-        m: &Module,
-        fn_name: &str,
-        pred: impl Fn(&Function, &Inst) -> bool,
-    ) -> bool {
-        let f = m
-            .functions
-            .iter()
-            .find(|f| f.name == fn_name)
-            .unwrap_or_else(|| panic!("missing function {fn_name}"));
-        f.insts.iter().any(|inst| pred(f, inst))
-    }
-
-    fn run_mv_then_simd(m: &mut Module, cfg: &OptPipelineConfig) -> PreservedAnalyses {
-        let mut analyses = AnalysisCache::new();
-        let mv_pres = MultiversionX86SimdLoopsPass
-            .run(m, cfg, &mut analyses, None)
-            .unwrap();
-        let n_funcs = m.functions.len();
-        for idx in 0..n_funcs {
-            let mut fc = FunctionAnalysisCache::new();
-            let mut f = m.functions[idx].clone();
-            SimdLoopVecPass
-                .run(&mut f, Some(m), cfg, &mut fc)
-                .unwrap();
-            m.functions[idx] = f;
+fn compute_known_low_zeros(func: &Function) -> Vec<u32> {
+    let nvals = func.values.len();
+    let mut zeros = vec![0u32; nvals];
+    // Greatest-fixed-point initialization: pure integer values & phis start at TOP (`bits`),
+    // while params, loads, calls, and unknown ops start at BOTTOM (`0`).
+    for (vi, meta) in func.values.iter().enumerate() {
+        if !meta.flags.contains(ValueFlags::IS_PARAM) && meta.def != u32::MAX {
+            let inst = func.insts[meta.def as usize];
+            if matches!(
+                inst.op,
+                Opcode::ConstInt
+                    | Opcode::ConstZero
+                    | Opcode::Shl
+                    | Opcode::Mul
+                    | Opcode::And
+                    | Opcode::Add
+                    | Opcode::Sub
+                    | Opcode::Or
+                    | Opcode::Xor
+                    | Opcode::ZExt
+                    | Opcode::SExt
+                    | Opcode::Phi
+            ) {
+                zeros[vi] = meta.ty.int_bits().unwrap_or(0) as u32;
+            }
         }
-        mv_pres
     }
-
-    #[test]
-    fn multiversion_simd_loops_clones_wide_reduce_to_v3_and_keeps_sse2_fallback() {
-        let target = x86_portable_target();
-        let vs: Vec<i16> = (0..128).map(|i| ((i * 37) % 600) as i16 - 200).collect();
-        let ws: Vec<i16> = (0..128).map(|i| ((i * 19) % 240) as i16 - 120).collect();
-
-        let mut mb = ModuleBuilder::new(target);
-        let d_v = mb.add_data("v", 2, DataSection::Rodata, i16_bytes(&vs));
-        let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&ws));
-        let k = mb.declare_function(
-            "screlu_eval",
-            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(k);
-            let vp = fb.param(0);
-            let wp = fb.param(1);
-            let len = fb.param(2);
-            let ph = fb.create_block();
-            let hdr = fb.create_block();
-            let body = fb.create_block();
-            let exit = fb.create_block();
-            fb.switch_to_block(ph);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let s0 = fb.const_int(TypeId::I32, 0);
-            let lo = fb.const_int(TypeId::I16, 0);
-            let hi = fb.const_int(TypeId::I16, 255);
-            fb.jump(hdr);
-            fb.switch_to_block(hdr);
-            let (iv_id, iv) = fb.phi(TypeId::I64, &[(ph, c0)]);
-            let (acc_id, acc) = fb.phi(TypeId::I32, &[(ph, s0)]);
-            let cond = fb.icmp(ICmpPred::Ult, iv, len);
-            fb.branch(cond, body, exit);
-            fb.switch_to_block(body);
-            let off = fb.binop(Opcode::Shl, InstFlags::NONE, iv, c1);
-            let pv = fb.ptr_offset(vp, off);
-            let vv = fb.load(pv, TypeId::I16, 2);
-            let pw = fb.ptr_offset(wp, off);
-            let wv = fb.load(pw, TypeId::I16, 2);
-            let c_hi = fb.icmp(ICmpPred::Slt, vv, hi);
-            let t_hi = fb.select(c_hi, vv, hi);
-            let c_lo = fb.icmp(ICmpPred::Slt, vv, lo);
-            let x = fb.select(c_lo, lo, t_hi);
-            let xw = fb.binop(Opcode::Mul, InstFlags::NONE, x, wv);
-            let xw32 = fb.cast(Opcode::SExt, xw, TypeId::I32);
-            let x32 = fb.cast(Opcode::SExt, x, TypeId::I32);
-            let prod = fb.binop(Opcode::Mul, InstFlags::NONE, xw32, x32);
-            let acc_next = fb.binop(Opcode::Add, InstFlags::NONE, acc, prod);
-            let iv_next = fb.binop(Opcode::Add, InstFlags::NONE, iv, c1);
-            fb.jump(hdr);
-            fb.add_phi_incoming(iv_id, body, iv_next);
-            fb.add_phi_incoming(acc_id, body, acc_next);
-            fb.switch_to_block(exit);
-            fb.ret(&[acc]);
-            fb.finish();
-        }
-        let entry = mb.declare_function("main", vec![], vec![TypeId::I32], CallingConv::C);
-        {
-            let mut fb = mb.build_function(entry);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let pv = fb.addr_of_data(d_v);
-            let pw = fb.addr_of_data(d_w);
-            let cn = fb.const_int(TypeId::I64, 128);
-            let r = fb.call(k, &[pv, pw, cn], TypeId::I32, None, None).unwrap();
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        let mut m = mb.finish();
-        let expected = wz_ir::Interpreter::new(&m, InterpConfig::default())
-            .run(entry, &[])
-            .unwrap()
-            .status;
-
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let pres = run_mv_then_simd(&mut m, &cfg);
-        assert_ne!(pres, PreservedAnalyses::ALL);
-        verify_module(&m).expect("verify_module clean");
-
-        // Shared CPUID state + probe created, `.__wz_v3` clone created, NO `.__wz_v2` clone!
-        assert!(m.data_objects.iter().any(|d| d.name == V3_STATE_NAME));
-        assert!(m.functions.iter().any(|f| f.name == V3_PROBE_NAME));
-        assert!(m.functions.iter().any(|f| f.name == "screlu_eval.__wz_v3"));
-        assert!(!m.functions.iter().any(|f| f.name == "screlu_eval.__wz_v2"));
-
-        // `.__wz_v3` clone has AVX2 `V256(I32)` `VecSDot` and `x86_64_v3` features.
-        let v3_fn = m
-            .functions
-            .iter()
-            .find(|f| f.name == "screlu_eval.__wz_v3")
-            .unwrap();
-        assert!(matches!(
-            v3_fn.meta.target_features,
-            CpuFeatures::X86_64(f) if f.supports_avx2()
-        ));
-        assert!(func_has_inst(&m, "screlu_eval.__wz_v3", |f, inst| {
-            inst.op == Opcode::VecSDot
-                && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V256, LaneType::I32))
-        }));
-
-        // Original entry function has SSE2 `V128(I32)` `VecSDot` fallback (and no `V256`).
-        assert!(func_has_inst(&m, "screlu_eval", |f, inst| {
-            inst.op == Opcode::VecSDot
-                && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V128, LaneType::I32))
-        }));
-        assert!(!func_has_inst(&m, "screlu_eval", |f, inst| {
-            inst.result.is_valid()
-                && f.value_type(inst.result)
-                    .and_then(|t| t.vec_info())
-                    .is_some_and(|(w, _, _)| w == VecWidth::V256)
-        }));
-
-        // Interpreter executes baseline fallback path (`probe -> 1`) bit-exact!
-        let got_sse2 = wz_ir::Interpreter::new(&m, InterpConfig::default())
-            .run(entry, &[])
-            .unwrap()
-            .status;
-        assert_eq!(got_sse2, expected);
-
-        // Also execute via the `x86-64-v3` dispatch path by seeding `__wz_x86_64_v3_state = 3`!
-        let mut m_v3 = m.clone();
-        let state_obj = m_v3
-            .data_objects
-            .iter_mut()
-            .find(|d| d.name == V3_STATE_NAME)
-            .unwrap();
-        state_obj.bytes = 3u32.to_le_bytes().to_vec();
-        let got_v3 = wz_ir::Interpreter::new(&m_v3, InterpConfig::default())
-            .run(entry, &[])
-            .unwrap()
-            .status;
-        assert_eq!(got_v3, expected);
-    }
-
-    #[test]
-    fn multiversion_simd_loops_clones_elem_map_and_skips_static_avx2() {
-        let target = x86_portable_target();
-        let a: Vec<i16> = (0..96).map(|i| (i * 5 - 100) as i16).collect();
-        let b: Vec<i16> = (0..96).map(|i| (i * 3 + 7) as i16).collect();
-        let dst = vec![0i16; 96];
-
-        let mut mb = ModuleBuilder::new(target);
-        let d_dst = mb.add_data("dst", 2, DataSection::Data, i16_bytes(&dst));
-        let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&a));
-        let d_b = mb.add_data("b", 2, DataSection::Rodata, i16_bytes(&b));
-        let k = mb.declare_function(
-            "vec_add",
-            vec![TypeId::PTR, TypeId::PTR, TypeId::PTR, TypeId::I64],
-            vec![],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(k);
-            let dp = fb.param(0);
-            let ap = fb.param(1);
-            let bp = fb.param(2);
-            let len = fb.param(3);
-            let ph = fb.create_block();
-            let hdr = fb.create_block();
-            let body = fb.create_block();
-            let exit = fb.create_block();
-            fb.switch_to_block(ph);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            fb.jump(hdr);
-            fb.switch_to_block(hdr);
-            let (iv_id, iv) = fb.phi(TypeId::I64, &[(ph, c0)]);
-            let cond = fb.icmp(ICmpPred::Ult, iv, len);
-            fb.branch(cond, body, exit);
-            fb.switch_to_block(body);
-            let off = fb.binop(Opcode::Shl, InstFlags::NONE, iv, c1);
-            let pa = fb.ptr_offset(ap, off);
-            let va = fb.load(pa, TypeId::I16, 2);
-            let pb = fb.ptr_offset(bp, off);
-            let vb = fb.load(pb, TypeId::I16, 2);
-            let s = fb.binop(Opcode::Add, InstFlags::NONE, va, vb);
-            let pd = fb.ptr_offset(dp, off);
-            fb.store(pd, s, 2);
-            let iv_next = fb.binop(Opcode::Add, InstFlags::NONE, iv, c1);
-            fb.jump(hdr);
-            fb.add_phi_incoming(iv_id, body, iv_next);
-            fb.switch_to_block(exit);
-            fb.ret(&[]);
-            fb.finish();
-        }
-        let entry = mb.declare_function("main", vec![], vec![TypeId::I16], CallingConv::C);
-        {
-            let mut fb = mb.build_function(entry);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let pd = fb.addr_of_data(d_dst);
-            let pa = fb.addr_of_data(d_a);
-            let pb = fb.addr_of_data(d_b);
-            let cn = fb.const_int(TypeId::I64, 96);
-            let _ = fb.call(k, &[pd, pa, pb, cn], TypeId::VOID, None, None);
-            let c95 = fb.const_int(TypeId::I64, 95 * 2);
-            let p95 = fb.ptr_offset(pd, c95);
-            let last = fb.load(p95, TypeId::I16, 2);
-            fb.ret(&[last]);
-            fb.finish();
-        }
-        let orig_m = mb.finish();
-
-        // 1. Portable baseline x86-64: clones `vec_add.__wz_v3` (V256) + keeps `vec_add` (V128).
-        let mut m = orig_m.clone();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let pres = run_mv_then_simd(&mut m, &cfg);
-        assert_ne!(pres, PreservedAnalyses::ALL);
-        verify_module(&m).expect("verify_module clean");
-        assert!(func_has_inst(&m, "vec_add.__wz_v3", |f, inst| {
-            inst.op == Opcode::Add
-                && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V256, LaneType::I16))
-        }));
-        assert!(func_has_inst(&m, "vec_add", |f, inst| {
-            inst.op == Opcode::Add
-                && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V128, LaneType::I16))
-        }));
-        let res = wz_ir::Interpreter::new(&m, InterpConfig::default())
-            .run(entry, &[])
-            .unwrap()
-            .status;
-        assert_eq!(
-            res,
-            InterpStatus::Returned(vec![InterpValue::int(
-                a[95].wrapping_add(b[95]) as u16 as u128,
-                16
-            )])
-        );
-
-        // 2. Static AVX2 target: `MultiversionX86SimdLoopsPass` must be a complete no-op.
-        let mut avx2_target = target;
-        avx2_target.features = CpuFeatures::X86_64(X86_64Features::x86_64_v3());
-        let mut m_static = orig_m;
-        m_static.target = avx2_target;
-        let cfg_static = OptPipelineConfig::for_level(OptLevel::Aggressive, avx2_target);
-        let mut analyses = AnalysisCache::new();
-        let p_static = MultiversionX86SimdLoopsPass
-            .run(&mut m_static, &cfg_static, &mut analyses, None)
-            .unwrap();
-        assert_eq!(p_static, PreservedAnalyses::ALL);
-        assert!(!m_static.functions.iter().any(|f| f.name.ends_with(V3_FUNC_SUFFIX)));
-    }
-
-    #[test]
-    fn multiversion_simd_loops_upgrades_preexisting_v3_clone_without_double_cloning() {
-        let target = x86_portable_target();
-        let mut mb = ModuleBuilder::new(target);
-        let k = mb.declare_function(
-            "mixed.__wz_v3",
-            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
-            vec![],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(k);
-            let dp = fb.param(0);
-            let sp = fb.param(1);
-            let len = fb.param(2);
-            let ph = fb.create_block();
-            let hdr = fb.create_block();
-            let body = fb.create_block();
-            let exit = fb.create_block();
-            fb.switch_to_block(ph);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let c7 = fb.const_int(TypeId::I16, 7);
-            fb.jump(hdr);
-            fb.switch_to_block(hdr);
-            let (iv_id, iv) = fb.phi(TypeId::I64, &[(ph, c0)]);
-            let cond = fb.icmp(ICmpPred::Ult, iv, len);
-            fb.branch(cond, body, exit);
-            fb.switch_to_block(body);
-            let off = fb.binop(Opcode::Shl, InstFlags::NONE, iv, c1);
-            let ps = fb.ptr_offset(sp, off);
-            let v = fb.load(ps, TypeId::I16, 2);
-            let r = fb.binop(Opcode::Add, InstFlags::NONE, v, c7);
-            let pd = fb.ptr_offset(dp, off);
-            fb.store(pd, r, 2);
-            let iv_next = fb.binop(Opcode::Add, InstFlags::NONE, iv, c1);
-            fb.jump(hdr);
-            fb.add_phi_incoming(iv_id, body, iv_next);
-            fb.switch_to_block(exit);
-            fb.ret(&[]);
-            fb.finish();
-        }
-        let mut m = mb.finish();
-        m.functions[0].meta.target_features = CpuFeatures::X86_64(X86_64Features::x86_64_v3());
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut analyses = AnalysisCache::new();
-        let pres = MultiversionX86SimdLoopsPass
-            .run(&mut m, &cfg, &mut analyses, None)
-            .unwrap();
-        assert_ne!(pres, PreservedAnalyses::ALL);
-        verify_module(&m).expect("verify_module clean");
-        assert_eq!(m.functions.len(), 1, "must upgrade in-place without double-cloning");
-        assert!(func_has_inst(&m, "mixed.__wz_v3", |f, inst| {
-            inst.op == Opcode::Add
-                && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V256, LaneType::I16))
-        }));
-    }
-
-    #[test]
-    fn multiversion_simd_loops_supports_two_return_scalar_pairs_with_few_and_many_params() {
-        let target = x86_portable_target();
-        let vs: Vec<i16> = (0..128).map(|i| ((i * 37) % 600) as i16 - 200).collect();
-        let w0s: Vec<i16> = (0..128).map(|i| ((i * 19) % 240) as i16 - 120).collect();
-        let w1s: Vec<i16> = (0..128).map(|i| ((i * 23) % 240) as i16 - 110).collect();
-
-        // Test both <= 6 params (4 params) and > 6 params (7 params: extra biases b0, b1, scale).
-        for &(extra_params, fn_name) in &[(false, "eval_pair_4p"), (true, "eval_pair_7p")] {
-            let mut mb = ModuleBuilder::new(target);
-            let d_v = mb.add_data("v", 2, DataSection::Rodata, i16_bytes(&vs));
-            let d_w0 = mb.add_data("w0", 2, DataSection::Rodata, i16_bytes(&w0s));
-            let d_w1 = mb.add_data("w1", 2, DataSection::Rodata, i16_bytes(&w1s));
-            let params = if extra_params {
-                vec![
-                    TypeId::PTR,
-                    TypeId::PTR,
-                    TypeId::PTR,
-                    TypeId::I64,
-                    TypeId::I32,
-                    TypeId::I32,
-                    TypeId::I32,
-                ]
-            } else {
-                vec![TypeId::PTR, TypeId::PTR, TypeId::PTR, TypeId::I64]
-            };
-            let k = mb.declare_function(
-                fn_name,
-                params,
-                vec![TypeId::I32, TypeId::I32],
-                CallingConv::Rust,
-            );
-            {
-                let mut fb = mb.build_function(k);
-                let vp = fb.param(0);
-                let w0p = fb.param(1);
-                let w1p = fb.param(2);
-                let len = fb.param(3);
-                let ph = fb.create_block();
-                let hdr = fb.create_block();
-                let body = fb.create_block();
-                let exit = fb.create_block();
-                fb.switch_to_block(ph);
-                let c0 = fb.const_int(TypeId::I64, 0);
-                let c1 = fb.const_int(TypeId::I64, 1);
-                let s0 = fb.const_int(TypeId::I32, 0);
-                let lo = fb.const_int(TypeId::I16, 0);
-                let hi = fb.const_int(TypeId::I16, 255);
-                fb.jump(hdr);
-                fb.switch_to_block(hdr);
-                let (iv_id, iv) = fb.phi(TypeId::I64, &[(ph, c0)]);
-                let (a0_id, a0) = fb.phi(TypeId::I32, &[(ph, s0)]);
-                let (a1_id, a1) = fb.phi(TypeId::I32, &[(ph, s0)]);
-                let cond = fb.icmp(ICmpPred::Ult, iv, len);
-                fb.branch(cond, body, exit);
-                fb.switch_to_block(body);
-                let off = fb.binop(Opcode::Shl, InstFlags::NONE, iv, c1);
-                let pv = fb.ptr_offset(vp, off);
-                let vv = fb.load(pv, TypeId::I16, 2);
-                let pw0 = fb.ptr_offset(w0p, off);
-                let wv0 = fb.load(pw0, TypeId::I16, 2);
-                let pw1 = fb.ptr_offset(w1p, off);
-                let wv1 = fb.load(pw1, TypeId::I16, 2);
-                let c_hi = fb.icmp(ICmpPred::Slt, vv, hi);
-                let t_hi = fb.select(c_hi, vv, hi);
-                let c_lo = fb.icmp(ICmpPred::Slt, vv, lo);
-                let x = fb.select(c_lo, lo, t_hi);
-                let x32 = fb.cast(Opcode::SExt, x, TypeId::I32);
-                let xw0 = fb.binop(Opcode::Mul, InstFlags::NONE, x, wv0);
-                let xw0_32 = fb.cast(Opcode::SExt, xw0, TypeId::I32);
-                let p0 = fb.binop(Opcode::Mul, InstFlags::NONE, xw0_32, x32);
-                let a0_next = fb.binop(Opcode::Add, InstFlags::NONE, a0, p0);
-                let xw1 = fb.binop(Opcode::Mul, InstFlags::NONE, x, wv1);
-                let xw1_32 = fb.cast(Opcode::SExt, xw1, TypeId::I32);
-                let p1 = fb.binop(Opcode::Mul, InstFlags::NONE, xw1_32, x32);
-                let a1_next = fb.binop(Opcode::Add, InstFlags::NONE, a1, p1);
-                let iv_next = fb.binop(Opcode::Add, InstFlags::NONE, iv, c1);
-                fb.jump(hdr);
-                fb.add_phi_incoming(iv_id, body, iv_next);
-                fb.add_phi_incoming(a0_id, body, a0_next);
-                fb.add_phi_incoming(a1_id, body, a1_next);
-                fb.switch_to_block(exit);
-                if extra_params {
-                    let b0 = fb.param(4);
-                    let b1 = fb.param(5);
-                    let sc = fb.param(6);
-                    let r0 = fb.binop(Opcode::Add, InstFlags::NONE, a0, b0);
-                    let r1_add = fb.binop(Opcode::Add, InstFlags::NONE, a1, b1);
-                    let r1 = fb.binop(Opcode::Xor, InstFlags::NONE, r1_add, sc);
-                    fb.ret(&[r0, r1]);
-                } else {
-                    fb.ret(&[a0, a1]);
+    for _ in 0..8 {
+        let mut changed = false;
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                if !inst.result.is_valid() {
+                    continue;
                 }
-                fb.finish();
-            }
-
-            let entry = mb.declare_function(
-                "main",
-                vec![],
-                vec![TypeId::I32, TypeId::I32],
-                CallingConv::C,
-            );
-            {
-                let mut fb = mb.build_function(entry);
-                let bb = fb.create_block();
-                fb.switch_to_block(bb);
-                let pv = fb.addr_of_data(d_v);
-                let pw0 = fb.addr_of_data(d_w0);
-                let pw1 = fb.addr_of_data(d_w1);
-                let cn = fb.const_int(TypeId::I64, 128);
-                let pair_ty = TypeId::pair(TypeId::I32, TypeId::I32).unwrap();
-                let args = if extra_params {
-                    let b0 = fb.const_int(TypeId::I32, 13);
-                    let b1 = fb.const_int(TypeId::I32, 29);
-                    let sc = fb.const_int(TypeId::I32, 0x55aa);
-                    vec![pv, pw0, pw1, cn, b0, b1, sc]
-                } else {
-                    vec![pv, pw0, pw1, cn]
+                let Some(bits) = func.value_type(inst.result).and_then(TypeId::int_bits) else {
+                    continue;
                 };
-                let pair = fb.call(k, &args, pair_ty, None, None).unwrap();
-                let r0 = fb.extract_result(pair, 0);
-                let r1 = fb.extract_result(pair, 1);
-                fb.ret(&[r0, r1]);
-                fb.finish();
+                let bits = bits as u32;
+                let ops = func.inst_raw_operands(&inst);
+                let new_z = match inst.op {
+                    Opcode::ConstInt => {
+                        let c = const_u128(func, inst.result).unwrap_or(1);
+                        if c == 0 {
+                            bits
+                        } else {
+                            c.trailing_zeros().min(bits)
+                        }
+                    }
+                    Opcode::ConstZero => bits,
+                    Opcode::Shl if ops.len() >= 2 => {
+                        let a = ValueId::new(ops[0]);
+                        let b = ValueId::new(ops[1]);
+                        if let Some(sh) = const_u128(func, b) {
+                            zeros[a.index()].saturating_add(sh as u32).min(bits)
+                        } else {
+                            zeros[a.index()].min(bits)
+                        }
+                    }
+                    Opcode::Mul if ops.len() >= 2 => {
+                        let a = ValueId::new(ops[0]);
+                        let b = ValueId::new(ops[1]);
+                        zeros[a.index()]
+                            .saturating_add(zeros[b.index()])
+                            .min(bits)
+                    }
+                    Opcode::And if ops.len() >= 2 => {
+                        let a = ValueId::new(ops[0]);
+                        let b = ValueId::new(ops[1]);
+                        zeros[a.index()].max(zeros[b.index()]).min(bits)
+                    }
+                    Opcode::Add | Opcode::Sub | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+                        let a = ValueId::new(ops[0]);
+                        let b = ValueId::new(ops[1]);
+                        zeros[a.index()].min(zeros[b.index()]).min(bits)
+                    }
+                    Opcode::ZExt | Opcode::SExt if !ops.is_empty() => {
+                        zeros[ValueId::new(ops[0]).index()].min(bits)
+                    }
+                    Opcode::Phi => {
+                        let mut acc = bits;
+                        func.for_each_phi_incoming(&inst, |_, v| {
+                            acc = acc.min(zeros[v.index()]);
+                        });
+                        acc
+                    }
+                    _ => 0,
+                };
+                if new_z != zeros[inst.result.index()] {
+                    zeros[inst.result.index()] = new_z;
+                    changed = true;
+                }
             }
+        }
+        if !changed {
+            break;
+        }
+    }
+    zeros
+}
 
-            let mut m = mb.finish();
-            verify_module(&m).expect("initial 2-return module verifies");
-            let expected = wz_ir::Interpreter::new(&m, InterpConfig::default())
-                .run(entry, &[])
-                .unwrap()
-                .status;
-
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-            let pres = run_mv_then_simd(&mut m, &cfg);
-            assert_ne!(pres, PreservedAnalyses::ALL);
-            verify_module(&m).expect("2-return multiversioned module must verify");
-
-            let v3_name = format!("{fn_name}{V3_FUNC_SUFFIX}");
-            assert!(m.functions.iter().any(|f| f.name == v3_name));
-            assert!(func_has_inst(&m, &v3_name, |f, inst| {
-                inst.op == Opcode::VecSDot
-                    && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V256, LaneType::I32))
-            }));
-            assert!(func_has_inst(&m, fn_name, |f, inst| {
-                inst.op == Opcode::VecSDot
-                    && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V128, LaneType::I32))
-            }));
-            assert!(func_has_inst(&m, fn_name, |_f, inst| {
-                inst.op == Opcode::ExtractResult
-            }));
-
-            // SSE2 fallback path (`probe -> 1`) matches bit-exact `(r0, r1)`.
-            let got_sse2 = wz_ir::Interpreter::new(&m, InterpConfig::default())
-                .run(entry, &[])
-                .unwrap()
-                .status;
-            assert_eq!(got_sse2, expected, "{fn_name} SSE2 mismatch");
-
-            // `x86-64-v3` AVX2 dispatched path (`state = 3`) matches bit-exact `(r0, r1)`.
-            let mut m_v3 = m.clone();
-            m_v3.data_objects
-                .iter_mut()
-                .find(|d| d.name == V3_STATE_NAME)
-                .unwrap()
-                .bytes = 3u32.to_le_bytes().to_vec();
-            let got_v3 = wz_ir::Interpreter::new(&m_v3, InterpConfig::default())
-                .run(entry, &[])
-                .unwrap()
-                .status;
-            assert_eq!(got_v3, expected, "{fn_name} AVX2 v3 dispatch mismatch");
+fn replace_all_value_uses(func: &mut Function, old_v: ValueId, new_v: ValueId) {
+    for bi in 0..func.blocks.len() {
+        let iids: Vec<InstId> = func.block_insts(BlockId::from_usize(bi)).collect();
+        for iid in iids {
+            replace_use_in_inst(func, iid, old_v, new_v);
         }
     }
 }
+
+fn remove_phi_incoming_for_pred(func: &mut Function, bb: BlockId, dead_pred: BlockId) {
+    let phis: Vec<InstId> = func
+        .block_insts(bb)
+        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+        .collect();
+    let dead_raw = dead_pred.raw();
+    for pid in phis {
+        let inst = func.insts[pid.index()];
+        let (start, len) = operand_pool_span(func, &inst);
+        let mut words = Vec::with_capacity(len);
+        let mut i = 0;
+        while i + 1 < len {
+            if func.operand_pool[start + i] != dead_raw {
+                words.push(func.operand_pool[start + i]);
+                words.push(func.operand_pool[start + i + 1]);
+            }
+            i += 2;
+        }
+        if words.len() != len {
+            let (ns, nl) = func.push_operands(&words);
+            func.insts[pid.index()].ops_start = ns;
+            func.insts[pid.index()].ops_len = nl;
+        }
+    }
+}
+
+/// Eliminates provably dead post-AVX2 remainder/tail checks in specialized `x86-64-v3` clones
+/// when the loop trip count is statically known to be a multiple of the vector step.
+fn prune_dead_avx2_tails(func: &mut Function) -> bool {
+    let low_zeros = compute_known_low_zeros(func);
+    let mut changed = false;
+
+    // Step 1: Simplify `x & !(K-1) -> x` and `x & (K-1) -> 0` when `low_zeros[x] >= log2(K)`.
+    let mut rewrites: Vec<(ValueId, Option<ValueId>, TypeId, BlockId)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::And || !inst.result.is_valid() {
+                continue;
+            }
+            let Some(ty) = func.value_type(inst.result) else {
+                continue;
+            };
+            let Some(bits) = ty.int_bits() else {
+                continue;
+            };
+            let ty_mask: u128 = if bits == 128 {
+                u128::MAX
+            } else {
+                (1u128 << bits) - 1
+            };
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let (x, c) = if let Some(cv) = const_u128(func, b) {
+                (a, cv & ty_mask)
+            } else if let Some(cv) = const_u128(func, a) {
+                (b, cv & ty_mask)
+            } else {
+                continue;
+            };
+            let lz = low_zeros[x.index()];
+            if lz == 0 {
+                continue;
+            }
+            // Check `c == (1 << k) - 1` with `k <= lz` -> result is always 0.
+            let c_plus_1 = c.wrapping_add(1);
+            if c != 0 && c_plus_1.is_power_of_two() && c_plus_1.trailing_zeros() <= lz {
+                rewrites.push((inst.result, None, ty, bb));
+                continue;
+            }
+            // Check `c == (!((1 << k) - 1)) & ty_mask` with `k <= lz` -> result is `x`.
+            let inv = (!c) & ty_mask;
+            let inv_plus_1 = inv.wrapping_add(1);
+            if inv != 0 && inv_plus_1.is_power_of_two() && inv_plus_1.trailing_zeros() <= lz {
+                rewrites.push((inst.result, Some(x), ty, bb));
+            }
+        }
+    }
+    for (old_v, repl, ty, _bb) in rewrites {
+        let target_v = match repl {
+            Some(v) => v,
+            None => {
+                // Insert a fresh `ConstInt(0)` at the start of entry block (before terminator).
+                let cidx = func.aux_consts.len() as u32;
+                func.aux_consts.push(wz_ir::ConstData::Int(0));
+                let inst_id = InstId::from_usize(func.insts.len());
+                let z = func.alloc_value(inst_id.raw(), ty, ValueFlags::CONST);
+                let first = func.blocks[0].first_inst;
+                let cinst = Inst {
+                    op: Opcode::ConstInt,
+                    flags: InstFlags::NONE,
+                    result: z,
+                    ops_start: cidx,
+                    ops_len: 0,
+                    aux: 0,
+                };
+                if first.is_valid() {
+                    func.insert_inst_before(first, cinst);
+                } else {
+                    func.append_inst(BlockId::from_usize(0), cinst);
+                }
+                z
+            }
+        };
+        replace_all_value_uses(func, old_v, target_v);
+        changed = true;
+    }
+
+    // Step 2: Fold provably-dead post-AVX2 tail-check branches `Branch(ICmp(Ult|Slt|Ne, phi, end), tail, exit)`
+    // when both incoming edges of `phi` are guaranteed equal to `end` (one from a `< K` bypass of a
+    // `K`-aligned remainder, and the other from a vector loop whose bound `vec_end` simplifies to `end`).
+    let low_zeros = if changed {
+        compute_known_low_zeros(func)
+    } else {
+        low_zeros
+    };
+    let mut dead_tail_folds: Vec<(BlockId, BlockId, BlockId)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        let term_id = func.blocks[bi].last_inst;
+        if !term_id.is_valid() {
+            continue;
+        }
+        let term = func.insts[term_id.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let tops = func.inst_raw_operands(&term);
+        let cond = ValueId::new(tops[0]);
+        let tail_bb = BlockId::new(tops[1]);
+        let exit_bb = BlockId::new(tops[2]);
+        let cmeta = &func.values[cond.index()];
+        if cmeta.def == u32::MAX {
+            continue;
+        }
+        let cinst = func.insts[cmeta.def as usize];
+        if cinst.op != Opcode::ICmp {
+            continue;
+        }
+        let Some(pred) = ICmpPred::from_u16(cinst.aux) else {
+            continue;
+        };
+        if !matches!(pred, ICmpPred::Ult | ICmpPred::Slt | ICmpPred::Ne) {
+            continue;
+        }
+        let cops = func.inst_raw_operands(&cinst);
+        let lhs = ValueId::new(cops[0]);
+        let end_idx = ValueId::new(cops[1]);
+        let lmeta = &func.values[lhs.index()];
+        if lmeta.def == u32::MAX || func.inst_links[lmeta.def as usize].block != bb {
+            continue;
+        }
+        let phi_inst = func.insts[lmeta.def as usize];
+        if phi_inst.op != Opcode::Phi {
+            continue;
+        }
+        let mut incs: Vec<(BlockId, ValueId)> = Vec::new();
+        func.for_each_phi_incoming(&phi_inst, |p, v| incs.push((p, v)));
+        if incs.len() != 2 {
+            continue;
+        }
+        let all_equal_end = incs.iter().all(|&(pred_bb, in_v)| {
+            edge_guarantees_eq_end(func, &low_zeros, pred_bb, bb, in_v, end_idx)
+        });
+        if all_equal_end {
+            dead_tail_folds.push((bb, tail_bb, exit_bb));
+        }
+    }
+
+    for (bb, dead_tail, exit_bb) in dead_tail_folds {
+        let term_id = func.blocks[bb.index()].last_inst;
+        let (ns, nl) = func.push_operands(&[exit_bb.raw()]);
+        func.insts[term_id.index()].op = Opcode::Jump;
+        func.insts[term_id.index()].ops_start = ns;
+        func.insts[term_id.index()].ops_len = nl;
+        func.insts[term_id.index()].aux = 0;
+        remove_phi_incoming_for_pred(func, dead_tail, bb);
+        changed = true;
+    }
+
+    changed
+}
+
+/// Returns `true` if taking the CFG edge `pred_bb -> dst_bb` guarantees `in_v == end_idx`.
+fn edge_guarantees_eq_end(
+    func: &Function,
+    low_zeros: &[u32],
+    pred_bb: BlockId,
+    dst_bb: BlockId,
+    in_v: ValueId,
+    end_idx: ValueId,
+) -> bool {
+    if in_v == end_idx {
+        return true;
+    }
+    let term_id = func.blocks[pred_bb.index()].last_inst;
+    if !term_id.is_valid() {
+        return false;
+    }
+    let term = func.insts[term_id.index()];
+    // Case A: `pred_bb` is a 1-hop trampoline (`Jump(dst_bb)`) from a vector loop whose false
+    // exit guarantees `in_v == vec_end == end_idx`.
+    if term.op == Opcode::Jump {
+        // Find unique predecessor of `pred_bb`.
+        let mut sole_pred = None;
+        for bi in 0..func.blocks.len() {
+            let b = BlockId::from_usize(bi);
+            let tid = func.blocks[bi].last_inst;
+            if !tid.is_valid() {
+                continue;
+            }
+            let t = func.insts[tid.index()];
+            let tops = func.inst_raw_operands(&t);
+            let reaches = match t.op {
+                Opcode::Jump => tops.first().copied() == Some(pred_bb.raw()),
+                Opcode::Branch => {
+                    tops.get(1).copied() == Some(pred_bb.raw())
+                        || tops.get(2).copied() == Some(pred_bb.raw())
+                }
+                _ => false,
+            };
+            if reaches {
+                if sole_pred.is_some() {
+                    return false;
+                }
+                sole_pred = Some(b);
+            }
+        }
+        if let Some(p) = sole_pred {
+            return edge_guarantees_eq_end(func, low_zeros, p, pred_bb, in_v, end_idx);
+        }
+        return false;
+    }
+    if term.op != Opcode::Branch {
+        return false;
+    }
+    let tops = func.inst_raw_operands(&term);
+    let cond = ValueId::new(tops[0]);
+    let t_bb = BlockId::new(tops[1]);
+    let f_bb = BlockId::new(tops[2]);
+    // Must be taking the FALSE branch (`!(cond)`).
+    if f_bb != dst_bb || t_bb == dst_bb {
+        return false;
+    }
+    let cmeta = &func.values[cond.index()];
+    if cmeta.def == u32::MAX {
+        return false;
+    }
+    let cinst = func.insts[cmeta.def as usize];
+
+    // Case B: Vector loop exit `Branch(ICmp(Ult, in_v, vec_end), vec_loop, dst_bb)` where
+    // `vec_end == end_idx` (or `init + (end_idx - init)`) and both `in_v` and `vec_end` are
+    // aligned to the loop step `K` (`in_v` steps by `K`, so exiting `!(in_v < end_idx)` implies `in_v == end_idx`).
+    if cinst.op == Opcode::ICmp && ICmpPred::from_u16(cinst.aux) == Some(ICmpPred::Ult) {
+        let cops = func.inst_raw_operands(&cinst);
+        let clhs = ValueId::new(cops[0]);
+        let crhs = ValueId::new(cops[1]);
+        if clhs == in_v && expr_equals_end(func, crhs, end_idx) {
+            // Verify `in_v` is `Add(prev, K)` with `K` a power of 2 dividing `end_idx - start`.
+            let im = &func.values[in_v.index()];
+            if im.def != u32::MAX {
+                let ii = func.insts[im.def as usize];
+                if ii.op == Opcode::Add {
+                    let iops = func.inst_raw_operands(&ii);
+                    if let Some(step) = const_u128(func, ValueId::new(iops[1]))
+                        && step.is_power_of_two()
+                        && low_zeros[end_idx.index()] >= step.trailing_zeros()
+                        && low_zeros[in_v.index()] >= step.trailing_zeros()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Case C: `vec_entry` bypass `Branch(Uge(rem, K), ...)` or
+    // `Branch(And(Ult|Slt(in_v, end_idx), Uge(rem, K)), vec_pre, dst_bb)`
+    // where `rem = Sub(end_idx, in_v)` (or `rem == end_idx` when `in_v == 0`) has
+    // `low_zeros[rem] >= log2(K)`.
+    // On the false branch: either `in_v >= end_idx` (0 elements -> tail `in_v < end_idx` is false)
+    // or `rem < K` with `K | rem` -> `rem == 0` -> `in_v == end_idx`!
+    let is_aligned_rem_ge_k = |vi: Inst| -> bool {
+        if vi.op != Opcode::ICmp || ICmpPred::from_u16(vi.aux) != Some(ICmpPred::Uge) {
+            return false;
+        }
+        let vops = func.inst_raw_operands(&vi);
+        let rem_v = ValueId::new(vops[0]);
+        let Some(k) = const_u128(func, ValueId::new(vops[1])) else {
+            return false;
+        };
+        if !k.is_power_of_two() || low_zeros[rem_v.index()] < k.trailing_zeros() {
+            return false;
+        }
+        if rem_v == end_idx && const_u128(func, in_v) == Some(0) {
+            return true;
+        }
+        let rm = &func.values[rem_v.index()];
+        if rm.def != u32::MAX {
+            let ri = func.insts[rm.def as usize];
+            if ri.op == Opcode::Sub {
+                let rops = func.inst_raw_operands(&ri);
+                return ValueId::new(rops[0]) == end_idx && ValueId::new(rops[1]) == in_v;
+            }
+        }
+        false
+    };
+    if is_aligned_rem_ge_k(cinst) {
+        return true;
+    }
+    if cinst.op == Opcode::And {
+        let aops = func.inst_raw_operands(&cinst);
+        let (x, y) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
+        let mut saw_lt = false;
+        let mut saw_ge_k = false;
+        for v in [x, y] {
+            let vm = &func.values[v.index()];
+            if vm.def == u32::MAX {
+                continue;
+            }
+            let vi = func.insts[vm.def as usize];
+            if is_aligned_rem_ge_k(vi) {
+                saw_ge_k = true;
+                continue;
+            }
+            if vi.op == Opcode::ICmp {
+                let vops = func.inst_raw_operands(&vi);
+                if matches!(ICmpPred::from_u16(vi.aux), Some(ICmpPred::Ult | ICmpPred::Slt))
+                    && ValueId::new(vops[0]) == in_v
+                    && ValueId::new(vops[1]) == end_idx
+                {
+                    saw_lt = true;
+                }
+            }
+        }
+        if saw_lt && saw_ge_k {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Checks if `v` equals `end_idx` directly or via `Add(init, Sub(end_idx, init))`.
+fn expr_equals_end(func: &Function, v: ValueId, end_idx: ValueId) -> bool {
+    if v == end_idx {
+        return true;
+    }
+    let m = &func.values[v.index()];
+    if m.flags.contains(ValueFlags::IS_PARAM) || m.def == u32::MAX {
+        return false;
+    }
+    let inst = func.insts[m.def as usize];
+    if inst.op != Opcode::Add {
+        return false;
+    }
+    let ops = func.inst_raw_operands(&inst);
+    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    for (init, diff) in [(a, b), (b, a)] {
+        if const_u128(func, init) == Some(0) && diff == end_idx {
+            return true;
+        }
+        let dm = &func.values[diff.index()];
+        if !dm.flags.contains(ValueFlags::IS_PARAM) && dm.def != u32::MAX {
+            let di = func.insts[dm.def as usize];
+            if di.op == Opcode::Sub {
+                let dops = func.inst_raw_operands(&di);
+                if ValueId::new(dops[0]) == end_idx && ValueId::new(dops[1]) == init {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[path = "multiversion_tests.rs"]
+mod tests;

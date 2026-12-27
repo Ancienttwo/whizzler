@@ -418,20 +418,33 @@ fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize, live_count: usiz
     }
 }
 
-/// The whizzlerd to use and the plugin it loads, when that plugin is this build's
-/// backend (same file, or the same backend ID).
-fn muster_daemon(job: &CrewJob<'_>) -> Option<(PathBuf, PathBuf)> {
-    let whizzlerd = launch::seek_whizzlerd(job.explicit_exe, job.self_exe, job.home)?;
+/// Resolves the whizzlerd daemon for `plugin` (preferring a per-slot
+/// `backend/<tc>/whizzlerd-v2` over `bin/whizzlerd-v2`) and verifies the plugin it
+/// loads matches `plugin` (same file, or the same `engine_id`).
+pub fn muster_daemon_for_plugin(
+    explicit_exe: Option<&Path>,
+    self_exe: &Path,
+    home: &Path,
+    plugin: &Path,
+    engine_id: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let whizzlerd = launch::seek_whizzlerd_for_plugin(explicit_exe, self_exe, home, plugin)?;
     let loaded = launch::plugin_loaded_by(&whizzlerd)?;
-    let same_file = loaded.as_path() == job.plugin
+    let same_file = loaded.as_path() == plugin
         || matches!(
-            (std::fs::canonicalize(&loaded), std::fs::canonicalize(job.plugin)),
+            (std::fs::canonicalize(&loaded), std::fs::canonicalize(plugin)),
             (Ok(a), Ok(b)) if a == b
         );
-    if !same_file && crate::toolchain::engine_id_of(&loaded, job.home).as_deref() != Some(job.engine_id) {
+    if !same_file && crate::toolchain::engine_id_of(&loaded, home).as_deref() != Some(engine_id) {
         return None;
     }
     Some((whizzlerd, loaded))
+}
+
+/// The whizzlerd to use and the plugin it loads, when that plugin is this build's
+/// backend (same file, or the same backend ID).
+fn muster_daemon(job: &CrewJob<'_>) -> Option<(PathBuf, PathBuf)> {
+    muster_daemon_for_plugin(job.explicit_exe, job.self_exe, job.home, job.plugin, job.engine_id)
 }
 
 /// Per-worker memory limits and allocator policy chosen from physical host RAM.
@@ -888,7 +901,7 @@ fn send_prewarm_request(files: &crate::poolmap::BerthFiles, mark: &str, pid: u32
     }
     match wire::pump_frames(&mut line, &mut QuietSink) {
         FrameVerdict::Replied { reply, .. } => {
-            if reply.exit_code != 101 && !(reply.exit_code == 2 && !reply.ok) {
+            if reply.exit_code != 101 && (reply.exit_code != 2 || reply.ok) {
                 let _ = whizzler_depot::swap_in_owner_note(
                     &warmed_marker_path(files),
                     badge_text(mark, pid).as_bytes(),
@@ -917,15 +930,15 @@ pub(crate) fn spawn_detached_prewarm(
         return;
     }
     let Some(plugin) = plan.plugin.as_deref() else { return };
-    let Some(whizzlerd) = launch::seek_whizzlerd(ctx.knobs.pool_exe.as_deref(), &ctx.self_exe, &ctx.home) else {
+    let Some((whizzlerd, loaded)) = muster_daemon_for_plugin(
+        ctx.knobs.pool_exe.as_deref(),
+        &ctx.self_exe,
+        &ctx.home,
+        plugin,
+        plan.engine_id.as_str(),
+    ) else {
         return;
     };
-    let Some(loaded) = launch::plugin_loaded_by(&whizzlerd) else { return };
-    let same_file = loaded.as_path() == plugin
-        || std::fs::canonicalize(&loaded).ok() == std::fs::canonicalize(plugin).ok();
-    if !same_file && crate::toolchain::engine_id_of(&loaded, &ctx.home).as_deref() != Some(plan.engine_id.as_str()) {
-        return;
-    }
     let claimed_root = plan.env.present_value(names::CACHE_ROOT).map(PathBuf::from);
     let cache_dir = effective_cache_dir(&plan.env, claimed_root.as_deref());
     let mark = CrewIdentity {

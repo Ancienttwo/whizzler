@@ -574,8 +574,17 @@ impl MachoWriter {
         Ok(())
     }
 
-    /// Finalizes layout and serializes the complete Mach-O 64-bit relocatable object file.
-    pub(crate) fn write(mut self) -> Result<Vec<u8>, ObjectError> {
+    /// Finalizes layout and serializes the complete Mach-O 64-bit relocatable object file
+    /// into a contiguous `Vec<u8>`.
+    pub(crate) fn write(self) -> Result<Vec<u8>, ObjectError> {
+        let mut out = Vec::new();
+        self.write_to(&mut out)?;
+        Ok(out)
+    }
+
+    /// Finalizes layout and streams the complete Mach-O 64-bit relocatable object file
+    /// sequentially into `sink` without allocating a contiguous full-object `Vec<u8>`.
+    pub(crate) fn write_to<W: std::io::Write>(mut self, sink: W) -> Result<(), ObjectError> {
         if self.sections.len() > usize::from(u8::MAX) {
             return Err(ObjectError::EmitError(format!(
                 "Mach-O section count {} exceeds u8::MAX (255)",
@@ -728,93 +737,138 @@ impl MachoWriter {
             .checked_add(self.strtab.len())
             .ok_or_else(|| ObjectError::EmitError("Mach-O total file size overflow".into()))?;
 
-        // 4. Emit the complete object file into a single pre-allocated Vec<u8>.
-        let mut out = Vec::with_capacity(total_size);
+        // 4. Stream the complete object file sequentially into `sink`.
+        struct CountingSink<W> {
+            inner: W,
+            pos: usize,
+        }
+        impl<W: std::io::Write> CountingSink<W> {
+            #[inline]
+            fn write_all(&mut self, bytes: &[u8]) -> Result<(), ObjectError> {
+                self.inner
+                    .write_all(bytes)
+                    .map_err(|e| ObjectError::EmitError(format!("Mach-O stream write failed: {e}")))?;
+                self.pos += bytes.len();
+                Ok(())
+            }
+            #[inline]
+            fn push_u8(&mut self, v: u8) -> Result<(), ObjectError> {
+                self.write_all(&[v])
+            }
+            #[inline]
+            fn push_u32(&mut self, v: u32) -> Result<(), ObjectError> {
+                self.write_all(&v.to_le_bytes())
+            }
+            #[inline]
+            fn push_u64(&mut self, v: u64) -> Result<(), ObjectError> {
+                self.write_all(&v.to_le_bytes())
+            }
+            fn pad_to(&mut self, target: usize) -> Result<(), ObjectError> {
+                debug_assert!(target >= self.pos);
+                const ZEROS: [u8; 64] = [0u8; 64];
+                let mut rem = target.saturating_sub(self.pos);
+                while rem > 0 {
+                    let n = rem.min(ZEROS.len());
+                    self.write_all(&ZEROS[..n])?;
+                    rem -= n;
+                }
+                Ok(())
+            }
+        }
+        let mut out = CountingSink {
+            inner: sink,
+            pos: 0,
+        };
 
         // 4a. `mach_header_64` (32 bytes).
         let (cputype, cpusubtype) = match self.arch {
             Arch::AArch64 => (macho::CPU_TYPE_ARM64, macho::CPU_SUBTYPE_ARM64_ALL),
             Arch::X86_64 => (macho::CPU_TYPE_X86_64, macho::CPU_SUBTYPE_X86_64_ALL),
+            Arch::Wasm32 => {
+                return Err(ObjectError::EmitError(
+                    "Mach-O emission is unsupported for wasm32".into(),
+                ));
+            }
         };
-        push_u32(&mut out, macho::MH_MAGIC_64);
-        push_u32(&mut out, cputype);
-        push_u32(&mut out, cpusubtype);
-        push_u32(&mut out, macho::MH_OBJECT);
-        push_u32(&mut out, 4); // LC_SEGMENT_64 + LC_BUILD_VERSION + LC_SYMTAB + LC_DYSYMTAB
-        push_u32(&mut out, sizeofcmds as u32);
-        push_u32(&mut out, macho::MH_SUBSECTIONS_VIA_SYMBOLS);
-        push_u32(&mut out, 0); // reserved
-        debug_assert_eq!(out.len(), MACH_HEADER_64_SIZE);
+        out.push_u32(macho::MH_MAGIC_64)?;
+        out.push_u32(cputype)?;
+        out.push_u32(cpusubtype)?;
+        out.push_u32(macho::MH_OBJECT)?;
+        out.push_u32(4)?; // LC_SEGMENT_64 + LC_BUILD_VERSION + LC_SYMTAB + LC_DYSYMTAB
+        out.push_u32(sizeofcmds as u32)?;
+        out.push_u32(macho::MH_SUBSECTIONS_VIA_SYMBOLS)?;
+        out.push_u32(0)?; // reserved
+        debug_assert_eq!(out.pos, MACH_HEADER_64_SIZE);
 
         // 4b. Anonymous `LC_SEGMENT_64` (72 bytes) + `section_64` headers (80 bytes each).
         let prot = macho::VM_PROT_READ | macho::VM_PROT_WRITE | macho::VM_PROT_EXECUTE;
-        push_u32(&mut out, macho::LC_SEGMENT_64);
-        push_u32(&mut out, segment_cmd_len as u32);
-        out.extend_from_slice(&[0u8; 16]); // segname
-        push_u64(&mut out, 0); // vmaddr
-        push_u64(&mut out, segment_vm_size);
-        push_u64(&mut out, segment_file_offset as u64);
-        push_u64(&mut out, segment_file_size);
-        push_u32(&mut out, prot); // maxprot
-        push_u32(&mut out, prot); // initprot
-        push_u32(&mut out, self.sections.len() as u32);
-        push_u32(&mut out, 0); // flags
+        out.push_u32(macho::LC_SEGMENT_64)?;
+        out.push_u32(segment_cmd_len as u32)?;
+        out.write_all(&[0u8; 16])?; // segname
+        out.push_u64(0)?; // vmaddr
+        out.push_u64(segment_vm_size)?;
+        out.push_u64(segment_file_offset as u64)?;
+        out.push_u64(segment_file_size)?;
+        out.push_u32(prot)?; // maxprot
+        out.push_u32(prot)?; // initprot
+        out.push_u32(self.sections.len() as u32)?;
+        out.push_u32(0)?; // flags
 
         for (idx, sec) in self.sections.iter().enumerate() {
             let lay = sec_layouts[idx];
-            out.extend_from_slice(&sec.sectname);
-            out.extend_from_slice(&sec.segname);
-            push_u64(&mut out, lay.addr);
-            push_u64(&mut out, sec.size);
-            push_u32(&mut out, lay.file_offset);
-            push_u32(&mut out, sec.align.trailing_zeros());
-            push_u32(&mut out, lay.reloff);
-            push_u32(&mut out, lay.nreloc);
-            push_u32(&mut out, sec.flags);
-            push_u32(&mut out, 0); // reserved1
-            push_u32(&mut out, 0); // reserved2
-            push_u32(&mut out, 0); // reserved3
+            out.write_all(&sec.sectname)?;
+            out.write_all(&sec.segname)?;
+            out.push_u64(lay.addr)?;
+            out.push_u64(sec.size)?;
+            out.push_u32(lay.file_offset)?;
+            out.push_u32(sec.align.trailing_zeros())?;
+            out.push_u32(lay.reloff)?;
+            out.push_u32(lay.nreloc)?;
+            out.push_u32(sec.flags)?;
+            out.push_u32(0)?; // reserved1
+            out.push_u32(0)?; // reserved2
+            out.push_u32(0)?; // reserved3
         }
 
         // 4c. `LC_BUILD_VERSION` (24 bytes).
-        push_u32(&mut out, macho::LC_BUILD_VERSION);
-        push_u32(&mut out, BUILD_VERSION_COMMAND_SIZE as u32);
-        push_u32(&mut out, macho::PLATFORM_MACOS);
-        push_u32(&mut out, self.minos);
-        push_u32(&mut out, self.sdk);
-        push_u32(&mut out, 0); // ntools
+        out.push_u32(macho::LC_BUILD_VERSION)?;
+        out.push_u32(BUILD_VERSION_COMMAND_SIZE as u32)?;
+        out.push_u32(macho::PLATFORM_MACOS)?;
+        out.push_u32(self.minos)?;
+        out.push_u32(self.sdk)?;
+        out.push_u32(0)?; // ntools
 
         // 4d. `LC_SYMTAB` (24 bytes).
-        push_u32(&mut out, macho::LC_SYMTAB);
-        push_u32(&mut out, SYMTAB_COMMAND_SIZE as u32);
-        push_u32(&mut out, symtab_off_u32);
-        push_u32(&mut out, nsyms as u32);
-        push_u32(&mut out, strtab_off_u32);
-        push_u32(&mut out, strsize_u32);
+        out.push_u32(macho::LC_SYMTAB)?;
+        out.push_u32(SYMTAB_COMMAND_SIZE as u32)?;
+        out.push_u32(symtab_off_u32)?;
+        out.push_u32(nsyms as u32)?;
+        out.push_u32(strtab_off_u32)?;
+        out.push_u32(strsize_u32)?;
 
         // 4e. `LC_DYSYMTAB` (80 bytes).
         let nlocal = local_syms.len() as u32;
         let nextdef = extdef_syms.len() as u32;
         let nundef = undef_syms.len() as u32;
-        push_u32(&mut out, macho::LC_DYSYMTAB);
-        push_u32(&mut out, DYSYMTAB_COMMAND_SIZE as u32);
-        push_u32(&mut out, 0); // ilocalsym
-        push_u32(&mut out, nlocal); // nlocalsym
-        push_u32(&mut out, nlocal); // iextdefsym
-        push_u32(&mut out, nextdef); // nextdefsym
-        push_u32(&mut out, nlocal + nextdef); // iundefsym
-        push_u32(&mut out, nundef); // nundefsym
-        out.extend_from_slice(&[0u8; 48]); // zero toc/modtab/extref/indirect/extrel/locrel
-        debug_assert_eq!(out.len(), segment_file_offset);
+        out.push_u32(macho::LC_DYSYMTAB)?;
+        out.push_u32(DYSYMTAB_COMMAND_SIZE as u32)?;
+        out.push_u32(0)?; // ilocalsym
+        out.push_u32(nlocal)?; // nlocalsym
+        out.push_u32(nlocal)?; // iextdefsym
+        out.push_u32(nextdef)?; // nextdefsym
+        out.push_u32(nlocal + nextdef)?; // iundefsym
+        out.push_u32(nundef)?; // nundefsym
+        out.write_all(&[0u8; 48])?; // zero toc/modtab/extref/indirect/extrel/locrel
+        debug_assert_eq!(out.pos, segment_file_offset);
 
         // 4f. Section payload data (non-zerofill sections).
         for (idx, sec) in self.sections.iter().enumerate() {
             if !sec.is_zerofill {
-                out.resize(sec_layouts[idx].file_offset as usize, 0);
-                out.extend_from_slice(&sec.data);
+                out.pad_to(sec_layouts[idx].file_offset as usize)?;
+                out.write_all(&sec.data)?;
             }
         }
-        debug_assert_eq!(out.len(), segment_file_offset + segment_file_size as usize);
+        debug_assert_eq!(out.pos, segment_file_offset + segment_file_size as usize);
 
         // 4g. Section relocation tables (`relocation_info`, 8 bytes each).
         for (idx, sec) in self.sections.iter().enumerate() {
@@ -822,7 +876,7 @@ impl MachoWriter {
                 continue;
             }
             let target_off = sec_layouts[idx].reloff as usize;
-            out.resize(target_off, 0);
+            out.pad_to(target_off)?;
             for reloc in &sec.relocs {
                 let r_address = u32::try_from(reloc.offset).map_err(|_| {
                     ObjectError::EmitError(format!(
@@ -832,34 +886,28 @@ impl MachoWriter {
                 })?;
                 if reloc.explicit_addend != 0 {
                     debug_assert_eq!(self.arch, Arch::AArch64);
-                    write_reloc_info(
-                        &mut out,
-                        r_address,
-                        (reloc.explicit_addend as u32) & 0x00ff_ffff,
-                        false,
-                        reloc.r_length,
-                        false,
-                        macho::ARM64_RELOC_ADDEND,
-                    );
+                    let r_word1 = ((reloc.explicit_addend as u32) & 0x00ff_ffff)
+                        | (u32::from(reloc.r_length & 0x3) << 25)
+                        | (u32::from(macho::ARM64_RELOC_ADDEND & 0xf) << 28);
+                    out.push_u32(r_address)?;
+                    out.push_u32(r_word1)?;
                 }
                 let (r_symbolnum, r_extern) = match reloc.target {
                     MachoRelocTarget::Symbol(sym_id) => (sym_output_index[sym_id.0], true),
                     MachoRelocTarget::Section(target_sec) => ((target_sec.0 + 1) as u32, false),
                 };
-                write_reloc_info(
-                    &mut out,
-                    r_address,
-                    r_symbolnum,
-                    reloc.r_pcrel,
-                    reloc.r_length,
-                    r_extern,
-                    reloc.r_type,
-                );
+                let r_word1 = (r_symbolnum & 0x00ff_ffff)
+                    | (u32::from(reloc.r_pcrel) << 24)
+                    | (u32::from(reloc.r_length & 0x3) << 25)
+                    | (u32::from(r_extern) << 27)
+                    | (u32::from(reloc.r_type & 0xf) << 28);
+                out.push_u32(r_address)?;
+                out.push_u32(r_word1)?;
             }
         }
 
         // 4h. Symbol table (`nlist_64`, 16 bytes each).
-        out.resize(symtab_offset, 0);
+        out.pad_to(symtab_offset)?;
         for &orig_idx in local_syms
             .iter()
             .chain(extdef_syms.iter())
@@ -883,49 +931,20 @@ impl MachoWriter {
                     n_type |= macho::N_EXT;
                 }
             }
-            push_u32(&mut out, sym.strx);
-            out.push(n_type);
-            out.push(n_sect);
-            out.extend_from_slice(&sym.n_desc.to_le_bytes());
-            push_u64(&mut out, n_value);
+            out.push_u32(sym.strx)?;
+            out.push_u8(n_type)?;
+            out.push_u8(n_sect)?;
+            out.write_all(&sym.n_desc.to_le_bytes())?;
+            out.push_u64(n_value)?;
         }
 
         // 4i. String table.
-        debug_assert_eq!(out.len(), strtab_offset);
-        out.extend_from_slice(&self.strtab);
-        debug_assert_eq!(out.len(), total_size);
+        debug_assert_eq!(out.pos, strtab_offset);
+        out.write_all(&self.strtab)?;
+        debug_assert_eq!(out.pos, total_size);
 
-        Ok(out)
+        Ok(())
     }
-}
-
-#[inline]
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-#[inline]
-fn push_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-#[inline]
-fn write_reloc_info(
-    out: &mut Vec<u8>,
-    r_address: u32,
-    r_symbolnum: u32,
-    r_pcrel: bool,
-    r_length: u8,
-    r_extern: bool,
-    r_type: u8,
-) {
-    let r_word1 = (r_symbolnum & 0x00ff_ffff)
-        | (u32::from(r_pcrel) << 24)
-        | (u32::from(r_length & 0x3) << 25)
-        | (u32::from(r_extern) << 27)
-        | (u32::from(r_type & 0xf) << 28);
-    push_u32(out, r_address);
-    push_u32(out, r_word1);
 }
 
 #[inline]
@@ -952,6 +971,77 @@ fn align_usize(val: usize, align: usize) -> Result<usize, ObjectError> {
     }
 }
 
+/// 32-bit `UNSIGNED` Mach-O relocation descriptor for `arch`.
+#[inline]
+pub(crate) const fn macho_unsigned32(arch: Arch, addend: i64) -> MachoRelocSpec {
+    MachoRelocSpec {
+        r_type: match arch {
+            Arch::AArch64 => macho::ARM64_RELOC_UNSIGNED,
+            Arch::X86_64 => macho::X86_64_RELOC_UNSIGNED,
+            Arch::Wasm32 => 0,
+        },
+        r_pcrel: false,
+        r_length: 2,
+        addend,
+        explicit_addend: false,
+        is_subtractor: false,
+    }
+}
+
+/// 32-bit `SUBTRACTOR` Mach-O relocation descriptor for `arch`.
+#[inline]
+pub(crate) const fn macho_subtractor32(arch: Arch) -> MachoRelocSpec {
+    MachoRelocSpec {
+        r_type: match arch {
+            Arch::AArch64 => macho::ARM64_RELOC_SUBTRACTOR,
+            Arch::X86_64 => macho::X86_64_RELOC_SUBTRACTOR,
+            Arch::Wasm32 => 0,
+        },
+        r_pcrel: false,
+        r_length: 2,
+        addend: 0,
+        explicit_addend: false,
+        is_subtractor: true,
+    }
+}
+
+/// Emits one relocation (or a Mach-O ARM64 32-bit `SUBTRACTOR` + `UNSIGNED` pair for
+/// `RelocKind::PcRel32`) onto `sec_id` at `base_off + reloc.offset`.
+pub(crate) fn add_macho_symbol_reloc(
+    writer: &mut MachoWriter,
+    sec_id: MachoSectionId,
+    base_off: u64,
+    owner: (ObjSymbolId, MachoSymbolId),
+    target_sym: MachoSymbolId,
+    reloc: &crate::model::Relocation,
+) -> Result<(), ObjectError> {
+    let arch = writer.arch;
+    let (owner_id, owner_sym) = owner;
+    let abs_off = base_off
+        .checked_add(u64::from(reloc.offset))
+        .ok_or_else(|| ObjectError::EmitError("Mach-O relocation offset overflow".into()))?;
+    if arch == Arch::AArch64 && reloc.kind == RelocKind::PcRel32 {
+        let adj = reloc
+            .addend
+            .checked_sub(i64::from(reloc.offset))
+            .ok_or_else(|| ObjectError::EmitError("Mach-O ARM64 PcRel32 addend underflow".into()))?;
+        writer.add_relocation(
+            sec_id,
+            abs_off,
+            MachoRelocTarget::Symbol(owner_sym),
+            macho_subtractor32(Arch::AArch64),
+        )?;
+        return writer.add_relocation(
+            sec_id,
+            abs_off,
+            MachoRelocTarget::Symbol(target_sym),
+            macho_unsigned32(Arch::AArch64, adj),
+        );
+    }
+    let spec = map_macho_reloc(owner_id, arch, reloc.kind, reloc.addend)?;
+    writer.add_relocation(sec_id, abs_off, MachoRelocTarget::Symbol(target_sym), spec)
+}
+
 /// 64-bit `UNSIGNED` Mach-O relocation descriptor for `arch`.
 #[inline]
 pub(crate) const fn macho_unsigned64(arch: Arch, addend: i64) -> MachoRelocSpec {
@@ -959,6 +1049,7 @@ pub(crate) const fn macho_unsigned64(arch: Arch, addend: i64) -> MachoRelocSpec 
         r_type: match arch {
             Arch::AArch64 => macho::ARM64_RELOC_UNSIGNED,
             Arch::X86_64 => macho::X86_64_RELOC_UNSIGNED,
+            Arch::Wasm32 => panic!("wasm32 does not emit Mach-O relocations"),
         },
         r_pcrel: false,
         r_length: 3,
@@ -975,6 +1066,7 @@ pub(crate) const fn macho_subtractor64(arch: Arch) -> MachoRelocSpec {
         r_type: match arch {
             Arch::AArch64 => macho::ARM64_RELOC_SUBTRACTOR,
             Arch::X86_64 => macho::X86_64_RELOC_SUBTRACTOR,
+            Arch::Wasm32 => panic!("wasm32 does not emit Mach-O relocations"),
         },
         r_pcrel: false,
         r_length: 3,
@@ -1007,6 +1099,7 @@ pub(crate) fn macho_unwind_got_pcrel32(arch: Arch, addend: i64) -> MachoRelocSpe
             explicit_addend: false,
             is_subtractor: false,
         },
+        Arch::Wasm32 => unreachable!("wasm32 does not emit Mach-O unwind relocations"),
     }
 }
 

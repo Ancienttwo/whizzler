@@ -1,0 +1,747 @@
+//! Demand-driven cross-crate LTO and lazy `.rlib` materialization engine (`materialize_cross_crate_lto_core`).
+
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use rustc_hash::FxHashSet;
+use wz_ir::{DataId, Linkage as IrLinkage, Module as IrModule};
+use wz_target::{OptLevel, Os};
+
+use crate::emit::artifacts::CoreTargetMachine;
+use crate::emit::{
+    WzLtoMode, demote_available_externally_funcs_in_place, demote_available_externally_in_place,
+};
+use crate::lto::parallel_emit::{
+    EmittedPartition, emit_partitions_parallel, should_use_whole_module_fat_lto,
+    write_native_object_cached,
+};
+use crate::lto::rlib_scan::{
+    PendingWzirMember, ScannedLazyArchive, add_standard_runtime_roots,
+    collect_pure_exe_public_exports, format_temp_artifact_path, is_rust_mangled_symbol,
+    scan_rlib_archive_lazy, select_reachable_rlib_members, write_native_only_rlib_archive,
+};
+use crate::lto::{
+    LtoInputModule, ThinImportBudget, WzThinData, compute_cross_partition_refs,
+    dedup_identical_functions, expand_root_name_variants, gc_dead_module_items,
+    has_mixed_speed_and_size_modules, hide_non_exported_exe_symbols,
+    mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
+    merge_lto_modules,
+    partition_modules_balanced_disambiguated, select_reachable_modules_with_dedup,
+};
+use crate::module::CoreModule as WzModule;
+use crate::pre_lto::{
+    ModuleSymbolSummary, WzModuleMeta, WzSymbolSummary, decode_wzlt_bundle_full,
+};
+
+/// Pure cross-crate LTO request passed from the thin `wz-mir` adapter into `libwhizzler_core`.
+#[derive(Clone, Debug)]
+pub struct CoreLtoRequest {
+    pub crate_name: String,
+    pub is_pure_exe: bool,
+    pub lto_mode: Option<WzLtoMode>,
+    pub local_objects: Vec<(usize, String, PathBuf)>,
+    pub allocator_object: Option<PathBuf>,
+    pub rlibs: Vec<(u32, PathBuf)>,
+    pub exported_symbols_for_lto: Vec<String>,
+    pub exported_symbols: Vec<String>,
+    pub linked_symbols: Vec<String>,
+    pub obj_path_template: String,
+    pub rlib_path_template: String,
+}
+
+/// Pure cross-crate LTO outcome returned to the thin `wz-mir` adapter.
+#[derive(Clone, Debug, Default)]
+pub struct CoreLtoResult {
+    pub replaced_local_indices: Vec<usize>,
+    pub emitted_partitions: Vec<EmittedPartition>,
+    pub replaced_rlibs: Vec<(u32, Option<PathBuf>)>,
+    pub temp_archives: Vec<PathBuf>,
+}
+
+pub fn materialize_cross_crate_lto_core(
+    tm: &CoreTargetMachine,
+    req: &CoreLtoRequest,
+) -> Result<CoreLtoResult, String> {
+    let lto_mode_opt = req.lto_mode;
+    let mut temp_archives: Vec<PathBuf> = Vec::new();
+    let mut replaced_rlibs: Vec<(u32, Option<PathBuf>)> = Vec::new();
+    let absorb_eager = matches!(
+        lto_mode_opt,
+        Some(WzLtoMode::Auto | WzLtoMode::Thin | WzLtoMode::Fat)
+    );
+    let krate = req.crate_name.clone();
+
+    // 1. Inspect local regular `.rcgu.o` objects for embedded `.wzir` / lazy stubs in one pass.
+    let mut local_lazy_indices: Vec<usize> = Vec::new();
+    let mut local_has_wzir = false;
+    let mut local_objs: Vec<(usize, Option<Vec<u8>>, bool, Vec<String>)> = Vec::new();
+    for &(idx, ref _name, ref path) in &req.local_objects {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read local object `{}`: {e}", path.display()))?;
+        let (wzir, is_lazy, undefs) = match wz_obj::inspect_wzir_member(&bytes) {
+            Ok(info) => {
+                let lazy = info.wzir.is_some() && info.is_deferred;
+                (info.wzir, lazy, info.undefined_symbols)
+            }
+            Err(_) => (None, false, Vec::new()),
+        };
+        if wzir.is_some() {
+            local_has_wzir = true;
+        }
+        if is_lazy {
+            local_lazy_indices.push(idx);
+        }
+        local_objs.push((idx, wzir, is_lazy, undefs));
+    }
+
+    // 2. Scan linked non-sysroot `.rlib` archives in parallel (prebuilt sysroot `.rlib`s
+    //    under `lib/rustlib/` never carry `.wzir`, and their runtime hook references are
+    //    already rooted by `add_standard_runtime_roots`).
+    let is_prebuilt_sysroot_rlib = |path: &std::path::Path| -> bool {
+        let mut saw_lib = false;
+        for comp in path.components() {
+            let s = comp.as_os_str().to_string_lossy();
+            if s.eq_ignore_ascii_case("rustlib") && saw_lib {
+                return true;
+            }
+            saw_lib = s.eq_ignore_ascii_case("lib");
+        }
+        false
+    };
+    let rlib_jobs: Vec<(u32, String, PathBuf)> = req
+        .rlibs
+        .iter()
+        .filter_map(|(cnum, path)| {
+            if is_prebuilt_sysroot_rlib(path) {
+                return None;
+            }
+            let name = format!("c{cnum}");
+            Some((*cnum, name, path.clone()))
+        })
+        .collect();
+
+    let num_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let scanned_res: Vec<Result<ScannedLazyArchive, String>> = if rlib_jobs.len() <= 4 {
+        rlib_jobs
+            .into_iter()
+            .map(|(cnum, cname, path)| scan_rlib_archive_lazy(cnum, cname, path, absorb_eager))
+            .collect()
+    } else {
+        let workers = num_cpus.min(rlib_jobs.len()).clamp(1, 16);
+        let chunk_size = rlib_jobs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in rlib_jobs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(cnum, cname, path)| {
+                            scan_rlib_archive_lazy(
+                                *cnum,
+                                cname.clone(),
+                                path.clone(),
+                                absorb_eager,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut out = Vec::new();
+            for h in handles {
+                out.extend(h.join().expect("rlib scan worker panicked"));
+            }
+            out
+        })
+    };
+
+    let mut scanned = Vec::with_capacity(scanned_res.len());
+    for r in scanned_res {
+        scanned.push(r?);
+    }
+
+    let any_upstream_absorbed = scanned
+        .iter()
+        .any(|s| s.has_wzir && (s.all_wzir_lazy || absorb_eager));
+    if local_lazy_indices.is_empty() && !any_upstream_absorbed {
+        // Nothing lazy and no `.wzir`-bearing upstream crates to absorb.
+        let _ = local_has_wzir;
+        return Ok(CoreLtoResult::default());
+    }
+
+    // 3. Collect exact roots from allocator module, non-absorbed local objects,
+    //    sysroot/native `.rlib`s, and bundled C `.lib`/`.o` members of absorbed `.rlib`s.
+    let mut external_roots: HashSet<String> = HashSet::new();
+    add_standard_runtime_roots(&mut external_roots);
+
+    if let Some(ref path) = req.allocator_object
+        && let Ok(bytes) = fs::read(path)
+        && let Some(undefs) = wz_obj::read_undefined_symbols(&bytes)
+    {
+        external_roots.extend(undefs);
+    }
+
+    let mut lto_inputs: Vec<LtoInputModule> = Vec::new();
+    let mut replaced_local_indices: HashSet<usize> = HashSet::new();
+
+    for (idx, wzir_opt, is_lazy, undefs) in local_objs {
+        if is_lazy {
+            let wzir_bytes = wzir_opt.expect("lazy local object must carry .wzir");
+            let (ir, mut meta) = decode_wzlt_bundle_full(&wzir_bytes)?;
+            if meta.module_name.is_empty() {
+                meta.module_name = req.local_objects.iter().find(|(i, _, _)| *i == idx).map(|(_, n, _)| n.clone()).unwrap_or_else(|| format!("cgu{idx}"));
+            }
+            lto_inputs.push(LtoInputModule {
+                crate_name: krate.clone(),
+                is_local: true,
+                ir,
+                meta,
+            });
+            replaced_local_indices.insert(idx);
+        } else {
+            external_roots.extend(undefs);
+        }
+    }
+
+    // Unconditionally preserve all crate-type exports (including `cdylib`/`dylib`/`staticlib`
+    // re-exports of upstream `#[no_mangle]`/`#[export_name]` items) and LTO exports.
+    let n_lto_exp = req.exported_symbols_for_lto.len();
+    external_roots.extend(req.exported_symbols_for_lto.iter().cloned());
+    let n_exports = req.exported_symbols.len();
+    external_roots.extend(req.exported_symbols.iter().cloned());
+    let n_linked = req.linked_symbols.len();
+    external_roots.extend(req.linked_symbols.iter().cloned());
+
+    let is_pure_exe = req.is_pure_exe;
+    let public_exe_exports: Option<HashSet<String>> = if is_pure_exe {
+        Some(collect_pure_exe_public_exports(
+            &req.exported_symbols_for_lto,
+            &req.exported_symbols,
+            &lto_inputs,
+        ))
+    } else {
+        None
+    };
+
+    if is_pure_exe {
+        // Preserve any unmangled C-ABI local External definitions (`#[no_mangle]`/`#[export_name]`)
+        // without rooting hundreds of internal Rust-mangled cross-CGU items.
+        for im in &lto_inputs {
+            if !im.is_local {
+                continue;
+            }
+            for f in &im.ir.functions {
+                if f.meta.linkage == IrLinkage::External && !is_rust_mangled_symbol(&f.name) {
+                    external_roots.insert(f.name.clone());
+                }
+            }
+            for a in &im.ir.aliases {
+                if a.linkage == IrLinkage::External && !is_rust_mangled_symbol(&a.name) {
+                    external_roots.insert(a.name.clone());
+                }
+            }
+            for (di, d) in im.ir.data_objects.iter().enumerate() {
+                let did = DataId::from_usize(di);
+                if !im.meta.extern_data.contains(&did)
+                    && d.linkage == IrLinkage::External
+                    && !is_rust_mangled_symbol(&d.name)
+                {
+                    external_roots.insert(d.name.clone());
+                }
+            }
+        }
+    } else {
+        // Non-executable outputs (`dylib`/`cdylib`/`staticlib`/`proc-macro`): keep all
+        // `Linkage::External` definitions in local CGUs as roots.
+        for im in &lto_inputs {
+            if !im.is_local {
+                continue;
+            }
+            for f in &im.ir.functions {
+                if f.meta.linkage == IrLinkage::External {
+                    external_roots.insert(f.name.clone());
+                }
+            }
+            for a in &im.ir.aliases {
+                if a.linkage == IrLinkage::External {
+                    external_roots.insert(a.name.clone());
+                }
+            }
+            for (di, d) in im.ir.data_objects.iter().enumerate() {
+                let did = DataId::from_usize(di);
+                if !im.meta.extern_data.contains(&did) && d.linkage == IrLinkage::External {
+                    external_roots.insert(d.name.clone());
+                }
+            }
+        }
+    }
+
+    let mut n_native_undefs = 0usize;
+    let mut pending_rlib_members: Vec<(String, PendingWzirMember)> = Vec::new();
+    for mut arch in scanned {
+        n_native_undefs += arch.native_undefs.len();
+        external_roots.extend(arch.native_undefs.drain(..));
+        let absorb = arch.has_wzir && (arch.all_wzir_lazy || absorb_eager);
+        if absorb {
+            if !arch.all_wzir_lazy {
+                let native_opt = write_native_only_rlib_archive(
+                    &tm.target,
+                    &req.rlib_path_template,
+                    &arch.crate_name,
+                    &arch.native_members,
+                    &mut temp_archives,
+                )?;
+                replaced_rlibs.push((arch.cnum, native_opt));
+            }
+            for pm in arch.pending_wzir {
+                pending_rlib_members.push((arch.crate_name.clone(), pm));
+            }
+        }
+    }
+    expand_root_name_variants(&mut external_roots);
+
+    // 3b. Lazy `.rlib` symbol-summary pruning: decode `WZLT` payloads in parallel ONLY
+    //     for members reachable from local/external/used/link-section/global-asm roots.
+    //     Any legacy member lacking `ReachSummary` is decoded first so its outgoing edges
+    //     still participate soundly in reachability before pruning summarized members.
+    let rlib_total = pending_rlib_members.len();
+    let mut rlib_pruned = 0usize;
+    if !pending_rlib_members.is_empty() {
+        let decode_member =
+            |crate_name: String, pm: PendingWzirMember| -> Result<LtoInputModule, String> {
+                let (ir, mut meta) = decode_wzlt_bundle_full(&pm.bytes).map_err(|e| {
+                    format!(
+                        "failed to decode WZLT in `{crate_name}` member `{}`: {e}",
+                        pm.member_name
+                    )
+                })?;
+                if meta.module_name.is_empty() {
+                    meta.module_name = format!("{crate_name}.{}", pm.member_name);
+                }
+                Ok(LtoInputModule {
+                    crate_name,
+                    is_local: false,
+                    ir,
+                    meta,
+                })
+            };
+        let decode_indexed_parallel =
+            |jobs: Vec<(usize, String, PendingWzirMember)>| -> Result<Vec<(usize, LtoInputModule)>, String> {
+                if jobs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if jobs.len() <= 2 {
+                    return jobs
+                        .into_iter()
+                        .map(|(i, cn, pm)| decode_member(cn, pm).map(|im| (i, im)))
+                        .collect();
+                }
+                let workers = num_cpus.min(jobs.len()).clamp(1, 16);
+                let first_err: Mutex<Option<String>> = Mutex::new(None);
+                let queue: Mutex<VecDeque<(usize, String, PendingWzirMember)>> =
+                    Mutex::new(jobs.into_iter().collect());
+                let done: Mutex<Vec<(usize, LtoInputModule)>> = Mutex::new(Vec::new());
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| loop {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                                break;
+                            }
+                            let next = queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pop_front();
+                            let Some((orig_i, cn, pm)) = next else {
+                                break;
+                            };
+                            match decode_member(cn, pm) {
+                                Ok(im) => {
+                                    done.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push((orig_i, im));
+                                }
+                                Err(e) => {
+                                    let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+                Ok(done.into_inner().unwrap_or_else(|e| e.into_inner()))
+            };
+
+        let mut decoded_slots: Vec<Option<LtoInputModule>> =
+            (0..rlib_total).map(|_| None).collect();
+        let mut legacy_jobs: Vec<(usize, String, PendingWzirMember)> = Vec::new();
+        let mut summarized_jobs: Vec<(usize, String, PendingWzirMember)> = Vec::new();
+        for (idx, (cn, pm)) in pending_rlib_members.into_iter().enumerate() {
+            if pm.summary.is_some() {
+                summarized_jobs.push((idx, cn, pm));
+            } else {
+                legacy_jobs.push((idx, cn, pm));
+            }
+        }
+
+        let mut seed_summaries: Vec<WzSymbolSummary> = lto_inputs
+            .iter()
+            .map(|im| WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta))
+            .collect();
+        for (orig_i, im) in decode_indexed_parallel(legacy_jobs)? {
+            seed_summaries.push(WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta));
+            decoded_slots[orig_i] = Some(im);
+        }
+
+        if !summarized_jobs.is_empty() {
+            let pending_summaries: Vec<&WzSymbolSummary> = summarized_jobs
+                .iter()
+                .map(|(_, _, pm)| pm.summary.as_ref().expect("filtered to summarized"))
+                .collect();
+            let live_mask = select_reachable_rlib_members(
+                &seed_summaries,
+                &pending_summaries,
+                &external_roots,
+            );
+            drop(pending_summaries);
+            let live_jobs: Vec<(usize, String, PendingWzirMember)> = summarized_jobs
+                .into_iter()
+                .zip(live_mask)
+                .filter_map(|(job, is_live)| {
+                    if is_live {
+                        Some(job)
+                    } else {
+                        rlib_pruned += 1;
+                        None
+                    }
+                })
+                .collect();
+            for (orig_i, im) in decode_indexed_parallel(live_jobs)? {
+                decoded_slots[orig_i] = Some(im);
+            }
+        }
+
+        // Append in original deterministic archive/member order so tie-breaking matches
+        // eager archive decoding identically.
+        for im in decoded_slots.into_iter().flatten() {
+            lto_inputs.push(im);
+        }
+    }
+
+    // 4. Demand-driven cross-crate reachability + dead-module pruning.
+    let lto_log_path = std::env::var_os("WHIZZLER_LTO_LOG");
+    let log_lto = |msg: String| {
+        if let Some(ref p) = lto_log_path
+            && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{msg}");
+        }
+    };
+    let t_reach = std::time::Instant::now();
+    let input_mods = lto_inputs.len();
+    let input_funcs: usize = lto_inputs.iter().map(|m| m.ir.functions.len()).sum();
+    let mode = lto_mode_opt.unwrap_or(WzLtoMode::Auto);
+    let opts = tm.emit_options(tm.opt_level);
+    // At `-O0`, deduplicate identical generics immediately (no pre-LTO inlining).
+    // At `-O1..O3`, keep local copies until after `optimize_pre_lto` so per-CGU inlining
+    // and cross-partition co-location stay intact before post-pre-opt dedup runs.
+    let mut reachable =
+        select_reachable_modules_with_dedup(lto_inputs, &external_roots, tm.opt_level == OptLevel::None);
+    let mut total_live_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
+    let reach_ms = t_reach.elapsed().as_millis();
+    // Lazy `.rlib`s and deferred local CGUs skip pre-LTO canonicalization so unreachable
+    // upstream functions incur zero optimizer work. Run lean pre-LTO canonicalization in
+    // parallel strictly over live unoptimized modules (skipping modules that already set
+    // `WZLT_FLAG_PRE_LTO_DONE` during rlib compilation).
+    let mut pre_opt_skipped = 0usize;
+    let mut dedup_removed = 0usize;
+    let mut dedup_ms = 0u128;
+    if !reachable.is_empty() && tm.opt_level != OptLevel::None {
+        let mut already_done: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
+        let mut need_pre_opt: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
+        for (orig_i, im) in reachable.into_iter().enumerate() {
+            if im.meta.pre_lto_optimized {
+                pre_opt_skipped += 1;
+                already_done.push((orig_i, im));
+            } else {
+                need_pre_opt.push((orig_i, im));
+            }
+        }
+        if !need_pre_opt.is_empty() {
+            let opt_ref = tm.optimizer.as_ref();
+            let level = tm.opt_level;
+            let max_threads = num_cpus.clamp(1, 16);
+            let mut large_mods: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
+            let mut regular_mods: Vec<(usize, crate::lto::LtoInputModule)> =
+                Vec::with_capacity(need_pre_opt.len());
+            for item in need_pre_opt {
+                if max_threads > 1 && item.1.ir.functions.len() >= 1000 {
+                    large_mods.push(item);
+                } else {
+                    regular_mods.push(item);
+                }
+            }
+            // Optimize giant modules with full intra-module parallelism so a single huge
+            // CGU never stalls idle cores behind a 1-thread straggler tail.
+            for (orig_i, mut im) in large_mods {
+                opt_ref
+                    .optimize_pre_lto_with_threads(&mut im.ir, level, None, max_threads)
+                    .map_err(|e| {
+                        format!(
+                            "LTO pre-canonicalization failed for `{}`: {e}",
+                            im.meta.module_name
+                        )
+                    })?;
+                im.meta.pre_lto_optimized = true;
+                gc_dead_module_items(&mut im.ir, &mut im.meta, None);
+                already_done.push((orig_i, im));
+            }
+            if !regular_mods.is_empty() {
+                let pre_threads = max_threads.min(regular_mods.len());
+                let first_err: Mutex<Option<String>> = Mutex::new(None);
+                // Sort largest modules first so work-stealing eliminates straggler tails.
+                regular_mods.sort_by_key(|(_, im)| im.ir.functions.len());
+                let queue: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
+                    Mutex::new(regular_mods);
+                let done: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
+                    Mutex::new(Vec::with_capacity(already_done.len() + pre_threads));
+                std::thread::scope(|scope| {
+                    for _ in 0..pre_threads {
+                        scope.spawn(|| loop {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                                break;
+                            }
+                            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                            let Some((orig_i, mut im)) = next else {
+                                break;
+                            };
+                            if let Err(e) =
+                                opt_ref.optimize_pre_lto_with_threads(&mut im.ir, level, None, 1)
+                            {
+                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.is_none() {
+                                    *g = Some(format!(
+                                        "LTO pre-canonicalization failed for `{}`: {e}",
+                                        im.meta.module_name
+                                    ));
+                                }
+                                break;
+                            }
+                            im.meta.pre_lto_optimized = true;
+                            gc_dead_module_items(&mut im.ir, &mut im.meta, None);
+                            done.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((orig_i, im));
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+                already_done.extend(done.into_inner().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+        already_done.sort_by_key(|(i, _)| *i);
+        reachable = already_done.into_iter().map(|(_, im)| im).collect();
+        let t_dedup = std::time::Instant::now();
+        let ext_roots_fx: FxHashSet<String> = external_roots.iter().cloned().collect();
+        let _unnamed_marked =
+            mark_non_addr_taken_functions_unnamed_addr(&mut reachable, &ext_roots_fx);
+        dedup_removed = dedup_identical_functions(&mut reachable);
+        dedup_ms = t_dedup.elapsed().as_millis();
+        total_live_funcs = reachable.iter().map(|m| m.ir.functions.len()).sum();
+    }
+    let t_emit = std::time::Instant::now();
+    log_lto(format!(
+        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms}",
+        reachable.len(),
+        external_roots.len(),
+    ));
+
+    // 5. Optimize and emit partitions in parallel across cores.
+    let emitted_modules: Vec<EmittedPartition> = if reachable.is_empty() {
+        Vec::new()
+    } else if tm.opt_level == OptLevel::None {
+        // Debug lazy materialization: keep local CGUs untouched and emit reachable lazy
+        // upstream code in balanced parallel partitions without optimization.
+        let target_parts = (total_live_funcs / 250).clamp(1, num_cpus.clamp(1, 16));
+        let parts = partition_modules_balanced_disambiguated(reachable, target_parts)?;
+        emit_partitions_parallel(
+            &krate,
+            "wz_lazy_p",
+            tm,
+            &opts,
+            &req.obj_path_template,
+            parts,
+            None,
+            None,
+            false,
+            public_exe_exports.as_ref(),
+        )?
+    } else if should_use_whole_module_fat_lto(mode, total_live_funcs)
+        && !(tm.opt_level.optimize_for_size() && has_mixed_speed_and_size_modules(&reachable))
+    {
+        // Whole-program FatLTO for small-to-medium reachable graphs (e.g. serde_json).
+        // Larger graphs (> 6_000 funcs in Fat, > 4_000 in Auto) automatically switch to
+        // parallel partitioned cross-crate ThinLTO to saturate all cores, avoid single-module
+        // cross-crate inlining bloat on `just`/`bat`/`helix`, and stay well below the 65,279
+        // COFF section limit.
+        let (merged_ir, merged_meta) =
+            merge_lto_modules(reachable, Some(&external_roots))?;
+        let mut wz_mod = WzModule::from_ir(format!("{krate}.wz_lto_p0"), merged_ir);
+        let saved_name = wz_mod.name.clone();
+        merged_meta.apply_to(&mut wz_mod);
+        let fat_threads = num_cpus.clamp(1, 16);
+        tm.optimize_module_post_lto_early_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
+            .map_err(|e| format!("FatLTO early optimization failed: {e}"))?;
+        demote_available_externally_funcs_in_place(&mut wz_mod.ir);
+        let mut mid_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+        gc_dead_module_items(&mut wz_mod.ir, &mut mid_meta, Some(&external_roots));
+        // Refresh `unnamed_addr` after `early` opt removes dead vtable/address-taking refs
+        // so `late` ICF can fold additional identical functions.
+        let fat_ext_roots_fx: FxHashSet<String> = external_roots.iter().cloned().collect();
+        let mut single_part = [(
+            std::mem::replace(&mut wz_mod.ir, IrModule::new(tm.target)),
+            mid_meta,
+        )];
+        let _unnamed_fat =
+            mark_partition_non_addr_taken_unnamed_addr(&mut single_part, &fat_ext_roots_fx);
+        let [(fat_ir, fat_meta)] = single_part;
+        wz_mod.ir = fat_ir;
+        fat_meta.apply_to(&mut wz_mod);
+        tm.optimize_module_post_lto_late_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
+            .map_err(|e| format!("FatLTO late optimization failed: {e}"))?;
+        let mut post_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+        gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, Some(&external_roots));
+        post_meta.apply_to(&mut wz_mod);
+
+        demote_available_externally_in_place(&mut wz_mod.ir);
+        if let Some(ref pub_exp) = public_exe_exports {
+            let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+            hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
+            vis_meta.apply_to(&mut wz_mod);
+        }
+        let path = format_temp_artifact_path(&req.obj_path_template, &saved_name);
+        write_native_object_cached(tm, &opts, &mut wz_mod, fat_threads, &path, true, None)
+            .map_err(|e| format!("FatLTO emission failed: {e}"))?;
+        drop(wz_mod);
+        vec![EmittedPartition { name: saved_name, object_path: path }]
+    } else {
+        // Large reachable graph under Fat (codegen-units=1), Auto, or Thin: cross-crate
+        // partitioned ThinLTO in parallel! Explicit `Fat` + `codegen-units = 1` scales
+        // coarse fat partitions up to `num_cpus.clamp(4, 12)` to saturate all cores,
+        // then merges post-late partitions on Mach-O/ELF for whole-program ICF/outlining/
+        // codegen; Auto/Thin over-partitions (~2x cores) with largest-first work-stealing.
+        let target_parts = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
+            (total_live_funcs / 1200).clamp(2, num_cpus.clamp(4, 12))
+        } else {
+            (total_live_funcs / 800).clamp(2, num_cpus.clamp(4, 12))
+        };
+        let merge_post_late = mode == WzLtoMode::Fat
+            && tm.codegen_units == 1
+            && !matches!(tm.target.os, Os::Windows)
+            && total_live_funcs <= 40_000;
+        let t_part = std::time::Instant::now();
+        let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
+        let part_ms = t_part.elapsed().as_millis();
+        let cross_refs = compute_cross_partition_refs(&partitions);
+        let summaries: Vec<ModuleSymbolSummary> = if partitions.len() >= 4 {
+            let part_refs = &partitions;
+            let krate_ref = krate.as_str();
+            let workers = num_cpus.min(part_refs.len()).clamp(1, 16);
+            let chunk_size = part_refs.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for (chunk_idx, chunk) in part_refs.chunks(chunk_size).enumerate() {
+                    let base = chunk_idx * chunk_size;
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, (ir, meta))| {
+                                ModuleSymbolSummary::from_ir_with_used(
+                                    &format!("{krate_ref}.wz_lto_p{}", base + offset),
+                                    ir,
+                                    &meta.used_symbols,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut out = Vec::with_capacity(part_refs.len());
+                for h in handles {
+                    out.extend(h.join().expect("summary build worker panicked"));
+                }
+                out
+            })
+        } else {
+            partitions
+                .iter()
+                .enumerate()
+                .map(|(i, (ir, meta))| {
+                    ModuleSymbolSummary::from_ir_with_used(
+                        &format!("{krate}.wz_lto_p{i}"),
+                        ir,
+                        &meta.used_symbols,
+                    )
+                })
+                .collect()
+        };
+        let roots_vec: Vec<String> = external_roots.iter().cloned().collect();
+        let import_budget = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
+            ThinImportBudget::for_fat_cgu1(tm.opt_level)
+        } else {
+            ThinImportBudget::for_opt_level(tm.opt_level)
+        };
+        let thin_data = WzThinData::build_with_imports_budget(
+            &roots_vec,
+            summaries,
+            |idx| {
+                partitions
+                    .get(idx)
+                    .map(|(ir, meta)| (ir, &meta.extern_data, &meta.fn_link_sections, &meta.data_link_sections))
+            },
+            tm.opt_level,
+            import_budget,
+        );
+        log_lto(format!(
+            "[wz-lto] krate={krate} branch=thin-part parts={} merge_post_late={merge_post_late} part_ms={part_ms}",
+            partitions.len(),
+        ));
+        emit_partitions_parallel(
+            &krate,
+            "wz_lto_p",
+            tm,
+            &opts,
+            &req.obj_path_template,
+            partitions,
+            Some((&thin_data, &external_roots, &cross_refs)),
+            None,
+            merge_post_late,
+            public_exe_exports.as_ref(),
+        )?
+    };
+    log_lto(format!(
+        "[wz-lto] krate={krate} done parts={} emit_ms={}",
+        emitted_modules.len(),
+        t_emit.elapsed().as_millis(),
+    ));
+
+    let mut replaced_local_vec: Vec<usize> = replaced_local_indices.into_iter().collect();
+    replaced_local_vec.sort_unstable();
+    Ok(CoreLtoResult {
+        replaced_local_indices: replaced_local_vec,
+        emitted_partitions: emitted_modules,
+        replaced_rlibs,
+        temp_archives,
+    })
+}

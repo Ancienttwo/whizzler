@@ -1,0 +1,751 @@
+use super::*;
+
+/// Late pass that lowers any remaining unvectorized 2-outcome `Switch` terminators
+/// (including `i8` switches inside loops that `ByteReductionsPass` / `ScanUnrollPass`
+/// did not vectorize) into a poison-free 64-bit bitmask test + `Branch`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SwitchBitTestPass;
+
+impl FunctionPass for SwitchBitTestPass {
+    fn name(&self) -> &'static str {
+        "switch-bit-test"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        _module: Option<&Module>,
+        cfg_opt: &OptPipelineConfig,
+        _analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if !cfg_opt.level.is_optimized() || cfg_opt.level == OptLevel::MinSize {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        let mut dirty_bw = FxHashSet::default();
+        let old_blocks = func.blocks.len();
+        let c1 = lower_switches_to_bit_tests(func, false, &mut None, &mut None, &mut dirty_bw);
+        let c2 = crate::passes::cfg_empty_thread::try_lower_loop_byte_or_chain_two_step(func, &mut dirty_bw);
+        if c1 || c2 {
+            flush_dirty_branch_weights(func, &mut dirty_bw);
+            if func.blocks.len() != old_blocks {
+                func.recompute_cfg();
+                Ok(PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::EFFECTS))
+            } else {
+                Ok(PreservedAnalyses::CFG_ONLY)
+            }
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
+/// Late release-size pass that collapses groups of `>= 2` reachable non-entry cold
+/// `Unreachable`/`Trap` blocks (1–2 direct calls such as `panic_call` or
+/// `cleanup_call; panic_call`) when net-profitable, and factors repeated Itanium EH
+/// `Resume` terminators into a shared cold `Phi + Resume` block while preserving
+/// `LandingPad` placement and dominance.
+///
+/// Scheduled after `HeapOptPass`, `PrefixScanPass`, `ByteReductionsPass`, `ScanUnrollPass`,
+/// and `LoopRotatePass` (immediately before `BisimulationIcfPass`) so loop/heap passes see
+/// canonical direct `Call; Unreachable` cold arms without trampoline indirection.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MergeColdPanicsPass;
+
+impl FunctionPass for MergeColdPanicsPass {
+    fn name(&self) -> &'static str {
+        "merge-cold-panics"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        _module: Option<&Module>,
+        cfg_opt: &OptPipelineConfig,
+        _analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if matches!(cfg_opt.level, OptLevel::None | OptLevel::Less) || func.blocks.len() <= 2 {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        let mut trap_count = 0usize;
+        let mut resume_count = 0usize;
+        for bi in 1..func.blocks.len() {
+            let last = func.blocks[bi].last_inst;
+            if last.is_valid() {
+                match func.insts[last.index()].op {
+                    Opcode::Unreachable | Opcode::Trap => {
+                        trap_count += 1;
+                    }
+                    Opcode::Resume => {
+                        resume_count += 1;
+                    }
+                    _ => {}
+                }
+                if trap_count >= 2 && resume_count >= 2 {
+                    break;
+                }
+            }
+        }
+        if trap_count < 2 && resume_count < 2 {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let mut has_parametric_pair = false;
+        if trap_count >= 2 {
+            let mut callee_seq_counts: FxHashMap<(u8, wz_ir::FuncId, wz_ir::FuncId), u32> =
+                FxHashMap::default();
+            for bi in 1..func.blocks.len() {
+                let bb = BlockId::from_usize(bi);
+                let last = func.blocks[bi].last_inst;
+                if last.is_invalid()
+                    || !matches!(
+                        func.insts[last.index()].op,
+                        Opcode::Unreachable | Opcode::Trap
+                    )
+                {
+                    continue;
+                }
+                let mut calls = [wz_ir::FuncId::INVALID; 2];
+                let mut call_len = 0u8;
+                let mut ok = true;
+                for iid in func.block_insts(bb) {
+                    if iid == last {
+                        break;
+                    }
+                    let inst = &func.insts[iid.index()];
+                    if inst.op == Opcode::Phi || inst.op.is_eh_pad() {
+                        ok = false;
+                        break;
+                    }
+                    if inst.op == Opcode::Call {
+                        if call_len >= 2 {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(cd) = func.aux_calls.get(inst.aux as usize)
+                            && let CallTarget::Direct(callee) = cd.target
+                            && cd.funclet.is_none()
+                        {
+                            calls[call_len as usize] = callee;
+                            call_len += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && call_len > 0 {
+                    let cnt = callee_seq_counts
+                        .entry((call_len, calls[0], calls[1]))
+                        .or_insert(0);
+                    *cnt += 1;
+                    if *cnt >= 2 {
+                        has_parametric_pair = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !has_parametric_pair && resume_count < 2 {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let mut cfg = CfgInfo::compute(func);
+        let mut seh_colors = compute_seh_funclet_colors(func, &cfg);
+        let mut changed = false;
+        if has_parametric_pair {
+            let use_counts = value_use_counts(func);
+            if merge_parametric_cold_panic_blocks(func, &cfg, &seh_colors, &use_counts) {
+                changed = true;
+            }
+        }
+        if resume_count >= 2 {
+            if changed {
+                cfg = CfgInfo::compute(func);
+                seh_colors = compute_seh_funclet_colors(func, &cfg);
+            }
+            if merge_shared_resume_blocks(func, &cfg, &seh_colors) {
+                changed = true;
+            }
+        }
+        if changed {
+            func.recompute_cfg();
+            Ok(PreservedAnalyses::NONE)
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
+/// Lowers 2-outcome `Switch` terminators with `>= 3` cases spanning `<= 64` values
+/// (e.g., byte character classes for JSON whitespace/escape/delimiters or regex tables)
+/// into a single poison-free 64-bit bitmask test + `Branch`.
+///
+/// When `skip_loop_byte_switches` is true (during early `CfgSimplifyPass`), `i8`
+/// switches inside natural loops are preserved in canonical `Switch` form so
+/// `ByteReductionsPass` and `ScanUnrollPass` can vectorize them to NEON/SSE/AVX2;
+/// `SwitchBitTestPass` lowers any remaining unvectorized loop byte switches afterward.
+pub(super) fn lower_switches_to_bit_tests(
+    func: &mut Function,
+    skip_loop_byte_switches: bool,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_dom: &mut Option<DomTree>,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    let mut changed = false;
+    let mut loop_blocks: Option<FxHashSet<BlockId>> = None;
+    let num_blocks = func.blocks.len();
+
+    for bi in 0..num_blocks {
+        let bb = BlockId::from_usize(bi);
+        let last = func.blocks[bi].last_inst;
+        if last.is_invalid() {
+            continue;
+        }
+        let inst = func.insts[last.index()];
+        if inst.op != Opcode::Switch {
+            continue;
+        }
+        let raw_ops = func.inst_raw_operands(&inst);
+        if raw_ops.len() < 2 {
+            continue;
+        }
+        let scrut = ValueId::new(raw_ops[0]);
+        let default_bb = BlockId::new(raw_ops[1]);
+        let Some(scrut_ty) = func.value_type(scrut) else {
+            continue;
+        };
+        let Some(bits) = scrut_ty.int_bits() else {
+            continue;
+        };
+        if !(8..=64).contains(&bits) {
+            continue;
+        }
+        let bb_in_loop = if bits == 8 {
+            let in_loop = loop_blocks.get_or_insert_with(|| {
+                let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+                let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+                let loops = LoopForest::compute(func, cfg, dom);
+                loops.loops.iter().flat_map(|lp| lp.blocks.iter().copied()).collect()
+            });
+            in_loop.contains(&bb)
+        } else { false };
+        if skip_loop_byte_switches && bb_in_loop {
+            continue;
+        }
+        let Some(sw) = func.aux_switches.get(inst.aux as usize) else {
+            continue;
+        };
+
+        // Collect all non-default cases and verify they all share one target block.
+        let mut target_bb: Option<BlockId> = None;
+        let mut vals: Vec<u64> = Vec::with_capacity(sw.cases.len());
+        let mut uniform = true;
+        let mask_w: u128 = if bits == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << bits) - 1
+        };
+        for &(k, dest) in &sw.cases {
+            if dest == default_bb {
+                continue;
+            }
+            match target_bb {
+                None => target_bb = Some(dest),
+                Some(t) if t == dest => {}
+                Some(_) => {
+                    uniform = false;
+                    break;
+                }
+            }
+            vals.push((k & mask_w) as u64);
+        }
+        if !uniform {
+            continue;
+        }
+        let Some(target_bb) = target_bb else {
+            continue;
+        };
+        vals.sort_unstable();
+        vals.dedup();
+        if vals.len() < 3 {
+            continue;
+        }
+        let min_v = vals[0];
+        let max_v = vals[vals.len() - 1];
+        if max_v - min_v >= 64 {
+            continue;
+        }
+        // When every non-default case key fits in `0..64` (unsigned after masking to
+        // `bits`), shift directly from 0 so no `Sub(x64, min_v)` instruction is emitted.
+        // Negative signed keys become `>= 64` after masking to `bits` and keep `min_v`.
+        let shift_base = if max_v < 64 { 0 } else { min_v };
+        let span = max_v - shift_base + 1;
+        let mut bitmask = 0u64;
+        for &v in &vals { bitmask |= 1u64 << (v - shift_base); }
+        let full_mask = u64::MAX >> (63 - max_v.min(63));
+        if !skip_loop_byte_switches && bb_in_loop && bits == 8 && shift_base == 0 && max_v < 64 && vals.len() <= 8 && bitmask != full_mask {
+            crate::passes::cfg_empty_thread::emit_loop_byte_switch_two_step(func, bb, last, scrut, max_v, bitmask, target_bb, default_bb, dirty_bw);
+            changed = true;
+            continue;
+        }
+
+        // Emit poison-free bitmask test before `last`.
+        let x64 = if bits < 64 {
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I64, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[scrut.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::ZExt,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            v
+        } else {
+            scrut
+        };
+
+        let shifted = if shift_base == 0 {
+            x64
+        } else {
+            let k_min =
+                insert_const_int_before(func, last, wz_ir::TypeId::I64, u128::from(shift_base));
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I64, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[x64.raw(), k_min.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::Sub,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            v
+        };
+
+        let k_span = insert_const_int_before(func, last, wz_ir::TypeId::I64, u128::from(span));
+        let in_rng = {
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I1, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[shifted.raw(), k_span.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::ICmp,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: ICmpPred::Ult as u16,
+                },
+            );
+            v
+        };
+
+        let k_zero = insert_const_int_before(func, last, wz_ir::TypeId::I64, 0);
+        let safe_sh = {
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I64, ValueFlags::NONE);
+            let (ops_start, ops_len) =
+                func.push_operands(&[in_rng.raw(), shifted.raw(), k_zero.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::Select,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            v
+        };
+
+        let k_mask = insert_const_int_before(func, last, wz_ir::TypeId::I64, u128::from(bitmask));
+        let shr = {
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I64, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[k_mask.raw(), safe_sh.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::LShr,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            v
+        };
+
+        let k_one = insert_const_int_before(func, last, wz_ir::TypeId::I64, 1);
+        let bit = {
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I64, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[shr.raw(), k_one.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::And,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            v
+        };
+
+        let bit_set = {
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I1, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[bit.raw(), k_zero.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::ICmp,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: ICmpPred::Ne as u16,
+                },
+            );
+            v
+        };
+
+        let cond = {
+            let next_id = func.insts.len() as u32;
+            let v = func.alloc_value(next_id, wz_ir::TypeId::I1, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[in_rng.raw(), bit_set.raw()]);
+            func.insert_inst_before(
+                last,
+                Inst {
+                    op: Opcode::And,
+                    flags: InstFlags::NONE,
+                    result: v,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            v
+        };
+
+        let (ops_start, ops_len) =
+            func.push_operands(&[cond.raw(), target_bb.raw(), default_bb.raw()]);
+        func.insts[last.index()] = Inst {
+            op: Opcode::Branch,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start,
+            ops_len,
+            aux: 0,
+        };
+        dirty_bw.insert(bb);
+        changed = true;
+    }
+
+    changed
+}
+
+/// Peels sparse (`1..=2` case) loop-invariant exit arms from an `Opcode::Switch` in a loop
+/// header into the loop's single preheader `P`, executing the invariant exit check once before
+/// the loop instead of on every iteration.
+pub(super) fn unswitch_sparse_loop_invariant_exits(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_dom: &mut Option<DomTree>,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    if func.blocks.len() < 4 || func.aux_switches.len() >= u16::MAX as usize {
+        return false;
+    }
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    if !crate::pipeline::cfg_has_rpo_back_edge(cfg) {
+        return false;
+    }
+    let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+    let loops = LoopForest::compute(func, cfg, dom);
+    if loops.loops.is_empty() {
+        return false;
+    }
+
+    let val_dominates_bb = |v: ValueId, target_bb: BlockId| -> bool {
+        let Some(meta) = func.value_meta(v) else {
+            return false;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return true;
+        }
+        let def_bb = func.inst_links[meta.def as usize].block;
+        def_bb.is_valid() && dom.dominates(def_bb, target_bb)
+    };
+
+    for lp in &loops.loops {
+        let hdr = lp.header;
+        let last = func.blocks[hdr.index()].last_inst;
+        if !last.is_valid() || func.insts[last.index()].op != Opcode::Switch {
+            continue;
+        }
+        let loop_set: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+
+        // Require a single outside preheader `ph` ending in unconditional `Jump(hdr)`.
+        let mut ph_opt: Option<BlockId> = None;
+        let mut multi_ph = false;
+        for &p in cfg.preds(hdr) {
+            if !loop_set.contains(&p) {
+                if ph_opt.is_some() {
+                    multi_ph = true;
+                    break;
+                }
+                ph_opt = Some(p);
+            }
+        }
+        if multi_ph {
+            continue;
+        }
+        let Some(ph) = ph_opt else {
+            continue;
+        };
+        let ph_last = func.blocks[ph.index()].last_inst;
+        if !ph_last.is_valid() || func.insts[ph_last.index()].op != Opcode::Jump {
+            continue;
+        }
+
+        // Verify `hdr` has zero side effects before the `Switch` (only `Phi` and pure ops).
+        let hdr_pure = func.block_insts(hdr).all(|iid| {
+            iid == last
+                || matches!(
+                    func.insts[iid.index()].op,
+                    Opcode::Phi
+                        | Opcode::ConstInt
+                        | Opcode::ConstZero
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::Trunc
+                )
+        });
+        if !hdr_pure {
+            continue;
+        }
+
+        let sw_inst = func.insts[last.index()];
+        let sw_ops = func.inst_raw_operands(&sw_inst);
+        if sw_ops.len() < 2 {
+            continue;
+        }
+        let key = ValueId::new(sw_ops[0]);
+        let default_bb = BlockId::new(sw_ops[1]);
+        let Some(key_ty) = func.value_type(key) else {
+            continue;
+        };
+        if key_ty.int_bits().is_none() || !val_dominates_bb(key, ph) {
+            continue;
+        }
+        let Some(sw) = func.aux_switches.get(sw_inst.aux as usize) else {
+            continue;
+        };
+        if sw.cases.is_empty() {
+            continue;
+        }
+
+        // Group non-default cases that target an outside exit block.
+        let mut exit_arms: FxHashMap<BlockId, Vec<u128>> = FxHashMap::default();
+        let mut has_inloop_target = loop_set.contains(&default_bb);
+        for &(k, tgt) in &sw.cases {
+            if loop_set.contains(&tgt) {
+                has_inloop_target = true;
+            } else if tgt != default_bb {
+                exit_arms.entry(tgt).or_default().push(k);
+            }
+        }
+        if !has_inloop_target {
+            continue;
+        }
+
+        struct UnswitchCandidate {
+            exit_bb: BlockId,
+            keys: Vec<u128>,
+            phi_resolutions: Vec<(InstId, ValueId)>,
+        }
+        // Pick a sparse (`1..=2` keys) outside exit target whose `Phi`s can be fed from `ph`.
+        let mut chosen: Option<UnswitchCandidate> = None;
+        for (exit_bb, mut keys) in exit_arms {
+            keys.sort_unstable();
+            keys.dedup();
+            if keys.is_empty() || keys.len() > 2 {
+                continue;
+            }
+            if cfg.preds(exit_bb).contains(&ph) {
+                continue;
+            }
+            let mut phi_resolutions: Vec<(InstId, ValueId)> = Vec::new();
+            let mut phis_ok = true;
+            for pid in func.block_insts(exit_bb) {
+                let pinst = func.insts[pid.index()];
+                if pinst.op != Opcode::Phi {
+                    break;
+                }
+                let mut from_hdr: Option<ValueId> = None;
+                func.for_each_phi_incoming(&pinst, |pred, v| {
+                    if pred == hdr {
+                        from_hdr = Some(v);
+                    }
+                });
+                let Some(hv) = from_hdr else {
+                    phis_ok = false;
+                    break;
+                };
+                if val_dominates_bb(hv, ph) {
+                    phi_resolutions.push((pid, hv));
+                } else if let Some(hm) = func.value_meta(hv)
+                    && !hm.flags.contains(ValueFlags::IS_PARAM)
+                    && func.inst_links[hm.def as usize].block == hdr
+                    && func.insts[hm.def as usize].op == Opcode::Phi
+                {
+                    let hphi = &func.insts[hm.def as usize];
+                    let mut ph_inc: Option<ValueId> = None;
+                    func.for_each_phi_incoming(hphi, |pred, v| {
+                        if pred == ph {
+                            ph_inc = Some(v);
+                        }
+                    });
+                    if let Some(pv) = ph_inc
+                        && val_dominates_bb(pv, ph)
+                    {
+                        phi_resolutions.push((pid, pv));
+                    } else {
+                        phis_ok = false;
+                        break;
+                    }
+                } else {
+                    phis_ok = false;
+                    break;
+                }
+            }
+            if phis_ok {
+                chosen = Some(UnswitchCandidate {
+                    exit_bb,
+                    keys,
+                    phi_resolutions,
+                });
+                break;
+            }
+        }
+
+        let Some(UnswitchCandidate {
+            exit_bb,
+            keys: exit_keys,
+            phi_resolutions,
+        }) = chosen
+        else {
+            continue;
+        };
+
+        // 1. Emit the invariant exit check in `ph`: `key == k0` (or `key == k0 || key == k1`).
+        let mut cond_val: Option<ValueId> = None;
+        for &ek in &exit_keys {
+            let kc = insert_const_int_before(func, ph_last, key_ty, ek);
+            let eq = insert_icmp_eq_before(func, ph_last, key, kc);
+            cond_val = Some(match cond_val {
+                None => eq,
+                Some(prev) => {
+                    let oid = func.insts.len() as u32;
+                    let ov = func.alloc_value(oid, TypeId::I1, ValueFlags::NONE);
+                    let (os, ol) = func.push_operands(&[prev.raw(), eq.raw()]);
+                    let oiid = func.insert_inst_before(
+                        ph_last,
+                        Inst {
+                            op: Opcode::Or,
+                            flags: InstFlags::NONE,
+                            result: ov,
+                            ops_start: os,
+                            ops_len: ol,
+                            aux: 0,
+                        },
+                    );
+                    func.values[ov.index()].def = oiid.raw();
+                    ov
+                }
+            });
+        }
+        let cond = cond_val.unwrap();
+        let (br_s, br_l) = func.push_operands(&[cond.raw(), exit_bb.raw(), hdr.raw()]);
+        func.insts[ph_last.index()] = Inst {
+            op: Opcode::Branch,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start: br_s,
+            ops_len: br_l,
+            aux: 0,
+        };
+        dirty_bw.insert(ph);
+
+        // 2. Remove the peeled exit cases from `hdr`'s `Switch`.
+        let remaining: Vec<(u128, BlockId)> = func.aux_switches[sw_inst.aux as usize]
+            .cases
+            .iter()
+            .copied()
+            .filter(|&(k, tgt)| !(tgt == exit_bb && exit_keys.contains(&k)))
+            .collect();
+        let hdr_still_targets_exit =
+            default_bb == exit_bb || remaining.iter().any(|&(_, t)| t == exit_bb);
+        if remaining.is_empty() {
+            rewrite_to_jump(func, hdr, last, default_bb, dirty_bw);
+        } else {
+            let new_aux = func.aux_switches.len() as u16;
+            func.aux_switches.push(SwitchData { cases: remaining });
+            let (ns, nl) = func.push_operands(&[key.raw(), default_bb.raw()]);
+            func.insts[last.index()] = Inst {
+                op: Opcode::Switch,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start: ns,
+                ops_len: nl,
+                aux: new_aux,
+            };
+            dirty_bw.insert(hdr);
+        }
+
+        // 3. Update `exit_bb`'s `Phi`s: add `(ph, resolved_val)` and remove `hdr` if `hdr`
+        //    no longer jumps to `exit_bb`.
+        for (pid, pv) in phi_resolutions {
+            let pinst = func.insts[pid.index()];
+            let mut new_words = Vec::new();
+            func.for_each_phi_incoming(&pinst, |pred, v| {
+                if pred == hdr && !hdr_still_targets_exit {
+                    return;
+                }
+                new_words.push(pred.raw());
+                new_words.push(v.raw());
+            });
+            new_words.push(ph.raw());
+            new_words.push(pv.raw());
+            let (ps, pl) = func.push_operands(&new_words);
+            func.insts[pid.index()].ops_start = ps;
+            func.insts[pid.index()].ops_len = pl;
+        }
+        return true;
+    }
+
+    false
+}

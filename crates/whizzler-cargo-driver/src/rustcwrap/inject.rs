@@ -195,13 +195,20 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     }
     let host = handoff.host.as_deref().unwrap_or("");
     let target = place.target;
+    let zig_or_lld = is_zig_or_lld_linker(line, base);
     if target.contains("-linux-musl") && !host.contains("-linux-") && !line.user_linker() && line.links_artifact() {
         push(&mut dress, "-Clinker=rust-lld".to_string(), true);
     }
+    let fast_linker = base.text(names::FAST_LINKER);
     let apple_link = host.contains("-apple-darwin") && target.contains("-apple-darwin") && line.links_artifact();
-    let direct_ld64 = direct_macos_ld64_eligible(host, target, line, base);
+    let direct_ld64 = if zig_or_lld || matches!(fast_linker, Some("system" | "lld")) {
+        None
+    } else {
+        direct_macos_ld64_eligible(host, target, line, base)
+    };
     let user_has_oso_prefix = line.words.iter().any(|w| w.contains("-oso_prefix"));
     if apple_link
+        && !zig_or_lld
         && !user_has_oso_prefix
         && (relocation.relocated || (handoff.remap && line.user_remap))
         && let Some(yard) = handoff.yard.as_deref()
@@ -220,7 +227,7 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             }
         }
     }
-    if apple_link && line.makes_macro_lib() && let Some(stem) = line.artifact_stem() {
+    if apple_link && !zig_or_lld && line.makes_macro_lib() && let Some(stem) = line.artifact_stem() {
         if direct_ld64.is_some() {
             push(&mut dress, "-Clink-arg=-install_name".to_string(), true);
             push(&mut dress, format!("-Clink-arg=@rpath/lib{stem}.dylib"), true);
@@ -238,6 +245,7 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             .is_none_or(|v| !matches!(v, "n" | "no" | "off" | "false"));
     if plugin_unit
         && apple_link
+        && !zig_or_lld
         && line.yields_exe()
         && line.opt_level().is_some_and(|o| o != "0")
         && !user_has_dead_strip
@@ -261,7 +269,7 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
         push(&mut dress, format!("-Clink-arg={minos}"), false);
         push(&mut dress, format!("-Clink-arg={sdk_ver}"), false);
     }
-    if line.links_artifact() && line.yields_exe() {
+    if line.links_artifact() && line.yields_exe() && !zig_or_lld {
         let shape = UnitShape {
             target,
             host,
@@ -279,6 +287,49 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
                 dress.env.set(k, v);
             }
             dress.redirected = true;
+        }
+    }
+    // Non-macOS / explicit fast linker injection (`wild`, `mold`, `lld`, `lld-link`)
+    // when the user did not specify an explicit `-Clinker` or `-Clinker-flavor`.
+    if !dress.redirected && line.links_artifact() && !line.user_linker() && !line.has_knob("linker-flavor") {
+        match fast_linker {
+            Some("wild") if host.contains("-linux-") && target == host => {
+                push(&mut dress, "-Clink-arg=-fuse-ld=wild".to_string(), true);
+            }
+            Some("mold") if host.contains("-linux-") && target == host => {
+                push(&mut dress, "-Clink-arg=-fuse-ld=mold".to_string(), true);
+            }
+            Some("lld") if target == host => {
+                if host.contains("-linux-") {
+                    push(&mut dress, "-Clink-arg=-fuse-ld=lld".to_string(), true);
+                } else if host.contains("-apple-darwin") {
+                    push(&mut dress, "-Clinker=ld64.lld".to_string(), true);
+                    push(&mut dress, "-Clinker-flavor=ld64.lld".to_string(), true);
+                }
+            }
+            Some("lld-link") if host.contains("-windows-") && target == host => {
+                push(&mut dress, "-Clinker=lld-link".to_string(), true);
+                push(&mut dress, "-Clinker-flavor=msvc-lld".to_string(), true);
+            }
+            _ => {}
+        }
+    }
+    // Fail-closed opt-in dev-dylib (`-Cprefer-dynamic`) for eligible `-O0` third-party registry libs.
+    if base.text(names::DEV_DYLIB_ACTIVE) == Some("1")
+        && !line.has_knob("prefer-dynamic")
+        && !place.host_side
+    {
+        let manifest_dir = base.present_value(names::CARGO_MANIFEST_DIR).map(std::path::Path::new);
+        let cargo_home = crate::frontdesk::aliases::cargo_home_of(base);
+        if crate::frontdesk::plan::dev_dylib_eligible_for_unit(
+            manifest_dir,
+            cargo_home.as_deref(),
+            line.opt_level(),
+            &line.crate_types,
+            line.is_setup_script(),
+            line.user_linker(),
+        ) {
+            push(&mut dress, "-Cprefer-dynamic".to_string(), true);
         }
     }
     #[cfg(target_os = "macos")]
@@ -331,9 +382,50 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             dress.env.set(names::CACHE_DIR, whizzler_depot::Depot::at(root.to_path_buf()).mono_dir());
         }
     }
+    crate::rustcwrap::backend_choice::apply_pgo_env(handoff, line, place, &mut dress.env);
     dress
 }
 
+/// True when the active linker is Zig (`zig`, `zigcc`, `cargo-zigbuild`) or LLD
+/// (`lld`, `ld.lld`, `ld64.lld`, `rust-lld`, `-fuse-ld=lld`), so Apple ld64-only
+/// flags (`-oso_prefix`, `-dead_strip`, `-headerpad`, `-install_name`) must be guarded.
+pub(crate) fn is_zig_or_lld_linker(line: &RustcLine, base: &ConductorEnv) -> bool {
+    let mentions_zig_or_lld = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        let leaf = std::path::Path::new(&lower)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&lower);
+        leaf == "zig"
+            || leaf == "zigcc"
+            || leaf.starts_with("zig-")
+            || leaf.contains("zigbuild")
+            || leaf == "lld"
+            || leaf == "ld.lld"
+            || leaf == "ld64.lld"
+            || leaf == "rust-lld"
+            || leaf == "lld-link"
+            || lower.contains("-fuse-ld=lld")
+            || lower.contains("ld64.lld")
+            || lower.contains("rust-lld")
+    };
+    if line.knob("linker").is_some_and(mentions_zig_or_lld) {
+        return true;
+    }
+    if line.knob("linker-flavor").is_some_and(|f| f.to_ascii_lowercase().contains("lld")) {
+        return true;
+    }
+    if line.words.iter().any(|w| mentions_zig_or_lld(w)) {
+        return true;
+    }
+    if base.text(names::FAST_LINKER).is_some_and(|v| matches!(v, "lld" | "lld-link")) {
+        return true;
+    }
+    if base.text(names::LINKER).is_some_and(|v| v.trim().eq_ignore_ascii_case("lld")) {
+        return true;
+    }
+    false
+}
 /// A standard-library crate built from the sysroot sources (`-Zbuild-std`).
 fn sysroot_crate(line: &RustcLine) -> bool {
     line.input.as_deref().is_some_and(|i| i.contains("/lib/rustlib/src/rust/library/") || i.contains("\\lib\\rustlib\\src\\rust\\library\\"))
@@ -885,6 +977,34 @@ mod tests {
     }
 
     #[test]
+    fn apple_linker_flags_are_guarded_for_zig_and_lld() {
+        let mac = handoff("aarch64-apple-darwin", &[]);
+        let base = env_of(&[]);
+        for args in [
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -C linker=zigcc",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -C linker=ld64.lld",
+            "--crate-name m src/lib.rs --crate-type proc-macro --emit=link -C extra-filename=-9 -C linker=rust-lld",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C link-arg=-fuse-ld=lld",
+        ] {
+            let d = dress(&mac, args, true, true, &base);
+            assert!(!d.flags.iter().any(|f| f.contains("-oso_prefix")), "{args}: {:?}", d.flags);
+            assert!(!d.flags.iter().any(|f| f.contains("-dead_strip")), "{args}: {:?}", d.flags);
+            assert!(!d.flags.iter().any(|f| f.contains("-headerpad")), "{args}: {:?}", d.flags);
+            assert!(!d.flags.iter().any(|f| f.contains("-install_name")), "{args}: {:?}", d.flags);
+        }
+        // Linux fast linker handoff injects `-Clink-arg=-fuse-ld=mold` / `wild` / `lld`.
+        let linux = handoff("x86_64-unknown-linux-gnu", &[]);
+        let d_mold = dress(
+            &linux,
+            "--crate-name app src/main.rs --crate-type bin --emit=link",
+            true,
+            false,
+            &env_of(&[(names::FAST_LINKER, "mold")]),
+        );
+        assert!(d_mold.flags.contains(&"-Clink-arg=-fuse-ld=mold".to_string()), "{:?}", d_mold.flags);
+    }
+
+    #[test]
     fn host_macro_honors_debug_opt_zero_handoff() {
         let h = handoff("aarch64-apple-darwin", &[("__WHIZZLER_GEN_MACRO_OPT", "0")]);
         let pm = dress(&h, "--crate-name m m.rs --crate-type proc-macro", true, false, &env_of(&[]));
@@ -1406,5 +1526,42 @@ mod tests {
             assert!(!d_user.flags.iter().any(|f| f == "-Clink-arg=-platform_version"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_linker_lld_emits_matching_flavor_and_dev_dylib_is_fail_closed() {
+        let h_mac = handoff("aarch64-apple-darwin", &[]);
+        let lld_env = env_of(&[(names::FAST_LINKER, "lld")]);
+        let d_mac = dress(&h_mac, "--crate-name app src/main.rs --crate-type bin --emit=link", true, true, &lld_env);
+        assert!(d_mac.flags.contains(&"-Clinker=ld64.lld".to_string()), "{:?}", d_mac.flags);
+        assert!(d_mac.flags.contains(&"-Clinker-flavor=ld64.lld".to_string()), "{:?}", d_mac.flags);
+        assert!(!d_mac.flags.iter().any(|f| f.contains("-oso_prefix") || f.contains("-headerpad")), "{:?}", d_mac.flags);
+
+        let h_win = handoff("x86_64-pc-windows-msvc", &[]);
+        let lld_link_env = env_of(&[(names::FAST_LINKER, "lld-link")]);
+        let d_win = dress(&h_win, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &lld_link_env);
+        assert!(d_win.flags.contains(&"-Clinker=lld-link".to_string()), "{:?}", d_win.flags);
+        assert!(d_win.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{:?}", d_win.flags);
+
+        // Fail-closed dev-dylib: injects `-Cprefer-dynamic` only for `-O0` third-party registry `lib`/`rlib`.
+        let reg_env = env_of(&[
+            (names::DEV_DYLIB_ACTIVE, "1"),
+            ("CARGO_HOME", "/cargo-home"),
+            (names::CARGO_MANIFEST_DIR, "/cargo-home/registry/src/index/serde-1.0.0"),
+        ]);
+        let d_reg = dress(&h_mac, "--crate-name serde src/lib.rs --crate-type rlib", true, false, &reg_env);
+        assert!(d_reg.flags.contains(&"-Cprefer-dynamic".to_string()), "{:?}", d_reg.flags);
+        assert!(d_reg.keyed_flags.contains(&"-Cprefer-dynamic".to_string()));
+
+        // Workspace crate or `-Copt-level=2` fails closed (never gets `-Cprefer-dynamic`).
+        let d_opt = dress(&h_mac, "--crate-name serde src/lib.rs --crate-type rlib -Copt-level=2", true, false, &reg_env);
+        assert!(!d_opt.flags.contains(&"-Cprefer-dynamic".to_string()));
+        let ws_env = env_of(&[
+            (names::DEV_DYLIB_ACTIVE, "1"),
+            ("CARGO_HOME", "/cargo-home"),
+            (names::CARGO_MANIFEST_DIR, "/work/my-app"),
+        ]);
+        let d_ws = dress(&h_mac, "--crate-name my_app src/lib.rs --crate-type rlib", true, false, &ws_env);
+        assert!(!d_ws.flags.contains(&"-Cprefer-dynamic".to_string()));
     }
 }

@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -42,6 +42,18 @@ pub const WFC6_DIGEST_START: usize = 40;
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 /// Default in-RAM LRU staging tier budget (64 MiB).
 pub const DEFAULT_RAM_LRU_BYTES: usize = 64 * 1024 * 1024;
+
+/// Computes the maximum safe `WFC6` index entry decode budget dynamically scaled to
+/// `snapshot_bytes` (capped by [`MAX_SNAPSHOT_BYTES`]).
+#[inline]
+pub const fn max_index_entries_for_snapshot(snapshot_bytes: usize) -> usize {
+    let bounded = if snapshot_bytes > MAX_SNAPSHOT_BYTES {
+        MAX_SNAPSHOT_BYTES
+    } else {
+        snapshot_bytes
+    };
+    bounded.saturating_sub(WFC6_HEADER_SIZE) / WFC6_RECORD_SIZE
+}
 
 /// Composite lookup key `(namespace/kind id, 32-byte digest key)`.
 pub type CacheKey = (u32, Digest);
@@ -259,6 +271,17 @@ impl Wfc6Snapshot {
         expected_digest.copy_from_slice(&bytes[8..40]);
 
         let entry_count = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+        let max_entries = max_index_entries_for_snapshot(file_len);
+        if (entry_count as usize) > max_entries {
+            let required = (WFC6_HEADER_SIZE as u64).saturating_add(
+                (entry_count as u64).saturating_mul(WFC6_RECORD_SIZE as u64),
+            );
+            return Err(ContentCacheError::TruncatedIndex {
+                entry_count,
+                required,
+                actual: file_len,
+            });
+        }
         let index_bytes = (entry_count as u64)
             .checked_mul(WFC6_RECORD_SIZE as u64)
             .ok_or(ContentCacheError::TruncatedIndex {
@@ -1264,39 +1287,53 @@ fn gc_old_generations(dir: &Path, newest: &str, previous: Option<&str>) {
     }
 }
 
-fn encode_wfc6_bytes(sorted_entries: &[(u32, Digest, MergedPayload)]) -> (Vec<u8>, u32, Digest) {
+/// Streams a `WFC6` snapshot directly into `writer` (computing BLAKE3 incrementally and
+/// backpatching bytes `8..40` on finish) without allocating a contiguous full-snapshot `Vec<u8>`.
+fn stream_wfc6_to<W: Write + Seek>(
+    mut writer: W,
+    sorted_entries: &[(u32, Digest, MergedPayload)],
+) -> io::Result<(u64, u32, Digest)> {
+    let start_pos = writer.stream_position()?;
     let entry_count = u32::try_from(sorted_entries.len()).unwrap_or(u32::MAX);
     let payload_start = WFC6_HEADER_SIZE + sorted_entries.len() * WFC6_RECORD_SIZE;
-    let payload_total: usize = sorted_entries
-        .iter()
-        .map(|(_, _, p)| p.as_bytes().len())
-        .sum();
-    let total_bytes = payload_start + payload_total;
 
-    let mut buf = Vec::with_capacity(total_bytes);
-    buf.extend_from_slice(&WFC6_MAGIC);
-    buf.extend_from_slice(&WFC6_VERSION_FLAGS.to_le_bytes());
-    buf.extend_from_slice(&[0u8; 32]); // digest placeholder at 8..40
-    buf.extend_from_slice(&entry_count.to_le_bytes());
+    let mut header = [0u8; WFC6_HEADER_SIZE];
+    header[0..4].copy_from_slice(&WFC6_MAGIC);
+    header[4..8].copy_from_slice(&WFC6_VERSION_FLAGS.to_le_bytes());
+    // 8..40: digest placeholder backpatched after streaming.
+    header[40..44].copy_from_slice(&entry_count.to_le_bytes());
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header[WFC6_DIGEST_START..]);
+    writer.write_all(&header)?;
 
     let mut cur_offset = payload_start;
+    let mut rec = [0u8; WFC6_RECORD_SIZE];
     for (id, key, payload) in sorted_entries {
         let len = payload.as_bytes().len();
-        buf.extend_from_slice(&id.to_le_bytes());
-        buf.extend_from_slice(key);
-        buf.extend_from_slice(&(cur_offset as u32).to_le_bytes());
-        buf.extend_from_slice(&(len as u32).to_le_bytes());
+        rec[0..4].copy_from_slice(&id.to_le_bytes());
+        rec[4..36].copy_from_slice(key);
+        rec[36..40].copy_from_slice(&(cur_offset as u32).to_le_bytes());
+        rec[40..44].copy_from_slice(&(len as u32).to_le_bytes());
+        hasher.update(&rec);
+        writer.write_all(&rec)?;
         cur_offset += len;
     }
 
     for (_, _, payload) in sorted_entries {
-        buf.extend_from_slice(payload.as_bytes());
+        let bytes = payload.as_bytes();
+        hasher.update(bytes);
+        writer.write_all(bytes)?;
     }
 
-    debug_assert_eq!(buf.len(), total_bytes);
-    let digest = hash::blake3_bytes(&buf[WFC6_DIGEST_START..]);
-    buf[8..40].copy_from_slice(&digest);
-    (buf, entry_count, digest)
+    let end_pos = writer.stream_position()?;
+    let digest = *hasher.finalize().as_bytes();
+    writer.seek(SeekFrom::Start(start_pos + 8))?;
+    writer.write_all(&digest)?;
+    writer.seek(SeekFrom::Start(end_pos))?;
+    writer.flush()?;
+
+    Ok((cur_offset as u64, entry_count, digest))
 }
 
 fn write_wfc6_generation(
@@ -1307,11 +1344,9 @@ fn write_wfc6_generation(
     start_time: Instant,
 ) -> Result<(String, PathBuf, PublishStats), ContentCacheError> {
     static GEN_SEQ: AtomicU64 = AtomicU64::new(0);
-    let (buf, entry_count, digest) = encode_wfc6_bytes(sorted_entries);
-    let total_bytes = buf.len() as u64;
     let pid = std::process::id();
 
-    let (gen_name, gen_path, mut file) = (|| -> io::Result<(String, PathBuf, File)> {
+    let (gen_name, gen_path, file) = (|| -> io::Result<(String, PathBuf, File)> {
         for _ in 0..1024 {
             let seq = GEN_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
             let name = format!("snap.{generation:016}.{pid}.{seq}.wfc6");
@@ -1329,12 +1364,14 @@ fn write_wfc6_generation(
     })()?;
 
     // Rebuildable content cache: atomic generation file + latest pointer rename avoid fsync stalls.
-    let write_res = file.write_all(&buf);
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&gen_path);
-        return Err(ContentCacheError::Io(err));
-    }
+    let write_res = stream_wfc6_to(BufWriter::with_capacity(64 * 1024, file), sorted_entries);
+    let (total_bytes, entry_count, digest) = match write_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_file(&gen_path);
+            return Err(ContentCacheError::Io(err));
+        }
+    };
 
     Ok((
         gen_name,
@@ -1415,27 +1452,28 @@ fn write_wfc6_atomic(
     entries_evicted: u32,
     start_time: Instant,
 ) -> Result<PublishStats, ContentCacheError> {
-    let (buf, entry_count, digest) = encode_wfc6_bytes(sorted_entries);
-    let total_bytes = buf.len();
-
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let (tmp_path, mut tmp_file) = create_unique_temp_sibling(parent, target_path)?;
-    let write_res = (|| -> io::Result<()> {
-        tmp_file.write_all(&buf)?;
-        tmp_file.sync_all()?;
-        Ok(())
+    let (tmp_path, tmp_file) = create_unique_temp_sibling(parent, target_path)?;
+    let write_res = (|| -> io::Result<(u64, u32, Digest)> {
+        let mut bw = BufWriter::with_capacity(64 * 1024, tmp_file);
+        let res = stream_wfc6_to(&mut bw, sorted_entries)?;
+        let inner = bw.into_inner().map_err(|e| e.into_error())?;
+        inner.sync_all()?;
+        Ok(res)
     })();
-    drop(tmp_file);
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ContentCacheError::Io(err));
-    }
+    let (total_bytes, entry_count, digest) = match write_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ContentCacheError::Io(err));
+        }
+    };
 
     if let Err(err) = rename_with_retry(&tmp_path, target_path) {
         let _ = fs::remove_file(&tmp_path);
@@ -1446,7 +1484,7 @@ fn write_wfc6_atomic(
     Ok(PublishStats {
         entries_written: entry_count,
         entries_evicted,
-        total_bytes: total_bytes as u64,
+        total_bytes,
         publish_ms,
         digest,
     })

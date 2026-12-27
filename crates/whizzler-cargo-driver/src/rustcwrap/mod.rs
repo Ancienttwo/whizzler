@@ -558,7 +558,39 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         }
     }
 
+    let uses_proc_macro_extern = line.externs.iter().any(|(_, path)| {
+        path.as_deref().is_some_and(|p| {
+            Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dylib") || ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dll"))
+        })
+    });
+    let impure_note = if uses_proc_macro_extern {
+        line.out_dir.as_deref().map(|dir| {
+            let home = macronote::profile_home(&job.cwd.join(dir));
+            macronote::impure_note_file(
+                &home,
+                &job.krate,
+                &job.rustc_id,
+                &marker_identity(line, env, &job.relocation, &job.target),
+            )
+        })
+    } else {
+        None
+    };
+    let isolated_impure = impure_note.as_deref().and_then(macronote::read_impure_note);
+
     let key = match (route, depot.as_ref()) {
+        (UnitRoute::Depot, Some(_)) if isolated_impure.is_some() => {
+            if let Some(note) = &isolated_impure {
+                say_explain(
+                    &job,
+                    lines::explain_depot(&job.krate, &format!("isolated impure proc-macro consumer ({})", note.reason)),
+                );
+            }
+            None
+        }
         (UnitRoute::Depot, Some(_)) => match key_unit(&job) {
             Ok(key) => Some(key),
             Err(why) => {
@@ -643,6 +675,36 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
             let variant = gather_variant(&job, text, Some(started))?;
             produced = reap_outputs(&job, started)?;
             let variant_key = variant.key();
+            if uses_proc_macro_extern
+                && let Some(out_dir) = job.line.out_dir.as_deref()
+            {
+                let (out_hashes, _) = raw_ids(&produced);
+                let rel_hashes: Vec<(String, whizzler_depot::HexKey)> = out_hashes
+                    .iter()
+                    .filter_map(|(p, k)| {
+                        let rel = p.strip_prefix(out_dir).ok()?.to_str()?.replace('\\', "/");
+                        Some((rel, *k))
+                    })
+                    .collect();
+                if let Some((reason, churn)) = macronote::detect_impure_macro_behavior(
+                    depot,
+                    &key.primary,
+                    &variant_key,
+                    true,
+                    &rel_hashes,
+                ) {
+                    if let Some(note_path) = impure_note.as_deref() {
+                        macronote::write_impure_note(note_path, &reason, churn);
+                    }
+                    say_explain(
+                        &job,
+                        lines::explain_depot(&job.krate, &format!("auto-isolated impure proc-macro ({reason})")),
+                    );
+                    let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
+                    postunit::record_ids(&out_hashes, unit.as_ref(), complete);
+                    return Ok(());
+                }
+            }
             let harvest = Harvest {
                 key,
                 variant: &variant,

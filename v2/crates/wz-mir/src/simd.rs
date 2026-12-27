@@ -353,11 +353,12 @@ fn finish_simd_result<'a, 'tcx>(
     ) {
         return IntrinsicResult::Operand(OperandValue::Immediate(val));
     }
-    let place = bx.alloca(result_layout.size, result_layout.align);
-    bx.store(val, place, result_layout.align);
+    let al = crate::rustc_compat::layout_align(result_layout.align);
+    let place = bx.alloca(result_layout.size, al);
+    bx.store(val, place, al);
     IntrinsicResult::Operand(OperandValue::Ref(PlaceValue::new_sized(
         place,
-        result_layout.align,
+        al,
     )))
 }
 
@@ -403,7 +404,7 @@ fn is_valid_select_bitmask_ty<'tcx>(
         ty::Int(i) => i.bit_width() == Some(required_bits),
         ty::Array(elem_ty, array_len) => {
             *elem_ty == tcx.types.u8
-                && array_len.try_to_target_usize(tcx) == Some(lanes_u64.div_ceil(8))
+                && crate::rustc_compat::const_try_to_target_usize(*array_len, tcx) == Some(lanes_u64.div_ceil(8))
         }
         _ => false,
     }
@@ -1265,7 +1266,7 @@ pub fn try_codegen_simd_intrinsic<'a, 'tcx>(
                     );
                 }
             } else {
-                instance.args[2].expect_const().to_branch().len() as u64
+                crate::rustc_compat::const_to_branch(instance.args[2].expect_const()).len() as u64
             };
             if !ret_ty.is_simd() {
                 return simd_err(
@@ -1400,7 +1401,7 @@ pub fn try_codegen_simd_intrinsic<'a, 'tcx>(
                 ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => true,
                 ty::Array(elem, alen)
                     if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
-                        && alen.try_to_target_usize(bx.tcx()) == Some(expected_bytes) =>
+                        && crate::rustc_compat::const_try_to_target_usize(*alen, bx.tcx()) == Some(expected_bytes) =>
                 {
                     true
                 }
@@ -2901,7 +2902,7 @@ fn lower_simd_bitmask<'a, 'tcx>(
     // through `finish_simd_result`.
     let (dst_val, wrote_into_place) = match result_place {
         Some(pv) => (pv.llval, true),
-        None => (bx.alloca(result_layout.size, result_layout.align), false),
+        None => (bx.alloca(result_layout.size, crate::rustc_compat::layout_align(result_layout.align)), false),
     };
     let dst_ptr = bx.ensure_scalar(dst_val, TypeId::PTR);
     let result_bytes = result_layout.size.bytes();
@@ -2954,7 +2955,7 @@ fn lower_simd_bitmask<'a, 'tcx>(
     } else {
         IntrinsicResult::Operand(OperandValue::Ref(PlaceValue::new_sized(
             dst_val,
-            result_layout.align,
+            crate::rustc_compat::layout_align(result_layout.align),
         )))
     }
 }
@@ -6439,8 +6440,9 @@ fn read_bitmask_as_u64<'a, 'tcx>(
                 bx.coerce_int_width(v, t, TypeId::I64, false)
             }
             _ => {
-                let slot = bx.alloca(op.layout.size, op.layout.align);
-                bx.store(val, slot, op.layout.align);
+                let al = crate::rustc_compat::layout_align(op.layout.align);
+                let slot = bx.alloca(op.layout.size, al);
+                bx.store(val, slot, al);
                 let ptr_id = bx.ensure_scalar(slot, TypeId::PTR);
                 read_bitmask_bytes_from_ptr(bx, ptr_id, op.layout.size.bytes())
             }
@@ -6450,11 +6452,12 @@ fn read_bitmask_as_u64<'a, 'tcx>(
             read_bitmask_bytes_from_ptr(bx, ptr_id, op.layout.size.bytes())
         }
         OperandValue::Pair(a, b) => {
-            let slot = bx.alloca(op.layout.size, op.layout.align);
+            let al = crate::rustc_compat::layout_align(op.layout.align);
+            let slot = bx.alloca(op.layout.size, al);
             let place = rustc_codegen_ssa::mir::place::PlaceRef::new_sized_aligned(
                 slot,
                 op.layout,
-                op.layout.align,
+                al,
             );
             OperandValue::Pair(a, b).store(bx, place);
             let ptr_id = bx.ensure_scalar(slot, TypeId::PTR);
@@ -6475,14 +6478,8 @@ fn extract_shuffle_indices<'a, 'tcx>(
     if name == "simd_shuffle_const_generic" {
         for arg in instance.args.iter() {
             if let Some(c) = arg.as_const()
-                && let Some(valtree) = c.try_to_value()
+                && let Some(out) = crate::rustc_compat::const_try_to_u32_branch(c)
             {
-                let branch = valtree.to_branch();
-                let mut out = Vec::with_capacity(branch.len());
-                for leaf in branch {
-                    let v = leaf.to_leaf().to_u32();
-                    out.push(v);
-                }
                 if out.len() == out_lanes as usize {
                     return out;
                 }

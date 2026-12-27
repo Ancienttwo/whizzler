@@ -500,6 +500,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "wz-core"
+version = "2.0.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "rustc-hash",
+ "serde_json",
+ "wz-arm64",
+ "wz-ir",
+ "wz-obj",
+ "wz-opt",
+ "wz-patcher",
+ "wz-runtime",
+ "wz-target",
+ "wz-wasm",
+ "wz-x86_64",
+]
+
+[[package]]
 name = "wz-ir"
 version = "2.0.0"
 dependencies = [
@@ -523,7 +542,9 @@ version = "2.0.0"
 dependencies = [
  "blake3",
  "rustc-hash",
+ "wz-arm64",
  "wz-ir",
+ "wz-obj",
  "wz-runtime",
  "wz-target",
 ]
@@ -557,6 +578,15 @@ dependencies = [
 [[package]]
 name = "wz-target"
 version = "2.0.0"
+
+[[package]]
+name = "wz-wasm"
+version = "2.0.0"
+dependencies = [
+ "rustc-hash",
+ "wz-ir",
+ "wz-target",
+]
 
 [[package]]
 name = "wz-x86_64"

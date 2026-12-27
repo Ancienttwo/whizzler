@@ -881,6 +881,14 @@ enum Action {
         t_val: ValueId,
         f_val: ValueId,
     },
+    /// Strength-reduces constant `I32` `UDiv`/`URem` into magic multiply + shift (skipped under `-Oz`).
+    RewriteUDivMagicI32 {
+        lhs: ValueId,
+        mult: u64,
+        shift: u32,
+        is_rem: bool,
+        divisor: u32,
+    },
 }
 
 #[derive(Default)]
@@ -1084,6 +1092,7 @@ impl FunctionPass for InstCombinePass {
         } else {
             TypeId::I64
         };
+        let opt_level = cfg.level;
         let is_little_endian = matches!(
             cfg.target.target.arch,
             wz_target::Arch::AArch64 | wz_target::Arch::X86_64
@@ -1214,6 +1223,7 @@ impl FunctionPass for InstCombinePass {
                         use_stamp,
                         ptr_int_ty,
                         is_little_endian,
+                        opt_level,
                         iid,
                         &inst,
                     )
@@ -1644,6 +1654,162 @@ impl FunctionPass for InstCombinePass {
                             }
                         }
                     }
+                    Action::RewriteUDivMagicI32 {
+                        lhs,
+                        mult,
+                        shift,
+                        is_rem,
+                        divisor,
+                    } => {
+                        let est_z = func.insts.len() as u32;
+                        let z64 = func.alloc_value(est_z, TypeId::I64, ValueFlags::NONE);
+                        let (zs, zl) = func.push_operands(&[lhs.raw()]);
+                        let z_iid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::ZExt,
+                                flags: InstFlags::NONE,
+                                result: z64,
+                                ops_start: zs,
+                                ops_len: zl,
+                                aux: 0,
+                            },
+                        );
+                        func.values[z64.index()].def = z_iid.raw();
+                        record_user(u, lhs, z_iid);
+
+                        let mc = insert_const_int_before(func, iid, TypeId::I64, u128::from(mult));
+                        if *kb_computed {
+                            kb_storage.set_const(mc, u128::from(mult), TypeId::I64);
+                        }
+                        let est_p = func.insts.len() as u32;
+                        let prod = func.alloc_value(est_p, TypeId::I64, ValueFlags::NONE);
+                        let (ps, pl) = func.push_operands(&[z64.raw(), mc.raw()]);
+                        let p_iid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::Mul,
+                                flags: InstFlags::NUW,
+                                result: prod,
+                                ops_start: ps,
+                                ops_len: pl,
+                                aux: 0,
+                            },
+                        );
+                        func.values[prod.index()].def = p_iid.raw();
+                        record_user(u, z64, p_iid);
+                        record_user(u, mc, p_iid);
+
+                        let sh_bits = u128::from(32 + shift);
+                        let shc = insert_const_int_before(func, iid, TypeId::I64, sh_bits);
+                        if *kb_computed {
+                            kb_storage.set_const(shc, sh_bits, TypeId::I64);
+                        }
+                        let est_q64 = func.insts.len() as u32;
+                        let q64 = func.alloc_value(est_q64, TypeId::I64, ValueFlags::NONE);
+                        let (qs, ql) = func.push_operands(&[prod.raw(), shc.raw()]);
+                        let q64_iid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::LShr,
+                                flags: InstFlags::NONE,
+                                result: q64,
+                                ops_start: qs,
+                                ops_len: ql,
+                                aux: 0,
+                            },
+                        );
+                        func.values[q64.index()].def = q64_iid.raw();
+                        record_user(u, prod, q64_iid);
+                        record_user(u, shc, q64_iid);
+
+                        if !is_rem {
+                            let (ts, tl) = func.push_operands(&[q64.raw()]);
+                            let slot = &mut func.insts[iid.index()];
+                            slot.op = Opcode::Trunc;
+                            slot.flags = InstFlags::NONE;
+                            slot.aux = 0;
+                            slot.ops_start = ts;
+                            slot.ops_len = tl;
+                            record_user(u, q64, iid);
+                            push_dirty(iid, next_dirty, dirty_stamp);
+                            if *kb_computed {
+                                kb_storage.propagate_from(
+                                    func,
+                                    u,
+                                    &[z_iid, p_iid, q64_iid, iid],
+                                    &mut |ref_iid| {
+                                        push_dirty(ref_iid, next_dirty, dirty_stamp);
+                                    },
+                                );
+                            }
+                        } else {
+                            let est_q32 = func.insts.len() as u32;
+                            let q32 = func.alloc_value(est_q32, TypeId::I32, ValueFlags::NONE);
+                            let (ts, tl) = func.push_operands(&[q64.raw()]);
+                            let q32_iid = func.insert_inst_before(
+                                iid,
+                                Inst {
+                                    op: Opcode::Trunc,
+                                    flags: InstFlags::NONE,
+                                    result: q32,
+                                    ops_start: ts,
+                                    ops_len: tl,
+                                    aux: 0,
+                                },
+                            );
+                            func.values[q32.index()].def = q32_iid.raw();
+                            record_user(u, q64, q32_iid);
+
+                            let dc = insert_const_int_before(
+                                func,
+                                iid,
+                                TypeId::I32,
+                                u128::from(divisor),
+                            );
+                            if *kb_computed {
+                                kb_storage.set_const(dc, u128::from(divisor), TypeId::I32);
+                            }
+                            let est_m32 = func.insts.len() as u32;
+                            let m32 = func.alloc_value(est_m32, TypeId::I32, ValueFlags::NONE);
+                            let (ms, ml) = func.push_operands(&[q32.raw(), dc.raw()]);
+                            let m32_iid = func.insert_inst_before(
+                                iid,
+                                Inst {
+                                    op: Opcode::Mul,
+                                    flags: InstFlags::NONE,
+                                    result: m32,
+                                    ops_start: ms,
+                                    ops_len: ml,
+                                    aux: 0,
+                                },
+                            );
+                            func.values[m32.index()].def = m32_iid.raw();
+                            record_user(u, q32, m32_iid);
+                            record_user(u, dc, m32_iid);
+
+                            let (ss, sl) = func.push_operands(&[lhs.raw(), m32.raw()]);
+                            let slot = &mut func.insts[iid.index()];
+                            slot.op = Opcode::Sub;
+                            slot.flags = InstFlags::NONE;
+                            slot.aux = 0;
+                            slot.ops_start = ss;
+                            slot.ops_len = sl;
+                            record_user(u, lhs, iid);
+                            record_user(u, m32, iid);
+                            push_dirty(iid, next_dirty, dirty_stamp);
+                            if *kb_computed {
+                                kb_storage.propagate_from(
+                                    func,
+                                    u,
+                                    &[z_iid, p_iid, q64_iid, q32_iid, m32_iid, iid],
+                                    &mut |ref_iid| {
+                                        push_dirty(ref_iid, next_dirty, dirty_stamp);
+                                    },
+                                );
+                            }
+                        }
+                    }
                     Action::RewriteFloatIsInf { x, fty, pos_inf } => {
                         let next_fabs_id = func.insts.len() as u32;
                         let fabs_val = func.alloc_value(next_fabs_id, fty, ValueFlags::NONE);
@@ -1844,27 +2010,32 @@ impl FunctionPass for InstCombinePass {
                         width_mask,
                         shifted_cmp,
                     } => {
-                        let lsb_c = insert_const_int_before(func, iid, op_ty, u128::from(lsb));
-                        if *kb_computed {
-                            kb_storage.set_const(lsb_c, u128::from(lsb), op_ty);
-                        }
-                        let next_shr_id = func.insts.len() as u32;
-                        let shr_val = func.alloc_value(next_shr_id, op_ty, ValueFlags::NONE);
-                        let (shr_start, shr_len) = func.push_operands(&[x.raw(), lsb_c.raw()]);
-                        let shr_iid = func.insert_inst_before(
-                            iid,
-                            Inst {
-                                op: Opcode::LShr,
-                                flags: InstFlags::NONE,
-                                result: shr_val,
-                                ops_start: shr_start,
-                                ops_len: shr_len,
-                                aux: 0,
-                            },
-                        );
-                        func.values[shr_val.index()].def = shr_iid.raw();
-                        record_user(u, x, shr_iid);
-                        record_user(u, lsb_c, shr_iid);
+                        let (base_for_and, shr_iid_opt) = if lsb == 0 {
+                            (x, None)
+                        } else {
+                            let lsb_c = insert_const_int_before(func, iid, op_ty, u128::from(lsb));
+                            if *kb_computed {
+                                kb_storage.set_const(lsb_c, u128::from(lsb), op_ty);
+                            }
+                            let next_shr_id = func.insts.len() as u32;
+                            let shr_val = func.alloc_value(next_shr_id, op_ty, ValueFlags::NONE);
+                            let (shr_start, shr_len) = func.push_operands(&[x.raw(), lsb_c.raw()]);
+                            let shr_iid = func.insert_inst_before(
+                                iid,
+                                Inst {
+                                    op: Opcode::LShr,
+                                    flags: InstFlags::NONE,
+                                    result: shr_val,
+                                    ops_start: shr_start,
+                                    ops_len: shr_len,
+                                    aux: 0,
+                                },
+                            );
+                            func.values[shr_val.index()].def = shr_iid.raw();
+                            record_user(u, x, shr_iid);
+                            record_user(u, lsb_c, shr_iid);
+                            (shr_val, Some(shr_iid))
+                        };
 
                         let wmask_c = insert_const_int_before(func, iid, op_ty, width_mask);
                         if *kb_computed {
@@ -1873,7 +2044,7 @@ impl FunctionPass for InstCombinePass {
                         let next_and_id = func.insts.len() as u32;
                         let and_val = func.alloc_value(next_and_id, op_ty, ValueFlags::NONE);
                         let (and_start, and_len) =
-                            func.push_operands(&[shr_val.raw(), wmask_c.raw()]);
+                            func.push_operands(&[base_for_and.raw(), wmask_c.raw()]);
                         let and_iid = func.insert_inst_before(
                             iid,
                             Inst {
@@ -1886,7 +2057,7 @@ impl FunctionPass for InstCombinePass {
                             },
                         );
                         func.values[and_val.index()].def = and_iid.raw();
-                        record_user(u, shr_val, and_iid);
+                        record_user(u, base_for_and, and_iid);
                         record_user(u, wmask_c, and_iid);
 
                         let scmp_c = insert_const_int_before(func, iid, op_ty, shifted_cmp);
@@ -1904,7 +2075,9 @@ impl FunctionPass for InstCombinePass {
                         record_user(u, and_val, iid);
                         record_user(u, scmp_c, iid);
 
-                        push_dirty(shr_iid, next_dirty, dirty_stamp);
+                        if let Some(shr_iid) = shr_iid_opt {
+                            push_dirty(shr_iid, next_dirty, dirty_stamp);
+                        }
                         push_dirty(and_iid, next_dirty, dirty_stamp);
                         push_dirty(iid, next_dirty, dirty_stamp);
                         if inst.result.is_valid() && inst.result.index() < u.len() {
@@ -1915,14 +2088,15 @@ impl FunctionPass for InstCombinePass {
                             }
                         }
                         if *kb_computed {
-                            kb_storage.propagate_from(
-                                func,
-                                u,
-                                &[shr_iid, and_iid, iid],
-                                &mut |ref_iid| {
-                                    push_dirty(ref_iid, next_dirty, dirty_stamp);
-                                },
-                            );
+                            let mut prop = Vec::with_capacity(3);
+                            if let Some(shr_iid) = shr_iid_opt {
+                                prop.push(shr_iid);
+                            }
+                            prop.push(and_iid);
+                            prop.push(iid);
+                            kb_storage.propagate_from(func, u, &prop, &mut |ref_iid| {
+                                push_dirty(ref_iid, next_dirty, dirty_stamp);
+                            });
                         }
                     }
                     Action::LowerMemcmpEqZero {
@@ -2238,6 +2412,7 @@ fn try_combine_inst(
     use_stamp: &mut u32,
     ptr_int_ty: TypeId,
     is_little_endian: bool,
+    opt_level: wz_target::OptLevel,
     iid: InstId,
     inst: &Inst,
 ) -> Option<Action> {
@@ -2367,6 +2542,36 @@ fn try_combine_inst(
             }
             if ca == Some(0) {
                 return Some(Action::ReplaceWithValue(b));
+            }
+            // Safe `(x + c1) + c2 -> x + (c1 + c2)` constant-outermost reassociation:
+            // excludes loop-carried `Phi` sums in the same block and preserves wide arena
+            // base offsets (`|c1| > 4096`) separate from small struct field offsets (`|c2| <= 4096`).
+            if let Some((inner_x, c1, c2)) =
+                match_nested_const_binop(func, Opcode::Add, a, b, ca, cb)
+            {
+                let cur_bb = func.inst_links[iid.index()].block;
+                let is_loop_carried_phi = defining_inst(func, inner_x).is_some_and(|d| {
+                    d.op == Opcode::Phi
+                        && func
+                            .value_meta(inner_x)
+                            .is_some_and(|m| func.inst_links[m.def as usize].block == cur_bb)
+                });
+                let c1_s = sign_extend_bits(c1, bits);
+                let c2_s = sign_extend_bits(c2, bits);
+                let separates_arena_and_field = c1_s.abs() > 4096 && c2_s.abs() <= 4096;
+                if !is_loop_carried_phi && !separates_arena_and_field {
+                    let combined = mask_bits(c1.wrapping_add(c2), bits);
+                    if combined == 0 {
+                        return Some(Action::ReplaceWithValue(inner_x));
+                    }
+                    return Some(Action::RewriteBinary {
+                        op: Opcode::Add,
+                        flags: InstFlags::NONE,
+                        lhs: inner_x,
+                        rhs_const: combined,
+                        ty: res_ty,
+                    });
+                }
             }
             // Canonicalize `Add(a, b) -> Or(a, b)` when known-bits prove zero overlapping
             // possible-1 bits (e.g. `(x & 0xff) + ((y & 0xff) << 8)`), unlocking byte-reassembly
@@ -2610,6 +2815,26 @@ fn try_combine_inst(
                     });
                 }
             }
+            // Strength-reduce non-power-of-two constant `I32` `UDiv` to magic multiply + shift
+            // under speed profiles (`Default`/`Aggressive`), skipped under `-Os`/`-Oz` (`MinSize`).
+            if res_ty == TypeId::I32
+                && !crate::optimize_for_size(opt_level)
+                && matches!(
+                    opt_level,
+                    wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+                )
+                && cb >= 3
+                && let Ok(d) = u32::try_from(cb)
+                && let Some((mult, shift)) = compute_udiv_magic_u32(d)
+            {
+                return Some(Action::RewriteUDivMagicI32 {
+                    lhs: a,
+                    mult,
+                    shift,
+                    is_rem: false,
+                    divisor: d,
+                });
+            }
             None
         }
         Opcode::URem if res_ty.is_int() && ops.len() >= 2 => {
@@ -2631,6 +2856,24 @@ fn try_combine_inst(
                         ty: res_ty,
                     });
                 }
+            }
+            if res_ty == TypeId::I32
+                && !crate::optimize_for_size(opt_level)
+                && matches!(
+                    opt_level,
+                    wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+                )
+                && cb >= 3
+                && let Ok(d) = u32::try_from(cb)
+                && let Some((mult, shift)) = compute_udiv_magic_u32(d)
+            {
+                return Some(Action::RewriteUDivMagicI32 {
+                    lhs: a,
+                    mult,
+                    shift,
+                    is_rem: true,
+                    divisor: d,
+                });
             }
             None
         }
@@ -3167,6 +3410,31 @@ fn try_combine_inst(
                         op: Opcode::ZExt,
                         src: ValueId::new(inner_raw),
                     });
+                }
+                // General `ZExt(Trunc(x, w), t) -> And(x, (1 << w) - 1)` (or `x` when
+                // upper bits of `x` are already known zero!).
+                if src_inst.op == Opcode::Trunc
+                    && let Some(&inner_raw) = func.inst_raw_operands(&src_inst).first()
+                    && let Some(src_w) = func.value_type(src).and_then(TypeId::int_bits)
+                    && src_w < dst_w
+                {
+                    let inner = ValueId::new(inner_raw);
+                    if func.value_type(inner) == Some(res_ty) {
+                        let dst_mask = mask_bits(u128::MAX, dst_w);
+                        let keep_mask = mask_bits(u128::MAX, src_w);
+                        let (iz, _) = kb.get(func, inner, dst_mask);
+                        let upper_bits = dst_mask & !keep_mask;
+                        if (iz & upper_bits) == upper_bits {
+                            return Some(Action::ReplaceWithValue(inner));
+                        }
+                        return Some(Action::RewriteBinary {
+                            op: Opcode::And,
+                            flags: InstFlags::NONE,
+                            lhs: inner,
+                            rhs_const: keep_mask,
+                            ty: res_ty,
+                        });
+                    }
                 }
                 if func.value_type(src) == Some(TypeId::I1) {
                     if src_inst.op == Opcode::Trunc
@@ -5571,350 +5839,9 @@ fn try_fold_swar_or_pushed_mask(
     })
 }
 
-fn are_equiv_i1(func: &Function, a: ValueId, b: ValueId) -> bool {
-    if a == b {
-        return true;
-    }
-    let (Some(da), Some(db)) = (defining_inst(func, a), defining_inst(func, b)) else {
-        return false;
-    };
-    if da.op != Opcode::ICmp || db.op != Opcode::ICmp {
-        return false;
-    }
-    let (Some(pa), Some(pb)) = (ICmpPred::from_u16(da.aux), ICmpPred::from_u16(db.aux)) else {
-        return false;
-    };
-    let (oa, ob) = (func.inst_raw_operands(&da), func.inst_raw_operands(&db));
-    if oa.len() < 2 || ob.len() < 2 {
-        return false;
-    }
-    let (la, ra) = (ValueId::new(oa[0]), ValueId::new(oa[1]));
-    let (lb, rb) = (ValueId::new(ob[0]), ValueId::new(ob[1]));
-    let same_op = |x: ValueId, y: ValueId| -> bool {
-        x == y
-            || matches!(
-                (const_int_of(func, x), const_int_of(func, y)),
-                (Some((cx, wx)), Some((cy, wy))) if cx == cy && wx == wy
-            )
-    };
-    (pa == pb && same_op(la, lb) && same_op(ra, rb))
-        || (pa == swap_icmp_pred(pb) && same_op(la, rb) && same_op(ra, lb))
-}
-
-fn are_complementary_i1(func: &Function, a: ValueId, b: ValueId) -> bool {
-    if let Some(da) = defining_inst(func, a)
-        && da.op == Opcode::Not
-        && let Some(&inner) = func.inst_raw_operands(&da).first()
-        && are_equiv_i1(func, ValueId::new(inner), b)
-    {
-        return true;
-    }
-    if let Some(db) = defining_inst(func, b)
-        && db.op == Opcode::Not
-        && let Some(&inner) = func.inst_raw_operands(&db).first()
-        && are_equiv_i1(func, a, ValueId::new(inner))
-    {
-        return true;
-    }
-    let (Some(da), Some(db)) = (defining_inst(func, a), defining_inst(func, b)) else {
-        return false;
-    };
-    if da.op != Opcode::ICmp || db.op != Opcode::ICmp {
-        return false;
-    }
-    let (Some(pa), Some(pb)) = (ICmpPred::from_u16(da.aux), ICmpPred::from_u16(db.aux)) else {
-        return false;
-    };
-    let (oa, ob) = (func.inst_raw_operands(&da), func.inst_raw_operands(&db));
-    if oa.len() < 2 || ob.len() < 2 {
-        return false;
-    }
-    let (la, ra) = (ValueId::new(oa[0]), ValueId::new(oa[1]));
-    let (lb, rb) = (ValueId::new(ob[0]), ValueId::new(ob[1]));
-    let ty = func.value_type(la);
-    if ty.is_none_or(|t| !t.is_int() && t != TypeId::PTR) {
-        return false;
-    }
-    let inv_pb = invert_icmp_pred(pb);
-    (pa == inv_pb && la == lb && ra == rb)
-        || (pa == swap_icmp_pred(inv_pb) && la == rb && ra == lb)
-}
-
-/// Folds boolean consensus and absorption on `i1` (including `f64::classify()` / `is_finite`
-/// idioms `(exp == 0x7ff && mant != 0) || (exp == 0x7ff && mant == 0) -> exp == 0x7ff`
-/// and negated De Morgan forms `!(p && q) && !(p && !q) -> !p`).
-fn try_fold_i1_and_or(func: &Function, is_or: bool, a: ValueId, b: ValueId) -> Option<Action> {
-    if are_complementary_i1(func, a, b) {
-        return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(is_or)));
-    }
-    let inner_op = if is_or { Opcode::And } else { Opcode::Or };
-    let demorgan_op = if is_or { Opcode::Or } else { Opcode::And };
-
-    let extract_bin = |v: ValueId, op: Opcode| -> Option<(ValueId, ValueId)> {
-        let def = defining_inst(func, v)?;
-        if def.op != op {
-            return None;
-        }
-        let ops = func.inst_raw_operands(&def);
-        (ops.len() >= 2).then(|| (ValueId::new(ops[0]), ValueId::new(ops[1])))
-    };
-    let extract_not_bin = |v: ValueId, op: Opcode| -> Option<(ValueId, ValueId)> {
-        let def = defining_inst(func, v)?;
-        if def.op != Opcode::Not {
-            return None;
-        }
-        let inner = ValueId::new(*func.inst_raw_operands(&def).first()?);
-        extract_bin(inner, op)
-    };
-    let consensus = |x: ValueId, y: ValueId, z: ValueId, w: ValueId| -> Option<ValueId> {
-        if (are_equiv_i1(func, x, z) && are_complementary_i1(func, y, w))
-            || (are_equiv_i1(func, x, w) && are_complementary_i1(func, y, z))
-        {
-            Some(x)
-        } else if (are_equiv_i1(func, y, z) && are_complementary_i1(func, x, w))
-            || (are_equiv_i1(func, y, w) && are_complementary_i1(func, x, z))
-        {
-            Some(y)
-        } else {
-            None
-        }
-    };
-
-    if let (Some((x, y)), Some((z, w))) = (extract_bin(a, inner_op), extract_bin(b, inner_op))
-        && let Some(common) = consensus(x, y, z, w)
-    {
-        return Some(Action::ReplaceWithValue(common));
-    }
-    if let (Some((x, y)), Some((z, w))) =
-        (extract_not_bin(a, demorgan_op), extract_not_bin(b, demorgan_op))
-        && let Some(common) = consensus(x, y, z, w)
-    {
-        return Some(Action::RewriteUnary {
-            op: Opcode::Not,
-            src: common,
-        });
-    }
-    let mixed = |neg_side: (ValueId, ValueId), pos_side: (ValueId, ValueId)| -> Option<ValueId> {
-        let (x, y) = neg_side;
-        let (z, w) = pos_side;
-        if are_complementary_i1(func, x, z) && are_equiv_i1(func, y, w) {
-            Some(z)
-        } else if are_complementary_i1(func, x, w) && are_equiv_i1(func, y, z) {
-            Some(w)
-        } else if are_complementary_i1(func, y, z) && are_equiv_i1(func, x, w) {
-            Some(z)
-        } else if are_complementary_i1(func, y, w) && are_equiv_i1(func, x, z) {
-            Some(w)
-        } else {
-            None
-        }
-    };
-    if let (Some(neg), Some(pos)) = (extract_not_bin(a, demorgan_op), extract_bin(b, inner_op))
-        && let Some(res) = mixed(neg, pos)
-    {
-        return Some(Action::ReplaceWithValue(res));
-    }
-    if let (Some(neg), Some(pos)) = (extract_not_bin(b, demorgan_op), extract_bin(a, inner_op))
-        && let Some(res) = mixed(neg, pos)
-    {
-        return Some(Action::ReplaceWithValue(res));
-    }
-    if let Some((x, y)) = extract_bin(a, inner_op)
-        && (are_equiv_i1(func, x, b) || are_equiv_i1(func, y, b))
-    {
-        return Some(Action::ReplaceWithValue(b));
-    }
-    if let Some((x, y)) = extract_bin(b, inner_op)
-        && (are_equiv_i1(func, x, a) || are_equiv_i1(func, y, a))
-    {
-        return Some(Action::ReplaceWithValue(a));
-    }
-    None
-}
-
-/// Folds `And`/`Or` of two relational `ICmp`s comparing the same integer `x` against constants
-/// (with identical signedness, `2 <= bits <= 128`) into a single range check `(x - lo) <=u span`
-/// or `(x - lo) >u span`, handling empty, tautology, single-point, and boundary intervals cleanly.
-fn try_fold_icmp_range(func: &Function, is_or: bool, a: ValueId, b: ValueId) -> Option<Action> {
-    let (x1, mut p1, c1, op_ty, bits) = extract_const_icmp(func, a)?;
-    let (x2, mut p2, c2, _, _) = extract_const_icmp(func, b)?;
-    if x1 != x2 {
-        return None;
-    }
-    if is_or {
-        p1 = invert_icmp_pred(p1);
-        p2 = invert_icmp_pred(p2);
-    }
-
-    let is_unsigned = |p: ICmpPred| {
-        matches!(
-            p,
-            ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge
-        )
-    };
-    let is_signed = |p: ICmpPred| {
-        matches!(
-            p,
-            ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge
-        )
-    };
-
-    if is_unsigned(p1) && is_unsigned(p2) {
-        let u_max = mask_bits(u128::MAX, bits);
-        let to_u_interval = |p: ICmpPred, c: u128| -> Option<(u128, u128)> {
-            match p {
-                ICmpPred::Uge => Some((c, u_max)),
-                ICmpPred::Ugt => {
-                    if c < u_max {
-                        Some((c + 1, u_max))
-                    } else {
-                        None
-                    }
-                }
-                ICmpPred::Ule => Some((0, c)),
-                ICmpPred::Ult => {
-                    if c > 0 {
-                        Some((0, c - 1))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
-        let (Some((l1, h1)), Some((l2, h2))) = (to_u_interval(p1, c1), to_u_interval(p2, c2))
-        else {
-            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(is_or)));
-        };
-        let lo = l1.max(l2);
-        let hi = h1.min(h2);
-        if lo > hi {
-            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(is_or)));
-        }
-        if lo == 0 && hi == u_max {
-            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(!is_or)));
-        }
-        if lo == hi {
-            return Some(Action::RewriteICmpConst {
-                pred: if is_or { ICmpPred::Ne } else { ICmpPred::Eq },
-                lhs: x1,
-                rhs_const: lo,
-                op_ty,
-            });
-        }
-        if lo == 0 {
-            return Some(Action::RewriteICmpConst {
-                pred: if is_or { ICmpPred::Ugt } else { ICmpPred::Ule },
-                lhs: x1,
-                rhs_const: hi,
-                op_ty,
-            });
-        }
-        if hi == u_max {
-            return Some(Action::RewriteICmpConst {
-                pred: if is_or { ICmpPred::Ult } else { ICmpPred::Uge },
-                lhs: x1,
-                rhs_const: lo,
-                op_ty,
-            });
-        }
-        let span = hi - lo;
-        return Some(Action::RewriteRangeCheck {
-            x: x1,
-            op_ty,
-            lo,
-            span,
-            pred: if is_or { ICmpPred::Ugt } else { ICmpPred::Ule },
-        });
-    }
-
-    if is_signed(p1) && is_signed(p2) {
-        let s_min = sign_extend_bits(1u128 << (bits - 1), bits);
-        let s_max = if bits == 128 {
-            i128::MAX
-        } else {
-            (1i128 << (bits - 1)) - 1
-        };
-        let to_s_interval = |p: ICmpPred, c_raw: u128| -> Option<(i128, i128)> {
-            let c = sign_extend_bits(c_raw, bits);
-            match p {
-                ICmpPred::Sge => Some((c, s_max)),
-                ICmpPred::Sgt => {
-                    if c < s_max {
-                        Some((c + 1, s_max))
-                    } else {
-                        None
-                    }
-                }
-                ICmpPred::Sle => Some((s_min, c)),
-                ICmpPred::Slt => {
-                    if c > s_min {
-                        Some((s_min, c - 1))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
-        let (Some((l1, h1)), Some((l2, h2))) = (to_s_interval(p1, c1), to_s_interval(p2, c2))
-        else {
-            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(is_or)));
-        };
-        let lo = l1.max(l2);
-        let hi = h1.min(h2);
-        if lo > hi {
-            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(is_or)));
-        }
-        if lo == s_min && hi == s_max {
-            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(!is_or)));
-        }
-        let lo_u = mask_bits(lo as u128, bits);
-        let hi_u = mask_bits(hi as u128, bits);
-        if lo == hi {
-            return Some(Action::RewriteICmpConst {
-                pred: if is_or { ICmpPred::Ne } else { ICmpPred::Eq },
-                lhs: x1,
-                rhs_const: lo_u,
-                op_ty,
-            });
-        }
-        if lo == s_min {
-            return Some(Action::RewriteICmpConst {
-                pred: if is_or { ICmpPred::Sgt } else { ICmpPred::Sle },
-                lhs: x1,
-                rhs_const: hi_u,
-                op_ty,
-            });
-        }
-        if hi == s_max {
-            return Some(Action::RewriteICmpConst {
-                pred: if is_or { ICmpPred::Slt } else { ICmpPred::Sge },
-                lhs: x1,
-                rhs_const: lo_u,
-                op_ty,
-            });
-        }
-        if lo == 0 {
-            return Some(Action::RewriteICmpConst {
-                pred: if is_or { ICmpPred::Ugt } else { ICmpPred::Ule },
-                lhs: x1,
-                rhs_const: hi_u,
-                op_ty,
-            });
-        }
-        let span = mask_bits(hi_u.wrapping_sub(lo_u), bits);
-        return Some(Action::RewriteRangeCheck {
-            x: x1,
-            op_ty,
-            lo: lo_u,
-            span,
-            pred: if is_or { ICmpPred::Ugt } else { ICmpPred::Ule },
-        });
-    }
-
-    None
-}
+#[path = "instcombine_wave23.rs"]
+mod instcombine_wave23;
+use instcombine_wave23::*;
 
 /// Folds `ICmp(Eq|Ne, Select(cond, C_t, C_f), C_k)` and `ICmp(Eq|Ne, ZExt(cond_i1, T), C_k)`
 /// directly to `cond`, `Not(cond)`, or a boolean constant.

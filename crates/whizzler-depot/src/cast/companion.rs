@@ -35,8 +35,14 @@ use crate::fsguard::{
 use crate::fsguard::set_mtime_unfollowed;
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::layout::{Depot, AREA_CAST_COMPANIONS, AREA_WZ};
+use crate::squeeze::{is_squeeze_pack, squeeze_pack_bytes, unsqueeze_pack_bytes};
 
-const COMPANION_BLOBS_SUBDIR: &str = "blobs";
+/// Small companion binary files (`<= 64 KiB`) are packed into a single solid `WZSQ` v2
+/// bundle when at least 2 candidates exist, avoiding per-file inode and stat overhead.
+pub(super) const SMALL_COMPANION_PACK_MAX_BYTES: u64 = 64 * 1024;
+pub(super) const SMALL_COMPANION_PACK_MIN_COUNT: usize = 2;
+
+pub(super) const COMPANION_BLOBS_SUBDIR: &str = "blobs";
 const COMPANION_TREES_SUBDIR: &str = "trees";
 const BUILD_FINGERPRINTS_SUBDIR: &str = "build-fingerprints";
 const BUILD_CUSTOM_SUBDIR: &str = "build-custom";
@@ -67,10 +73,10 @@ pub(crate) struct CompanionRestore {
     pub(crate) hot_shape: Option<String>,
 }
 const COMPANION_FORMAT: u64 = 2;
-const COMPANION_LIMIT_BYTES: u64 = 64 << 20;
+pub(super) const COMPANION_LIMIT_BYTES: u64 = 64 << 20;
 const DELTA_DIR: &str = ".whizzler-delta";
-const SPLICE_DIR: &str = ".wz-splice";
-const PLACEHOLDER_SHELF: &str = "@@wz:shelf@@";
+pub(super) const SPLICE_DIR: &str = ".wz-splice";
+pub(super) const PLACEHOLDER_SHELF: &str = "@@wz:shelf@@";
 const PLACEHOLDER_TARGET: &str = "@@wz:target@@";
 const PLACEHOLDER_TREE: &str = "@@wz:tree@@";
 const PLACEHOLDER_CHECKOUT: &str = "@@wz:checkout@@";
@@ -85,7 +91,7 @@ const TREE_DISCOVER_PARALLEL_FROM: usize = 16;
 const TREE_RESTORE_PARALLEL_FROM: usize = 4;
 const TREE_RESTORE_MAX_THREADS: usize = 8;
 /// Minimum number of companion/splice blob restores before restoring in parallel.
-const COMPANION_BLOB_PARALLEL_FROM: usize = 16;
+pub(super) const COMPANION_BLOB_PARALLEL_FROM: usize = 16;
 const COMPANION_BLOB_MAX_THREADS: usize = 8;
 /// Minimum number of restored files before stamping mtimes in parallel.
 const MTIME_PARALLEL_FROM: usize = 128;
@@ -145,7 +151,7 @@ impl StateDigestSidecar {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != STATE_DIGEST_BYTES || &bytes[0..8] != STATE_DIGEST_MAGIC {
             return None;
         }
@@ -191,41 +197,50 @@ impl StateDigestSidecar {
 const INLINE_FILE_CAP: u64 = 2 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CompanionBlob {
-    rel: String,
-    key: HexKey,
-    size: u64,
-    executable: bool,
+pub(super) struct CompanionBlob {
+    pub(super) rel: String,
+    pub(super) key: HexKey,
+    pub(super) size: u64,
+    pub(super) executable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CompanionText {
-    rel: String,
-    kind: String,
-    body: String,
+pub(super) struct CompanionText {
+    pub(super) rel: String,
+    pub(super) kind: String,
+    pub(super) body: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SpliceEntry {
-    output_rel: String,
-    old_tag: String,
-    links_templated: String,
-    blobs: Vec<CompanionBlob>,
+pub(super) struct SpliceEntry {
+    pub(super) output_rel: String,
+    pub(super) old_tag: String,
+    pub(super) links_templated: String,
+    pub(super) blobs: Vec<CompanionBlob>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CompanionBundle {
-    splices: Vec<SpliceEntry>,
-    blobs: Vec<CompanionBlob>,
-    texts: Vec<CompanionText>,
+pub(super) struct CompanionPackItem {
+    pub(super) rel: String,
+    pub(super) executable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompanionBundle {
+    pub(super) splices: Vec<SpliceEntry>,
+    pub(super) blobs: Vec<CompanionBlob>,
+    pub(super) texts: Vec<CompanionText>,
+    /// Optional content-addressed `WZSQ` v2 solid pack blob storing small companion files.
+    pub(super) pack_key: Option<HexKey>,
+    pub(super) pack_items: Vec<CompanionPackItem>,
 }
 
 impl CompanionBundle {
     fn is_empty(&self) -> bool {
-        self.splices.is_empty() && self.blobs.is_empty() && self.texts.is_empty()
+        self.splices.is_empty() && self.blobs.is_empty() && self.texts.is_empty() && self.pack_key.is_none()
     }
 
-    fn encode(&self) -> String {
+    pub(super) fn encode(&self) -> String {
         let blob_json = |b: &CompanionBlob| {
             json!({
                 "rel": b.rel,
@@ -252,20 +267,50 @@ impl CompanionBundle {
             .iter()
             .map(|t| json!({"rel": t.rel, "kind": t.kind, "body": t.body}))
             .collect();
-        json!({
+        let mut doc = json!({
             "wz_cast_companion": COMPANION_FORMAT,
             "splices": splices,
             "blobs": blobs,
             "texts": texts,
-        })
-        .to_string()
+        });
+        if let Some(pack_key) = self.pack_key {
+            let items: Vec<Value> = self
+                .pack_items
+                .iter()
+                .map(|item| json!({"rel": item.rel, "exec": item.executable}))
+                .collect();
+            doc["pack_key"] = Value::String(pack_key.as_str().to_string());
+            doc["pack_items"] = Value::Array(items);
+        }
+        doc.to_string()
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    /// Encodes the companion manifest as a `WZSQ` v2 compressed frame when compression
+    /// reduces size, otherwise falling back to plain JSON. Both forms decode transparently
+    /// via [`Self::decode`].
+    pub(super) fn encode_packed(&self) -> Vec<u8> {
+        let raw = self.encode().into_bytes();
+        if raw.len() >= 256 {
+            let packed = squeeze_pack_bytes(&raw);
+            if packed.len() < raw.len() {
+                return packed;
+            }
+        }
+        raw
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() as u64 > COMPANION_LIMIT_BYTES {
             return None;
         }
-        let doc: Value = serde_json::from_slice(bytes).ok()?;
+        let decoded_buf;
+        let json_bytes = if is_squeeze_pack(bytes) {
+            decoded_buf = unsqueeze_pack_bytes(bytes, COMPANION_LIMIT_BYTES).ok()?;
+            decoded_buf.as_slice()
+        } else {
+            bytes
+        };
+        let doc: Value = serde_json::from_slice(json_bytes).ok()?;
         if doc.get("wz_cast_companion")?.as_u64()? != COMPANION_FORMAT {
             return None;
         }
@@ -302,11 +347,27 @@ impl CompanionBundle {
                 body: t.get("body")?.as_str()?.to_string(),
             });
         }
-        Some(CompanionBundle { splices, blobs, texts })
+        let pack_key = match doc.get("pack_key") {
+            Some(Value::String(s)) => Some(HexKey::parse(s)?),
+            Some(Value::Null) | None => None,
+            _ => return None,
+        };
+        let mut pack_items = Vec::new();
+        if let Some(arr) = doc.get("pack_items") {
+            for item in arr.as_array()? {
+                pack_items.push(CompanionPackItem {
+                    rel: item.get("rel")?.as_str()?.to_string(),
+                    executable: item.get("exec")?.as_bool()?,
+                });
+            }
+        }
+        Some(CompanionBundle { splices, blobs, texts, pack_key, pack_items })
     }
 
     fn blob_keys(&self) -> Vec<HexKey> {
-        let mut out = Vec::with_capacity(self.blobs.len() + self.splices.len() * 4);
+        let mut out = Vec::with_capacity(
+            self.blobs.len() + self.splices.len() * 4 + usize::from(self.pack_key.is_some()),
+        );
         for b in &self.blobs {
             out.push(b.key);
         }
@@ -314,6 +375,9 @@ impl CompanionBundle {
             for b in &s.blobs {
                 out.push(b.key);
             }
+        }
+        if let Some(pack_key) = self.pack_key {
+            out.push(pack_key);
         }
         out
     }
@@ -335,7 +399,7 @@ fn companion_rel_is_safe(rel: &str) -> bool {
 }
 
 /// Joins a `/`-separated relative path onto `base` using native path separators.
-fn join_rel_native(base: &Path, rel: &str) -> PathBuf {
+pub(super) fn join_rel_native(base: &Path, rel: &str) -> PathBuf {
     let mut out = base.to_path_buf();
     for seg in rel.split('/') {
         out.push(seg);
@@ -676,7 +740,7 @@ fn inode_stamp_if_file(path: &Path) -> Option<String> {
 }
 
 /// Same format as `wz_patcher::arm64_macho::file_source_stamp` for `image.prepared.src`.
-fn prepared_src_stamp(path: &Path) -> Option<String> {
+pub(super) fn prepared_src_stamp(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime_nanos = meta
         .modified()
@@ -1179,7 +1243,7 @@ fn strip_shelf_rel(path: &Path, shelf: &Path, shelf_real: &Path) -> Option<Strin
     companion_rel_is_safe(&text).then_some(text)
 }
 
-fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = dest.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
     std::fs::create_dir_all(parent)?;
     let leaf = dest.file_name().and_then(|l| l.to_str()).unwrap_or("file");
@@ -1423,7 +1487,7 @@ impl TreeMtimesManifest {
         Some(out)
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() > TREE_MTIMES_LIMIT_BYTES as usize || !bytes.starts_with(TREE_MTIMES_MAGIC) {
             return None;
         }
@@ -1615,14 +1679,14 @@ fn collect_top_fp_leaves(fp_root: &Path) -> Option<Vec<(String, Vec<String>)>> {
 }
 
 impl Depot {
-    fn companion_manifest_path(&self, cast_key: &HexKey) -> PathBuf {
+    pub(super) fn companion_manifest_path(&self, cast_key: &HexKey) -> PathBuf {
         self.base()
             .join(AREA_CAST_COMPANIONS)
             .join(cast_key.shard())
             .join(cast_key.as_str())
     }
 
-    fn companion_blob_path(&self, blob_key: &HexKey) -> PathBuf {
+    pub(super) fn companion_blob_path(&self, blob_key: &HexKey) -> PathBuf {
         self.base()
             .join(AREA_CAST_COMPANIONS)
             .join(COMPANION_BLOBS_SUBDIR)
@@ -2263,6 +2327,7 @@ impl Depot {
                 let Some(bundle) = CompanionBundle::decode(&bytes) else { return miss_none };
                 if !bundle.splices.is_empty()
                     || !bundle.blobs.is_empty()
+                    || bundle.pack_key.is_some()
                     || bundle.texts.iter().any(|text| {
                         let leaf = text.rel.rsplit('/').next().unwrap_or(&text.rel);
                         !companion_rel_is_safe(&text.rel)
@@ -2370,7 +2435,7 @@ impl Depot {
         };
         let bytes = read_capped(&mut file, COMPANION_LIMIT_BYTES).ok()?;
         let bundle = CompanionBundle::decode(&bytes)?;
-        if !bundle.splices.is_empty() || !bundle.blobs.is_empty() {
+        if !bundle.splices.is_empty() || !bundle.blobs.is_empty() || bundle.pack_key.is_some() {
             return None;
         }
         let mut out = Vec::with_capacity(bundle.texts.len());
@@ -3217,7 +3282,11 @@ impl Depot {
         // including build-scripts that depend on proc-macro / build-dependency crates.
         // Files in `script_out_files` and `mtime_targets` were already confirmed to be
         // regular non-symlink files via `DirEntry::file_type()` or `write_atomic_bytes_existing`.
-        let stamp_now = SystemTime::now();
+        let stamp_now = if plan.is_dirty_seed() {
+            super::noop_seal::dirty_seed_stamp_time(&plan.checkout_top, &plan.dirty_paths)
+        } else {
+            SystemTime::now()
+        };
         apply_restored_mtimes(&script_out_files, stamp_now, &mtime_targets, &unchecked_mtime_targets, stamp_now);
         (restored, stamp_now)
     }
@@ -3301,6 +3370,8 @@ impl Depot {
             splices: Vec::new(),
             blobs: Vec::new(),
             texts: Vec::new(),
+            pack_key: None,
+            pack_items: Vec::new(),
         };
         let mut referenced_shelf_bins: BTreeSet<String> = BTreeSet::new();
 
@@ -3378,6 +3449,11 @@ impl Depot {
             bundle.blobs.push(CompanionBlob { rel, key, size, executable });
         }
 
+        // 3b. Consolidate small companion blobs (`<= 64 KiB`, `>= 2` files) into a single
+        // content-addressed `WZSQ` v2 solid pack blob under `cast-companions/blobs/` so
+        // restores open/read one pack instead of many tiny files.
+        self.pack_small_companion_blobs(&mut bundle)?;
+
         // 4. Capture `*.trim-paths.json` sidecars (lightweight, only 1-2 files per build).
         self.collect_trim_paths_sidecars(&scene.shelf, &rules, &mut bundle);
 
@@ -3385,6 +3461,9 @@ impl Depot {
         let mut covered_rels = primary_rels.clone();
         for blob in &bundle.blobs {
             covered_rels.insert(blob.rel.clone());
+        }
+        for item in &bundle.pack_items {
+            covered_rels.insert(item.rel.clone());
         }
         let has_trees = self.record_companion_trees(cast_key, scene, &rules, &covered_rels);
 
@@ -3394,8 +3473,8 @@ impl Depot {
 
         self.ready_dir(&[AREA_CAST_COMPANIONS, cast_key.shard()]).map_err(|e| e.to_string())?;
         let manifest_path = self.companion_manifest_path(cast_key);
-        let encoded = bundle.encode();
-        write_atomic_bytes(&manifest_path, encoded.as_bytes()).map_err(|e| e.to_string())?;
+        let encoded = bundle.encode_packed();
+        write_atomic_bytes(&manifest_path, &encoded).map_err(|e| e.to_string())?;
         Ok(true)
     }
 
@@ -3775,6 +3854,14 @@ impl Depot {
             temp_guard.armed = false;
             Ok(())
         };
+
+        // Restore any `WZSQ` v2 solid companion pack blob alongside individual blobs.
+        restored += self.restore_companion_pack(
+            bundle,
+            &mut verified_dirs,
+            written_files,
+            |rel, dirs| resolve_dest(rel, dirs),
+        )?;
 
         // Step 1 & Step 2 blobs: Always atomically overwrite/clone companion and splice
         // binary blobs so stale files from earlier builds are never stamped as valid.
@@ -4816,7 +4903,7 @@ mod tests {
                 assert!(hot_state_restored);
                 assert_eq!(hot_shape.as_deref(), Some("shape-1"));
             }
-            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+            _ => panic!("worktree 2 restore failed"),
         }
 
         let shelf2 = plan2.shelf();
@@ -4904,6 +4991,7 @@ mod tests {
             tree_top: sub_ws.clone(),
             yard: yard.clone(),
             shelf: shelf.clone(),
+            subcommand: "build".to_string(),
             test_mode: false,
             head: "a".repeat(40),
         };
@@ -5071,7 +5159,7 @@ mod tests {
                 assert!(!hot_state_restored);
                 assert_eq!(hot_shape, None);
             }
-            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+            _ => panic!("worktree 2 restore failed"),
         }
         assert!(!stale_hs.exists(), "stale hot-state.json must be removed when companion did not restore one");
 
@@ -5087,7 +5175,7 @@ mod tests {
         // Evict the cast record via `trim --all` (grace = 0) and verify orphaned tree is GC'd.
         let trim = s
             .depot
-            .trim(&TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: Duration::ZERO })
+            .trim(&TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: Duration::ZERO, dry_run: false })
             .unwrap();
         assert!(matches!(trim, Survey::Found(_)));
         assert!(!tree_dir.exists(), "orphaned cast-companions/trees entry must be GC'd by trim");
@@ -5210,7 +5298,7 @@ mod tests {
 
         match s.depot.try_cast(&plan2, Instant::now(), true) {
             CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 1),
-            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+            _ => panic!("worktree 2 restore failed"),
         }
 
         let shelf2 = plan2.shelf();
@@ -5313,7 +5401,7 @@ mod tests {
 
         let trim = s
             .depot
-            .trim(&TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: Duration::ZERO })
+            .trim(&TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: Duration::ZERO, dry_run: false })
             .unwrap();
         assert!(matches!(trim, Survey::Found(_)));
         assert!(!tree_dir.exists(), "orphaned build-fingerprints tree must be GC'd by trim");
@@ -5405,7 +5493,7 @@ mod tests {
 
         match s.depot.try_cast(&plan2, Instant::now(), true) {
             CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 1),
-            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+            _ => panic!("worktree 2 restore failed"),
         }
 
         let shelf2 = plan2.shelf();
@@ -6116,168 +6204,5 @@ mod tests {
         assert!(std::fs::metadata(&fp_ts).unwrap().modified().unwrap() > old_time);
         assert!(std::fs::metadata(&unit_ts).unwrap().modified().unwrap() > old_time);
         assert!(std::fs::metadata(&unit_out).unwrap().modified().unwrap() > old_time);
-    }
-
-    #[test]
-    fn restore_companion_parallel_blobs_preserves_parity_and_rolls_back_cleanly() {
-        fn collect_temp_files(root: &Path, out: &mut Vec<PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(root) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Ok(ft) = entry.file_type() {
-                    if ft.is_dir() {
-                        collect_temp_files(&path, out);
-                    } else if entry.file_name().to_string_lossy().contains(".wz~") {
-                        out.push(path);
-                    }
-                }
-            }
-        }
-
-        let s = scene("cast-companion-parallel-blobs");
-        let plan = s.plan().expect("clean tree plans");
-        let shelf = plan.shelf();
-        std::fs::create_dir_all(shelf).unwrap();
-        let cast_key = plan.portable;
-
-        let mut blobs = Vec::new();
-        let mut expected_files: Vec<(String, Vec<u8>, bool)> = Vec::new();
-        for i in 0..18usize {
-            let body = format!("companion-blob-body-{i:02}\n").into_bytes();
-            let key = crate::hexkey::hash_of_bytes(&body);
-            let blob_path = s.depot.companion_blob_path(&key);
-            std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
-            std::fs::write(&blob_path, &body).unwrap();
-            let rel = match i % 3 {
-                0 => format!("deps/sub/blob-{i:02}.bin"),
-                1 => format!(".whizzler-delta/shared/blob-{i:02}.rlib"),
-                _ => format!("top-blob-{i:02}.dat"),
-            };
-            let executable = i % 2 == 0;
-            expected_files.push((rel.clone(), body.clone(), executable));
-            blobs.push(CompanionBlob {
-                rel,
-                key,
-                size: body.len() as u64,
-                executable,
-            });
-        }
-        assert!(blobs.len() >= COMPANION_BLOB_PARALLEL_FROM);
-
-        let snap_bytes = b"\x7fELF splice-snap-parallel".to_vec();
-        let snap_key = crate::hexkey::hash_of_bytes(&snap_bytes);
-        let prep_bytes = b"\x7fELF splice-prep-parallel".to_vec();
-        let prep_key = crate::hexkey::hash_of_bytes(&prep_bytes);
-        for (k, body) in [(snap_key, snap_bytes.as_slice()), (prep_key, prep_bytes.as_slice())] {
-            let blob_path = s.depot.companion_blob_path(&k);
-            std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
-            std::fs::write(&blob_path, body).unwrap();
-        }
-        let output_rel = "deps/app-parallel";
-        let expected_tag = hex_of(join_rel_native(shelf, output_rel).as_os_str().as_encoded_bytes())[..16].to_string();
-        let splice_dir_rel = format!("{SPLICE_DIR}/{expected_tag}");
-        let links_templated = json!({
-            "links": 1,
-            "output": format!("{PLACEHOLDER_SHELF}/{output_rel}"),
-            "rlibs": [],
-            "snap_stamp": "stale"
-        })
-        .to_string();
-        let bundle = CompanionBundle {
-            splices: vec![SpliceEntry {
-                output_rel: output_rel.to_string(),
-                old_tag: "0123456789abcdef".to_string(),
-                links_templated,
-                blobs: vec![
-                    CompanionBlob {
-                        rel: "image.snap".to_string(),
-                        key: snap_key,
-                        size: snap_bytes.len() as u64,
-                        executable: true,
-                    },
-                    CompanionBlob {
-                        rel: "image.prepared".to_string(),
-                        key: prep_key,
-                        size: prep_bytes.len() as u64,
-                        executable: false,
-                    },
-                ],
-            }],
-            blobs,
-            texts: Vec::new(),
-        };
-        let manifest_path = s.depot.companion_manifest_path(&cast_key);
-        std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
-        std::fs::write(&manifest_path, bundle.encode()).unwrap();
-
-        // Full parallel restore matches exact bytes, executable modes, and splice metadata.
-        let done = s.depot.restore_companion(&cast_key, &plan).expect("parallel companion restore");
-        let snap_dest = shelf.join(format!("{splice_dir_rel}/image.snap"));
-        let prep_dest = shelf.join(format!("{splice_dir_rel}/image.prepared"));
-        let links_dest = shelf.join(format!("{splice_dir_rel}/image.links"));
-        let src_stamp_dest = shelf.join(format!("{splice_dir_rel}/image.prepared.src"));
-        assert!(done.restored >= expected_files.len() + 3);
-        for (rel, expected_body, expected_exec) in &expected_files {
-            let path = shelf.join(rel);
-            assert_eq!(std::fs::read(&path).unwrap(), *expected_body, "mismatch at {rel}");
-            #[cfg(not(unix))]
-            let _ = expected_exec;
-            #[cfg(unix)]
-            assert_eq!(
-                has_exec_bit(&std::fs::symlink_metadata(&path).unwrap()),
-                *expected_exec,
-                "mode mismatch at {rel}"
-            );
-        }
-        assert_eq!(std::fs::read(&snap_dest).unwrap(), snap_bytes);
-        assert_eq!(std::fs::read(&prep_dest).unwrap(), prep_bytes);
-        #[cfg(unix)]
-        {
-            assert!(has_exec_bit(&std::fs::symlink_metadata(&snap_dest).unwrap()));
-            assert!(!has_exec_bit(&std::fs::symlink_metadata(&prep_dest).unwrap()));
-        }
-        assert!(links_dest.is_file());
-        if prepared_src_stamp(&snap_dest).is_some() {
-            assert!(src_stamp_dest.is_file());
-        }
-        let mut temps = Vec::new();
-        collect_temp_files(shelf, &mut temps);
-        assert!(temps.is_empty(), "leftover temp files after success: {temps:?}");
-
-        // Clear shelf and remove one source blob: restore fails closed, rolls back all
-        // written files, and leaves zero `.wz~` temp files behind.
-        std::fs::remove_dir_all(shelf).unwrap();
-        std::fs::create_dir_all(shelf).unwrap();
-        let missing_key = bundle.blobs[14].key;
-        let missing_blob_path = s.depot.companion_blob_path(&missing_key);
-        let saved_missing = std::fs::read(&missing_blob_path).unwrap();
-        std::fs::remove_file(&missing_blob_path).unwrap();
-        let err = match s.depot.restore_companion(&cast_key, &plan) {
-            Ok(_) => panic!("missing companion blob must fail closed"),
-            Err(err) => err,
-        };
-        assert!(err.contains(missing_key.as_str()), "unexpected error: {err}");
-        for (rel, _, _) in &expected_files {
-            assert!(!shelf.join(rel).exists(), "partial file not rolled back: {rel}");
-        }
-        assert!(!snap_dest.exists());
-        assert!(!prep_dest.exists());
-        assert!(!links_dest.exists());
-        assert!(!src_stamp_dest.exists());
-        temps.clear();
-        collect_temp_files(shelf, &mut temps);
-        assert!(temps.is_empty(), "leftover temp files after rollback: {temps:?}");
-
-        // Duplicate destination paths fall back cleanly to the serial path.
-        std::fs::write(&missing_blob_path, saved_missing).unwrap();
-        let mut dup_bundle = bundle;
-        let dup_clone = dup_bundle.blobs[0].clone();
-        dup_bundle.blobs.push(dup_clone);
-        std::fs::write(&manifest_path, dup_bundle.encode()).unwrap();
-        s.depot.restore_companion(&cast_key, &plan).expect("duplicate dest serial fallback");
-        assert_eq!(std::fs::read(shelf.join(&expected_files[0].0)).unwrap(), expected_files[0].1);
-        temps.clear();
-        collect_temp_files(shelf, &mut temps);
-        assert!(temps.is_empty(), "leftover temp files after dup fallback: {temps:?}");
     }
 }

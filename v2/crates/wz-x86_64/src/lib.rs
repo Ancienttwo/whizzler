@@ -26,13 +26,18 @@ use core::cmp::Reverse;
 use core::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rustc_hash::FxHashMap;
 use wz_ir::{FuncId, Module};
-use wz_obj::{Relocation, UnwindRecord};
+use wz_obj::{
+    DataObject, Linkage as ObjLinkage, ObjSymbolId, Relocation, SectionKind, SymbolDecl,
+    SymbolKind, UnwindRecord, Visibility as ObjVisibility,
+};
 use wz_regalloc::{AllocOutput, RegClass, RegallocOptions};
-use wz_target::{Arch, Os};
+use wz_target::{Arch, ObjectFormat, Os};
 
 use crate::abi::AbiKind;
-use crate::emit::{EmitConfig, emit_function};
+use crate::emit::{EmitConfig, emit_function_detailed};
+use crate::enc::asm::{ConstantPoolEntry, ExternalConstPoolFixup, translate_const_pool_reloc};
 pub use crate::enc::SymRef;
 use crate::frame::FrameLayout;
 use crate::isel::{ModuleInfo, lower_function};
@@ -153,6 +158,16 @@ pub struct CompiledModule {
     pub functions: Vec<CompiledFunction>,
     pub funclets: Vec<CompiledFunclet>,
     pub helper_externs: Vec<HelperExtern>,
+    /// Deduplicated module-level constant pools separated out of `.text` into
+    /// `SectionKind::{Literal4, Literal8, Literal16, Rodata}` (`Linkage::Local`,
+    /// `address_significant: false`).
+    pub const_pools: Vec<DataObject>,
+}
+
+struct CompiledOne {
+    cf: CompiledFunction,
+    const_pool: Vec<ConstantPoolEntry>,
+    const_pool_fixups: Vec<ExternalConstPoolFixup>,
 }
 
 /// Read-only symbol and compilation metadata passed to [`MonoBodyHook`] per function.
@@ -263,8 +278,9 @@ pub fn compile_module_with_mono_cache_and_threads(
     )
     .with_pic(ctx.pic);
     let fn_count = module.functions.len();
-    let mut functions = Vec::with_capacity(fn_count);
+    let mut compiled_ones: Vec<CompiledOne> = Vec::with_capacity(fn_count);
     let mut funclets = Vec::new();
+    let external_const_pool = mono_cache.is_none();
     let ra_opts = RegallocOptions {
         fast_path: true,
         fast_o0: ctx.patchable_min_prefix > 0,
@@ -295,7 +311,11 @@ pub fn compile_module_with_mono_cache_and_threads(
             if is_x86_64_v3_probe(f) {
                 let cf = compile_x86_64_v3_probe(f.id, module.target.object_format())
                     .map_err(|e| e.in_function(&f.name))?;
-                functions.push(cf);
+                compiled_ones.push(CompiledOne {
+                    cf,
+                    const_pool: Vec::new(),
+                    const_pool_fixups: Vec::new(),
+                });
                 continue;
             }
             let mut legalized: Option<wz_ir::Function> = None;
@@ -333,7 +353,11 @@ pub fn compile_module_with_mono_cache_and_threads(
                     MonoLookup::Hit((mut cf, mut fls)) => {
                         mi.advance_next_sym(allocated);
                         cf.func = eff_f.id;
-                        functions.push(cf);
+                        compiled_ones.push(CompiledOne {
+                            cf,
+                            const_pool: Vec::new(),
+                            const_pool_fixups: Vec::new(),
+                        });
                         funclets.append(&mut fls);
                         continue;
                     }
@@ -359,10 +383,14 @@ pub fn compile_module_with_mono_cache_and_threads(
                     };
                     hook.store(&sym_ctx, eff_f, &cf, &fls, tok);
                 }
-                functions.push(cf);
+                compiled_ones.push(CompiledOne {
+                    cf,
+                    const_pool: Vec::new(),
+                    const_pool_fixups: Vec::new(),
+                });
                 funclets.append(&mut fls);
             } else {
-                let cf = compile_one(&mi, eff_f, ctx, &ra_opts, &mut alloc)
+                let one = compile_one(&mi, eff_f, ctx, &ra_opts, &mut alloc, external_const_pool)
                     .map_err(|e| e.in_function(&f.name))?;
                 if let (Some(hook), Some(tok)) = (mono_cache, miss_token) {
                     let sym_ctx = MonoSymContext {
@@ -375,13 +403,13 @@ pub fn compile_module_with_mono_cache_and_threads(
                         emit_debug: ctx.emit_debug,
                         patchable_min_prefix: ctx.patchable_min_prefix,
                     };
-                    hook.store(&sym_ctx, eff_f, &cf, &[], tok);
+                    hook.store(&sym_ctx, eff_f, &one.cf, &[], tok);
                 }
-                functions.push(cf);
+                compiled_ones.push(one);
             }
         }
     } else {
-        let mut ordered: Vec<Option<Result<CompiledFunction, CodegenError>>> =
+        let mut ordered: Vec<Option<Result<CompiledOne, CodegenError>>> =
             (0..fn_count).map(|_| None).collect();
 
         // 1. Compile all Win64 SEH functions sequentially on the calling thread first so
@@ -390,7 +418,7 @@ pub fn compile_module_with_mono_cache_and_threads(
             let mut alloc = AllocOutput::default();
             for &fi in &seh_indices {
                 let f = &module.functions[fi];
-                let res = (|| -> Result<CompiledFunction, CodegenError> {
+                let res = (|| -> Result<CompiledOne, CodegenError> {
                     let mut legalized: Option<wz_ir::Function> = None;
                     if let wz_target::CpuFeatures::X86_64(feats) = f.meta.target_features
                         && vec_legalize::needs_legalization(f, feats)
@@ -426,7 +454,11 @@ pub fn compile_module_with_mono_cache_and_threads(
                                 mi.advance_next_sym(allocated);
                                 cf.func = eff_f.id;
                                 funclets.append(&mut fls);
-                                return Ok(cf);
+                                return Ok(CompiledOne {
+                                    cf,
+                                    const_pool: Vec::new(),
+                                    const_pool_fixups: Vec::new(),
+                                });
                             }
                             MonoLookup::Miss(tok) => tok,
                         }
@@ -449,7 +481,11 @@ pub fn compile_module_with_mono_cache_and_threads(
                         hook.store(&sym_ctx, eff_f, &cf, &fls, tok);
                     }
                     funclets.append(&mut fls);
-                    Ok(cf)
+                    Ok(CompiledOne {
+                        cf,
+                        const_pool: Vec::new(),
+                        const_pool_fixups: Vec::new(),
+                    })
                 })()
                 .map_err(|e| e.in_function(&f.name));
                 ordered[fi] = Some(res);
@@ -466,7 +502,7 @@ pub fn compile_module_with_mono_cache_and_threads(
         let work_ref = &non_seh_indices;
         let next_ref = &next_idx;
 
-        let worker_batches: Vec<Vec<(usize, Result<CompiledFunction, CodegenError>)>> =
+        let worker_batches: Vec<Vec<(usize, Result<CompiledOne, CodegenError>)>> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers.saturating_sub(1));
                 for _ in 0..workers.saturating_sub(1) {
@@ -487,6 +523,7 @@ pub fn compile_module_with_mono_cache_and_threads(
                                 ra_opts_ref,
                                 &mut alloc,
                                 mono_cache,
+                                external_const_pool,
                             )
                             .map_err(|e| e.in_function(&f.name));
                             local.push((fi, res));
@@ -511,6 +548,7 @@ pub fn compile_module_with_mono_cache_and_threads(
                         ra_opts_ref,
                         &mut alloc,
                         mono_cache,
+                        external_const_pool,
                     )
                     .map_err(|e| e.in_function(&f.name));
                     local.push((fi, res));
@@ -530,10 +568,79 @@ pub fn compile_module_with_mono_cache_and_threads(
             }
         }
         for slot in ordered {
-            let cf = slot.expect("missing compiled x86_64 function result")?;
-            functions.push(cf);
+            let one = slot.expect("missing compiled x86_64 function result")?;
+            compiled_ones.push(one);
         }
     }
+
+    // Deduplicate externalized constant pools across all compiled functions in deterministic
+    // function order, emitting `SectionKind::{Literal4, Literal8, Literal16, Rodata}` data
+    // objects and attaching PC-relative relocations to each function.
+    let format = module.target.object_format();
+    let mut pool_index: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
+    let mut dedup_pools: Vec<(u32, Vec<u8>, SymRef)> = Vec::new();
+    let mut functions = Vec::with_capacity(compiled_ones.len());
+    for mut one in compiled_ones {
+        if !one.const_pool_fixups.is_empty() {
+            let mut local_syms: Vec<SymRef> = Vec::with_capacity(one.const_pool.len());
+            for cp in one.const_pool {
+                if let Some(&idx) = pool_index.get(&cp.bytes) {
+                    dedup_pools[idx].0 = dedup_pools[idx].0.max(cp.align);
+                    local_syms.push(dedup_pools[idx].2);
+                } else {
+                    let idx = dedup_pools.len();
+                    let sym = mi.alloc_sym();
+                    pool_index.insert(cp.bytes.clone(), idx);
+                    dedup_pools.push((cp.align, cp.bytes, sym));
+                    local_syms.push(sym);
+                }
+            }
+            for fixup in one.const_pool_fixups {
+                let sym = local_syms[fixup.pool_idx as usize];
+                one.cf
+                    .relocs
+                    .push(translate_const_pool_reloc(format, fixup, sym)?);
+            }
+        }
+        functions.push(one.cf);
+    }
+
+    let const_pools: Vec<DataObject> = dedup_pools
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (align, bytes, sym))| {
+            let (section, eff_align) = match bytes.len() {
+                4 if align <= 4 => (SectionKind::Literal4, 4),
+                8 if align <= 8 => (SectionKind::Literal8, 8),
+                16 if align <= 16 => (SectionKind::Literal16, 16),
+                _ => (SectionKind::Rodata, align.max(1)),
+            };
+            let name = if format == ObjectFormat::MachO {
+                format!("L__wz_cp_{idx}")
+            } else {
+                format!(".L__wz_cp_{idx}")
+            };
+            DataObject {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(sym.0),
+                    name,
+                    linkage: ObjLinkage::Local,
+                    visibility: ObjVisibility::Default,
+                    kind: SymbolKind::Data,
+                    weak_import: false,
+                    verbatim_name: true,
+                },
+                section,
+                bytes,
+                zero_fill_len: 0,
+                align: eff_align,
+                relocs: Vec::new(),
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+            }
+        })
+        .collect();
 
     let unwind_uses_sym = |u: &UnwindRecord, sym_id: u32| -> bool {
         match u {
@@ -579,6 +686,7 @@ pub fn compile_module_with_mono_cache_and_threads(
         functions,
         funclets,
         helper_externs,
+        const_pools,
     })
 }
 
@@ -597,9 +705,15 @@ fn compile_non_seh_one(
     ra_opts: &RegallocOptions,
     alloc: &mut AllocOutput,
     mono_cache: Option<&dyn MonoBodyHook>,
-) -> Result<CompiledFunction, CodegenError> {
+    external_const_pool: bool,
+) -> Result<CompiledOne, CodegenError> {
     if is_x86_64_v3_probe(f) {
-        return compile_x86_64_v3_probe(f.id, mi.module.target.object_format());
+        let cf = compile_x86_64_v3_probe(f.id, mi.module.target.object_format())?;
+        return Ok(CompiledOne {
+            cf,
+            const_pool: Vec::new(),
+            const_pool_fixups: Vec::new(),
+        });
     }
     let mut legalized: Option<wz_ir::Function> = None;
     if let wz_target::CpuFeatures::X86_64(feats) = f.meta.target_features
@@ -629,7 +743,11 @@ fn compile_non_seh_one(
         match hook.lookup(&sym_ctx, eff_f, &mut alloc_sym) {
             MonoLookup::Hit((mut cf, fls)) if allocated == 0 && fls.is_empty() => {
                 cf.func = eff_f.id;
-                return Ok(cf);
+                return Ok(CompiledOne {
+                    cf,
+                    const_pool: Vec::new(),
+                    const_pool_fixups: Vec::new(),
+                });
             }
             MonoLookup::Hit(_) => None,
             MonoLookup::Miss(tok) => tok,
@@ -637,7 +755,7 @@ fn compile_non_seh_one(
     } else {
         None
     };
-    let cf = compile_one(mi, eff_f, ctx, ra_opts, alloc)?;
+    let one = compile_one(mi, eff_f, ctx, ra_opts, alloc, external_const_pool)?;
     if let (Some(hook), Some(tok)) = (mono_cache, miss_token) {
         let sym_ctx = MonoSymContext {
             module: mi.module,
@@ -649,9 +767,9 @@ fn compile_non_seh_one(
             emit_debug: ctx.emit_debug,
             patchable_min_prefix: ctx.patchable_min_prefix,
         };
-        hook.store(&sym_ctx, eff_f, &cf, &[], tok);
+        hook.store(&sym_ctx, eff_f, &one.cf, &[], tok);
     }
-    Ok(cf)
+    Ok(one)
 }
 
 fn compile_one(
@@ -660,7 +778,8 @@ fn compile_one(
     ctx: &ModuleCtx<'_>,
     ra_opts: &RegallocOptions,
     alloc: &mut AllocOutput,
-) -> Result<CompiledFunction, CodegenError> {
+    external_const_pool: bool,
+) -> Result<CompiledOne, CodegenError> {
     let lowered = lower_function(mi, f)?;
     let env = match lowered.abi {
         AbiKind::Win64 => regs::win64_env(lowered.features, lowered.force_fp),
@@ -669,7 +788,27 @@ fn compile_one(
     wz_regalloc::allocate_into(&lowered.vcode, &env, ra_opts, alloc)
         .map_err(|e| CodegenError::new(format!("wz-x86_64 regalloc failed: {e}")))?;
 
-    let allow_red_zone = lowered.abi == AbiKind::SysV64
+    // If wide AVX2/AVX-512 spills warrant dynamic 32B/64B stack realignment, force RBP FP
+    // (re-allocating with `reserve_fp = true` only if regalloc actually clobbered RBP).
+    let want_realign = FrameLayout::desired_stack_realign(&alloc.spill_slots) > 0;
+    let mut effective_force_fp = lowered.force_fp || want_realign;
+    if want_realign
+        && !lowered.force_fp
+        && alloc
+            .clobbered_callee_saved
+            .contains(regs::preg_gpr(crate::enc::regs::Gpr::Rbp))
+    {
+        let fp_env = match lowered.abi {
+            AbiKind::Win64 => regs::win64_env(lowered.features, true),
+            AbiKind::SysV64 => regs::sysv64_env(lowered.features, true),
+        };
+        wz_regalloc::allocate_into(&lowered.vcode, &fp_env, ra_opts, alloc)
+            .map_err(|e| CodegenError::new(format!("wz-x86_64 regalloc (realign) failed: {e}")))?;
+        effective_force_fp = true;
+    }
+
+    let allow_red_zone = !effective_force_fp
+        && lowered.abi == AbiKind::SysV64
         && abi::sysv64_red_zone_eligible(
             lowered.abi,
             usize::from(lowered.has_calls),
@@ -696,7 +835,7 @@ fn compile_one(
         clobbered,
         lowered.has_calls,
         lowered.max_out_stack,
-        lowered.force_fp,
+        effective_force_fp,
         allow_red_zone,
     );
     let format = mi.module.target.object_format();
@@ -714,15 +853,21 @@ fn compile_one(
         chkstk_sym,
         returns_wide_avx: lowered.returns_wide_avx,
         emit_debug: ctx.emit_debug,
+        opt_size: f.meta.opt_level.optimize_for_size(),
+        external_const_pool,
     };
-    let emitted = emit_function(&lowered.vcode, alloc, &frame, &emit_cfg)?;
-    Ok(CompiledFunction {
-        func: f.id,
-        bytes: emitted.bytes,
-        relocs: emitted.relocs,
-        align: emitted.align,
-        unwind: emitted.unwind,
-        inst_offsets: emitted.inst_offsets,
+    let details = emit_function_detailed(&lowered.vcode, alloc, &frame, &emit_cfg)?;
+    Ok(CompiledOne {
+        cf: CompiledFunction {
+            func: f.id,
+            bytes: details.emitted.bytes,
+            relocs: details.emitted.relocs,
+            align: details.emitted.align,
+            unwind: details.emitted.unwind,
+            inst_offsets: details.emitted.inst_offsets,
+        },
+        const_pool: details.const_pool,
+        const_pool_fixups: details.const_pool_fixups,
     })
 }
 
@@ -902,6 +1047,11 @@ fn compile_x86_64_v3_probe(
         }
         wz_target::ObjectFormat::Elf | wz_target::ObjectFormat::MachO => {
             unwind::build_dwarf_cfi_unwind(&events)
+        }
+        wz_target::ObjectFormat::Wasm => {
+            return Err(CodegenError::new(
+                "wz-x86_64: unsupported Wasm object format".to_owned(),
+            ));
         }
     };
     Ok(CompiledFunction {
@@ -1133,3 +1283,6 @@ mod parallel_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wave3a_tests;

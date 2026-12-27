@@ -12,6 +12,7 @@ members = [
     "crates/whizzler-depot",
     "crates/whizzler-live",
     "v2/crates/wz-arm64",
+    "v2/crates/wz-core",
     "v2/crates/wz-ir",
     "v2/crates/wz-obj",
     "v2/crates/wz-opt",
@@ -19,6 +20,7 @@ members = [
     "v2/crates/wz-regalloc",
     "v2/crates/wz-runtime",
     "v2/crates/wz-target",
+    "v2/crates/wz-wasm",
     "v2/crates/wz-x86_64",
 ]
 exclude = [
@@ -43,6 +45,7 @@ wz-patcher = { path = "v2/crates/wz-patcher" }
 wz-regalloc = { path = "v2/crates/wz-regalloc" }
 wz-runtime = { path = "v2/crates/wz-runtime" }
 wz-target = { path = "v2/crates/wz-target" }
+wz-wasm = { path = "v2/crates/wz-wasm" }
 
 # Shared external crates (zero LLVM dependencies)
 blake3 = "1.8"

@@ -188,6 +188,9 @@ fn compile_and_link_obj_with_dwarf(
         } else {
             let sec = match d.section {
                 DataSection::Tls => SectionKind::TlsData,
+                DataSection::InitArray => SectionKind::InitArray,
+                DataSection::PgoCnt => SectionKind::Custom(".wz_pgo_cnt".to_owned()),
+                DataSection::PgoMeta => SectionKind::Custom(".wz_pgo_meta".to_owned()),
                 DataSection::Rodata => SectionKind::Rodata,
                 DataSection::Data => SectionKind::Data,
                 DataSection::Bss => SectionKind::Bss,

@@ -265,7 +265,7 @@ mod tests {
         assert!(!dir.join("gone").exists(), "nothing is created behind the link");
         let depot = crate::Depot::at(&link);
         assert!(matches!(depot.tally(std::time::Duration::from_secs(1)), Ok(Survey::NoDepot)));
-        let plan = TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: std::time::Duration::ZERO };
+        let plan = TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: std::time::Duration::ZERO, dry_run: false };
         assert!(matches!(depot.trim(&plan), Ok(Survey::NoDepot)));
         assert!(matches!(depot.audit(AuditMode::Quarantine), Ok(Survey::NoDepot)));
         let mut env = crate::testkit::EnvGuard::set(crate::whereabouts::ENV_STORE, Some(link.to_str().unwrap()));

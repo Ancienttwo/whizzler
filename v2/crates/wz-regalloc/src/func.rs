@@ -46,6 +46,13 @@ pub trait MachineFunc {
     /// If `inst` is a register-to-register copy `dst <- src`, returns `(dst, src)`
     /// (a coalescing hint only; the instruction is still allocated normally).
     fn is_move(&self, inst: Inst) -> Option<(VReg, VReg)>;
+    /// If `inst` is a zero-extending copy `dst <- zext(src)` where sharing a physical
+    /// register avoids a cross-register move (e.g. `mov r32, r32` in-place), returns
+    /// `(dst, src)` as a lower-priority coalescing/affinity hint.
+    fn is_zext_move(&self, inst: Inst) -> Option<(VReg, VReg)> {
+        let _ = inst;
+        None
+    }
     /// Loop nesting depth of `block` (0 = not in a loop).
     fn loop_depth(&self, block: Block) -> u32;
     /// Register class of `vreg`.
@@ -54,6 +61,12 @@ pub trait MachineFunc {
     fn remat(&self, vreg: VReg) -> Option<RematKind> {
         let _ = vreg;
         None
+    }
+    /// Returns `true` if `vreg` is cheaply recomputable post-allocation (e.g. an x86-64
+    /// index-shift `lea`), lowering its spill weight relative to general loop values.
+    fn is_cheap_recompute(&self, vreg: VReg) -> bool {
+        let _ = vreg;
+        false
     }
 }
 

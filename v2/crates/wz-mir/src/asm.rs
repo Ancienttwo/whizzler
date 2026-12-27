@@ -84,13 +84,41 @@ fn lower_asm_options(options: InlineAsmOptions) -> AsmOptions {
 }
 
 impl<'tcx> AsmCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
+    #[cfg(wz_rustc_1_100_plus)]
     fn codegen_global_asm(
         &mut self,
         template: &[InlineAsmTemplatePiece],
         operands: &[GlobalAsmOperandRef<'tcx>],
         options: InlineAsmOptions,
-        _line_spans: &[Span],
+        line_spans: &[Span],
         _extra_rust_target_features: &[String],
+    ) {
+        self.codegen_global_asm_inner(template, operands, options, line_spans);
+    }
+
+    #[cfg(not(wz_rustc_1_100_plus))]
+    fn codegen_global_asm(
+        &mut self,
+        template: &[InlineAsmTemplatePiece],
+        operands: &[GlobalAsmOperandRef<'tcx>],
+        options: InlineAsmOptions,
+        line_spans: &[Span],
+    ) {
+        self.codegen_global_asm_inner(template, operands, options, line_spans);
+    }
+
+    fn mangled_name(&self, instance: Instance<'tcx>) -> String {
+        self.mangled_name_inner(instance)
+    }
+}
+
+impl<'tcx> WzCodegenCx<'tcx> {
+    fn codegen_global_asm_inner(
+        &mut self,
+        template: &[InlineAsmTemplatePiece],
+        operands: &[GlobalAsmOperandRef<'tcx>],
+        options: InlineAsmOptions,
+        _line_spans: &[Span],
     ) {
         let mut rendered = String::new();
         if options.contains(InlineAsmOptions::ATT_SYNTAX) {
@@ -138,7 +166,7 @@ impl<'tcx> AsmCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         self.push_global_asm(rendered);
     }
 
-    fn mangled_name(&self, instance: Instance<'tcx>) -> String {
+    fn mangled_name_inner(&self, instance: Instance<'tcx>) -> String {
         // Ensure referenced `sym` items are registered in the IR module so inline-asm
         // `.rdata` table lowerings can resolve them to exact `FuncId`/`DataId` `GlobalRef`s.
         match self.tcx.def_kind(instance.def_id()) {
@@ -994,6 +1022,7 @@ fn parse_rodata_table_asm(
                         }
                         val
                     }
+                    Arch::Wasm32 => return None,
                 };
                 let fill = match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(f) => u8::try_from(parse_int_expr(f, ir_operands)?).ok()?,

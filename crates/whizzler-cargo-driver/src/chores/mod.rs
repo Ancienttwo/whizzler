@@ -8,6 +8,7 @@ pub mod footprint;
 pub mod help_cmd;
 pub mod kit;
 pub mod live;
+pub mod pgo_cmd;
 pub mod pool_cmd;
 pub mod timeline;
 pub mod upgrade;
@@ -31,6 +32,8 @@ pub fn run_chore(ctx: &Ctx, m: &Matches) -> RunCode {
         ["depot", "where"] => depot_cmd::depot_where(ctx, m),
         ["depot", "trim"] => depot_cmd::depot_trim(ctx, m),
         ["depot", "audit"] => depot_cmd::depot_audit(ctx, m),
+        ["depot", "doctor"] => depot_cmd::depot_doctor(ctx, m),
+        ["depot", "explain"] => depot_cmd::depot_explain(ctx, m),
         ["depot", "share"] => depot_cmd::depot_share(ctx, m),
         ["depot", "pin"] => depot_cmd::depot_pin(ctx, m),
         ["depot", "unpin"] => depot_cmd::depot_unpin(ctx, m),
@@ -39,6 +42,11 @@ pub fn run_chore(ctx: &Ctx, m: &Matches) -> RunCode {
         ["pool"] | ["pool", "list"] => pool_cmd::list_pool(ctx, m),
         ["pool", "shutdown"] => pool_cmd::shutdown_pool(ctx),
         ["live"] => live::run_live(ctx, m),
+        ["pgo"] | ["pgo", "info"] => pgo_cmd::pgo_info(ctx, m),
+        ["pgo", "record"] => pgo_cmd::pgo_record(ctx, m),
+        ["pgo", "sample"] => pgo_cmd::pgo_sample(ctx, m),
+        ["pgo", "import"] => pgo_cmd::pgo_import(ctx, m),
+        ["pgo", "clear"] => pgo_cmd::pgo_clear(ctx, m),
         _ => {
             // `help` is answered by the parser; any other path is a grammar/dispatch mismatch.
             ctx.voice.say_error(&crate::voice::lines::internal_crash(&format!(

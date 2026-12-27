@@ -371,10 +371,10 @@ fn parse_macho_x86_64_exe(buf: &[u8]) -> Result<MachOX86ExeInfo, String> {
     let data_seg_idx = segments.iter().position(|s| s.name == "__WHIZZLER_D");
     for idx in [patch_seg_idx, data_seg_idx].into_iter().flatten() {
         let seg = &segments[idx];
-        if !seg
+        if seg
             .fileoff
             .checked_add(seg.filesize)
-            .is_some_and(|end| end <= buf.len() as u64)
+            .is_none_or(|end| end > buf.len() as u64)
         {
             return Err(format!(
                 "{} segment file range ({:#x} + {:#x}) exceeds binary size ({:#x})",

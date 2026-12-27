@@ -138,7 +138,7 @@ pub(super) fn run() -> i32 {
     };
     let argv: Vec<_> = args.collect();
     let status = rustc_driver::catch_with_exit_code(|| {
-        rustc_driver::compiler_entrypoint(&argv, &mut control);
+        rustc_codegen_whizzler_v2::rustc_compat::run_rustc_driver_with_callbacks(&argv, &mut control);
     });
     if status == std::process::ExitCode::SUCCESS && control.valid {
         println!("wz-analysis-control-v1");

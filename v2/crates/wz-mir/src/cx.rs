@@ -33,8 +33,8 @@ use crate::repr::{
     WzDebugScope, WzDebugVar, WzFnSig, WzFnSigDef, WzFunclet, WzType, WzValue,
 };
 use crate::rustc_compat::{
-    effective_fn_features, linkage_from_rustc, opt_level_from_rustc, target_spec_from_sess,
-    visibility_from_rustc,
+    effective_fn_features, effective_fn_opt_level, linkage_from_rustc, opt_level_from_rustc,
+    target_spec_from_sess, visibility_from_rustc,
 };
 
 /// Finished, `Send + Sync` per-CGU module handed from MIR lowering to optimizer/LTO/emitter.
@@ -518,6 +518,7 @@ impl ModuleState {
     fn materialize_hoisted_const_in(
         f: &mut wz_ir::Function,
         fb: &mut FuncBuildState,
+        ptr_int_ty: TypeId,
         key: HoistedConstKey,
     ) -> ValueId {
         use std::collections::hash_map::Entry;
@@ -526,10 +527,16 @@ impl ModuleState {
                 if let Some(&existing) = fb.hoisted_consts.get(&key) {
                     return existing;
                 }
+                let mask = if ptr_int_ty == TypeId::I32 {
+                    u32::MAX as u128
+                } else {
+                    u64::MAX as u128
+                };
                 let raw = Self::materialize_hoisted_const_in(
                     f,
                     fb,
-                    HoistedConstKey::Int(TypeId::I64, addr & u64::MAX as u128),
+                    ptr_int_ty,
+                    HoistedConstKey::Int(ptr_int_ty, addr & mask),
                 );
                 let val = hoist_in_entry_fn(
                     f,
@@ -570,10 +577,16 @@ impl ModuleState {
                         0,
                     ),
                 };
+                let off_bits = if ptr_int_ty == TypeId::I32 {
+                    (offset as i32 as u32) as u128
+                } else {
+                    (offset as u64) as u128
+                };
                 let off_val = Self::materialize_hoisted_const_in(
                     f,
                     fb,
-                    HoistedConstKey::Int(TypeId::I64, (offset as u64) as u128),
+                    ptr_int_ty,
+                    HoistedConstKey::Int(ptr_int_ty, off_bits),
                 );
                 let val = hoist_in_entry_fn(
                     f,
@@ -691,9 +704,14 @@ impl ModuleState {
     /// Hoists (or retrieves cached) a scalar/vector/global constant into `bb0`.
     #[inline]
     pub fn materialize_hoisted_const(&mut self, func_id: FuncId, key: HoistedConstKey) -> ValueId {
+        let ptr_int_ty = if self.module.target.pointer_bytes() == 4 {
+            TypeId::I32
+        } else {
+            TypeId::I64
+        };
         let fb = self.func_build.get_mut(&func_id).expect("func_build");
         let f = self.module.defined_func_mut(func_id).expect("defined func");
-        Self::materialize_hoisted_const_in(f, fb, key)
+        Self::materialize_hoisted_const_in(f, fb, ptr_int_ty, key)
     }
 
     /// Finalizes every defined function (ensuring every block is non-empty and ends
@@ -740,7 +758,7 @@ impl ModuleState {
                     }
                 }
             }
-            if let Some(remap) = wz_opt::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(func) {
+            if let Some(remap) = crate::cfg_prune::prune_dead_blocks_and_eh_pads(func) {
                 if !self.debug.var_bindings.is_empty() {
                     let fid = func.id;
                     self.debug.var_bindings.retain_mut(|b| {
@@ -1699,6 +1717,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         let fn_abi = self.fn_abi_of_instance(instance, ty::List::empty());
         let sig_def = lower_fn_abi(self, fn_abi);
         let param_deref = crate::abi::compute_param_deref(self, fn_abi, &sig_def);
+        let blocked_noalias = crate::abi::compute_noalias_blocked_params(self, fn_abi, &sig_def);
         let ir_sig = sig_def.ir_sig.clone();
 
         let attrs = if self.tcx.def_kind(instance.def_id()).has_codegen_attrs() {
@@ -1710,7 +1729,10 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
 
         let target_features = effective_fn_features(&self.target, self.tcx.sess, attrs_ref);
         let mut meta = FunctionMeta::new(target_features);
-        meta.opt_level = opt_level_from_rustc(self.tcx.sess.opts.optimize);
+        meta.opt_level = effective_fn_opt_level(
+            opt_level_from_rustc(self.tcx.sess.opts.optimize),
+            attrs_ref,
+        );
         meta.calling_conv = ir_sig.calling_conv;
         meta.linkage = linkage_from_rustc(linkage);
         meta.visibility = visibility_from_rustc(visibility);
@@ -1782,7 +1804,9 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                                 && let Some(&vid) = f.params.get(ir_idx)
                             {
                                 let flags = &mut f.values[vid.index()].flags;
-                                if *noalias {
+                                if *noalias
+                                    && !blocked_noalias.get(ir_idx).copied().unwrap_or(false)
+                                {
                                     *flags = flags.union(ValueFlags::NO_ALIAS);
                                 }
                                 if *nonnull {
@@ -2059,38 +2083,7 @@ fn hoist_const_data_fn(
     val_id
 }
 
-/// Returns `true` for standard panic / assert / abort / OOM symbol names whose
-/// call blocks should be marked `cold` during MIR lowering.
-pub(crate) fn is_cold_or_panic_symbol(name: &str) -> bool {
-    if name.contains("panic")
-        && (name.contains("panicking")
-            || name.contains("panic_bounds_check")
-            || name.contains("panic_fmt")
-            || name.contains("panic_const")
-            || name.contains("panic_nounwind")
-            || name.contains("panic_in_cleanup")
-            || name.contains("rust_panic")
-            || name == "__rust_start_panic")
-    {
-        return true;
-    }
-    if name.contains("fail")
-        && (name.contains("slice_index_fail")
-            || name.contains("slice_end_index_len_fail")
-            || name.contains("slice_start_index_len_fail")
-            || name.contains("unwrap_failed")
-            || name.contains("expect_failed"))
-    {
-        return true;
-    }
-    name.contains("begin_unwind")
-        || name.contains("capacity_overflow")
-        || name.contains("unreachable_default_msg")
-        || name.contains("drop_slow")
-        || name.contains("handle_alloc_error")
-        || ((name.contains("raw_vec") || name.contains("RawVec")) && name.contains("handle_error"))
-        || matches!(name, "abort" | "_abort")
-}
+pub(crate) use crate::rustc_compat::is_cold_or_panic_symbol;
 
 #[inline]
 pub fn align_up(val: u64, align: u64) -> u64 {

@@ -221,9 +221,7 @@ fn feed_delim_group(gs: &[(Grain, usize)], start: usize, hash: &mut u64) -> Opti
 /// - `Err(())`: malformed or unbalanced macro syntax (fail closed).
 #[allow(clippy::result_unit_err)]
 pub fn macro_definitions_digest(src: &str) -> Result<Option<u64>, ()> {
-    if !src.contains("macro") {
-        return Ok(None);
-    }
+    if !src.contains("macro") { return Ok(None); }
     let gs = grains(src);
     let mut hash = FNV_OFFSET;
     let mut found_macro = false;

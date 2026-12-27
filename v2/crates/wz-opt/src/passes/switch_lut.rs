@@ -62,6 +62,13 @@ impl ModulePass for SwitchLutPass {
             if module.functions[fi].blocks.len() < 2 {
                 continue;
             }
+            let Some(fn_cfg_cow) = cfg.for_function(module.functions[fi].meta.opt_level) else {
+                continue;
+            };
+            let fn_cfg: &OptPipelineConfig = &fn_cfg_cow;
+            if matches!(fn_cfg.level, OptLevel::None | OptLevel::Less) {
+                continue;
+            }
             let mut visited_entries: FxHashSet<BlockId> = FxHashSet::default();
             let mut cfg_cache: Option<CfgInfo> = None;
             let mut dom_cache: Option<DomTree> = None;
@@ -74,7 +81,7 @@ impl ModulePass for SwitchLutPass {
                     find_next_candidate(
                         func,
                         &module.data_objects,
-                        cfg,
+                        fn_cfg,
                         &mut visited_entries,
                         &mut cfg_cache,
                         &mut dom_cache,
@@ -86,7 +93,7 @@ impl ModulePass for SwitchLutPass {
                 };
                 visited_entries.insert(cand.entry_bb);
 
-                let lowering = match choose_lowering(&cand, &module.data_objects, cfg) {
+                let lowering = match choose_lowering(&cand, &module.data_objects, fn_cfg) {
                     Some(l) => l,
                     None => continue,
                 };
@@ -214,6 +221,11 @@ enum LutValue {
         target: GlobalRef,
         addend: i64,
     },
+    /// Dominating runtime pointer SSA value + constant byte offset (struct field-offset LUT).
+    BaseOffset {
+        base: ValueId,
+        offset: i64,
+    },
 }
 
 impl LutValue {
@@ -271,13 +283,35 @@ struct LutCandidate {
     candidate_dead_blocks: Vec<BlockId>,
 }
 
+/// Relocation-free 32-bit offset-pool base for pointer-producing LUT columns.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PtrOffsetBase {
+    /// Ordinary integer load or absolute pointer table with `relocs`.
+    None,
+    /// Relocation-free 32-bit signed offset table relative to a global `DataId`.
+    GlobalData {
+        base_did: DataId,
+        null_sentinel: Option<i32>,
+    },
+    /// Relocation-free 32-bit signed offset table relative to a dominating runtime pointer
+    /// SSA value (e.g., struct field-offset LUT `&s.field_i`).
+    RuntimeVal {
+        base_val: ValueId,
+        null_sentinel: Option<i32>,
+    },
+}
+
 struct RodataTable {
     bytes: Vec<u8>,
     align: u32,
     relocs: Vec<DataReloc>,
     /// Storage type loaded from the table (may be narrower than the logical `out_ty`,
-    /// e.g. `I8` zero-extended to `I64` for `&'static str` length tables).
+    /// e.g. `I8` zero-extended to `I64` for `&'static str` length tables, or `I32`
+    /// sign-extended to `I64` for relocation-free pointer offset pools).
     load_ty: TypeId,
+    /// When non-`None`, `load_ty` is `TypeId::I32` holding signed offsets from this base
+    /// (zero runtime relocations, halving pointer-LUT footprint from 8B to 4B/entry).
+    ptr_offset_base: PtrOffsetBase,
 }
 
 enum LoweringPlan {
@@ -326,7 +360,10 @@ fn const_lut_value_of(func: &Function, vid: ValueId, ty: TypeId) -> Option<LutVa
     for _ in 0..4 {
         let meta = func.value_meta(cur)?;
         if meta.flags.contains(ValueFlags::IS_PARAM) {
-            return None;
+            return (func.value_type(cur) == Some(TypeId::PTR)).then_some(LutValue::BaseOffset {
+                base: cur,
+                offset: total_addend,
+            });
         }
         let inst = func.insts.get(meta.def as usize)?;
         let ops = func.inst_raw_operands(inst);
@@ -358,7 +395,14 @@ fn const_lut_value_of(func: &Function, vid: ValueId, ty: TypeId) -> Option<LutVa
                 total_addend = total_addend.checked_add(off_i64)?;
                 cur = ValueId::new(ops[0]);
             }
-            _ => return None,
+            _ => {
+                return (func.value_type(cur) == Some(TypeId::PTR)).then_some(
+                    LutValue::BaseOffset {
+                        base: cur,
+                        offset: total_addend,
+                    },
+                );
+            }
         }
     }
     None
@@ -455,10 +499,36 @@ fn find_next_candidate(
             _ => None,
         };
         visited.insert(bb);
-        if let Some(c) = cand
-            && choose_lowering(&c, data_objects, cfg_opt).is_some()
-        {
-            return Some(c);
+        if let Some(c) = cand {
+            // Verify any `LutValue::BaseOffset { base, .. }` strictly dominates `c.entry_bb`.
+            let needs_dom_check = c.cases.iter().any(|(_, vals)| {
+                vals.iter().any(|v| matches!(v, LutValue::BaseOffset { .. }))
+            }) || matches!(
+                &c.default,
+                DefaultBehavior::Const { vals, .. }
+                    if vals.iter().any(|v| matches!(v, LutValue::BaseOffset { .. }))
+            );
+            let dom_ok = if needs_dom_check {
+                let dom = dom_cache.get_or_insert_with(|| DomTree::compute(func, cfg));
+                let check_vals = |vals: &[LutValue]| {
+                    vals.iter().all(|v| match *v {
+                        LutValue::BaseOffset { base, .. } => {
+                            value_dominates_block(func, dom, base, c.entry_bb)
+                        }
+                        _ => true,
+                    })
+                };
+                c.cases.iter().all(|(_, vals)| check_vals(vals))
+                    && match &c.default {
+                        DefaultBehavior::Const { vals, .. } => check_vals(vals),
+                        _ => true,
+                    }
+            } else {
+                true
+            };
+            if dom_ok && choose_lowering(&c, data_objects, cfg_opt).is_some() {
+                return Some(c);
+            }
         }
     }
     None
@@ -1172,43 +1242,70 @@ fn choose_lowering(
 
     let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
     let has_ptr_col = output_tys.contains(&TypeId::PTR);
+    // Pre-analyze each `TypeId::PTR` column to detect relocation-free 32-bit offset-pool
+    // lowering (same-base global `.rodata`/data OR same-base runtime struct field-offset LUT).
+    let mut ptr_col_plans: Vec<Option<PtrOffsetBase>> = vec![None; output_tys.len()];
     if has_ptr_col {
-        // Backend `IrDataRelocKind::AbsPtr` lowering emits 8-byte pointers.
-        if ptr_bytes != 8 {
-            return None;
-        }
-        // Static `.data.rel.ro` tables cannot hold per-thread TLS addresses.
-        let ptr_val_ok = |lv: &LutValue| -> bool {
-            match *lv {
-                LutValue::GlobalPtr {
-                    target: GlobalRef::Data(did),
-                    ..
-                } => data_objects
-                    .get(did.index())
-                    .is_some_and(|d| d.section != DataSection::Tls),
-                LutValue::GlobalPtr {
-                    target: GlobalRef::Func(_),
-                    addend,
-                } => addend == 0,
-                LutValue::NullPtr | LutValue::Int(_) => true,
+        for (col_idx, &out_ty) in output_tys.iter().enumerate() {
+            if out_ty != TypeId::PTR {
+                continue;
             }
-        };
-        if let DefaultBehavior::Const { vals, .. } = &cand.default
-            && !vals.iter().all(ptr_val_ok)
-        {
-            return None;
-        }
-        if !cand.cases.iter().all(|(_, vals)| vals.iter().all(ptr_val_ok)) {
-            return None;
+            let def_val = match &cand.default {
+                DefaultBehavior::Const { vals, .. } => vals[col_idx],
+                DefaultBehavior::Unreachable { .. } | DefaultBehavior::Arbitrary { .. } => {
+                    LutValue::NullPtr
+                }
+            };
+            let mut slot_vals = vec![def_val; span];
+            for &(k, ref vals) in &cand.cases {
+                slot_vals[(k - k_min) as usize] = vals[col_idx];
+            }
+            if let Some(pool_base) = try_plan_reloc_free_offset_pool(&slot_vals, data_objects) {
+                ptr_col_plans[col_idx] = Some(pool_base);
+                continue;
+            }
+            // Otherwise fall back to 8-byte `DataRelRo` (`AbsPtr`), which cannot represent
+            // runtime `BaseOffset` values or per-thread TLS addresses.
+            if ptr_bytes != 8 {
+                return None;
+            }
+            let ptr_val_ok = |lv: &LutValue| -> bool {
+                match *lv {
+                    LutValue::GlobalPtr {
+                        target: GlobalRef::Data(did),
+                        ..
+                    } => data_objects
+                        .get(did.index())
+                        .is_some_and(|d| d.section != DataSection::Tls),
+                    LutValue::GlobalPtr {
+                        target: GlobalRef::Func(_),
+                        addend,
+                    } => addend == 0,
+                    LutValue::NullPtr => true,
+                    LutValue::BaseOffset { .. } | LutValue::Int(_) => false,
+                }
+            };
+            if let DefaultBehavior::Const { vals, .. } = &cand.default
+                && !ptr_val_ok(&vals[col_idx])
+            {
+                return None;
+            }
+            if !slot_vals.iter().all(ptr_val_ok) {
+                return None;
+            }
         }
     }
     // For pointer-producing tables (e.g. `&'static str` `Errno::desc`), narrow companion
     // integer columns whose values all fit in `u8` (or `u16`) to compact `.rodata` tables
-    // and zero-extend back to the logical output type.
+    // and zero-extend back to the logical output type. Relocation-free offset-pool pointer
+    // columns store 4-byte `I32` offsets instead of 8-byte pointers.
     let col_load_tys: Vec<TypeId> = output_tys
         .iter()
         .enumerate()
         .map(|(col_idx, &ty)| {
+            if ty == TypeId::PTR && ptr_col_plans[col_idx].is_some() {
+                return TypeId::I32;
+            }
             if !has_ptr_col || !ty.is_int() || ty.byte_size(ptr_bytes).unwrap_or(1) <= 1 {
                 return ty;
             }
@@ -1275,27 +1372,54 @@ fn choose_lowering(
             for &(k, ref vals) in &cand.cases {
                 slot_vals[(k - k_min) as usize] = vals[col_idx];
             }
-            let bytes = vec![0u8; span * elem_size];
-            let mut relocs = Vec::new();
-            for (slot, lv) in slot_vals.into_iter().enumerate() {
-                match lv {
-                    LutValue::NullPtr => {}
-                    LutValue::GlobalPtr { target, addend } => {
-                        relocs.push(DataReloc::abs_ptr(
-                            (slot * elem_size) as u32,
-                            target,
-                            addend,
-                        ));
-                    }
-                    LutValue::Int(_) => return None,
+            if let Some(pool_base) = ptr_col_plans[col_idx] {
+                let null_sent = match pool_base {
+                    PtrOffsetBase::GlobalData { null_sentinel, .. }
+                    | PtrOffsetBase::RuntimeVal { null_sentinel, .. } => null_sentinel,
+                    PtrOffsetBase::None => None,
+                };
+                let mut bytes = vec![0u8; span * 4];
+                for (slot, lv) in slot_vals.into_iter().enumerate() {
+                    let off_i32 = match lv {
+                        LutValue::NullPtr => null_sent?,
+                        LutValue::GlobalPtr { addend, .. } => i32::try_from(addend).ok()?,
+                        LutValue::BaseOffset { offset, .. } => i32::try_from(offset).ok()?,
+                        LutValue::Int(_) => return None,
+                    };
+                    let pos = slot * 4;
+                    bytes[pos..pos + 4].copy_from_slice(&off_i32.to_le_bytes());
                 }
+                tables.push(RodataTable {
+                    bytes,
+                    align: 4,
+                    relocs: Vec::new(),
+                    load_ty: TypeId::I32,
+                    ptr_offset_base: pool_base,
+                });
+            } else {
+                let bytes = vec![0u8; span * elem_size];
+                let mut relocs = Vec::new();
+                for (slot, lv) in slot_vals.into_iter().enumerate() {
+                    match lv {
+                        LutValue::NullPtr => {}
+                        LutValue::GlobalPtr { target, addend } => {
+                            relocs.push(DataReloc::abs_ptr(
+                                (slot * elem_size) as u32,
+                                target,
+                                addend,
+                            ));
+                        }
+                        LutValue::BaseOffset { .. } | LutValue::Int(_) => return None,
+                    }
+                }
+                tables.push(RodataTable {
+                    bytes,
+                    align: elem_size as u32,
+                    relocs,
+                    load_ty,
+                    ptr_offset_base: PtrOffsetBase::None,
+                });
             }
-            tables.push(RodataTable {
-                bytes,
-                align: elem_size as u32,
-                relocs,
-                load_ty,
-            });
         } else {
             let bits = load_ty.int_bits().unwrap_or(8);
             let out_bits = out_ty.int_bits().unwrap_or(8);
@@ -1323,6 +1447,7 @@ fn choose_lowering(
                 align: elem_size as u32,
                 relocs: Vec::new(),
                 load_ty,
+                ptr_offset_base: PtrOffsetBase::None,
             });
         }
     }
@@ -1332,6 +1457,84 @@ fn choose_lowering(
         span,
         tables,
     })
+}
+
+/// Attempts to represent a pointer-producing LUT column as a relocation-free 32-bit
+/// signed offset table relative to either a single `GlobalRef::Data` object or a single
+/// dominating runtime pointer SSA value (struct field-offset LUT). Halves pointer-LUT
+/// footprint (`4B` vs `8B` per entry) and eliminates all runtime relocations.
+fn try_plan_reloc_free_offset_pool(
+    slot_vals: &[LutValue],
+    data_objects: &[wz_ir::DataObject],
+) -> Option<PtrOffsetBase> {
+    let mut global_base: Option<DataId> = None;
+    let mut runtime_base: Option<ValueId> = None;
+    let mut has_null = false;
+    let mut uses_i32_min = false;
+
+    for &lv in slot_vals {
+        match lv {
+            LutValue::NullPtr => has_null = true,
+            LutValue::GlobalPtr {
+                target: GlobalRef::Data(did),
+                addend,
+            } => {
+                if runtime_base.is_some() {
+                    return None;
+                }
+                if data_objects
+                    .get(did.index())
+                    .is_none_or(|d| d.section == DataSection::Tls)
+                {
+                    return None;
+                }
+                let off = i32::try_from(addend).ok()?;
+                if off == i32::MIN {
+                    uses_i32_min = true;
+                }
+                match global_base {
+                    None => global_base = Some(did),
+                    Some(prev) if prev == did => {}
+                    Some(_) => return None,
+                }
+            }
+            LutValue::BaseOffset { base, offset } => {
+                if global_base.is_some() {
+                    return None;
+                }
+                let off = i32::try_from(offset).ok()?;
+                if off == i32::MIN {
+                    uses_i32_min = true;
+                }
+                match runtime_base {
+                    None => runtime_base = Some(base),
+                    Some(prev) if prev == base => {}
+                    Some(_) => return None,
+                }
+            }
+            LutValue::GlobalPtr {
+                target: GlobalRef::Func(_),
+                ..
+            }
+            | LutValue::Int(_) => return None,
+        }
+    }
+
+    if has_null && uses_i32_min {
+        return None;
+    }
+    let null_sentinel = has_null.then_some(i32::MIN);
+    if let Some(base_did) = global_base {
+        Some(PtrOffsetBase::GlobalData {
+            base_did,
+            null_sentinel,
+        })
+    } else {
+        runtime_base.map(|base_val| PtrOffsetBase::RuntimeVal {
+            base_val,
+            null_sentinel,
+        })
+    }
 }
 
 fn hash_relro_lut(bytes: &[u8], relocs: &[DataReloc]) -> [u8; 32] {
@@ -2143,6 +2346,27 @@ fn apply_lowering(
                                     );
                                     zv
                                 }
+                                LutValue::BaseOffset { base, offset } => {
+                                    if offset == 0 {
+                                        base
+                                    } else {
+                                        let off_c = insert_const_int_before(
+                                            func,
+                                            old_term_id,
+                                            TypeId::I64,
+                                            offset as u64 as u128,
+                                        );
+                                        emit_inst_before(
+                                            func,
+                                            old_term_id,
+                                            Opcode::PtrOffset,
+                                            InstFlags::NONE,
+                                            0,
+                                            &[base.raw(), off_c.raw()],
+                                            TypeId::PTR,
+                                        )
+                                    }
+                                }
                                 LutValue::GlobalPtr { target, addend } => {
                                     let (g_raw, g_flags) = match target {
                                         GlobalRef::Data(did) => (did.raw(), InstFlags::NONE),
@@ -2294,18 +2518,151 @@ fn apply_lowering(
                     &[elem_ptr.raw(), elem_size],
                     table.load_ty,
                 );
-                let val = if table.load_ty == out_ty {
-                    raw_val
-                } else {
-                    append_val_inst(
-                        func,
-                        lut_bb,
-                        Opcode::ZExt,
-                        InstFlags::NONE,
-                        0,
-                        &[raw_val.raw()],
-                        out_ty,
-                    )
+                let val = match table.ptr_offset_base {
+                    PtrOffsetBase::GlobalData {
+                        base_did,
+                        null_sentinel,
+                    } => {
+                        let base_g = append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::AddrOfGlobal,
+                            InstFlags::NONE,
+                            0,
+                            &[base_did.raw()],
+                            TypeId::PTR,
+                        );
+                        let off64 = append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::SExt,
+                            InstFlags::NONE,
+                            0,
+                            &[raw_val.raw()],
+                            TypeId::I64,
+                        );
+                        let ptr_res = append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::PtrOffset,
+                            InstFlags::NONE,
+                            0,
+                            &[base_g.raw(), off64.raw()],
+                            TypeId::PTR,
+                        );
+                        if let Some(sent) = null_sentinel {
+                            let sent_c = append_const_int(
+                                func,
+                                lut_bb,
+                                TypeId::I32,
+                                sent as u32 as u128,
+                            );
+                            let is_null = append_val_inst(
+                                func,
+                                lut_bb,
+                                Opcode::ICmp,
+                                InstFlags::NONE,
+                                ICmpPred::Eq as u16,
+                                &[raw_val.raw(), sent_c.raw()],
+                                TypeId::I1,
+                            );
+                            let null_p = append_val_inst(
+                                func,
+                                lut_bb,
+                                Opcode::ConstZero,
+                                InstFlags::NONE,
+                                0,
+                                &[],
+                                TypeId::PTR,
+                            );
+                            append_val_inst(
+                                func,
+                                lut_bb,
+                                Opcode::Select,
+                                InstFlags::NONE,
+                                0,
+                                &[is_null.raw(), null_p.raw(), ptr_res.raw()],
+                                TypeId::PTR,
+                            )
+                        } else {
+                            ptr_res
+                        }
+                    }
+                    PtrOffsetBase::RuntimeVal {
+                        base_val,
+                        null_sentinel,
+                    } => {
+                        let off64 = append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::SExt,
+                            InstFlags::NONE,
+                            0,
+                            &[raw_val.raw()],
+                            TypeId::I64,
+                        );
+                        let ptr_res = append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::PtrOffset,
+                            InstFlags::NONE,
+                            0,
+                            &[base_val.raw(), off64.raw()],
+                            TypeId::PTR,
+                        );
+                        if let Some(sent) = null_sentinel {
+                            let sent_c = append_const_int(
+                                func,
+                                lut_bb,
+                                TypeId::I32,
+                                sent as u32 as u128,
+                            );
+                            let is_null = append_val_inst(
+                                func,
+                                lut_bb,
+                                Opcode::ICmp,
+                                InstFlags::NONE,
+                                ICmpPred::Eq as u16,
+                                &[raw_val.raw(), sent_c.raw()],
+                                TypeId::I1,
+                            );
+                            let null_p = append_val_inst(
+                                func,
+                                lut_bb,
+                                Opcode::ConstZero,
+                                InstFlags::NONE,
+                                0,
+                                &[],
+                                TypeId::PTR,
+                            );
+                            append_val_inst(
+                                func,
+                                lut_bb,
+                                Opcode::Select,
+                                InstFlags::NONE,
+                                0,
+                                &[is_null.raw(), null_p.raw(), ptr_res.raw()],
+                                TypeId::PTR,
+                            )
+                        } else {
+                            ptr_res
+                        }
+                    }
+                    PtrOffsetBase::None => {
+                        if table.load_ty == out_ty {
+                            raw_val
+                        } else {
+                            append_val_inst(
+                                func,
+                                lut_bb,
+                                Opcode::ZExt,
+                                InstFlags::NONE,
+                                0,
+                                &[raw_val.raw()],
+                                out_ty,
+                            )
+                        }
+                    }
                 };
                 loaded_vals.push(val);
             }
@@ -2374,583 +2731,5 @@ fn apply_lowering(
 }
 
 #[cfg(test)]
-mod tests {
-    use wz_ir::{
-        CallingConv, ICmpPred, InterpConfig, InterpValue, ModuleBuilder, Opcode, TargetSpec,
-        TypeId, verify_module,
-    };
-    use wz_target::OptLevel;
-
-    use super::*;
-    use crate::fuzz::diff_check_pipeline;
-    use crate::pipeline::{OptPipeline, OptPipelineConfig};
-
-    fn test_target() -> TargetSpec {
-        TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap()
-    }
-
-    #[test]
-    fn switch_to_rodata_lut_and_dedup_across_functions() {
-        let mut mb = ModuleBuilder::new(test_target());
-        let build_switch_fn = |mb: &mut ModuleBuilder, name: &str| {
-            let fid = mb.declare_function(name, vec![TypeId::I32], vec![TypeId::I32], CallingConv::Rust);
-            {
-                let mut fb = mb.build_function(fid);
-                let k = fb.param(0);
-                let entry = fb.create_block();
-                let b0 = fb.create_block();
-                let b1 = fb.create_block();
-                let b2 = fb.create_block();
-                let b3 = fb.create_block();
-                let b4 = fb.create_block();
-                let b5 = fb.create_block();
-                let def = fb.create_block();
-                let merge = fb.create_block();
-
-                fb.switch_to_block(entry);
-                fb.switch(
-                    k,
-                    def,
-                    vec![
-                        (10, b0),
-                        (11, b1),
-                        (12, b2),
-                        (13, b3),
-                        (14, b4),
-                        (15, b5),
-                    ],
-                );
-
-                let pairs = [
-                    (b0, 100u128),
-                    (b1, 200),
-                    (b2, 300),
-                    (b3, 400),
-                    (b4, 500),
-                    (b5, 600),
-                    (def, 999),
-                ];
-                let mut incs = Vec::new();
-                for (bb, c) in pairs {
-                    fb.switch_to_block(bb);
-                    let v = fb.const_int(TypeId::I32, c);
-                    fb.jump(merge);
-                    incs.push((bb, v));
-                }
-
-                fb.switch_to_block(merge);
-                let (_, res) = fb.phi(TypeId::I32, &incs);
-                fb.ret(&[res]);
-                fb.finish();
-            }
-            fid
-        };
-
-        let f1 = build_switch_fn(&mut mb, "f1");
-        let _f2 = build_switch_fn(&mut mb, "f2");
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-
-        let mut cfg = OptPipelineConfig::for_level(OptLevel::Size, test_target());
-        cfg.verify_each = true;
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_module_pass(SwitchLutPass);
-
-        for probe in [0u128, 9, 10, 11, 12, 13, 14, 15, 16, 1000] {
-            let after = diff_check_pipeline(
-                &module,
-                &pipe,
-                f1,
-                &[InterpValue::int(probe, 32)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            // Both f1 and f2 should share ONE deduplicated `.rodata` LUT object!
-            assert_eq!(after.data_objects.len(), 1);
-            assert_eq!(after.data_objects[0].section, DataSection::Rodata);
-            assert_eq!(after.data_objects[0].linkage, Linkage::Internal);
-            assert!(after.data_objects[0].name.starts_with("__wz_lut_"));
-
-            let fn1 = after.defined_func(f1).unwrap();
-            assert!(!fn1.blocks.iter().any(|b| {
-                b.last_inst.is_valid() && fn1.insts[b.last_inst.index()].op == Opcode::Switch
-            }));
-        }
-    }
-
-    #[test]
-    fn bitset_packed_boolean_lut_emits_zero_rodata() {
-        let mut mb = ModuleBuilder::new(test_target());
-        let fid = mb.declare_function(
-            "is_vowel",
-            vec![TypeId::I8],
-            vec![TypeId::I1],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let k = fb.param(0);
-            let entry = fb.create_block();
-            let b_a = fb.create_block();
-            let b_e = fb.create_block();
-            let b_i = fb.create_block();
-            let b_o = fb.create_block();
-            let b_u = fb.create_block();
-            let def = fb.create_block();
-
-            fb.switch_to_block(entry);
-            fb.switch(
-                k,
-                def,
-                vec![
-                    (b'a' as u128, b_a),
-                    (b'e' as u128, b_e),
-                    (b'i' as u128, b_i),
-                    (b'o' as u128, b_o),
-                    (b'u' as u128, b_u),
-                ],
-            );
-
-            for bb in [b_a, b_e, b_i, b_o, b_u] {
-                fb.switch_to_block(bb);
-                let t = fb.const_int(TypeId::I1, 1);
-                fb.ret(&[t]);
-            }
-            fb.switch_to_block(def);
-            let f = fb.const_int(TypeId::I1, 0);
-            fb.ret(&[f]);
-            fb.finish();
-        }
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-
-        let mut cfg = OptPipelineConfig::for_level(OptLevel::Size, test_target());
-        cfg.verify_each = true;
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_module_pass(SwitchLutPass);
-
-        for ch in [0u8, b'a', b'b', b'e', b'i', b'o', b'u', b'z', 255] {
-            let after = diff_check_pipeline(
-                &module,
-                &pipe,
-                fid,
-                &[InterpValue::int(u128::from(ch), 8)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            assert_eq!(after.data_objects.len(), 0, "bitset LUT must emit 0 .rodata");
-            let fn_after = after.defined_func(fid).unwrap();
-            assert!(fn_after.block_insts(BlockId::new(0)).any(|id| {
-                fn_after.insts[id.index()].op == Opcode::LShr
-            }));
-        }
-    }
-
-    #[test]
-    fn bitset_boolean_lut_with_true_default_and_gaps() {
-        let mut mb = ModuleBuilder::new(test_target());
-        let fid = mb.declare_function(
-            "is_not_excluded",
-            vec![TypeId::I32],
-            vec![TypeId::I1],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let k = fb.param(0);
-            let entry = fb.create_block();
-            let b0 = fb.create_block();
-            let b1 = fb.create_block();
-            let b2 = fb.create_block();
-            let b3 = fb.create_block();
-            let def = fb.create_block();
-
-            fb.switch_to_block(entry);
-            // Gaps at 11, 13, 14 should yield default `1` (true).
-            fb.switch(k, def, vec![(10, b0), (12, b1), (15, b2), (16, b3)]);
-            for (bb, val) in [(b0, 0u128), (b1, 0), (b2, 1), (b3, 0)] {
-                fb.switch_to_block(bb);
-                let c = fb.const_int(TypeId::I1, val);
-                fb.ret(&[c]);
-            }
-            fb.switch_to_block(def);
-            let t = fb.const_int(TypeId::I1, 1);
-            fb.ret(&[t]);
-            fb.finish();
-        }
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-
-        let mut cfg = OptPipelineConfig::for_level(OptLevel::MinSize, test_target());
-        cfg.verify_each = true;
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_module_pass(SwitchLutPass);
-
-        for probe in [0u128, 9, 10, 11, 12, 13, 14, 15, 16, 17, 1000] {
-            let after = diff_check_pipeline(
-                &module,
-                &pipe,
-                fid,
-                &[InterpValue::int(probe, 32)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            assert_eq!(after.data_objects.len(), 0);
-        }
-    }
-
-    #[test]
-    fn cascading_if_else_eq_chain_to_multi_phi_rodata_lut() {
-        let mut mb = ModuleBuilder::new(test_target());
-        let fid = mb.declare_function(
-            "chain_pair",
-            vec![TypeId::I32],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let k = fb.param(0);
-            let c0 = fb.create_block();
-            let c1 = fb.create_block();
-            let c2 = fb.create_block();
-            let c3 = fb.create_block();
-            let c4 = fb.create_block();
-            let c5 = fb.create_block();
-            let b0 = fb.create_block();
-            let b1 = fb.create_block();
-            let b2 = fb.create_block();
-            let b3 = fb.create_block();
-            let b4 = fb.create_block();
-            let b5 = fb.create_block();
-            let def = fb.create_block();
-            let merge = fb.create_block();
-
-            let chain = [
-                (c0, 0u128, b0, c1),
-                (c1, 1, b1, c2),
-                (c2, 2, b2, c3),
-                (c3, 3, b3, c4),
-                (c4, 4, b4, c5),
-                (c5, 5, b5, def),
-            ];
-            for (cb, key_c, match_b, next_b) in chain {
-                fb.switch_to_block(cb);
-                let kc = fb.const_int(TypeId::I32, key_c);
-                let cmp = fb.icmp(ICmpPred::Eq, k, kc);
-                fb.branch(cmp, match_b, next_b);
-            }
-
-            let arms = [
-                (b0, 10u128, 1u128),
-                (b1, 20, 2),
-                (b2, 30, 3),
-                (b3, 40, 4),
-                (b4, 50, 5),
-                (b5, 60, 6),
-                (def, 100, 7),
-            ];
-            let mut inc_a = Vec::new();
-            let mut inc_b = Vec::new();
-            for (bb, va, vb) in arms {
-                fb.switch_to_block(bb);
-                let a = fb.const_int(TypeId::I32, va);
-                let b = fb.const_int(TypeId::I8, vb);
-                fb.jump(merge);
-                inc_a.push((bb, a));
-                inc_b.push((bb, b));
-            }
-
-            fb.switch_to_block(merge);
-            let (_, pa) = fb.phi(TypeId::I32, &inc_a);
-            let (_, pb) = fb.phi(TypeId::I8, &inc_b);
-            let pb32 = fb.cast(Opcode::ZExt, pb, TypeId::I32);
-            let sum = fb.add(pa, pb32);
-            fb.ret(&[sum]);
-            fb.finish();
-        }
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-
-        let mut cfg = OptPipelineConfig::for_level(OptLevel::Size, test_target());
-        cfg.verify_each = true;
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_module_pass(SwitchLutPass);
-
-        for probe in [0u128, 1, 2, 3, 4, 5, 6, 99] {
-            let after = diff_check_pipeline(
-                &module,
-                &pipe,
-                fid,
-                &[InterpValue::int(probe, 32)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            // Two distinct `.rodata` tables (one I32, one I8).
-            assert_eq!(after.data_objects.len(), 2);
-        }
-    }
-
-    #[test]
-    fn trap_default_lowers_when_dense_but_not_when_gapped() {
-        let build = |gapped: bool| {
-            let mut mb = ModuleBuilder::new(test_target());
-            let fid = mb.declare_function("f", vec![TypeId::I32], vec![TypeId::I8], CallingConv::Rust);
-            {
-                let mut fb = mb.build_function(fid);
-                let k = fb.param(0);
-                let entry = fb.create_block();
-                let b0 = fb.create_block();
-                let b1 = fb.create_block();
-                let b2 = fb.create_block();
-                let b3 = fb.create_block();
-                let b4 = fb.create_block();
-                let def = fb.create_block();
-
-                fb.switch_to_block(entry);
-                let keys = if gapped {
-                    vec![(0, b0), (1, b1), (3, b2), (4, b3), (5, b4)]
-                } else {
-                    vec![(0, b0), (1, b1), (2, b2), (3, b3), (4, b4)]
-                };
-                fb.switch(k, def, keys);
-                for (i, bb) in [b0, b1, b2, b3, b4].into_iter().enumerate() {
-                    fb.switch_to_block(bb);
-                    let v = fb.const_int(TypeId::I8, (i as u128 + 1) * 10);
-                    fb.ret(&[v]);
-                }
-                fb.switch_to_block(def);
-                fb.trap(wz_ir::TrapCode::BoundsCheck);
-                fb.finish();
-            }
-            (mb.finish(), fid)
-        };
-
-        let mut cfg = OptPipelineConfig::for_level(OptLevel::Size, test_target());
-        cfg.verify_each = true;
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_module_pass(SwitchLutPass);
-
-        // Dense + Trap default: lowers cleanly and traps identically on out-of-range.
-        let (dense_mod, dense_f) = build(false);
-        for probe in [0u128, 1, 2, 3, 4, 5, 99] {
-            let after = diff_check_pipeline(
-                &dense_mod,
-                &pipe,
-                dense_f,
-                &[InterpValue::int(probe, 32)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            assert_eq!(after.data_objects.len(), 1);
-        }
-
-        // Gapped + Trap default: MUST NOT lower (gap key `2` must still trap!).
-        let (gap_mod, gap_f) = build(true);
-        for probe in [0u128, 1, 2, 3, 4, 5, 6] {
-            let after = diff_check_pipeline(
-                &gap_mod,
-                &pipe,
-                gap_f,
-                &[InterpValue::int(probe, 32)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            assert_eq!(after.data_objects.len(), 0);
-        }
-    }
-
-    #[test]
-    fn eq_chain_with_direct_edge_to_merge_bb_as_default() {
-        let mut mb = ModuleBuilder::new(test_target());
-        let fid = mb.declare_function(
-            "direct_merge_default",
-            vec![TypeId::I32],
-            vec![TypeId::I16],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let k = fb.param(0);
-            let c0 = fb.create_block();
-            let c1 = fb.create_block();
-            let c2 = fb.create_block();
-            let c3 = fb.create_block();
-            let b0 = fb.create_block();
-            let b1 = fb.create_block();
-            let b2 = fb.create_block();
-            let b3 = fb.create_block();
-            let merge = fb.create_block();
-
-            fb.switch_to_block(c0);
-            let k0 = fb.const_int(TypeId::I32, 0);
-            let cmp0 = fb.icmp(ICmpPred::Eq, k, k0);
-            fb.branch(cmp0, b0, c1);
-
-            fb.switch_to_block(c1);
-            let k1 = fb.const_int(TypeId::I32, 1);
-            let cmp1 = fb.icmp(ICmpPred::Eq, k, k1);
-            fb.branch(cmp1, b1, c2);
-
-            fb.switch_to_block(c2);
-            let k2 = fb.const_int(TypeId::I32, 2);
-            let cmp2 = fb.icmp(ICmpPred::Eq, k, k2);
-            fb.branch(cmp2, b2, c3);
-
-            // Final chain block branches directly to `merge` with a chain-local default const.
-            fb.switch_to_block(c3);
-            let k3 = fb.const_int(TypeId::I32, 3);
-            let def_v = fb.const_int(TypeId::I16, 777);
-            let cmp3 = fb.icmp(ICmpPred::Eq, k, k3);
-            fb.branch(cmp3, b3, merge);
-
-            let mut incs = vec![(c3, def_v)];
-            for (bb, val) in [(b0, 11u128), (b1, 22), (b2, 33), (b3, 44)] {
-                fb.switch_to_block(bb);
-                let v = fb.const_int(TypeId::I16, val);
-                fb.jump(merge);
-                incs.push((bb, v));
-            }
-
-            fb.switch_to_block(merge);
-            let (_, res) = fb.phi(TypeId::I16, &incs);
-            fb.ret(&[res]);
-            fb.finish();
-        }
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-
-        let mut cfg = OptPipelineConfig::for_level(OptLevel::Size, test_target());
-        cfg.verify_each = true;
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_module_pass(SwitchLutPass);
-
-        for probe in [0u128, 1, 2, 3, 4, 999] {
-            let after = diff_check_pipeline(
-                &module,
-                &pipe,
-                fid,
-                &[InterpValue::int(probe, 32)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            assert_eq!(after.data_objects.len(), 1);
-        }
-    }
-
-    #[test]
-    fn switch_to_ptr_and_len_relro_lut_deduped() {
-        let mut mb = ModuleBuilder::new(test_target());
-        let pool = mb.add_data(
-            "ERR_POOL",
-            1,
-            DataSection::Rodata,
-            b"ok!badio!eofmaxnil".to_vec(),
-        );
-        let fallback_str = mb.add_data("ERR_UNK", 1, DataSection::Rodata, b"unknown".to_vec());
-
-        let build_desc = |mb: &mut ModuleBuilder, name: &str| {
-            let fid = mb.declare_function(
-                name,
-                vec![TypeId::I32],
-                vec![TypeId::I64],
-                CallingConv::Rust,
-            );
-            {
-                let mut fb = mb.build_function(fid);
-                let k = fb.param(0);
-                let entry = fb.create_block();
-                let def = fb.create_block();
-                let merge = fb.create_block();
-                let arms: &[(u128, u64, u128)] = &[
-                    (1, 0, 3),
-                    (2, 3, 3),
-                    (3, 6, 3),
-                    (4, 9, 3),
-                    (5, 12, 3),
-                    (6, 15, 3),
-                ];
-                let mut arm_bbs = Vec::new();
-                let mut sw_cases = Vec::new();
-                for &(key, _, _) in arms {
-                    let bb = fb.create_block();
-                    arm_bbs.push(bb);
-                    sw_cases.push((key, bb));
-                }
-                fb.switch_to_block(entry);
-                fb.switch(k, def, sw_cases);
-
-                let mut ptr_incs = Vec::new();
-                let mut len_incs = Vec::new();
-                for (&(_, off, len), &bb) in arms.iter().zip(&arm_bbs) {
-                    fb.switch_to_block(bb);
-                    let base = fb.addr_of_data(pool);
-                    let p = if off == 0 {
-                        base
-                    } else {
-                        let oc = fb.const_int(TypeId::I64, u128::from(off));
-                        fb.ptr_offset(base, oc)
-                    };
-                    let l = fb.const_int(TypeId::I64, len);
-                    fb.jump(merge);
-                    ptr_incs.push((bb, p));
-                    len_incs.push((bb, l));
-                }
-                fb.switch_to_block(def);
-                let fp = fb.addr_of_data(fallback_str);
-                let fl = fb.const_int(TypeId::I64, 7);
-                fb.jump(merge);
-                ptr_incs.push((def, fp));
-                len_incs.push((def, fl));
-
-                fb.switch_to_block(merge);
-                let (_, ptr_v) = fb.phi(TypeId::PTR, &ptr_incs);
-                let (_, len_v) = fb.phi(TypeId::I64, &len_incs);
-                let first_b = fb.load(ptr_v, TypeId::I8, 1);
-                let fb64 = fb.cast(Opcode::ZExt, first_b, TypeId::I64);
-                let out = fb.add(fb64, len_v);
-                fb.ret(&[out]);
-                fb.finish();
-            }
-            fid
-        };
-
-        let f1 = build_desc(&mut mb, "errno_desc_a");
-        let _f2 = build_desc(&mut mb, "errno_desc_b");
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-
-        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, test_target());
-        cfg.verify_each = true;
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_module_pass(SwitchLutPass);
-
-        for probe in [0u128, 1, 2, 3, 4, 5, 6, 7, 99] {
-            let after = diff_check_pipeline(
-                &module,
-                &pipe,
-                f1,
-                &[InterpValue::int(probe, 32)],
-                InterpConfig::default(),
-            )
-            .unwrap();
-            // pool + fallback + 1 deduplicated DataRelRo ptr LUT + 1 deduplicated u8 len LUT = 4.
-            assert_eq!(after.data_objects.len(), 4);
-            let rel_obj = after
-                .data_objects
-                .iter()
-                .find(|d| d.name.starts_with("__wz_lut_rel_"))
-                .expect("expected DataRelRo pointer LUT");
-            assert_eq!(rel_obj.section, DataSection::Rodata);
-            assert!(!rel_obj.writable);
-            assert_eq!(rel_obj.relocs.len(), 6);
-            assert_eq!(rel_obj.relocs[1].addend, 3);
-            let len_obj = after
-                .data_objects
-                .iter()
-                .find(|d| d.name.starts_with("__wz_lut_") && !d.name.starts_with("__wz_lut_rel_"))
-                .expect("expected compacted length LUT");
-            assert_eq!(len_obj.bytes.len(), 6, "I64 lengths <= 255 must compact to 1B/entry");
-        }
-    }
-}
+#[path = "switch_lut_ext.rs"]
+mod switch_lut_ext;

@@ -786,6 +786,7 @@ impl BaseBinarySymbols {
         match self.arch() {
             Arch::AArch64 => 4,
             Arch::X86_64 => 5,
+            Arch::Wasm32 => 0,
         }
     }
 

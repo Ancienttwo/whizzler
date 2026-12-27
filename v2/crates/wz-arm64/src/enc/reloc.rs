@@ -98,7 +98,9 @@ impl RelocKind {
                 RelocKind::Abs64 => O::CoffAddr64,
                 _ => self.to_obj(),
             },
-            wz_target::ObjectFormat::MachO | wz_target::ObjectFormat::Elf => self.to_obj(),
+            wz_target::ObjectFormat::MachO
+            | wz_target::ObjectFormat::Elf
+            | wz_target::ObjectFormat::Wasm => self.to_obj(),
         }
     }
 

@@ -10,12 +10,13 @@ use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::adapter_fetch::{ADAPTER_MIRROR_ENV, read_adapters_catalog};
 use super::banner::{banner_facts, banner_of};
 use super::ToolchainPick;
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::seams::Ctx;
-use crate::toolfacts::plugin_file::{read_vv_marker, VersionMarker};
+use crate::toolfacts::plugin_file::{home_plugin_slots, read_vv_marker, VersionMarker};
 use crate::toolfacts::run::{exe_leaf, find_on_path, find_program, run_bounded};
 use crate::toolfacts::rustup::{list_toolchains, sysroot_bin, InstalledToolchain, RUSTUP_ASK_SPAN};
 use crate::toolfacts::host_triple;
@@ -164,6 +165,45 @@ fn pick_reads_marker(word: Option<&str>, rustup_here: bool) -> bool {
     rustup_here && word.is_none_or(|w| FLOATING_CHANNELS.contains(&w))
 }
 
+/// Returns `true` when multi-toolchain adapter support is active (either more than one
+/// cached plugin slot exists under `<home>/backend/`, or an adapters manifest / mirror is
+/// configured). In this mode, floating `stable` and unnamed defaults stay on the user's
+/// active toolchain so `seek_plugin_for_sysroot` + on-demand fetch can match its exact
+/// `rustc_driver-*` tag rather than hijacking it to an arbitrary first slot.
+pub(crate) fn multi_adapter_available(home: &Path, env: &ConductorEnv) -> bool {
+    if home_plugin_slots(home).len() > 1 {
+        return true;
+    }
+    if read_adapters_catalog(home).is_some() {
+        return true;
+    }
+    env.present_value(ADAPTER_MIRROR_ENV).is_some()
+}
+
+/// True when `chosen` may steer `word` (or unnamed default) to a single plugin's marker.
+pub(crate) fn should_steer_to_marker(word: Option<&str>, home: &Path, env: &ConductorEnv) -> bool {
+    if !multi_adapter_available(home, env) {
+        return true;
+    }
+    match word {
+        None | Some("stable") => false,
+        Some(other) => {
+            // For other floating selectors (e.g. `nightly`), only steer if uniquely one
+            // installed slot matches that channel; never steer arbitrarily across multiple.
+            let matching_slots = home_plugin_slots(home)
+                .into_iter()
+                .filter_map(|(_, p)| read_vv_marker(&p))
+                .filter(|m| {
+                    m.toolchain
+                        .strip_prefix(other)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                })
+                .count();
+            matching_slots == 1
+        }
+    }
+}
+
 /// Fast path when a named toolchain is requested, `rustup` is present on `env`'s
 /// `PATH`, and the toolchain is already unpacked under `$RUSTUP_HOME/toolchains/`,
 /// avoiding a `rustup toolchain list -v` subprocess.
@@ -173,6 +213,7 @@ fn fast_named_pick(
     plugin: Option<&Path>,
     shelf: &Shelf,
     env: &ConductorEnv,
+    allow_marker_steer: bool,
 ) -> Option<(String, String, InstalledToolchain)> {
     let (word, source) = wish?;
     find_on_path("rustup", env.get(names::PATH), env.get(names::PATHEXT))?;
@@ -180,10 +221,11 @@ fn fast_named_pick(
         let listed = shelf.unpacked(word)?;
         return Some((word.clone(), source.clone(), listed));
     }
-    if let Some(marker) = marker_once
-        .get_or_init(|| plugin.and_then(read_vv_marker))
-        .as_ref()
-        .map(|m| m.toolchain.as_str())
+    if allow_marker_steer
+        && let Some(marker) = marker_once
+            .get_or_init(|| plugin.and_then(read_vv_marker))
+            .as_ref()
+            .map(|m| m.toolchain.as_str())
     {
         let same_channel = marker.strip_prefix(word.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
         let fits = same_channel || (word == "stable" && marker.starts_with(|c: char| c.is_ascii_digit()));
@@ -204,14 +246,15 @@ fn chosen(ctx: &Ctx, env: &ConductorEnv, plugin: Option<&Path>, file_want: Optio
     };
     let shelf = Shelf::of(env);
     let marker_once: OnceCell<Option<VersionMarker>> = OnceCell::new();
-    let (name, source, listed) = if let Some(hit) = fast_named_pick(wish.as_ref(), &marker_once, plugin, &shelf, env) {
+    let allow_steer = should_steer_to_marker(wish.as_ref().map(|(w, _)| w.as_str()), &ctx.home, env);
+    let (name, source, listed) = if let Some(hit) = fast_named_pick(wish.as_ref(), &marker_once, plugin, &shelf, env, allow_steer) {
         hit
     } else {
         let rustup_here = find_on_path("rustup", env.get(names::PATH), env.get(names::PATHEXT)).or_else(|| find_program("rustup")).is_some();
         let installed = |name: &str| rustup_here && shelf.holding(name).is_some();
         let (name, source) = match wish {
             Some((word, source)) => {
-                let marker = pick_reads_marker(Some(&word), rustup_here)
+                let marker = (allow_steer && pick_reads_marker(Some(&word), rustup_here))
                     .then(|| marker_once.get_or_init(|| plugin.and_then(read_vv_marker)).as_ref().map(|m| m.toolchain.as_str()))
                     .flatten();
                 match marker_steer(Some(&word), marker, &installed) {
@@ -221,7 +264,7 @@ fn chosen(ctx: &Ctx, env: &ConductorEnv, plugin: Option<&Path>, file_want: Optio
                 }
             }
             None => {
-                let marker = pick_reads_marker(None, rustup_here)
+                let marker = (allow_steer && pick_reads_marker(None, rustup_here))
                     .then(|| marker_once.get_or_init(|| plugin.and_then(read_vv_marker)).as_ref().map(|m| m.toolchain.as_str()))
                     .flatten();
                 match marker_steer(None, marker, &installed) {
@@ -509,10 +552,10 @@ mod tests {
         // Without `rustup` on `env`'s `PATH`, fast_named_pick must decline so callers fail
         // closed on `+toolchain` or stay on hermetic PATH `rustc`.
         let wish = ("nightly-2026-11-13".to_string(), "+nightly-2026-11-13".to_string());
-        assert!(fast_named_pick(Some(&wish), &OnceCell::new(), None, &shelf, &env_without_rustup).is_none());
+        assert!(fast_named_pick(Some(&wish), &OnceCell::new(), None, &shelf, &env_without_rustup, true).is_none());
 
         // Exact named wish resolves directly from `$RUSTUP_HOME/toolchains` when `rustup` is on PATH.
-        let (name, source, tc) = fast_named_pick(Some(&wish), &OnceCell::new(), None, &shelf, &env_with_rustup).expect("fast hit");
+        let (name, source, tc) = fast_named_pick(Some(&wish), &OnceCell::new(), None, &shelf, &env_with_rustup, true).expect("fast hit");
         assert_eq!(name, "nightly-2026-11-13");
         assert_eq!(source, "+nightly-2026-11-13");
         assert_eq!(tc.name, exact);
@@ -521,19 +564,22 @@ mod tests {
         let plugin = dir.join("plugin.dylib");
         crate::toolfacts::plugin_file::write_vv_marker(&plugin, "rustc 1.99.0-nightly\n", "nightly-2026-11-13").unwrap();
         let float_wish = ("nightly".to_string(), "rust-toolchain file".to_string());
-        assert!(fast_named_pick(Some(&float_wish), &OnceCell::new(), Some(&plugin), &shelf, &env_without_rustup).is_none());
+        assert!(fast_named_pick(Some(&float_wish), &OnceCell::new(), Some(&plugin), &shelf, &env_without_rustup, true).is_none());
         let marker_cell = OnceCell::new();
-        let (name, source, tc) = fast_named_pick(Some(&float_wish), &marker_cell, Some(&plugin), &shelf, &env_with_rustup).expect("steered hit");
+        let (name, source, tc) = fast_named_pick(Some(&float_wish), &marker_cell, Some(&plugin), &shelf, &env_with_rustup, true).expect("steered hit");
         assert_eq!(name, "nightly-2026-11-13");
         assert_eq!(source, "rust-toolchain file via plugin marker");
         assert_eq!(tc.name, exact);
         assert!(marker_cell.get().is_some(), "floating wish populates shared marker cell");
 
+        // When steering is suppressed (multi-adapter mode), floating wish stays unsteered.
+        assert!(fast_named_pick(Some(&float_wish), &OnceCell::new(), Some(&plugin), &shelf, &env_with_rustup, false).is_none());
+
         // Uninstalled exact name returns None so caller falls back to rustup check.
         let missing = ("1.70.0".to_string(), "+1.70.0".to_string());
-        assert!(fast_named_pick(Some(&missing), &OnceCell::new(), None, &shelf, &env_with_rustup).is_none());
+        assert!(fast_named_pick(Some(&missing), &OnceCell::new(), None, &shelf, &env_with_rustup, true).is_none());
         // No wish returns None (leaves PATH rustc / marker-only behavior unchanged).
-        assert!(fast_named_pick(None, &OnceCell::new(), Some(&plugin), &shelf, &env_with_rustup).is_none());
+        assert!(fast_named_pick(None, &OnceCell::new(), Some(&plugin), &shelf, &env_with_rustup, true).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

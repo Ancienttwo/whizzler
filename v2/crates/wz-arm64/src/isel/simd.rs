@@ -6,19 +6,20 @@
 //! `F16` vectors fail closed cleanly with [`CodegenError::unsupported`].
 
 use wz_ir::{
-    BlockId, ConstData, FCmpPred, ICmpPred, Inst, InstFlags, LaneType, Opcode, TypeId, ValueId,
-    VecWidth,
+    BlockId, ConstData, FCmpPred, ICmpPred, Inst, InstFlags, InstId, LaneType, Opcode, TypeId,
+    ValueId, VecWidth,
 };
 use wz_regalloc::{Constraint, Operand, RematKind, VReg};
 
 use super::Lower;
+use super::float::exact_pow2_recip_bits;
 use crate::CodegenError;
 use crate::enc::{
-    A64Inst, Cond, ElemSize, FpSize, FpUnaryOp, LogicOp, Shift, Size, VArr, VReg as PhysVReg,
-    VecAcrossOp, VecBinOp, VecShiftOp, VecUnOp,
+    A64Inst, Cond, DataProc1Op, ElemSize, FpSize, FpUnaryOp, LogicOp, Shift, Size, VArr,
+    VReg as PhysVReg, VecAcrossOp, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp,
 };
-use crate::regs::{VEC_TBL2_HI, VEC_TBL2_LO};
-use crate::vcode::{MKind, OpList, use_fixed};
+use crate::regs::{VEC_INDEXED_H_REG, VEC_STRUCT_BASE, VEC_TBL2_HI, VEC_TBL2_LO, pv};
+use crate::vcode::{MKind, OpList, def_fixed, use_fixed};
 
 /// Extracts `(VArr, LaneType, total_lanes, chunk_lanes, chunks)` for any
 /// NEON vector storage/data-movement type (including `F16` vectors as `.8h` Q registers).
@@ -57,6 +58,69 @@ fn elem_size(lane: LaneType) -> ElemSize {
         LaneType::I16 | LaneType::F16 => ElemSize::H,
         LaneType::I32 | LaneType::F32 => ElemSize::S,
         LaneType::I64 | LaneType::F64 => ElemSize::D,
+    }
+}
+
+/// Matched indexed-lane source for `VecIndexed` (`mul`/`mla`/`mls`/`fmul`/`fmla`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VecIndexedSrc {
+    pub src_vec: ValueId,
+    pub src_chunk: usize,
+    pub index: u8,
+    pub is_scalar_fp: bool,
+    pub fused: [Option<ValueId>; 2],
+}
+
+/// Planned NEON interleaving structure load (`ld2`/`ld3`/`ld4`).
+#[derive(Clone, Debug)]
+pub(crate) struct VecStructLoadPlan {
+    pub arr: VArr,
+    pub n: u8,
+    pub base_ptr: ValueId,
+    /// Optional SSA `ValueId` bound to each deinterleaved field `0..n`.
+    pub fields: [Option<ValueId>; 4],
+}
+
+/// Planned NEON interleaving structure store (`st2`/`st3`/`st4`).
+#[derive(Clone, Debug)]
+pub(crate) struct VecStructStorePlan {
+    pub arr: VArr,
+    pub n: u8,
+    pub base_ptr: ValueId,
+    /// Source vector `ValueId` for each interleaved field `0..n`.
+    pub fields: [ValueId; 4],
+}
+
+/// Matches a non-zero single shifted byte in `i16`/`i32` for NEON `orr`/`bic` immediate.
+fn match_vec_imm_orr_bic(arr: VArr, val: u64) -> Option<(VArr, u8, u8)> {
+    match arr {
+        VArr::H8 | VArr::H4 => {
+            let h = val as u16;
+            if h == 0 {
+                return None;
+            }
+            if (h & 0x00FF) == h {
+                Some((arr, h as u8, 0))
+            } else if (h & 0xFF00) == h {
+                Some((arr, (h >> 8) as u8, 8))
+            } else {
+                None
+            }
+        }
+        VArr::S4 | VArr::S2 => {
+            let w = val as u32;
+            if w == 0 {
+                return None;
+            }
+            for shift in [0u8, 8, 16, 24] {
+                let mask = 0xFFu32 << shift;
+                if (w & mask) == w {
+                    return Some((arr, (w >> shift) as u8, shift));
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -309,6 +373,261 @@ impl Lower<'_> {
             }
         }
         d
+    }
+
+    /// `bit`: returns `(mask & t) | (~mask & f)` using a `Tied` destination on `f`.
+    fn vbit(&mut self, dst_false: VReg, t: VReg, mask: VReg) -> VReg {
+        let d = self.new_f();
+        let mut o = OpList::default();
+        let kf = o.raw(Operand::Use(dst_false, Constraint::AnyReg));
+        let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(kf))));
+        let rn = o.uv(t);
+        let rm = o.uv(mask);
+        self.emit(
+            MKind::Real(A64Inst::vec(
+                VecBinOp::Bit,
+                VArr::B16,
+                PhysVReg::new(kd),
+                rn,
+                rm,
+            )),
+            o,
+        );
+        d
+    }
+
+    /// `bif`: returns `(~mask & f) | (mask & t)` using a `Tied` destination on `t`.
+    fn vbif(&mut self, dst_true: VReg, f: VReg, mask: VReg) -> VReg {
+        let d = self.new_f();
+        let mut o = OpList::default();
+        let kt = o.raw(Operand::Use(dst_true, Constraint::AnyReg));
+        let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(kt))));
+        let rn = o.uv(f);
+        let rm = o.uv(mask);
+        self.emit(
+            MKind::Real(A64Inst::vec(
+                VecBinOp::Bif,
+                VArr::B16,
+                PhysVReg::new(kd),
+                rn,
+                rm,
+            )),
+            o,
+        );
+        d
+    }
+
+    /// Tied shift-right-and-insert (`sri`) / shift-right-and-accumulate (`ssra`/`usra`).
+    fn vshift_tied(&mut self, op: VecShiftOp, arr: VArr, dst_acc: VReg, rn: VReg, shift: u8) -> VReg {
+        let d = self.new_f();
+        let mut o = OpList::default();
+        let ka = o.raw(Operand::Use(dst_acc, Constraint::AnyReg));
+        let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(ka))));
+        let sr = o.uv(rn);
+        self.emit(
+            MKind::Real(A64Inst::VecShiftImm {
+                op,
+                arr,
+                rd: PhysVReg::new(kd),
+                rn: sr,
+                shift,
+            }),
+            o,
+        );
+        d
+    }
+
+    /// Emits a `VecIndexed` instruction (`mul`/`mla`/`mls`/`fmul`/`fmla`/`fmls`).
+    /// Enforces `rm.hw() < 16` via `VEC_INDEXED_H_REG` for `H4`/`H8`.
+    fn emit_vec_indexed(
+        &mut self,
+        op: VecIndexedOp,
+        arr: VArr,
+        acc: Option<VReg>,
+        rn: VReg,
+        rm: VReg,
+        index: u8,
+    ) -> VReg {
+        let d = self.new_f();
+        let mut o = OpList::default();
+        let rd = if let Some(racc) = acc {
+            let ka = o.raw(Operand::Use(racc, Constraint::AnyReg));
+            PhysVReg::new(o.raw(Operand::Def(d, Constraint::Tied(usize::from(ka)))))
+        } else {
+            o.dv(d)
+        };
+        let rn_op = o.uv(rn);
+        let rm_op = if matches!(arr, VArr::H4 | VArr::H8) {
+            PhysVReg::new(o.raw(use_fixed(rm, VEC_INDEXED_H_REG)))
+        } else {
+            o.uv(rm)
+        };
+        self.emit(
+            MKind::Real(A64Inst::VecIndexed {
+                op,
+                arr,
+                rd,
+                rn: rn_op,
+                rm: rm_op,
+                index,
+            }),
+            o,
+        );
+        d
+    }
+
+    /// Matches a single-use same-block broadcast (`VecSplat` of scalar FP or `VecExtractLane`,
+    /// or single-lane `VecShuffle`) usable directly as the indexed operand of `VecIndexed`.
+    pub(crate) fn match_vec_indexed_src(
+        &self,
+        bb: BlockId,
+        v: ValueId,
+        arr: VArr,
+        lane: LaneType,
+    ) -> Option<VecIndexedSrc> {
+        let valid_arr = if lane.is_float() {
+            matches!(arr, VArr::S4 | VArr::D2)
+        } else {
+            matches!(arr, VArr::H8 | VArr::S4)
+        };
+        if !valid_arr || self.use_count(v) != 1 || !self.in_block(v, bb) {
+            return None;
+        }
+        let def = self.def_inst(v)?;
+        let ops = self.f.inst_raw_operands(def);
+        match def.op {
+            Opcode::VecSplat if !ops.is_empty() => {
+                let scalar = ValueId::new(ops[0]);
+                if let Some(edef) = self.def_inst(scalar)
+                    && edef.op == Opcode::VecExtractLane
+                    && self.use_count(scalar) == 1
+                    && self.in_block(scalar, bb)
+                    && let Some(&sv_raw) = self.f.inst_raw_operands(edef).first()
+                {
+                    let sv = ValueId::new(sv_raw);
+                    if !self.is_fused(sv)
+                        && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_storage_info(self.ty(sv))
+                        && src_lane.bytes() == lane.bytes()
+                        && edef.aux < u16::from(src_lanes)
+                    {
+                        return Some(VecIndexedSrc {
+                            src_vec: sv,
+                            src_chunk: (edef.aux / u16::from(src_cl)) as usize,
+                            index: (edef.aux % u16::from(src_cl)) as u8,
+                            is_scalar_fp: false,
+                            fused: [Some(v), Some(scalar)],
+                        });
+                    }
+                }
+                if lane.is_float() && !self.is_fused(scalar) {
+                    return Some(VecIndexedSrc {
+                        src_vec: scalar,
+                        src_chunk: 0,
+                        index: 0,
+                        is_scalar_fp: true,
+                        fused: [Some(v), None],
+                    });
+                }
+                None
+            }
+            Opcode::VecShuffle if ops.len() >= 2 => {
+                let (_, _, lanes, cl, _) = vec_storage_info(self.ty(v)).ok()?;
+                let sm = self.f.aux_shuffles.get(def.aux as usize)?;
+                let mask = sm.as_slice();
+                let n = usize::from(lanes);
+                if mask.len() != n || !mask.iter().all(|&m| m == mask[0]) {
+                    return None;
+                }
+                let idx = usize::from(mask[0]);
+                if idx >= 2 * n {
+                    return None;
+                }
+                let (sv, local) = if idx < n {
+                    (ValueId::new(ops[0]), idx)
+                } else {
+                    (ValueId::new(ops[1]), idx - n)
+                };
+                if self.is_fused(sv) {
+                    return None;
+                }
+                let cl_u = usize::from(cl);
+                Some(VecIndexedSrc {
+                    src_vec: sv,
+                    src_chunk: local / cl_u,
+                    index: (local % cl_u) as u8,
+                    is_scalar_fp: false,
+                    fused: [Some(v), None],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks that no memory-clobbering instruction appears between `earlier` and `later`
+    /// in the same basic block (within a bounded scan window).
+    fn no_mem_clobber_between(&self, earlier: InstId, later: InstId) -> bool {
+        let mut cur = self.f.inst_links[earlier.index()].next;
+        for _ in 0..32 {
+            if cur == later {
+                return true;
+            }
+            if !cur.is_valid() {
+                return false;
+            }
+            let op = self.f.insts[cur.index()].op;
+            if matches!(
+                op,
+                Opcode::Store
+                    | Opcode::AtomicStore
+                    | Opcode::AtomicRmw
+                    | Opcode::AtomicCmpXchg
+                    | Opcode::Fence
+                    | Opcode::Memcpy
+                    | Opcode::Memmove
+                    | Opcode::Memset
+                    | Opcode::VecMaskedStore
+                    | Opcode::Call
+                    | Opcode::IndirectCall
+                    | Opcode::TailCall
+                    | Opcode::Invoke
+                    | Opcode::InlineAsm
+            ) {
+                return false;
+            }
+            cur = self.f.inst_links[cur.index()].next;
+        }
+        false
+    }
+
+    /// Matches `VecSplat(Load(ptr))` where `Load` is a single-use non-volatile scalar load
+    /// in the same block with no intervening memory clobber -> NEON `ld1r`.
+    pub(crate) fn match_vec_ld1r(
+        &self,
+        bb: BlockId,
+        splat_inst: &Inst,
+        scalar: ValueId,
+    ) -> Option<(ValueId, ValueId)> {
+        let (_, lane, _, _, chunks) = vec_storage_info(self.ty(splat_inst.result)).ok()?;
+        if chunks != 1 || self.use_count(scalar) != 1 || !self.in_block(scalar, bb) {
+            return None;
+        }
+        let ldef = self.def_inst(scalar)?;
+        if ldef.op != Opcode::Load || ldef.flags.contains(InstFlags::VOLATILE) {
+            return None;
+        }
+        if self.ty(scalar) != lane.scalar_type() {
+            return None;
+        }
+        let ptr = ValueId::new(*self.f.inst_raw_operands(ldef).first()?);
+        if self.is_fused(ptr) {
+            return None;
+        }
+        let load_iid = InstId::new(self.f.values[scalar.index()].def);
+        let splat_iid = InstId::new(self.f.values[splat_inst.result.index()].def);
+        if !self.no_mem_clobber_between(load_iid, splat_iid) {
+            return None;
+        }
+        Some((scalar, ptr))
     }
 
     /// `bsl`: returns `(mask & t) | (~mask & f)` using a `Tied` destination on `mask`.
@@ -586,6 +905,21 @@ impl Lower<'_> {
         res: ValueId,
     ) -> Result<(), CodegenError> {
         let (arr, lane, _, _, chunks) = vec_storage_info(self.ty(res))?;
+        // Fold `VecSplat(Load(ptr))` -> single NEON `ld1r {vD.<arr>}, [xPtr]`.
+        if let Some(inst) = self.def_inst(res)
+            && let Some((_, ptr)) = self.match_vec_ld1r(self.cur_ir(), inst, scalar)
+        {
+            let rptr = self.reg(ptr)?;
+            let d = self.new_f();
+            self.real(|o| A64Inst::VecLd1r {
+                arr,
+                rt: o.dv(d),
+                rn: o.ug(rptr),
+                post: None,
+            });
+            self.set(res, vec![d; chunks]);
+            return Ok(());
+        }
         // Avoid GPR<->NEON round-trip when splatting a lane extracted from another vector.
         if let Some(def) = self.def_inst(scalar)
             && def.op == Opcode::VecExtractLane
@@ -1003,6 +1337,252 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// Matches widening vector multiply: `Mul(SExt/ZExt(s1), SExt/ZExt(s2))` -> `smull`/`umull`
+    /// + `smull2`/`umull2`.
+    pub(crate) fn match_vec_widening_mul(
+        &self,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(bool, ValueId, ValueId, ValueId, ValueId, VArr, VArr)> {
+        let (_, dst_lane, dst_lanes, _, dst_chunks) = vec_neon_info(self.ty(a)).ok()?;
+        if !dst_lane.is_int() || dst_chunks < 2 {
+            return None;
+        }
+        let d1 = self.def_inst(a)?;
+        let d2 = self.def_inst(b)?;
+        if d1.op != d2.op || !matches!(d1.op, Opcode::SExt | Opcode::ZExt) {
+            return None;
+        }
+        let signed = d1.op == Opcode::SExt;
+        let s1 = ValueId::new(*self.f.inst_raw_operands(d1).first()?);
+        let s2 = ValueId::new(*self.f.inst_raw_operands(d2).first()?);
+        let st1 = self.ty(s1);
+        if st1 != self.ty(s2) || self.is_fused(s1) || self.is_fused(s2) {
+            return None;
+        }
+        let (_, src_lane, src_lanes, _, src_chunks) = vec_neon_info(st1).ok()?;
+        if src_lanes != dst_lanes
+            || src_chunks * 2 != dst_chunks
+            || src_lane.bits() * 2 != dst_lane.bits()
+        {
+            return None;
+        }
+        let (lo_arr, hi_arr) = match src_lane {
+            LaneType::I8 => (VArr::B8, VArr::B16),
+            LaneType::I16 => (VArr::H4, VArr::H8),
+            LaneType::I32 => (VArr::S2, VArr::S4),
+            _ => return None,
+        };
+        Some((signed, a, b, s1, s2, lo_arr, hi_arr))
+    }
+
+    /// Matches `Add(acc, LShr/AShr(x, k))` (commuted) -> NEON `usra`/`ssra`.
+    pub(crate) fn match_vec_sra(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(VecShiftOp, ValueId, ValueId, ValueId, u8)> {
+        if self.is_o0 || op != Opcode::Add {
+            return None;
+        }
+        let (_, lane, _, _, _) = vec_neon_info(self.ty(a)).ok()?;
+        if !lane.is_int() {
+            return None;
+        }
+        let lbits = lane.bits() as u64;
+        let try_sh = |sh_v: ValueId, acc: ValueId| -> Option<(VecShiftOp, ValueId, ValueId, ValueId, u8)> {
+            if sh_v == acc || self.use_count(sh_v) != 1 || !self.in_block(sh_v, bb) || self.is_fused(acc) {
+                return None;
+            }
+            let def = self.def_inst(sh_v)?;
+            let sop = match def.op {
+                Opcode::LShr => VecShiftOp::Usra,
+                Opcode::AShr => VecShiftOp::Ssra,
+                _ => return None,
+            };
+            let sops = self.f.inst_raw_operands(def);
+            if sops.len() < 2 {
+                return None;
+            }
+            let x = ValueId::new(sops[0]);
+            let amt_v = ValueId::new(sops[1]);
+            if self.is_fused(x) {
+                return None;
+            }
+            let c = self.const_splat_u64(amt_v, lane)?;
+            let k = (c & (lbits - 1)) as u8;
+            if k == 0 {
+                return None;
+            }
+            Some((sop, sh_v, acc, x, k))
+        };
+        try_sh(b, a).or_else(|| try_sh(a, b))
+    }
+
+    /// Matches `Sub(Or(x, y), LShr(Xor(x, y), splat(1)))` -> NEON `urhadd`
+    /// (exact unsigned rounded average `floor((x + y + 1) / 2)` for `B16`/`H8`/`S4`).
+    pub(crate) fn match_vec_urhadd(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(ValueId, ValueId, [Option<ValueId>; 3])> {
+        if op != Opcode::Sub {
+            return None;
+        }
+        let (arr, lane, _, _, _) = vec_neon_info(self.ty(a)).ok()?;
+        if !lane.is_int() || arr == VArr::D2 {
+            return None;
+        }
+        let d_or = self.def_inst(a)?;
+        let d_sh = self.def_inst(b)?;
+        if d_or.op != Opcode::Or || d_sh.op != Opcode::LShr {
+            return None;
+        }
+        let or_ops = self.f.inst_raw_operands(d_or);
+        let sh_ops = self.f.inst_raw_operands(d_sh);
+        if or_ops.len() < 2 || sh_ops.len() < 2 {
+            return None;
+        }
+        let (x, y) = (ValueId::new(or_ops[0]), ValueId::new(or_ops[1]));
+        let xor_v = ValueId::new(sh_ops[0]);
+        let amt_v = ValueId::new(sh_ops[1]);
+        if self.const_splat_u64(amt_v, lane) != Some(1) {
+            return None;
+        }
+        let d_xor = self.def_inst(xor_v)?;
+        if d_xor.op != Opcode::Xor {
+            return None;
+        }
+        let xor_ops = self.f.inst_raw_operands(d_xor);
+        if xor_ops.len() < 2 {
+            return None;
+        }
+        let (p, q) = (ValueId::new(xor_ops[0]), ValueId::new(xor_ops[1]));
+        if !((p == x && q == y) || (p == y && q == x)) || self.is_fused(x) || self.is_fused(y) {
+            return None;
+        }
+        let f0 = (self.use_count(a) == 1 && self.in_block(a, bb)).then_some(a);
+        let f1 = (self.use_count(b) == 1 && self.in_block(b, bb)).then_some(b);
+        let f2 = (f1.is_some() && self.use_count(xor_v) == 1 && self.in_block(xor_v, bb))
+            .then_some(xor_v);
+        Some((x, y, [f0, f1, f2]))
+    }
+
+    /// Matches `Or/Add(VecSubSatU(x, y), VecSubSatU(y, x))` -> `Uabd` or
+    /// `Sub(Umax/Smax(x, y), Umin/Smin(x, y))` -> `Uabd`/`Sabd`.
+    pub(crate) fn match_vec_abd(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(VecBinOp, ValueId, ValueId, [Option<ValueId>; 2])> {
+        let (arr, lane, _, _, _) = vec_neon_info(self.ty(a)).ok()?;
+        if !lane.is_int() || arr == VArr::D2 {
+            return None;
+        }
+        if matches!(op, Opcode::Or | Opcode::Add) {
+            let da = self.def_inst(a)?;
+            let db = self.def_inst(b)?;
+            if da.op == Opcode::VecSubSatU && db.op == Opcode::VecSubSatU {
+                let oa = self.f.inst_raw_operands(da);
+                let ob = self.f.inst_raw_operands(db);
+                if oa.len() >= 2 && ob.len() >= 2 {
+                    let (a0, a1) = (ValueId::new(oa[0]), ValueId::new(oa[1]));
+                    let (b0, b1) = (ValueId::new(ob[0]), ValueId::new(ob[1]));
+                    if a0 == b1 && a1 == b0 && !self.is_fused(a0) && !self.is_fused(a1) {
+                        let f0 = (self.use_count(a) == 1 && self.in_block(a, bb)).then_some(a);
+                        let f1 = (self.use_count(b) == 1 && self.in_block(b, bb)).then_some(b);
+                        return Some((VecBinOp::Uabd, a0, a1, [f0, f1]));
+                    }
+                }
+            }
+        }
+        if op == Opcode::Sub {
+            let da = self.def_inst(a)?;
+            let db = self.def_inst(b)?;
+            if let Some((_, op_a, ax, ay)) = self.match_vec_minmax(bb, da)
+                && let Some((_, op_b, bx, by)) = self.match_vec_minmax(bb, db)
+                && ((ax == bx && ay == by) || (ax == by && ay == bx))
+                && !self.is_fused(ax)
+                && !self.is_fused(ay)
+            {
+                let abd_op = match (op_a, op_b) {
+                    (VecBinOp::Umax, VecBinOp::Umin) => VecBinOp::Uabd,
+                    (VecBinOp::Smax, VecBinOp::Smin) => VecBinOp::Sabd,
+                    _ => return None,
+                };
+                let f0 = (self.use_count(a) == 1 && self.in_block(a, bb)).then_some(a);
+                let f1 = (self.use_count(b) == 1 && self.in_block(b, bb)).then_some(b);
+                return Some((abd_op, ax, ay, [f0, f1]));
+            }
+        }
+        None
+    }
+
+    /// Matches `Or(Shl(x, lsh), LShr(x, rsh))` (commuted) where `lsh + rsh == lane.bits()`
+    /// as a constant vector rotate (`rev32.8h` / `rev64.4s` / `rev16.16b` or `shl + sri`).
+    pub(crate) fn match_vec_or_rotate(
+        &self,
+        bb: BlockId,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(ValueId, u8, [Option<ValueId>; 2])> {
+        let (_, lane, _, _, _) = vec_neon_info(self.ty(a)).ok()?;
+        if !lane.is_int() {
+            return None;
+        }
+        let esize = lane.bits() as u64;
+        let check = |shl_v: ValueId, lshr_v: ValueId| -> Option<(ValueId, u8, [Option<ValueId>; 2])> {
+            let dl = self.def_inst(shl_v)?;
+            let dr = self.def_inst(lshr_v)?;
+            if dl.op != Opcode::Shl || dr.op != Opcode::LShr {
+                return None;
+            }
+            let ol = self.f.inst_raw_operands(dl);
+            let or_ = self.f.inst_raw_operands(dr);
+            if ol.len() < 2 || or_.len() < 2 {
+                return None;
+            }
+            let xl = ValueId::new(ol[0]);
+            let xr = ValueId::new(or_[0]);
+            if xl != xr || self.is_fused(xl) {
+                return None;
+            }
+            let kl = self.const_splat_u64(ValueId::new(ol[1]), lane)?;
+            let kr = self.const_splat_u64(ValueId::new(or_[1]), lane)?;
+            if kl > 0 && kr > 0 && kl < esize && kr < esize && kl + kr == esize {
+                let f0 = (self.use_count(shl_v) == 1 && self.in_block(shl_v, bb)).then_some(shl_v);
+                let f1 =
+                    (self.use_count(lshr_v) == 1 && self.in_block(lshr_v, bb)).then_some(lshr_v);
+                return Some((xl, kl as u8, [f0, f1]));
+            }
+            None
+        };
+        check(a, b).or_else(|| check(b, a))
+    }
+
+    fn emit_vec_const_rotl(&mut self, arr: VArr, esize: u8, ra: VReg, lsh: u8) -> VReg {
+        let lsh = lsh % esize;
+        if lsh == 0 {
+            return ra;
+        }
+        match (arr, lsh) {
+            (VArr::H8, 8) => self.vun(VecUnOp::Rev16, VArr::B16, ra),
+            (VArr::S4, 16) => self.vun(VecUnOp::Rev32, VArr::H8, ra),
+            (VArr::D2, 32) => self.vun(VecUnOp::Rev64, VArr::S4, ra),
+            _ => {
+                let rsh = esize - lsh;
+                let t = self.vshift_imm(VecShiftOp::Shl, arr, ra, lsh);
+                self.vshift_tied(VecShiftOp::Sri, arr, t, ra, rsh)
+            }
+        }
+    }
+
     pub(crate) fn lower_vec_int_binop(
         &mut self,
         op: Opcode,
@@ -1011,16 +1591,16 @@ impl Lower<'_> {
         res: ValueId,
     ) -> Result<(), CodegenError> {
         let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(a))?;
+        let bb = self.cur_ir();
         if matches!(op, Opcode::Add | Opcode::Sub)
             && let Some((is_sub, signed, _mul_v, _e1, _e2, s1, s2, acc, lo_arr, hi_arr)) =
-                self.match_vec_widening_mla(self.cur_ir(), op, a, b)
-            && !(is_sub && !signed)
+                self.match_vec_widening_mla(bb, op, a, b)
         {
             let (op_lo, op_hi) = match (is_sub, signed) {
                 (false, true) => (VecBinOp::Smlal, VecBinOp::Smlal2),
                 (false, false) => (VecBinOp::Umlal, VecBinOp::Umlal2),
                 (true, true) => (VecBinOp::Smlsl, VecBinOp::Smlsl2),
-                (true, false) => unreachable!(),
+                (true, false) => (VecBinOp::Umlsl, VecBinOp::Umlsl2),
             };
             let r1s = self.regs(s1)?;
             let r2s = self.regs(s2)?;
@@ -1046,10 +1626,49 @@ impl Lower<'_> {
             self.set(res, out);
             return Ok(());
         }
-        if matches!(op, Opcode::Add | Opcode::Sub)
-            && let Some((is_sub, _mul_v, m1, m2, acc)) =
-                self.match_vec_mla_mls(self.cur_ir(), op, a, b)
+        if op == Opcode::Mul
+            && let Some((signed, _e1, _e2, s1, s2, lo_arr, hi_arr)) =
+                self.match_vec_widening_mul(a, b)
         {
+            let (op_lo, op_hi) = if signed {
+                (VecBinOp::Smull, VecBinOp::Smull2)
+            } else {
+                (VecBinOp::Umull, VecBinOp::Umull2)
+            };
+            let r1s = self.regs(s1)?;
+            let r2s = self.regs(s2)?;
+            let mut out = Vec::with_capacity(chunks);
+            let src_chunks = chunks / 2;
+            for k in 0..src_chunks {
+                out.push(self.vbin(op_lo, lo_arr, r1s[k], r2s[k]));
+                out.push(self.vbin(op_hi, hi_arr, r1s[k], r2s[k]));
+            }
+            self.set(res, out);
+            return Ok(());
+        }
+        if matches!(op, Opcode::Add | Opcode::Sub)
+            && let Some((is_sub, _mul_v, m1, m2, acc)) = self.match_vec_mla_mls(bb, op, a, b)
+        {
+            // Check indexed-lane `mla`/`mls` for `H8`/`S4`.
+            let indexed = self
+                .match_vec_indexed_src(bb, m2, arr, lane)
+                .map(|ix| (m1, ix))
+                .or_else(|| self.match_vec_indexed_src(bb, m1, arr, lane).map(|ix| (m2, ix)));
+            if let Some((vec_op, ix)) = indexed {
+                let iop = if is_sub {
+                    VecIndexedOp::Mls
+                } else {
+                    VecIndexedOp::Mla
+                };
+                let r1s = self.regs(vec_op)?;
+                let rm = self.regs(ix.src_vec)?[ix.src_chunk];
+                let raccs = self.regs(acc)?;
+                let out: Vec<VReg> = (0..chunks)
+                    .map(|k| self.emit_vec_indexed(iop, arr, Some(raccs[k]), r1s[k], rm, ix.index))
+                    .collect();
+                self.set(res, out);
+                return Ok(());
+            }
             let vop = if is_sub { VecBinOp::Mls } else { VecBinOp::Mla };
             let r1s = self.regs(m1)?;
             let r2s = self.regs(m2)?;
@@ -1070,6 +1689,204 @@ impl Lower<'_> {
             }
             self.set(res, out);
             return Ok(());
+        }
+        if op == Opcode::Add
+            && let Some((sop, _, acc, x, k)) = self.match_vec_sra(bb, op, a, b)
+        {
+            let raccs = self.regs(acc)?;
+            let rxs = self.regs(x)?;
+            let out: Vec<VReg> = (0..chunks)
+                .map(|c| self.vshift_tied(sop, arr, raccs[c], rxs[c], k))
+                .collect();
+            self.set(res, out);
+            return Ok(());
+        }
+        if op == Opcode::Sub
+            && let Some((x, y, _)) = self.match_vec_urhadd(bb, op, a, b)
+        {
+            let rxs = self.regs(x)?;
+            let rys = self.regs(y)?;
+            let out: Vec<VReg> = (0..chunks)
+                .map(|c| self.vbin(VecBinOp::Urhadd, arr, rxs[c], rys[c]))
+                .collect();
+            self.set(res, out);
+            return Ok(());
+        }
+        if matches!(op, Opcode::Or | Opcode::Add | Opcode::Sub)
+            && let Some((abd_op, x, y, _)) = self.match_vec_abd(bb, op, a, b)
+        {
+            let rxs = self.regs(x)?;
+            let rys = self.regs(y)?;
+            let out: Vec<VReg> = (0..chunks)
+                .map(|c| self.vbin(abd_op, arr, rxs[c], rys[c]))
+                .collect();
+            self.set(res, out);
+            return Ok(());
+        }
+        if op == Opcode::Or
+            && let Some((x, lsh, _)) = self.match_vec_or_rotate(bb, a, b)
+        {
+            let rxs = self.regs(x)?;
+            let esize = lane.bits() as u8;
+            let out: Vec<VReg> = rxs
+                .into_iter()
+                .take(chunks)
+                .map(|rx| self.emit_vec_const_rotl(arr, esize, rx, lsh))
+                .collect();
+            self.set(res, out);
+            return Ok(());
+        }
+        if op == Opcode::Mul
+            && matches!(arr, VArr::H8 | VArr::S4)
+            && let Some((vec_op, ix)) = self
+                .match_vec_indexed_src(bb, b, arr, lane)
+                .map(|ix| (a, ix))
+                .or_else(|| self.match_vec_indexed_src(bb, a, arr, lane).map(|ix| (b, ix)))
+        {
+            let r1s = self.regs(vec_op)?;
+            let rm = self.regs(ix.src_vec)?[ix.src_chunk];
+            let out: Vec<VReg> = (0..chunks)
+                .map(|k| self.emit_vec_indexed(VecIndexedOp::Mul, arr, None, r1s[k], rm, ix.index))
+                .collect();
+            self.set(res, out);
+            return Ok(());
+        }
+        // `orr`/`bic` immediate for `.8h`/`.4s` (eliminates constant vector register).
+        if matches!(op, Opcode::Or | Opcode::And) && matches!(arr, VArr::H8 | VArr::S4) {
+            let try_imm = |src: ValueId, imm_v: ValueId| -> Option<(ValueId, VArr, u8, u8)> {
+                let c = self.const_splat_u64(imm_v, lane)?;
+                let target = if op == Opcode::Or { c } else { !c };
+                let (iarr, imm8, shift) = match_vec_imm_orr_bic(arr, target)?;
+                Some((src, iarr, imm8, shift))
+            };
+            if let Some((src, iarr, imm8, shift)) = try_imm(a, b).or_else(|| try_imm(b, a)) {
+                let rsrcs = self.regs(src)?;
+                let mut out = Vec::with_capacity(chunks);
+                for &rs in rsrcs.iter().take(chunks) {
+                    let d = self.new_f();
+                    let mut o = OpList::default();
+                    let ks = o.raw(Operand::Use(rs, Constraint::AnyReg));
+                    let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(ks))));
+                    let inst = if op == Opcode::Or {
+                        A64Inst::VecOrrImm {
+                            arr: iarr,
+                            rd: PhysVReg::new(kd),
+                            imm8,
+                            shift,
+                        }
+                    } else {
+                        A64Inst::VecBicImm {
+                            arr: iarr,
+                            rd: PhysVReg::new(kd),
+                            imm8,
+                            shift,
+                        }
+                    };
+                    self.emit(MKind::Real(inst), o);
+                    out.push(d);
+                }
+                self.set(res, out);
+                return Ok(());
+            }
+        }
+        if matches!(op, Opcode::Rotl | Opcode::Rotr) {
+            let esize = lane.bits() as u8;
+            if let Some(c) = self.const_splat_u64(b, lane) {
+                let k = (c & u64::from(esize - 1)) as u8;
+                if k == 0 {
+                    return self.alias(res, a);
+                }
+                let lsh = if op == Opcode::Rotl { k } else { esize - k };
+                let ras = self.regs(a)?;
+                let out: Vec<VReg> = ras
+                    .into_iter()
+                    .take(chunks)
+                    .map(|ra| self.emit_vec_const_rotl(arr, esize, ra, lsh))
+                    .collect();
+                self.set(res, out);
+                return Ok(());
+            }
+            let ras = self.regs(a)?;
+            let rbs = self.regs(b)?;
+            let mask_val = u64::from(esize - 1);
+            let mask_v = self.vconst(vec_splat_const_bytes(lane, mask_val).unwrap());
+            let width_v = self.vconst(vec_splat_const_bytes(lane, u64::from(esize)).unwrap());
+            let mut out = Vec::with_capacity(chunks);
+            for c in 0..chunks {
+                let k = self.vbin(VecBinOp::And, VArr::B16, rbs[c], mask_v);
+                let inv = self.vbin(VecBinOp::Sub, arr, width_v, k);
+                let inv = self.vbin(VecBinOp::And, VArr::B16, inv, mask_v);
+                let (lsh, rsh) = if op == Opcode::Rotl { (k, inv) } else { (inv, k) };
+                let neg_r = self.vun(VecUnOp::Neg, arr, rsh);
+                let lo = self.vbin(VecBinOp::Ushl, arr, ras[c], lsh);
+                let hi = self.vbin(VecBinOp::Ushl, arr, ras[c], neg_r);
+                out.push(self.vbin(VecBinOp::Orr, VArr::B16, lo, hi));
+            }
+            self.set(res, out);
+            return Ok(());
+        }
+        // Exact power-of-two vector `UDiv`/`URem`/`SDiv`/`SRem`.
+        if matches!(op, Opcode::UDiv | Opcode::URem | Opcode::SDiv | Opcode::SRem)
+            && let Some(c) = self.const_splat_u64(b, lane)
+        {
+            let lbits = lane.bits();
+            let mask = if lbits == 64 { u64::MAX } else { (1u64 << lbits) - 1 };
+            let cv = c & mask;
+            if cv != 0 && cv.is_power_of_two() {
+                let k = cv.trailing_zeros() as u8;
+                if k == 0 {
+                    return match op {
+                        Opcode::UDiv | Opcode::SDiv => self.alias(res, a),
+                        Opcode::URem | Opcode::SRem => {
+                            let z = self.vzero();
+                            self.set(res, vec![z; chunks]);
+                            Ok(())
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+                let ras = self.regs(a)?;
+                let mut out = Vec::with_capacity(chunks);
+                match op {
+                    Opcode::UDiv => {
+                        for &ra in ras.iter().take(chunks) {
+                            out.push(self.vshift_imm(VecShiftOp::Ushr, arr, ra, k));
+                        }
+                    }
+                    Opcode::URem => {
+                        let rem_mask = cv - 1;
+                        let mut mbytes = [0u8; 16];
+                        let lb = lane.bytes() as usize;
+                        let le = rem_mask.to_le_bytes();
+                        for ch in mbytes.chunks_exact_mut(lb) {
+                            ch.copy_from_slice(&le[..lb]);
+                        }
+                        let mv = self.vconst(mbytes);
+                        for &ra in ras.iter().take(chunks) {
+                            out.push(self.vbin(VecBinOp::And, VArr::B16, ra, mv));
+                        }
+                    }
+                    Opcode::SDiv | Opcode::SRem => {
+                        let sign_sh = (lbits - 1) as u8;
+                        let bias_sh = (lbits - u32::from(k)) as u8;
+                        for &ra in ras.iter().take(chunks) {
+                            let sign = self.vshift_imm(VecShiftOp::Sshr, arr, ra, sign_sh);
+                            let bias = self.vshift_imm(VecShiftOp::Ushr, arr, sign, bias_sh);
+                            let adj = self.vbin(VecBinOp::Add, arr, ra, bias);
+                            let q = self.vshift_imm(VecShiftOp::Sshr, arr, adj, k);
+                            if op == Opcode::SDiv {
+                                out.push(q);
+                            } else {
+                                let mul = self.vshift_imm(VecShiftOp::Shl, arr, q, k);
+                                out.push(self.vbin(VecBinOp::Sub, arr, ra, mul));
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                self.set(res, out);
+                return Ok(());
+            }
         }
         if matches!(op, Opcode::Shl | Opcode::LShr | Opcode::AShr) {
             let lbits = lane.bits() as u64;
@@ -1185,6 +2002,46 @@ impl Lower<'_> {
             let r = match op {
                 Opcode::Neg => self.vun(VecUnOp::Neg, arr, ra),
                 Opcode::Not => self.vun(VecUnOp::Not, VArr::B16, ra),
+                Opcode::Clz => {
+                    if arr == VArr::D2 {
+                        let a0 = self.vumov(ElemSize::D, ra, 0);
+                        let a1 = self.vumov(ElemSize::D, ra, 1);
+                        let c0 = self.new_g();
+                        let c1 = self.new_g();
+                        self.real(|o| A64Inst::DataProc1 {
+                            op: DataProc1Op::Clz,
+                            size: Size::X,
+                            rd: o.dg(c0),
+                            rn: o.ug(a0),
+                        });
+                        self.real(|o| A64Inst::DataProc1 {
+                            op: DataProc1Op::Clz,
+                            size: Size::X,
+                            rd: o.dg(c1),
+                            rn: o.ug(a1),
+                        });
+                        self.pack_i64_pair_to_v128(c0, c1)
+                    } else {
+                        self.vun(VecUnOp::Clz, arr, ra)
+                    }
+                }
+                Opcode::Bswap => match arr {
+                    VArr::B16 => ra,
+                    VArr::H8 => self.vun(VecUnOp::Rev16, VArr::B16, ra),
+                    VArr::S4 => self.vun(VecUnOp::Rev32, VArr::B16, ra),
+                    VArr::D2 => self.vun(VecUnOp::Rev64, VArr::B16, ra),
+                    _ => unreachable!(),
+                },
+                Opcode::BitRev => {
+                    let rb = self.vun(VecUnOp::Rbit, VArr::B16, ra);
+                    match arr {
+                        VArr::B16 => rb,
+                        VArr::H8 => self.vun(VecUnOp::Rev16, VArr::B16, rb),
+                        VArr::S4 => self.vun(VecUnOp::Rev32, VArr::B16, rb),
+                        VArr::D2 => self.vun(VecUnOp::Rev64, VArr::B16, rb),
+                        _ => unreachable!(),
+                    }
+                }
                 Opcode::VecPopcnt | Opcode::Popcnt => self.emit_vec_popcnt(arr, ra),
                 _ => {
                     return Err(CodegenError::unsupported(&format!(
@@ -1226,6 +2083,57 @@ impl Lower<'_> {
         self.vbin(VecBinOp::Add, arr, lo, hi)
     }
 
+    /// Detects if `v` is a splat of a compile-time floating-point constant (`f32` or `f64`).
+    fn const_splat_float_bits(&self, v: ValueId, lane: LaneType) -> Option<u64> {
+        let def = self.def_inst(v)?;
+        match def.op {
+            Opcode::ConstZero => Some(0),
+            Opcode::VecSplat => {
+                let s = ValueId::new(*self.f.inst_raw_operands(def).first()?);
+                let sdef = self.def_inst(s)?;
+                match sdef.op {
+                    Opcode::ConstZero => Some(0),
+                    Opcode::ConstFloat => match self.f.aux_consts.get(sdef.ops_start as usize)? {
+                        ConstData::Float(bits) => Some(*bits as u64),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Opcode::ConstVec => {
+                let ConstData::Vec { bytes, len } = self.f.aux_consts[def.ops_start as usize]
+                else {
+                    return None;
+                };
+                let nbytes = usize::from(len);
+                let lb = lane.bytes() as usize;
+                if !matches!(nbytes, 16 | 32 | 64) || !matches!(lb, 4 | 8) {
+                    return None;
+                }
+                let first = &bytes[..lb];
+                if bytes[..nbytes].chunks_exact(lb).all(|ch| ch == first) {
+                    let mut tmp = [0u8; 8];
+                    tmp[..lb].copy_from_slice(first);
+                    Some(u64::from_le_bytes(tmp))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_vec_const_fp_zero(&self, v: ValueId, lane: LaneType) -> bool {
+        let Some(bits) = self.const_splat_float_bits(v, lane) else {
+            return false;
+        };
+        match lane {
+            LaneType::F32 => ((bits as u32) & 0x7fff_ffff) == 0,
+            LaneType::F64 => (bits & 0x7fff_ffff_ffff_ffff) == 0,
+            _ => false,
+        }
+    }
+
     pub(crate) fn lower_vec_fbinop(
         &mut self,
         op: Opcode,
@@ -1239,6 +2147,73 @@ impl Lower<'_> {
                 "SIMD {} on non-float vector",
                 op.as_str()
             )));
+        }
+        let bb = self.cur_ir();
+        if op == Opcode::FMul
+            && matches!(arr, VArr::S4 | VArr::D2)
+            && let Some((vec_op, ix)) = self
+                .match_vec_indexed_src(bb, b, arr, lane)
+                .map(|ix| (a, ix))
+                .or_else(|| self.match_vec_indexed_src(bb, a, arr, lane).map(|ix| (b, ix)))
+        {
+            let r1s = self.regs(vec_op)?;
+            let rm = if ix.is_scalar_fp {
+                self.reg(ix.src_vec)?
+            } else {
+                self.regs(ix.src_vec)?[ix.src_chunk]
+            };
+            let out: Vec<VReg> = (0..chunks)
+                .map(|k| self.emit_vec_indexed(VecIndexedOp::Fmul, arr, None, r1s[k], rm, ix.index))
+                .collect();
+            self.set(res, out);
+            return Ok(());
+        }
+        if op == Opcode::FDiv && matches!(lane, LaneType::F32 | LaneType::F64) {
+            let fsz = if lane == LaneType::F32 {
+                FpSize::S
+            } else {
+                FpSize::D
+            };
+            // 1. Exact IEEE-754 power-of-2 divisor `v / splat(±2^k) -> v * splat(±2^-k)`.
+            if let Some(b_bits) = self.const_splat_float_bits(b, lane)
+                && let Some(inv_bits) = exact_pow2_recip_bits(fsz, b_bits)
+            {
+                let lb = lane.bytes() as usize;
+                let le = inv_bits.to_le_bytes();
+                let mut inv_bytes = [0u8; 16];
+                for ch in inv_bytes.chunks_exact_mut(lb) {
+                    ch.copy_from_slice(&le[..lb]);
+                }
+                let inv_v = self.vconst(inv_bytes);
+                let ras = self.regs(a)?;
+                let out: Vec<VReg> = ras
+                    .into_iter()
+                    .take(chunks)
+                    .map(|ra| self.vbin(VecBinOp::Fmul, arr, ra, inv_v))
+                    .collect();
+                self.set(res, out);
+                return Ok(());
+            }
+            // 2. Fast-math (`FM_ARCP`) vector reciprocal via `frecpe`/`frecps`.
+            if let Some(inst) = self.def_inst(res)
+                && inst.flags.contains(InstFlags::FM_ARCP)
+            {
+                let steps = if lane == LaneType::F32 { 2 } else { 3 };
+                let ras = self.regs(a)?;
+                let rbs = self.regs(b)?;
+                let mut out = Vec::with_capacity(chunks);
+                for c in 0..chunks {
+                    let rb = rbs[c];
+                    let mut y = self.vun(VecUnOp::Frecpe, arr, rb);
+                    for _ in 0..steps {
+                        let s = self.vbin(VecBinOp::Frecps, arr, rb, y);
+                        y = self.vbin(VecBinOp::Fmul, arr, y, s);
+                    }
+                    out.push(self.vbin(VecBinOp::Fmul, arr, ras[c], y));
+                }
+                self.set(res, out);
+                return Ok(());
+            }
         }
         if op == Opcode::FCopySign {
             let sign_bytes = match arr {
@@ -1259,8 +2234,9 @@ impl Lower<'_> {
             let ras = self.regs(a)?;
             let rbs = self.regs(b)?;
             let sign_mask = self.vconst(sign_bytes);
+            // Use `bit` (tied to `a`) so the hoisted `sign_mask` constant is never copied.
             let out: Vec<VReg> = (0..chunks)
-                .map(|c| self.vbsl(sign_mask, rbs[c], ras[c]))
+                .map(|c| self.vbit(ras[c], rbs[c], sign_mask))
                 .collect();
             self.set(res, out);
             return Ok(());
@@ -1336,6 +2312,28 @@ impl Lower<'_> {
         let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(a))?;
         if !lane.is_float() {
             return Err(CodegenError::unsupported("SIMD fma on non-float vector"));
+        }
+        let bb = self.cur_ir();
+        if matches!(arr, VArr::S4 | VArr::D2)
+            && let Some((vec_op, ix)) = self
+                .match_vec_indexed_src(bb, b, arr, lane)
+                .map(|ix| (a, ix))
+                .or_else(|| self.match_vec_indexed_src(bb, a, arr, lane).map(|ix| (b, ix)))
+        {
+            let r1s = self.regs(vec_op)?;
+            let rm = if ix.is_scalar_fp {
+                self.reg(ix.src_vec)?
+            } else {
+                self.regs(ix.src_vec)?[ix.src_chunk]
+            };
+            let rcs = self.regs(c)?;
+            let out: Vec<VReg> = (0..chunks)
+                .map(|k| {
+                    self.emit_vec_indexed(VecIndexedOp::Fmla, arr, Some(rcs[k]), r1s[k], rm, ix.index)
+                })
+                .collect();
+            self.set(res, out);
+            return Ok(());
         }
         let ras = self.regs(a)?;
         let rbs = self.regs(b)?;
@@ -1451,6 +2449,45 @@ impl Lower<'_> {
         }
     }
 
+    /// Matches `ICmp(Ne|Eq, And(p, q), 0)` on integer vectors -> NEON `cmtst` (+ `not` for `Eq`).
+    pub(crate) fn match_vec_cmtst(
+        &self,
+        bb: BlockId,
+        pred: ICmpPred,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(bool, ValueId, ValueId, ValueId, Option<ValueId>)> {
+        if !matches!(pred, ICmpPred::Ne | ICmpPred::Eq) {
+            return None;
+        }
+        let (_, lane, _, _, _) = vec_neon_info(self.ty(a)).ok()?;
+        if !lane.is_int() {
+            return None;
+        }
+        let and_v = if self.is_vec_const_zero(b) {
+            a
+        } else if self.is_vec_const_zero(a) {
+            b
+        } else {
+            return None;
+        };
+        let def = self.def_inst(and_v)?;
+        if def.op != Opcode::And {
+            return None;
+        }
+        let ops = self.f.inst_raw_operands(def);
+        if ops.len() < 2 {
+            return None;
+        }
+        let (p, q) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if self.ty(p) != self.ty(a) || self.ty(q) != self.ty(a) || self.is_fused(p) || self.is_fused(q)
+        {
+            return None;
+        }
+        let fused_and = (self.use_count(and_v) == 1 && self.in_block(and_v, bb)).then_some(and_v);
+        Some((pred == ICmpPred::Eq, and_v, p, q, fused_and))
+    }
+
     pub(crate) fn lower_vec_icmp(
         &mut self,
         pred: ICmpPred,
@@ -1459,6 +2496,21 @@ impl Lower<'_> {
         res: ValueId,
     ) -> Result<(), CodegenError> {
         let (arr, _, _, _, chunks) = vec_neon_info(self.ty(a))?;
+        if let Some((invert, _, p, q, _)) = self.match_vec_cmtst(self.cur_ir(), pred, a, b) {
+            let rps = self.regs(p)?;
+            let rqs = self.regs(q)?;
+            let mut out = Vec::with_capacity(chunks);
+            for c in 0..chunks {
+                let t = self.vbin(VecBinOp::Cmtst, arr, rps[c], rqs[c]);
+                out.push(if invert {
+                    self.vun(VecUnOp::Not, VArr::B16, t)
+                } else {
+                    t
+                });
+            }
+            self.set(res, out);
+            return Ok(());
+        }
         let zero_op = if self.is_vec_const_zero(b) {
             match pred {
                 ICmpPred::Eq => Some((a, VecUnOp::CmeqZero, false)),
@@ -1534,6 +2586,52 @@ impl Lower<'_> {
         let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(a))?;
         if !lane.is_float() {
             return Err(CodegenError::unsupported("SIMD fcmp on non-float vector"));
+        }
+        // `#0.0` FP compare folding (`fcmeq`/`fcmgt`/`fcmge`/`fcmlt`/`fcmle #0.0`).
+        let zero_fcmp = if self.is_vec_const_fp_zero(b, lane) {
+            match pred {
+                FCmpPred::Oeq => Some((a, VecUnOp::FcmeqZero, false)),
+                FCmpPred::Ogt => Some((a, VecUnOp::FcmgtZero, false)),
+                FCmpPred::Oge => Some((a, VecUnOp::FcmgeZero, false)),
+                FCmpPred::Olt => Some((a, VecUnOp::FcmltZero, false)),
+                FCmpPred::Ole => Some((a, VecUnOp::FcmleZero, false)),
+                FCmpPred::Une => Some((a, VecUnOp::FcmeqZero, true)),
+                FCmpPred::Ult => Some((a, VecUnOp::FcmgeZero, true)),
+                FCmpPred::Ule => Some((a, VecUnOp::FcmgtZero, true)),
+                FCmpPred::Ugt => Some((a, VecUnOp::FcmleZero, true)),
+                FCmpPred::Uge => Some((a, VecUnOp::FcmltZero, true)),
+                _ => None,
+            }
+        } else if self.is_vec_const_fp_zero(a, lane) {
+            match pred {
+                FCmpPred::Oeq => Some((b, VecUnOp::FcmeqZero, false)),
+                FCmpPred::Ogt => Some((b, VecUnOp::FcmltZero, false)),
+                FCmpPred::Oge => Some((b, VecUnOp::FcmleZero, false)),
+                FCmpPred::Olt => Some((b, VecUnOp::FcmgtZero, false)),
+                FCmpPred::Ole => Some((b, VecUnOp::FcmgeZero, false)),
+                FCmpPred::Une => Some((b, VecUnOp::FcmeqZero, true)),
+                FCmpPred::Ult => Some((b, VecUnOp::FcmleZero, true)),
+                FCmpPred::Ule => Some((b, VecUnOp::FcmltZero, true)),
+                FCmpPred::Ugt => Some((b, VecUnOp::FcmgeZero, true)),
+                FCmpPred::Uge => Some((b, VecUnOp::FcmgtZero, true)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((src, uop, invert)) = zero_fcmp {
+            let rsrcs = self.regs(src)?;
+            let mut out = Vec::with_capacity(chunks);
+            for &r in rsrcs.iter().take(chunks) {
+                let cmp = self.vun(uop, arr, r);
+                out.push(if invert {
+                    self.vun(VecUnOp::Not, VArr::B16, cmp)
+                } else {
+                    cmp
+                });
+            }
+            self.set(res, out);
+            return Ok(());
         }
         let ras = self.regs(a)?;
         let rbs = self.regs(b)?;
@@ -1653,1204 +2751,92 @@ impl Lower<'_> {
         Some((mask, op, a, b))
     }
 
-    pub(crate) fn lower_vec_select(
-        &mut self,
+    /// Matches `VecSelect(ICmp(Slt|Sle, x, 0), Neg(x), x)` (or commuted / `Smax(x, Neg(x))` /
+    /// `MSB_SELECT(x, Neg(x), x)`) -> NEON `abs`.
+    pub(crate) fn match_vec_abs(
+        &self,
+        bb: BlockId,
         inst: &Inst,
-        mask: ValueId,
-        t: ValueId,
-        f: ValueId,
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(res))?;
-        if let Some((_, mm_op, a, b)) = self.match_vec_minmax(self.cur_ir(), inst) {
-            let ras = self.regs(a)?;
-            let rbs = self.regs(b)?;
-            let out: Vec<VReg> = (0..chunks)
-                .map(|c| self.vbin(mm_op, arr, ras[c], rbs[c]))
-                .collect();
-            self.set(res, out);
-            return Ok(());
-        }
-        let rms = self.regs(mask)?;
-        let rts = self.regs(t)?;
-        let rfs = self.regs(f)?;
-        let msb = inst.flags.contains(InstFlags::MSB_SELECT);
-        let shift = (lane.bits() - 1) as u8;
-        let mut out = Vec::with_capacity(chunks);
-        for c in 0..chunks {
-            let rm = if msb {
-                self.vshift_imm(VecShiftOp::Sshr, arr, rms[c], shift)
-            } else {
-                rms[c]
-            };
-            out.push(self.vbsl(rm, rts[c], rfs[c]));
-        }
-        self.set(res, out);
-        Ok(())
-    }
-
-    /// Scalar `Select(cond: i1, t: V128/V256/V512, f: V128/V256/V512)`.
-    pub(crate) fn lower_vec_scalar_select(
-        &mut self,
-        cond: ValueId,
-        t: ValueId,
-        f: ValueId,
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        let (_, _, _, _, chunks) = vec_storage_info(self.ty(res))?;
-        if let Some(k) = self.const_int(cond) {
-            return self.alias(res, if k & 1 != 0 { t } else { f });
-        }
-        // Materialize `t` and `f` BEFORE emitting flags so nothing can clobber NZCV.
-        let rts = self.regs(t)?;
-        let rfs = self.regs(f)?;
-        let cc = self.select_cond_flags(cond)?;
-        let mask_g = self.new_g();
-        self.real(|o| A64Inst::csetm(Size::X, o.dg(mask_g), cc));
-        let mask_v = self.new_f();
-        self.real(|o| A64Inst::VecDupGpr {
-            arr: VArr::D2,
-            rd: o.dv(mask_v),
-            rn: o.ug(mask_g),
-        });
-        let out: Vec<VReg> = (0..chunks)
-            .map(|c| self.vbsl(mask_v, rts[c], rfs[c]))
-            .collect();
-        self.set(res, out);
-        Ok(())
-    }
-
-    /// Bitcast involving NEON vectors (`V128/V256/V512` same width, or `V128 <-> I128`).
-    pub(crate) fn lower_vec_bitcast(
-        &mut self,
-        a: ValueId,
-        res: ValueId,
-        st: TypeId,
-        dt: TypeId,
-    ) -> Result<(), CodegenError> {
-        let s_chunks = if st.is_vec() {
-            Some(vec_storage_info(st)?.4)
-        } else {
-            None
-        };
-        let d_chunks = if dt.is_vec() {
-            Some(vec_storage_info(dt)?.4)
-        } else {
-            None
-        };
-        if let (Some(sc), Some(dc)) = (s_chunks, d_chunks)
-            && sc == dc
-        {
-            return self.alias(res, a);
-        }
-        if st == TypeId::I128 && d_chunks == Some(1) {
-            let ra = self.regs(a)?;
-            let d = self.pack_i64_pair_to_v128(ra[0], ra[1]);
-            self.set1(res, d);
-            return Ok(());
-        }
-        if s_chunks == Some(1) && dt == TypeId::I128 {
-            let rv = self.reg(a)?;
-            let lo = self.vumov(ElemSize::D, rv, 0);
-            let hi = self.vumov(ElemSize::D, rv, 1);
-            self.set(res, vec![lo, hi]);
-            return Ok(());
-        }
-        Err(CodegenError::unsupported(&format!(
-            "SIMD bitcast {st} -> {dt}"
-        )))
-    }
-
-    fn pack_i64_pair_to_v128(&mut self, lo: VReg, hi: VReg) -> VReg {
-        let v0 = self.new_f();
-        self.real(|o| A64Inst::FmovFromGpr {
-            size: FpSize::D,
-            int_size: Size::X,
-            rd: o.dv(v0),
-            rn: o.ug(lo),
-        });
-        let v1 = self.new_f();
-        let mut o = OpList::default();
-        let kv = o.raw(Operand::Use(v0, Constraint::AnyReg));
-        let kd = o.raw(Operand::Def(v1, Constraint::Tied(usize::from(kv))));
-        let rn = o.ug(hi);
-        self.emit(
-            MKind::Real(A64Inst::VecInsGpr {
-                elem: ElemSize::D,
-                rd: PhysVReg::new(kd),
-                index: 1,
-                rn,
-            }),
-            o,
-        );
-        v1
-    }
-
-    // --------------------------------------------------- shuffle & swizzle
-
-    /// Emits native single-register NEON permutes (`rev64`, `rev32`, `rev16`,
-    /// cyclic `ext` including 64-bit half swaps, and full 128-bit `rev64 + ext #8`)
-    /// before falling back to `tbl` + literal-pool mask indices.
-    #[allow(clippy::too_many_arguments)]
-    fn try_emit_single_reg_perm(
-        &mut self,
-        arr: VArr,
-        cl: usize,
-        slice: &[u8],
-        base: usize,
-        src_len: usize,
-        same_ab: bool,
-        src: VReg,
-    ) -> Option<VReg> {
-        if slice.len() != cl || cl == 0 || cl > 16 {
+    ) -> Option<(ValueId, [Option<ValueId>; 2])> {
+        if inst.op != Opcode::VecSelect {
             return None;
         }
-        let mut norm = [0usize; 16];
-        for (i, &m) in slice.iter().enumerate() {
-            let raw = usize::from(m);
-            norm[i] = if same_ab {
-                if raw >= 2 * src_len {
-                    return None;
-                }
-                raw % src_len
-            } else {
-                if raw < base || raw >= base + src_len {
-                    return None;
-                }
-                raw - base
-            };
+        let ops = self.f.inst_raw_operands(inst);
+        if ops.len() < 3 {
+            return None;
         }
-        let ns = &norm[..cl];
-        if (0..cl).all(|i| ns[i] == i) {
-            return Some(src);
+        let (mask, t, f) = (ValueId::new(ops[0]), ValueId::new(ops[1]), ValueId::new(ops[2]));
+        let (_, lane, _, _, _) = vec_neon_info(self.ty(inst.result)).ok()?;
+        if !lane.is_int() {
+            return None;
         }
-        let lane_bytes = 16 / cl;
-        let is_rev_group = |g: usize| -> bool {
-            cl >= g
-                && cl.is_multiple_of(g)
-                && ns
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &s)| s == (i / g) * g + (g - 1 - (i % g)))
+        let is_neg_of = |cand: ValueId, x: ValueId| -> bool {
+            self.def_inst(cand).is_some_and(|d| {
+                d.op == Opcode::Neg
+                    && self
+                        .f
+                        .inst_raw_operands(d)
+                        .first()
+                        .copied()
+                        .is_some_and(|o| ValueId::new(o) == x)
+            })
         };
-        if lane_bytes < 8 && is_rev_group(8 / lane_bytes) {
-            return Some(self.vun(VecUnOp::Rev64, arr, src));
-        }
-        if lane_bytes < 4 && is_rev_group(4 / lane_bytes) {
-            return Some(self.vun(VecUnOp::Rev32, arr, src));
-        }
-        if lane_bytes == 1 && is_rev_group(2) {
-            return Some(self.vun(VecUnOp::Rev16, arr, src));
-        }
-        let rot = ns[0];
-        if rot > 0 && rot < cl && (0..cl).all(|i| ns[i] == (rot + i) % cl) {
-            return Some(self.vext(src, src, (rot * lane_bytes) as u8));
-        }
-        if lane_bytes < 8 && (0..cl).all(|i| ns[i] == cl - 1 - i) {
-            let r = self.vun(VecUnOp::Rev64, arr, src);
-            return Some(self.vext(r, r, 8));
-        }
-        None
-    }
-
-    pub(crate) fn lower_vec_shuffle(
-        &mut self,
-        inst: &Inst,
-        a: ValueId,
-        b: ValueId,
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        let (arr, _, lanes, chunk_lanes, chunks) = vec_storage_info(self.ty(res))?;
-        let sm = self
-            .f
-            .aux_shuffles
-            .get(inst.aux as usize)
-            .copied()
-            .ok_or_else(|| CodegenError::new("wz-arm64: invalid shuffle mask index".into()))?;
-        let mask = sm.as_slice();
-        let n = usize::from(lanes);
-        if mask.len() != n {
-            return Err(CodegenError::new(format!(
-                "wz-arm64: shuffle mask len {} != {n}",
-                mask.len()
-            )));
-        }
-
-        // Identity checks.
-        if (0..n).all(|i| usize::from(mask[i]) == i) {
-            return self.alias(res, a);
-        }
-        if (0..n).all(|i| usize::from(mask[i]) == n + i) {
-            return self.alias(res, b);
-        }
-
-        let cl = usize::from(chunk_lanes);
-
-        // Single-lane broadcast (`dup vd.<arr>, vn.<e>[idx]`).
-        if mask.iter().all(|&m| m == mask[0]) && usize::from(mask[0]) < 2 * n {
-            let idx = usize::from(mask[0]);
-            let (src, lane_idx) = if idx < n {
-                (self.regs(a)?[idx / cl], (idx % cl) as u8)
-            } else {
-                let bi = idx - n;
-                (self.regs(b)?[bi / cl], (bi % cl) as u8)
-            };
-            let d = self.new_f();
-            self.real(|o| A64Inst::VecDupElement {
-                arr,
-                rd: o.dv(d),
-                rn: o.uv(src),
-                index: lane_idx,
-            });
-            self.set(res, vec![d; chunks]);
-            return Ok(());
-        }
-
-        if chunks > 1 {
-            let lane_bytes = 16 / cl;
-            let ras = self.regs(a)?;
-            let rbs = self.regs(b)?;
-            let mut srcs = Vec::with_capacity(chunks * 2);
-            srcs.extend_from_slice(&ras[..chunks]);
-            srcs.extend_from_slice(&rbs[..chunks]);
-            let mut out = Vec::with_capacity(chunks);
-            for oc in 0..chunks {
-                let slice = &mask[oc * cl..(oc + 1) * cl];
-                let first_src = usize::from(slice[0]);
-                if first_src < 2 * n
-                    && first_src % cl == 0
-                    && (0..cl).all(|i| usize::from(slice[i]) == first_src + i)
-                {
-                    out.push(srcs[first_src / cl]);
-                    continue;
-                }
-                if first_src < 2 * n {
-                    let sc = first_src / cl;
-                    if let Some(perm) =
-                        self.try_emit_single_reg_perm(arr, cl, slice, sc * cl, cl, false, srcs[sc])
-                    {
-                        out.push(perm);
-                        continue;
-                    }
-                }
-                let mut acc: Option<VReg> = None;
-                for (sc, &src_reg) in srcs.iter().enumerate() {
-                    let lo_lane = sc * cl;
-                    let hi_lane = lo_lane + cl;
-                    let mut idx_bytes = [0xFFu8; 16];
-                    let mut any = false;
-                    for (i, &m) in slice.iter().enumerate() {
-                        let s = usize::from(m);
-                        if s >= lo_lane && s < hi_lane {
-                            let local = s - lo_lane;
-                            for j in 0..lane_bytes {
-                                idx_bytes[i * lane_bytes + j] = (local * lane_bytes + j) as u8;
-                            }
-                            any = true;
-                        }
-                    }
-                    if any {
-                        let idx_v = self.vconst(idx_bytes);
-                        let part = self.vtbl1(src_reg, idx_v);
-                        acc = Some(match acc {
-                            None => part,
-                            Some(prev) => self.vbin(VecBinOp::Orr, VArr::B16, prev, part),
-                        });
-                    }
-                }
-                out.push(acc.unwrap_or_else(|| self.vzero()));
+        if inst.flags.contains(InstFlags::MSB_SELECT) {
+            if mask == f && is_neg_of(t, f) && !self.is_fused(f) {
+                let ft = (self.use_count(t) == 1 && self.in_block(t, bb)).then_some(t);
+                return Some((f, [None, ft]));
             }
-            self.set(res, out);
-            return Ok(());
+            return None;
         }
-
-        // Special-case NEON permutes: zip1/2, uzp1/2, trn1/2.
-        let is_zip1 = (0..n).all(|i| {
-            let want = if i % 2 == 0 { i / 2 } else { n + i / 2 };
-            usize::from(mask[i]) == want
-        });
-        let is_zip2 = (0..n).all(|i| {
-            let want = if i % 2 == 0 {
-                n / 2 + i / 2
-            } else {
-                n + n / 2 + i / 2
-            };
-            usize::from(mask[i]) == want
-        });
-        let is_uzp1 = (0..n).all(|i| {
-            let want = if i < n / 2 { 2 * i } else { n + 2 * (i - n / 2) };
-            usize::from(mask[i]) == want
-        });
-        let is_uzp2 = (0..n).all(|i| {
-            let want = if i < n / 2 {
-                2 * i + 1
-            } else {
-                n + 2 * (i - n / 2) + 1
-            };
-            usize::from(mask[i]) == want
-        });
-        let is_trn1 = (0..n).all(|i| {
-            let want = if i % 2 == 0 { i } else { n + i - 1 };
-            usize::from(mask[i]) == want
-        });
-        let is_trn2 = (0..n).all(|i| {
-            let want = if i % 2 == 0 { i + 1 } else { n + i };
-            usize::from(mask[i]) == want
-        });
-
-        let perm_op = if is_zip1 {
-            Some(VecBinOp::Zip1)
-        } else if is_zip2 {
-            Some(VecBinOp::Zip2)
-        } else if is_uzp1 {
-            Some(VecBinOp::Uzp1)
-        } else if is_uzp2 {
-            Some(VecBinOp::Uzp2)
-        } else if is_trn1 {
-            Some(VecBinOp::Trn1)
-        } else if is_trn2 {
-            Some(VecBinOp::Trn2)
+        let mdef = self.def_inst(mask)?;
+        if mdef.op != Opcode::ICmp {
+            return None;
+        }
+        let pred = ICmpPred::from_u16(mdef.aux)?;
+        let mops = self.f.inst_raw_operands(mdef);
+        if mops.len() < 2 {
+            return None;
+        }
+        let (ca, cb) = (ValueId::new(mops[0]), ValueId::new(mops[1]));
+        if self.ty(ca) != self.ty(inst.result) || self.ty(cb) != self.ty(inst.result) {
+            return None;
+        }
+        let (x, neg_v) = if is_neg_of(t, f) {
+            // `t == Neg(x), f == x` -> needs mask true when `x < 0` or `Neg(x) > x`.
+            let ok = (self.is_vec_const_zero(cb) && ca == f && matches!(pred, ICmpPred::Slt | ICmpPred::Sle))
+                || (self.is_vec_const_zero(ca) && cb == f && matches!(pred, ICmpPred::Sgt | ICmpPred::Sge))
+                || (ca == f && cb == t && matches!(pred, ICmpPred::Slt | ICmpPred::Sle))
+                || (ca == t && cb == f && matches!(pred, ICmpPred::Sgt | ICmpPred::Sge));
+            if !ok {
+                return None;
+            }
+            (f, t)
+        } else if is_neg_of(f, t) {
+            // `t == x, f == Neg(x)` -> needs mask true when `x >= 0` or `x > Neg(x)`.
+            let ok = (self.is_vec_const_zero(cb) && ca == t && matches!(pred, ICmpPred::Sgt | ICmpPred::Sge))
+                || (self.is_vec_const_zero(ca) && cb == t && matches!(pred, ICmpPred::Slt | ICmpPred::Sle))
+                || (ca == t && cb == f && matches!(pred, ICmpPred::Sgt | ICmpPred::Sge))
+                || (ca == f && cb == t && matches!(pred, ICmpPred::Slt | ICmpPred::Sle));
+            if !ok {
+                return None;
+            }
+            (t, f)
         } else {
-            None
+            return None;
         };
-        if let Some(op) = perm_op {
-            let ra = self.reg(a)?;
-            let rb = self.reg(b)?;
-            let d = self.vbin(op, arr, ra, rb);
-            self.set1(res, d);
-            return Ok(());
+        if self.is_fused(x) {
+            return None;
         }
-
-        // Special-case `ext` (`a:b` or `b:a` rotated by constant lane count).
-        let lane_bytes = 16 / n;
-        let first = usize::from(mask[0]);
-        if first > 0 && first < n && (0..n).all(|i| usize::from(mask[i]) == first + i) {
-            let ra = self.reg(a)?;
-            let rb = self.reg(b)?;
-            let d = self.vext(ra, rb, (first * lane_bytes) as u8);
-            self.set1(res, d);
-            return Ok(());
-        }
-        if first > n
-            && first < 2 * n
-            && (0..n).all(|i| usize::from(mask[i]) == (first + i) % (2 * n))
-        {
-            let ra = self.reg(a)?;
-            let rb = self.reg(b)?;
-            let d = self.vext(rb, ra, ((first - n) * lane_bytes) as u8);
-            self.set1(res, d);
-            return Ok(());
-        }
-
-        // General fallback: native single-register `rev`/`ext`, else 1- or 2-register `tbl`.
-        let uses_a = mask.iter().any(|&m| usize::from(m) < n);
-        let uses_b = mask.iter().any(|&m| usize::from(m) >= n && usize::from(m) < 2 * n);
-        let mut idx_bytes = [0xFFu8; 16];
-        let d = if uses_a && !uses_b {
-            let ra = self.reg(a)?;
-            if let Some(perm) = self.try_emit_single_reg_perm(arr, n, mask, 0, n, false, ra) {
-                self.set1(res, perm);
-                return Ok(());
-            }
-            for (i, &m) in mask.iter().enumerate() {
-                let src = usize::from(m);
-                if src < n {
-                    for j in 0..lane_bytes {
-                        idx_bytes[i * lane_bytes + j] = (src * lane_bytes + j) as u8;
-                    }
-                }
-            }
-            let idx = self.vconst(idx_bytes);
-            self.vtbl1(ra, idx)
-        } else if uses_b && !uses_a {
-            let rb = self.reg(b)?;
-            if let Some(perm) = self.try_emit_single_reg_perm(arr, n, mask, n, n, false, rb) {
-                self.set1(res, perm);
-                return Ok(());
-            }
-            for (i, &m) in mask.iter().enumerate() {
-                let src = usize::from(m);
-                if src >= n && src < 2 * n {
-                    let s = src - n;
-                    for j in 0..lane_bytes {
-                        idx_bytes[i * lane_bytes + j] = (s * lane_bytes + j) as u8;
-                    }
-                }
-            }
-            let idx = self.vconst(idx_bytes);
-            self.vtbl1(rb, idx)
-        } else if a == b {
-            // Same input value for both halves -> native permute or single-reg `tbl`!
-            let ra = self.reg(a)?;
-            if let Some(perm) = self.try_emit_single_reg_perm(arr, n, mask, 0, n, true, ra) {
-                self.set1(res, perm);
-                return Ok(());
-            }
-            for (i, &m) in mask.iter().enumerate() {
-                let src = usize::from(m);
-                if src < 2 * n {
-                    let s = src % n;
-                    for j in 0..lane_bytes {
-                        idx_bytes[i * lane_bytes + j] = (s * lane_bytes + j) as u8;
-                    }
-                }
-            }
-            let idx = self.vconst(idx_bytes);
-            self.vtbl1(ra, idx)
-        } else {
-            for (i, &m) in mask.iter().enumerate() {
-                let src = usize::from(m);
-                if src < 2 * n {
-                    for j in 0..lane_bytes {
-                        idx_bytes[i * lane_bytes + j] = (src * lane_bytes + j) as u8;
-                    }
-                }
-            }
-            let ra = self.reg(a)?;
-            let rb = self.reg(b)?;
-            let idx = self.vconst(idx_bytes);
-            self.vtbl2(ra, rb, idx)
-        };
-        self.set1(res, d);
-        Ok(())
+        let fm = (self.use_count(mask) == 1 && self.in_block(mask, bb)).then_some(mask);
+        let fn_ = (self.use_count(neg_v) == 1 && self.in_block(neg_v, bb)).then_some(neg_v);
+        Some((x, [fm, fn_]))
     }
 
-    fn swizzle_v128_chunk(&mut self, arr: VArr, chunk_lanes: u8, rt: VReg, ri: VReg) -> VReg {
-        if arr == VArr::B16 {
-            return self.vtbl1(rt, ri);
-        }
-        let lb = 16 / usize::from(chunk_lanes);
-        let shift = lb.trailing_zeros() as u8;
-        let limit = {
-            let mut b = [0u8; 16];
-            for lane in 0..usize::from(chunk_lanes) {
-                b[lane * lb] = chunk_lanes;
-            }
-            self.vconst(b)
-        };
-        let oob = self.vbin(VecBinOp::Cmhs, arr, ri, limit);
-        let scaled = self.vshift_imm(VecShiftOp::Shl, arr, ri, shift);
-        let masked = self.vbin(VecBinOp::Orr, VArr::B16, scaled, oob);
-        let mut rep = [0u8; 16];
-        let mut add_off = [0u8; 16];
-        for lane in 0..usize::from(chunk_lanes) {
-            for j in 0..lb {
-                rep[lane * lb + j] = (lane * lb) as u8;
-                add_off[lane * lb + j] = j as u8;
-            }
-        }
-        let rep_v = self.vconst(rep);
-        let add_v = self.vconst(add_off);
-        let byte_base = self.vtbl1(masked, rep_v);
-        let byte_idx = self.vbin(VecBinOp::Add, VArr::B16, byte_base, add_v);
-        let final_idx = self.vbin(VecBinOp::Orr, VArr::B16, byte_idx, oob);
-        self.vtbl1(rt, final_idx)
-    }
-
-    pub(crate) fn lower_vec_swizzle(
-        &mut self,
-        table: ValueId,
-        indices: ValueId,
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        let (arr, lane, _, chunk_lanes, chunks) = vec_neon_info(self.ty(res))?;
-        let rts = self.regs(table)?;
-        let ris = self.regs(indices)?;
-        if chunks == 1 {
-            let d = self.swizzle_v128_chunk(arr, chunk_lanes, rts[0], ris[0]);
-            self.set1(res, d);
-            return Ok(());
-        }
-        let lb = lane.bytes() as usize;
-        let mut out = Vec::with_capacity(chunks);
-        for &ri in ris.iter().take(chunks) {
-            let mut acc = self.swizzle_v128_chunk(arr, chunk_lanes, rts[0], ri);
-            for (tc, &rt) in rts.iter().enumerate().take(chunks).skip(1) {
-                let base_lane = (tc as u64) * u64::from(chunk_lanes);
-                let mut sub_b = [0u8; 16];
-                let le = base_lane.to_le_bytes();
-                for l in 0..usize::from(chunk_lanes) {
-                    sub_b[l * lb..(l + 1) * lb].copy_from_slice(&le[..lb]);
-                }
-                let sub_v = self.vconst(sub_b);
-                let adj = self.vbin(VecBinOp::Sub, arr, ri, sub_v);
-                let part = self.swizzle_v128_chunk(arr, chunk_lanes, rt, adj);
-                acc = self.vbin(VecBinOp::Orr, VArr::B16, acc, part);
-            }
-            out.push(acc);
-        }
-        self.set(res, out);
-        Ok(())
-    }
-
-    // --------------------------------------------------- horizontal reductions
-
-    pub(crate) fn lower_vec_reduce(
-        &mut self,
-        op: Opcode,
-        vec: ValueId,
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(vec))?;
-        let rvs = self.regs(vec)?;
-        let elem = elem_size(lane);
-        if chunks > 1
-            && arr == VArr::D2
-            && !lane.is_float()
-            && matches!(
-                op,
-                Opcode::VecReduceMin
-                    | Opcode::VecReduceMax
-                    | Opcode::VecReduceUMin
-                    | Opcode::VecReduceUMax
-            )
-        {
-            let cond = match op {
-                Opcode::VecReduceMin => Cond::Lt,
-                Opcode::VecReduceMax => Cond::Gt,
-                Opcode::VecReduceUMin => Cond::Lo,
-                _ => Cond::Hi,
-            };
-            let mut best = self.vumov(ElemSize::D, rvs[0], 0);
-            for (c, &rv) in rvs.iter().take(chunks).enumerate() {
-                let start = usize::from(c == 0);
-                for lane_i in start..2 {
-                    let cand = self.vumov(ElemSize::D, rv, lane_i as u8);
-                    self.real(|o| A64Inst::cmp(Size::X, o.ug(cand), o.ug(best)));
-                    let next = self.new_g();
-                    self.real(|o| {
-                        A64Inst::csel(
-                            crate::enc::CondSelOp::Csel,
-                            Size::X,
-                            o.dg(next),
-                            o.ug(cand),
-                            o.ug(best),
-                            cond,
-                        )
-                    });
-                    best = next;
-                }
-            }
-            self.set1(res, best);
-            return Ok(());
-        }
-        let mut rv = rvs[0];
-        if chunks > 1 {
-            let (fold_op, fold_arr) = match op {
-                Opcode::VecReduceAdd if lane.is_float() => (VecBinOp::Fadd, arr),
-                Opcode::VecReduceAdd => (VecBinOp::Add, arr),
-                Opcode::VecReduceMin if lane.is_float() => (VecBinOp::Fminnm, arr),
-                Opcode::VecReduceMax if lane.is_float() => (VecBinOp::Fmaxnm, arr),
-                Opcode::VecReduceMin => (VecBinOp::Smin, arr),
-                Opcode::VecReduceMax => (VecBinOp::Smax, arr),
-                Opcode::VecReduceUMin => (VecBinOp::Umin, arr),
-                Opcode::VecReduceUMax => (VecBinOp::Umax, arr),
-                Opcode::VecReduceAnd => (VecBinOp::And, VArr::B16),
-                Opcode::VecReduceOr => (VecBinOp::Orr, VArr::B16),
-                Opcode::VecReduceXor => (VecBinOp::Eor, VArr::B16),
-                _ => {
-                    return Err(CodegenError::unsupported(&format!(
-                        "SIMD {}",
-                        op.as_str()
-                    )));
-                }
-            };
-            for &next in &rvs[1..chunks] {
-                rv = self.vbin(fold_op, fold_arr, rv, next);
-            }
-        }
-        let d = match op {
-            Opcode::VecReduceAdd => {
-                if lane.is_float() {
-                    let s1 = self.vbin(VecBinOp::Faddp, arr, rv, rv);
-                    if arr == VArr::S4 {
-                        self.vbin(VecBinOp::Faddp, arr, s1, s1)
-                    } else {
-                        s1
-                    }
-                } else if arr == VArr::D2 {
-                    let p = self.vbin(VecBinOp::Addp, VArr::D2, rv, rv);
-                    self.vumov(ElemSize::D, p, 0)
-                } else {
-                    let s = self.vacross(VecAcrossOp::Addv, arr, rv);
-                    self.vumov(elem, s, 0)
-                }
-            }
-            Opcode::VecReduceMin | Opcode::VecReduceMax => {
-                if lane.is_float() {
-                    let fop = if op == Opcode::VecReduceMin {
-                        VecBinOp::Fminnm
-                    } else {
-                        VecBinOp::Fmaxnm
-                    };
-                    let hi = self.vext(rv, rv, 8);
-                    let m1 = self.vbin(fop, arr, rv, hi);
-                    if arr == VArr::S4 {
-                        let hi2 = self.vext(m1, m1, 4);
-                        self.vbin(fop, arr, m1, hi2)
-                    } else {
-                        m1
-                    }
-                } else if arr == VArr::D2 {
-                    let l0 = self.vumov(ElemSize::D, rv, 0);
-                    let l1 = self.vumov(ElemSize::D, rv, 1);
-                    self.real(|o| A64Inst::cmp(Size::X, o.ug(l0), o.ug(l1)));
-                    let cond = if op == Opcode::VecReduceMin {
-                        Cond::Lt
-                    } else {
-                        Cond::Gt
-                    };
-                    let out = self.new_g();
-                    self.real(|o| {
-                        A64Inst::csel(
-                            crate::enc::CondSelOp::Csel,
-                            Size::X,
-                            o.dg(out),
-                            o.ug(l0),
-                            o.ug(l1),
-                            cond,
-                        )
-                    });
-                    out
-                } else {
-                    let aop = if op == Opcode::VecReduceMin {
-                        VecAcrossOp::Sminv
-                    } else {
-                        VecAcrossOp::Smaxv
-                    };
-                    let s = self.vacross(aop, arr, rv);
-                    self.vumov(elem, s, 0)
-                }
-            }
-            Opcode::VecReduceUMin | Opcode::VecReduceUMax => {
-                if arr == VArr::D2 {
-                    let l0 = self.vumov(ElemSize::D, rv, 0);
-                    let l1 = self.vumov(ElemSize::D, rv, 1);
-                    self.real(|o| A64Inst::cmp(Size::X, o.ug(l0), o.ug(l1)));
-                    let cond = if op == Opcode::VecReduceUMin {
-                        Cond::Lo
-                    } else {
-                        Cond::Hi
-                    };
-                    let out = self.new_g();
-                    self.real(|o| {
-                        A64Inst::csel(
-                            crate::enc::CondSelOp::Csel,
-                            Size::X,
-                            o.dg(out),
-                            o.ug(l0),
-                            o.ug(l1),
-                            cond,
-                        )
-                    });
-                    out
-                } else {
-                    let aop = if op == Opcode::VecReduceUMin {
-                        VecAcrossOp::Uminv
-                    } else {
-                        VecAcrossOp::Umaxv
-                    };
-                    let s = self.vacross(aop, arr, rv);
-                    self.vumov(elem, s, 0)
-                }
-            }
-            Opcode::VecReduceAnd | Opcode::VecReduceOr | Opcode::VecReduceXor => {
-                let bop = match op {
-                    Opcode::VecReduceAnd => VecBinOp::And,
-                    Opcode::VecReduceOr => VecBinOp::Orr,
-                    _ => VecBinOp::Eor,
-                };
-                let mut cur = rv;
-                let hi8 = self.vext(cur, cur, 8);
-                cur = self.vbin(bop, VArr::B16, cur, hi8);
-                if matches!(arr, VArr::S4 | VArr::H8 | VArr::B16) {
-                    let hi4 = self.vext(cur, cur, 4);
-                    cur = self.vbin(bop, VArr::B16, cur, hi4);
-                }
-                if matches!(arr, VArr::H8 | VArr::B16) {
-                    let hi2 = self.vext(cur, cur, 2);
-                    cur = self.vbin(bop, VArr::B16, cur, hi2);
-                }
-                if arr == VArr::B16 {
-                    let hi1 = self.vext(cur, cur, 1);
-                    cur = self.vbin(bop, VArr::B16, cur, hi1);
-                }
-                self.vumov(elem, cur, 0)
-            }
-            _ => {
-                return Err(CodegenError::unsupported(&format!(
-                    "SIMD {}",
-                    op.as_str()
-                )));
-            }
-        };
-        self.set1(res, d);
-        Ok(())
-    }
-
-    // --------------------------------------------------- DotProd (sdot/udot)
-
-    pub(crate) fn lower_vec_dot(
-        &mut self,
-        signed: bool,
-        ops: &[u32],
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        let (_, _, _, _, chunks) = vec_neon_info(self.ty(res))?;
-        let (acc_opt, a, b) = match ops {
-            [a, b] => (None, ValueId::new(*a), ValueId::new(*b)),
-            [acc, a, b] => (
-                Some(ValueId::new(*acc)),
-                ValueId::new(*a),
-                ValueId::new(*b),
-            ),
-            _ => {
-                return Err(CodegenError::new(
-                    "wz-arm64: malformed VecSDot/VecUDot operand count".into(),
-                ));
-            }
-        };
-        let _ = vec_neon_info(self.ty(a))?;
-        let ras = self.regs(a)?;
-        let rbs = self.regs(b)?;
-        let raccs = match acc_opt {
-            Some(acc) => Some(self.regs(acc)?),
-            None => None,
-        };
-        let mut outs = Vec::with_capacity(chunks);
-        for c in 0..chunks {
-            let ra = ras[c];
-            let rb = rbs[c];
-            if self.features.dotprod {
-                let racc = match &raccs {
-                    Some(v) => v[c],
-                    None => self.vzero(),
-                };
-                let d = self.new_f();
-                let mut o = OpList::default();
-                let kacc = o.raw(Operand::Use(racc, Constraint::AnyReg));
-                let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(kacc))));
-                let rn = o.uv(ra);
-                let rm = o.uv(rb);
-                self.emit(
-                    MKind::Real(A64Inst::vec(
-                        if signed {
-                            VecBinOp::Sdot
-                        } else {
-                            VecBinOp::Udot
-                        },
-                        VArr::S4,
-                        PhysVReg::new(kd),
-                        rn,
-                        rm,
-                    )),
-                    o,
-                );
-                outs.push(d);
-                continue;
-            }
-
-            let widen = if signed {
-                VecShiftOp::Sshll
-            } else {
-                VecShiftOp::Ushll
-            };
-            let a_lo = self.vshift_imm(widen, VArr::B8, ra, 0);
-            let a_hi = self.vshift_imm(widen, VArr::B16, ra, 0);
-            let b_lo = self.vshift_imm(widen, VArr::B8, rb, 0);
-            let b_hi = self.vshift_imm(widen, VArr::B16, rb, 0);
-
-            let p_lo = self.vbin(VecBinOp::Mul, VArr::H8, a_lo, b_lo);
-            let p_hi = self.vbin(VecBinOp::Mul, VArr::H8, a_hi, b_hi);
-
-            let w0 = self.vshift_imm(widen, VArr::H4, p_lo, 0);
-            let w1 = self.vshift_imm(widen, VArr::H8, p_lo, 0);
-            let w2 = self.vshift_imm(widen, VArr::H4, p_hi, 0);
-            let w3 = self.vshift_imm(widen, VArr::H8, p_hi, 0);
-
-            let s01 = self.vbin(VecBinOp::Addp, VArr::S4, w0, w1);
-            let s23 = self.vbin(VecBinOp::Addp, VArr::S4, w2, w3);
-            let dot = self.vbin(VecBinOp::Addp, VArr::S4, s01, s23);
-
-            let out = match &raccs {
-                Some(v) => self.vbin(VecBinOp::Add, VArr::S4, v[c], dot),
-                None => dot,
-            };
-            outs.push(out);
-        }
-        self.set(res, outs);
-        Ok(())
-    }
-
-    pub(crate) fn lower_vec_sad_zero(
-        &mut self,
-        ops: &[u32],
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        let (_, _, _, _, chunks) = vec_neon_info(self.ty(res))?;
-        let (acc_opt, x) = match ops {
-            [x] => (None, ValueId::new(*x)),
-            [acc, x] => (Some(ValueId::new(*acc)), ValueId::new(*x)),
-            _ => {
-                return Err(CodegenError::new(
-                    "wz-arm64: malformed VecSadZero operand count".into(),
-                ));
-            }
-        };
-        let _ = vec_neon_info(self.ty(x))?;
-        let rxs = self.regs(x)?;
-        let raccs = match acc_opt {
-            Some(acc) => Some(self.regs(acc)?),
-            None => None,
-        };
-        let mut outs = Vec::with_capacity(chunks);
-        for c in 0..chunks {
-            let rx = rxs[c];
-            // Widen 16×u8 -> 8×u16 -> pairwise add to 8×u16 -> 4×u32 -> 2×u64.
-            let lo_h = self.vshift_imm(VecShiftOp::Ushll, VArr::B8, rx, 0);
-            let hi_h = self.vshift_imm(VecShiftOp::Ushll, VArr::B16, rx, 0);
-            let s_h = self.vbin(VecBinOp::Addp, VArr::H8, lo_h, hi_h);
-            let w0 = self.vshift_imm(VecShiftOp::Ushll, VArr::H4, s_h, 0);
-            let w1 = self.vshift_imm(VecShiftOp::Ushll, VArr::H8, s_h, 0);
-            let s_s = self.vbin(VecBinOp::Addp, VArr::S4, w0, w1);
-            let q0 = self.vshift_imm(VecShiftOp::Ushll, VArr::S2, s_s, 0);
-            let q1 = self.vshift_imm(VecShiftOp::Ushll, VArr::S4, s_s, 0);
-            let sad = self.vbin(VecBinOp::Addp, VArr::D2, q0, q1);
-            let out = match &raccs {
-                Some(v) => self.vbin(VecBinOp::Add, VArr::D2, v[c], sad),
-                None => sad,
-            };
-            outs.push(out);
-        }
-        self.set(res, outs);
-        Ok(())
-    }
-
-    // --------------------------------------------------- Movemask (exact + shrn)
-
-    /// Emits the fast 4-bit-per-lane `shrn` nibble extraction for a `v16i8`
-    /// `0x00`/`0xFF` comparison mask:
-    /// `shrn vT.8b, vMask.8h, #4; fmov xD, dT`.
-    pub(crate) fn emit_shrn_movemask_x(&mut self, vmask: ValueId) -> Result<VReg, CodegenError> {
-        let rm = self.reg(vmask)?;
-        let t = self.vshift_imm(VecShiftOp::Shrn, VArr::B8, rm, 4);
-        let x = self.new_g();
-        self.real(|o| A64Inst::FmovToGpr {
-            size: FpSize::D,
-            int_size: Size::X,
-            rd: o.dg(x),
-            rn: o.uv(t),
-        });
-        Ok(x)
-    }
-
-    fn emit_v128_movemask_chunk(
-        &mut self,
-        arr: VArr,
-        lane: LaneType,
-        rv: VReg,
-        already_full_mask: bool,
-    ) -> VReg {
-        let sign_filled = if already_full_mask {
-            rv
-        } else {
-            let shift = (lane.bits() - 1) as u8;
-            self.vshift_imm(VecShiftOp::Sshr, arr, rv, shift)
-        };
-        match arr {
-            VArr::B16 => {
-                let weights = self.vconst([
-                    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
-                ]);
-                let masked = self.vbin(VecBinOp::And, VArr::B16, sign_filled, weights);
-                let p1 = self.vbin(VecBinOp::Addp, VArr::B16, masked, masked);
-                let p2 = self.vbin(VecBinOp::Addp, VArr::B16, p1, p1);
-                let p3 = self.vbin(VecBinOp::Addp, VArr::B16, p2, p2);
-                self.vumov(ElemSize::H, p3, 0)
-            }
-            VArr::H8 => {
-                let mut wb = [0u8; 16];
-                for i in 0..8usize {
-                    let w = (1u16 << i).to_le_bytes();
-                    wb[i * 2..i * 2 + 2].copy_from_slice(&w);
-                }
-                let weights = self.vconst(wb);
-                let masked = self.vbin(VecBinOp::And, VArr::B16, sign_filled, weights);
-                let sum = self.vacross(VecAcrossOp::Addv, VArr::H8, masked);
-                self.vumov(ElemSize::H, sum, 0)
-            }
-            VArr::S4 => {
-                let mut wb = [0u8; 16];
-                for i in 0..4usize {
-                    let w = (1u32 << i).to_le_bytes();
-                    wb[i * 4..i * 4 + 4].copy_from_slice(&w);
-                }
-                let weights = self.vconst(wb);
-                let masked = self.vbin(VecBinOp::And, VArr::B16, sign_filled, weights);
-                let sum = self.vacross(VecAcrossOp::Addv, VArr::S4, masked);
-                self.vumov(ElemSize::S, sum, 0)
-            }
-            VArr::D2 => {
-                let mut wb = [0u8; 16];
-                wb[0..8].copy_from_slice(&1u64.to_le_bytes());
-                wb[8..16].copy_from_slice(&2u64.to_le_bytes());
-                let weights = self.vconst(wb);
-                let masked = self.vbin(VecBinOp::And, VArr::B16, sign_filled, weights);
-                let sum = self.vbin(VecBinOp::Addp, VArr::D2, masked, masked);
-                self.vumov(ElemSize::D, sum, 0)
-            }
-            _ => unreachable!("vec_neon_info only returns B16/H8/S4/D2"),
-        }
-    }
-
-    pub(crate) fn lower_vec_movemask(
-        &mut self,
-        vec: ValueId,
-        res: ValueId,
-    ) -> Result<(), CodegenError> {
-        if self.is_shrn_movemask_val(res) {
-            let x = self.emit_shrn_movemask_x(vec)?;
-            self.set1(res, x);
-            return Ok(());
-        }
-        let (arr, lane, total_lanes, chunk_lanes, chunks) = vec_neon_info(self.ty(vec))?;
-        let rvs = self.regs(vec)?;
-        let already_full_mask = is_vec_cmp_mask(self, vec);
-        let mut acc = self.emit_v128_movemask_chunk(arr, lane, rvs[0], already_full_mask);
-        for (c, &rv) in rvs.iter().take(chunks).enumerate().skip(1) {
-            let cm = self.emit_v128_movemask_chunk(arr, lane, rv, already_full_mask);
-            let next = self.new_g();
-            let shift = (c as u8) * chunk_lanes;
-            self.real(|o| A64Inst::LogicalShifted {
-                op: LogicOp::Orr,
-                size: Size::X,
-                rd: o.dg(next),
-                rn: o.ug(acc),
-                rm: o.ug(cm),
-                shift: Shift::Lsl,
-                amount: shift,
-            });
-            acc = next;
-        }
-        let dst_bits = super::int_bits(self.ty(res)).unwrap_or(64);
-        // Each chunk's `umov`/`fmov` already zero-extends into all 64 bits and multi-chunk
-        // `orr x` shifts preserve upper zeros above `total_lanes`.
-        let out = if dst_bits >= total_lanes {
-            acc
-        } else {
-            self.zext_from(acc, dst_bits)
-        };
-        self.set1(res, out);
-        Ok(())
-    }
 }
+
+#[path = "simd_perm.rs"]
+mod simd_perm;
 
 #[cfg(test)]
-mod tests {
-    use wz_ir::{CallingConv, FunctionBuilder, FunctionMeta, InstFlags, Module, Opcode, Signature, TypeId};
-    use wz_target::{OptLevel, TargetSpec};
-
-    use crate::ModuleCtx;
-    use crate::enc::{A64Inst, FpSize, FpUnaryOp, SymRef, VArr, VReg as PhysVReg, VecShiftOp, encode};
-
-    fn compile_words(m: &Module) -> Vec<u32> {
-        let ctx = ModuleCtx {
-            func_syms: &[SymRef(0)],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 1,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let compiled =
-            crate::compile_module_with_opt(m, &ctx, OptLevel::Default).expect("compile simd test");
-        compiled.functions[0]
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect()
-    }
-
-    #[test]
-    fn low64_packed_shift_emits_ushr_2s_and_insert_lane0_uses_fmov_d() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-
-        // 1. `lshr(a, bitcast(vec_insert(zero, 0x0000_0009_0000_0009, 0), v4i32))`
-        //    with `wrap_v128_low64` consumer emits `ushr.2s #9` (no GPR mov / fmov / neg / ushl).
-        let mut m1 = Module::new(target);
-        let fid1 = m1.define_function(
-            "low64_ushr_2s",
-            Signature::new(vec![TypeId::V128_I32], vec![TypeId::I64], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m1.defined_func_mut(fid1).unwrap();
-            let b0 = f.create_block();
-            let a = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(b0);
-            let z = fb.const_vec(TypeId::V128_I64, &[0u8; 16]);
-            let sh = fb.const_int(TypeId::I64, 0x0000_0009_0000_0009);
-            let packed = fb.vec_insert_lane(z, 0, sh);
-            let sh_vec = fb.cast(Opcode::Bitcast, packed, TypeId::V128_I32);
-            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
-            let as_i64 = fb.cast(Opcode::Bitcast, shifted, TypeId::V128_I64);
-            let out = fb.vec_extract_lane(as_i64, 0);
-            fb.ret(&[out]);
-        }
-        let ws1 = compile_words(&m1);
-        let ushr_2s_9_mask = encode(&A64Inst::VecShiftImm {
-            op: VecShiftOp::Ushr,
-            arr: VArr::S2,
-            rd: PhysVReg::new(0),
-            rn: PhysVReg::new(0),
-            shift: 9,
-        }) & 0xFFFF_FC00;
-        assert!(
-            ws1.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_2s_9_mask),
-            "expected ushr.2s #9 for packed low-64 shift: {ws1:#x?}"
-        );
-
-        // 2. Negative guard: full 128-bit return value with non-zero-proven upper 64 bits
-        //    must NOT emit `ushr.2s` or `ushr.4s`.
-        let mut m2 = Module::new(target);
-        let fid2 = m2.define_function(
-            "low64_ushr_full_used",
-            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m2.defined_func_mut(fid2).unwrap();
-            let b0 = f.create_block();
-            let a = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(b0);
-            let z = fb.const_vec(TypeId::V128_I64, &[0u8; 16]);
-            let sh = fb.const_int(TypeId::I64, 0x0000_0009_0000_0009);
-            let packed = fb.vec_insert_lane(z, 0, sh);
-            let sh_vec = fb.cast(Opcode::Bitcast, packed, TypeId::V128_I32);
-            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
-            fb.ret(&[shifted]);
-        }
-        let ws2 = compile_words(&m2);
-        let ushr_4s_9_mask = encode(&A64Inst::VecShiftImm {
-            op: VecShiftOp::Ushr,
-            arr: VArr::S4,
-            rd: PhysVReg::new(0),
-            rn: PhysVReg::new(0),
-            shift: 9,
-        }) & 0xFFFF_FC00;
-        assert!(
-            !ws2.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_2s_9_mask
-                || (w & 0xFFFF_FC00) == ushr_4s_9_mask),
-            "full 128-bit return must not fold high-64-zero shift to ushr.2s/4s: {ws2:#x?}"
-        );
-
-        // 3. `vec_insert(zero, vec_extract(bitcast(v, v2i64), 0), 0)` emits single FP-to-FP
-        //    `fmov d, d` (no cross-bank `fmov x, d` / `fmov d, x`).
-        let mut m3 = Module::new(target);
-        let fid3 = m3.define_function(
-            "insert_lane0_fmov_d",
-            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I64], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m3.defined_func_mut(fid3).unwrap();
-            let b0 = f.create_block();
-            let v = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(b0);
-            let z = fb.const_vec(TypeId::V128_I64, &[0u8; 16]);
-            let v64 = fb.cast(Opcode::Bitcast, v, TypeId::V128_I64);
-            let lo = fb.vec_extract_lane(v64, 0);
-            let out = fb.vec_insert_lane(z, 0, lo);
-            fb.ret(&[out]);
-        }
-        let ws3 = compile_words(&m3);
-        let fmov_d_mask = encode(&A64Inst::FpUnary {
-            op: FpUnaryOp::Fmov,
-            size: FpSize::D,
-            rd: PhysVReg::new(0),
-            rn: PhysVReg::new(0),
-        }) & 0xFFFF_FC00;
-        let fmov_x_d_mask = encode(&A64Inst::FmovToGpr {
-            size: FpSize::D,
-            int_size: crate::enc::Size::X,
-            rd: crate::enc::Gpr::new(0),
-            rn: PhysVReg::new(0),
-        }) & 0xFFFF_FC00;
-        assert!(
-            ws3.iter().any(|&w| (w & 0xFFFF_FC00) == fmov_d_mask),
-            "expected FP-to-FP fmov d, d: {ws3:#x?}"
-        );
-        assert!(
-            !ws3.iter().any(|&w| (w & 0xFFFF_FC00) == fmov_x_d_mask),
-            "must not emit cross-bank fmov x, d: {ws3:#x?}"
-        );
-
-        // 4. Regression guard: `Bitcast(VecSplat(i64 0x0000_0002_0000_0001, v2i64), v4i32)`
-        //    has non-uniform i32 lanes `[1, 2, 1, 2]` and must NOT fold to immediate `ushr.4s #1`.
-        let mut m4 = Module::new(target);
-        let fid4 = m4.define_function(
-            "nonuniform_bitcast_splat_shift",
-            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m4.defined_func_mut(fid4).unwrap();
-            let b0 = f.create_block();
-            let a = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(b0);
-            let k = fb.const_int(TypeId::I64, 0x0000_0002_0000_0001);
-            let sp = fb.vec_splat(k, TypeId::V128_I64);
-            let sh_vec = fb.cast(Opcode::Bitcast, sp, TypeId::V128_I32);
-            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
-            fb.ret(&[shifted]);
-        }
-        let ws4 = compile_words(&m4);
-        let ushr_4s_1_mask = encode(&A64Inst::VecShiftImm {
-            op: VecShiftOp::Ushr,
-            arr: VArr::S4,
-            rd: PhysVReg::new(0),
-            rn: PhysVReg::new(0),
-            shift: 1,
-        }) & 0xFFFF_FC00;
-        assert!(
-            !ws4.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_4s_1_mask),
-            "non-uniform Bitcast(VecSplat) must not fold to ushr.4s #1: {ws4:#x?}"
-        );
-
-        // 5. Positive case: uniform `Bitcast(VecSplat(i64 0x0000_0009_0000_0009, v2i64), v4i32)`
-        //    has uniform i32 lanes `[9, 9, 9, 9]` and folds to immediate `ushr.4s #9`.
-        let mut m5 = Module::new(target);
-        let fid5 = m5.define_function(
-            "uniform_bitcast_splat_shift",
-            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::Aapcs64),
-            Some(FunctionMeta::new(target.features)),
-        );
-        {
-            let f = m5.defined_func_mut(fid5).unwrap();
-            let b0 = f.create_block();
-            let a = f.params[0];
-            let mut fb = FunctionBuilder::new(f);
-            fb.switch_to_block(b0);
-            let k = fb.const_int(TypeId::I64, 0x0000_0009_0000_0009);
-            let sp = fb.vec_splat(k, TypeId::V128_I64);
-            let sh_vec = fb.cast(Opcode::Bitcast, sp, TypeId::V128_I32);
-            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
-            fb.ret(&[shifted]);
-        }
-        let ws5 = compile_words(&m5);
-        assert!(
-            ws5.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_4s_9_mask),
-            "uniform Bitcast(VecSplat) should fold to ushr.4s #9: {ws5:#x?}"
-        );
-    }
-}
+#[path = "simd_tests.rs"]
+mod tests;

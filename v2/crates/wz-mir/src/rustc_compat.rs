@@ -3,21 +3,164 @@
 //! All `rustc_*` enum translations into `wz-target` and `wz-ir` live here so
 //! future nightly bumps touch a single boundary.
 
-use rustc_abi::{CanonAbi, X86Call};
+use std::path::PathBuf;
+
+use rustc_abi::{Align, CanonAbi, X86Call};
 use rustc_attr_ir::Linkage as RustcLinkage;
 use rustc_codegen_ssa::common::{AtomicRmwBinOp, IntPredicate, RealPredicate};
+use rustc_codegen_ssa::{CompiledModule, ModuleKind};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
 use rustc_middle::mono::Visibility as RustcVisibility;
-use rustc_middle::ty::AtomicOrdering;
+use rustc_middle::ty::{self, AtomicOrdering, TyCtxt};
 use rustc_session::Session;
 use rustc_session::config::OptLevel as RustcOptLevel;
 use rustc_span::Symbol;
-use rustc_structures::CrateType;
+#[cfg(wz_has_rustc_structures)]
+pub use rustc_structures::CrateType;
+#[cfg(not(wz_has_rustc_structures))]
+pub use rustc_session::config::CrateType;
+#[cfg(wz_has_codegen_backend_init)]
+pub type BackendInitSession = rustc_session::EarlySession;
+#[cfg(not(wz_has_codegen_backend_init))]
+pub type BackendInitSession = rustc_session::Session;
+#[cfg(wz_has_borrowed_incr_comp)]
+pub type ThinLtoIncrCompSession = rustc_session::BorrowedIncrCompSession;
+#[cfg(not(wz_has_borrowed_incr_comp))]
+pub type ThinLtoIncrCompSession = rustc_session::IncrCompSession;
 use rustc_target::spec::{Arch as RustcArch, Env as RustcEnv, Os as RustcOs, Target};
 use wz_ir::{AtomicOrder, AtomicRmwOp, FCmpPred, ICmpPred, Linkage, Visibility};
 use wz_target::{
-    Abi, Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, Os, TargetSpec, X86_64Features,
+    Abi, Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, Os, TargetSpec, WasmFeatures,
+    X86_64Features,
 };
+
+/// 4-byte alignment constant portable across `rustc 1.99..1.102+` (`Align::FOUR` was added in 1.101).
+pub const ALIGN_4: Align = match Align::from_bytes(4) {
+    Ok(a) => a,
+    Err(_) => panic!("4 is a valid alignment"),
+};
+
+/// Normalizes `layout.align` (`Align` on 1.101+, `AbiAlign` on 1.99–1.100) to `Align`.
+#[cfg(wz_rustc_1_101_plus)]
+#[inline]
+pub const fn layout_align(align: Align) -> Align {
+    align
+}
+
+/// Normalizes `layout.align` (`AbiAlign` on 1.99–1.100) to `Align`.
+#[cfg(not(wz_rustc_1_101_plus))]
+#[inline]
+pub const fn layout_align(align: rustc_abi::AbiAlign) -> Align {
+    align.abi
+}
+
+/// Extracts a scalar leaf integer from a `ty::Const` across `1.99..1.102+`.
+pub fn const_try_to_leaf<'tcx>(c: ty::Const<'tcx>) -> Option<ty::ScalarInt> {
+    #[cfg(wz_rustc_1_101_plus)]
+    {
+        c.try_to_value().map(|vt| vt.to_leaf())
+    }
+    #[cfg(not(wz_rustc_1_101_plus))]
+    {
+        match c.kind() {
+            ty::ConstKind::Value(v) => v.try_to_leaf(),
+            _ => None,
+        }
+    }
+}
+
+/// Extracts a branch slice from a `ty::Const` across `1.99..1.102+`.
+pub fn const_to_branch<'tcx>(c: ty::Const<'tcx>) -> &'tcx [ty::Const<'tcx>] {
+    #[cfg(wz_rustc_1_101_plus)]
+    {
+        c.to_branch()
+    }
+    #[cfg(not(wz_rustc_1_101_plus))]
+    {
+        match c.kind() {
+            ty::ConstKind::Value(v) => v.to_branch(),
+            other => panic!("expected ConstKind::Value for to_branch, got {other:?}"),
+        }
+    }
+}
+
+/// Extracts a `Vec<u32>` from a const-generic array/valtree across `1.99..1.102+`.
+pub fn const_try_to_u32_branch<'tcx>(c: ty::Const<'tcx>) -> Option<Vec<u32>> {
+    #[cfg(wz_rustc_1_101_plus)]
+    {
+        let valtree = c.try_to_value()?;
+        let branch = valtree.to_branch();
+        Some(branch.iter().map(|leaf| leaf.to_leaf().to_u32()).collect())
+    }
+    #[cfg(not(wz_rustc_1_101_plus))]
+    {
+        match c.kind() {
+            ty::ConstKind::Value(v) => {
+                let branch = v.try_to_branch()?;
+                let mut out = Vec::with_capacity(branch.len());
+                for elem in branch {
+                    let leaf = const_try_to_leaf(*elem)?;
+                    out.push(leaf.to_u32());
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Extracts a `usize` value from a `ty::Const` across `1.99..1.102+`.
+pub fn const_try_to_target_usize<'tcx>(c: ty::Const<'tcx>, tcx: TyCtxt<'tcx>) -> Option<u64> {
+    #[cfg(wz_rustc_1_101_plus)]
+    {
+        c.try_to_target_usize(tcx)
+    }
+    #[cfg(not(wz_rustc_1_101_plus))]
+    {
+        match c.kind() {
+            ty::ConstKind::Value(v) => v.try_to_target_usize(tcx),
+            _ => None,
+        }
+    }
+}
+
+/// Constructs a `CompiledModule` across `1.99..1.102+` (1.99 includes `links_from_incr_cache`).
+#[allow(clippy::too_many_arguments)]
+pub fn make_compiled_module(
+    name: String,
+    kind: ModuleKind,
+    object: Option<PathBuf>,
+    dwarf_object: Option<PathBuf>,
+    bytecode: Option<PathBuf>,
+    assembly: Option<PathBuf>,
+    llvm_ir: Option<PathBuf>,
+) -> CompiledModule {
+    CompiledModule {
+        name,
+        kind,
+        object,
+        dwarf_object,
+        bytecode,
+        assembly,
+        llvm_ir,
+        global_asm_object: None,
+        #[cfg(wz_rustc_1_99)]
+        links_from_incr_cache: Vec::new(),
+    }
+}
+
+/// Returns the recommended codegen worker stack size across `1.99..1.102+`.
+pub fn recommended_stack_size(sess: &Session) -> usize {
+    #[cfg(wz_rustc_1_101_plus)]
+    {
+        sess.opts.recommended_stack_size
+    }
+    #[cfg(not(wz_rustc_1_101_plus))]
+    {
+        let _ = sess;
+        8 * 1024 * 1024
+    }
+}
 
 /// Returns the names of every crate type in `crate_types` other than `rlib`
 /// (`rustc_structures::CrateType` is not re-exported by `rustc_session` on this
@@ -30,44 +173,34 @@ pub fn non_rlib_crate_types(crate_types: &[CrateType]) -> Vec<String> {
         .collect()
 }
 
-/// Builds the `TargetMachineFactoryFn` for [`crate::driver::WzCodegenBackend`],
-/// shared across the 2-arg (`>= 1.102`) and 3-arg (`1.101`) `WriteBackendMethods`
-/// trait signatures.
-pub(crate) fn make_target_machine_factory(
-    backend: &crate::driver::WzCodegenBackend,
-    sess: &Session,
-) -> rustc_codegen_ssa::back::write::TargetMachineFactoryFn<crate::driver::WzCodegenBackend> {
-    let is_pure_rlib = !sess.opts.test
-        && !sess.opts.crate_types.is_empty()
-        && non_rlib_crate_types(&sess.opts.crate_types).is_empty();
-    let tm = backend.make_target_machine_for_crate(sess, is_pure_rlib);
-    std::sync::Arc::new(
-        move |_dcx: rustc_errors::DiagCtxtHandle<'_>,
-              _cfg: rustc_codegen_ssa::back::write::TargetMachineFactoryConfig| {
-            tm.clone()
-        },
-    )
-}
-
 /// Invokes `<WzCodegenBackend as WriteBackendMethods>::target_machine_factory`
-/// across both `rustc 1.101` (3-arg) and `rustc >= 1.102` (2-arg).
+/// across the supported two-, three- and four-argument signatures.
 pub(crate) fn invoke_target_machine_factory(
     backend: &crate::driver::WzCodegenBackend,
     sess: &Session,
 ) -> rustc_codegen_ssa::back::write::TargetMachineFactoryFn<crate::driver::WzCodegenBackend> {
     use rustc_codegen_ssa::traits::WriteBackendMethods;
-    #[cfg(wz_rustc_ge_1_102)]
+    #[cfg(wz_rustc_1_102_plus)]
     {
         <crate::driver::WzCodegenBackend as WriteBackendMethods>::target_machine_factory(
             backend, sess,
         )
     }
-    #[cfg(not(wz_rustc_ge_1_102))]
+    #[cfg(any(wz_rustc_1_100, wz_rustc_1_101))]
     {
         <crate::driver::WzCodegenBackend as WriteBackendMethods>::target_machine_factory(
             backend,
             sess,
             sess.opts.optimize,
+        )
+    }
+    #[cfg(wz_rustc_1_99)]
+    {
+        <crate::driver::WzCodegenBackend as WriteBackendMethods>::target_machine_factory(
+            backend,
+            sess,
+            sess.opts.optimize,
+            &[],
         )
     }
 }
@@ -77,8 +210,11 @@ pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
     let arch = match target.arch {
         RustcArch::AArch64 => Arch::AArch64,
         RustcArch::X86_64 => Arch::X86_64,
+        RustcArch::Wasm32 => Arch::Wasm32,
         _ => {
-            if target.pointer_width == 64 && target.llvm_target.starts_with("aarch64") {
+            if target.pointer_width == 32 && target.llvm_target.starts_with("wasm32") {
+                Arch::Wasm32
+            } else if target.pointer_width == 64 && target.llvm_target.starts_with("aarch64") {
                 Arch::AArch64
             } else {
                 Arch::X86_64
@@ -90,11 +226,20 @@ pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
             Os::MacOs
         }
         RustcOs::Windows => Os::Windows,
-        _ => Os::Linux,
+        RustcOs::Wasi => Os::Wasi,
+        RustcOs::Unknown if arch == Arch::Wasm32 => Os::Unknown,
+        _ => {
+            if arch == Arch::Wasm32 {
+                Os::Unknown
+            } else {
+                Os::Linux
+            }
+        }
     };
     let abi = match os {
-        Os::MacOs => Abi::Default,
+        Os::MacOs | Os::Unknown => Abi::Default,
         Os::Windows => Abi::Msvc,
+        Os::Wasi => Abi::WasiP1,
         Os::Linux => match target.env {
             RustcEnv::Musl => Abi::Musl,
             _ => Abi::Gnu,
@@ -125,9 +270,12 @@ pub fn target_spec_from_cgcx(
 ) -> TargetSpec {
     let arch = match arch_name {
         "aarch64" | "arm64" => Arch::AArch64,
+        "wasm32" => Arch::Wasm32,
         _ => Arch::X86_64,
     };
-    let (os, abi) = if is_like_darwin {
+    let (os, abi) = if arch == Arch::Wasm32 {
+        (Os::Unknown, Abi::Default)
+    } else if is_like_darwin {
         (Os::MacOs, Abi::Default)
     } else if is_pe_coff {
         (Os::Windows, Abi::Msvc)
@@ -147,6 +295,31 @@ pub fn opt_level_from_rustc(opt: RustcOptLevel) -> OptLevel {
         RustcOptLevel::Aggressive => OptLevel::Aggressive,
         RustcOptLevel::Size => OptLevel::Size,
         RustcOptLevel::SizeMin => OptLevel::MinSize,
+    }
+}
+
+/// Translates a per-function `#[optimize(speed|size|none)]` attribute against `sess_opt`.
+pub fn opt_level_from_attr(
+    sess_opt: OptLevel,
+    attr: rustc_attr_ir::OptimizeAttr,
+) -> OptLevel {
+    match attr {
+        rustc_attr_ir::OptimizeAttr::Default => sess_opt,
+        rustc_attr_ir::OptimizeAttr::Speed => OptLevel::Aggressive,
+        rustc_attr_ir::OptimizeAttr::Size => OptLevel::Size,
+        rustc_attr_ir::OptimizeAttr::DoNotOptimize => OptLevel::None,
+    }
+}
+
+/// Computes the effective per-function [`OptLevel`] by overlaying `#[optimize(...)]`
+/// from `fn_attrs` onto the session optimization level `sess_opt`.
+pub fn effective_fn_opt_level(
+    sess_opt: OptLevel,
+    fn_attrs: Option<&CodegenFnAttrs>,
+) -> OptLevel {
+    match fn_attrs {
+        Some(attrs) => opt_level_from_attr(sess_opt, attrs.optimize),
+        None => sess_opt,
     }
 }
 
@@ -276,14 +449,19 @@ pub fn cpu_features_from_symbols<'a>(
                         "avx" => clear_avx_dependents(&mut f),
                         "avx2" => {
                             f.avx2 = false;
+                            f.avx_vnni = false;
                             clear_avx512_dependents(&mut f);
                         }
+                        "avxvnni" | "avx_vnni" => f.avx_vnni = false,
                         "fma" => f.fma = false,
                         "avx512f" => clear_avx512_dependents(&mut f),
                         "avx512bw" => f.avx512bw = false,
                         "avx512dq" => f.avx512dq = false,
                         "avx512vl" => f.avx512vl = false,
                         "avx512vbmi" => f.avx512vbmi = false,
+                        "avx512vbmi2" => f.avx512_vbmi2 = false,
+                        "avx512vnni" => f.avx512_vnni = false,
+                        "avx512bf16" => f.avx512_bf16 = false,
                         "avx512vpopcntdq" => f.avx512vpopcntdq = false,
                         _ => {}
                     }
@@ -319,6 +497,11 @@ pub fn cpu_features_from_symbols<'a>(
                         enable_avx_prereqs(&mut f);
                         f.avx2 = true;
                     }
+                    "avxvnni" | "avx_vnni" => {
+                        enable_avx_prereqs(&mut f);
+                        f.avx2 = true;
+                        f.avx_vnni = true;
+                    }
                     "fma" => {
                         enable_avx_prereqs(&mut f);
                         f.fma = true;
@@ -342,6 +525,18 @@ pub fn cpu_features_from_symbols<'a>(
                         enable_avx512_prereqs(&mut f);
                         f.avx512vbmi = true;
                     }
+                    "avx512vbmi2" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512_vbmi2 = true;
+                    }
+                    "avx512vnni" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512_vnni = true;
+                    }
+                    "avx512bf16" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512_bf16 = true;
+                    }
                     "avx512vpopcntdq" => {
                         enable_avx512_prereqs(&mut f);
                         f.avx512vpopcntdq = true;
@@ -353,6 +548,40 @@ pub fn cpu_features_from_symbols<'a>(
                 }
             }
             CpuFeatures::X86_64(f)
+        }
+        Arch::Wasm32 => {
+            let mut f = WasmFeatures::baseline();
+            for raw in features {
+                if let Some(neg) = raw.strip_prefix('-') {
+                    match neg {
+                        "simd128" => f.simd128 = false,
+                        "bulk-memory" | "bulk_memory" => f.bulk_memory = false,
+                        "sign-ext" | "sign_ext" => f.sign_ext = false,
+                        "nontrapping-fptoint" | "nontrapping_fptoint" => {
+                            f.nontrapping_fptoint = false
+                        }
+                        "mutable-globals" | "mutable_globals" => f.mutable_globals = false,
+                        "multivalue" => f.multivalue = false,
+                        "reference-types" | "reference_types" => f.reference_types = false,
+                        "tail-call" | "tail_call" => f.tail_call = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                let name = raw.strip_prefix('+').unwrap_or(raw);
+                match name {
+                    "simd128" => f.simd128 = true,
+                    "bulk-memory" | "bulk_memory" => f.bulk_memory = true,
+                    "sign-ext" | "sign_ext" => f.sign_ext = true,
+                    "nontrapping-fptoint" | "nontrapping_fptoint" => f.nontrapping_fptoint = true,
+                    "mutable-globals" | "mutable_globals" => f.mutable_globals = true,
+                    "multivalue" => f.multivalue = true,
+                    "reference-types" | "reference_types" => f.reference_types = true,
+                    "tail-call" | "tail_call" => f.tail_call = true,
+                    _ => {}
+                }
+            }
+            CpuFeatures::Wasm32(f)
         }
     }
 }
@@ -376,6 +605,7 @@ fn enable_avx512_prereqs(f: &mut X86_64Features) {
 fn clear_avx_dependents(f: &mut X86_64Features) {
     f.avx = false;
     f.avx2 = false;
+    f.avx_vnni = false;
     f.fma = false;
     f.f16c = false;
     clear_avx512_dependents(f);
@@ -387,6 +617,9 @@ fn clear_avx512_dependents(f: &mut X86_64Features) {
     f.avx512dq = false;
     f.avx512vl = false;
     f.avx512vbmi = false;
+    f.avx512_vbmi2 = false;
+    f.avx512_vnni = false;
+    f.avx512_bf16 = false;
     f.avx512vpopcntdq = false;
 }
 
@@ -425,6 +658,10 @@ pub fn target_base_has_feature(target: &Target, feature: &str) -> bool {
     match (spec.arch, feature) {
         (Arch::AArch64, "neon" | "fp-armv8") => true,
         (Arch::X86_64, "sse" | "sse2" | "fxsr" | "x87") => true,
+        (
+            Arch::Wasm32,
+            "mutable-globals" | "sign-ext" | "nontrapping-fptoint" | "bulk-memory" | "multivalue",
+        ) => true,
         _ => {
             // Also honor features explicitly listed in `target.options.features` with `+`.
             target
@@ -447,6 +684,8 @@ pub fn linkage_from_rustc(linkage: RustcLinkage) -> Linkage {
         RustcLinkage::WeakAny => Linkage::WeakAny,
         RustcLinkage::WeakODR => Linkage::WeakOdr,
         RustcLinkage::ExternalWeak => Linkage::WeakAny,
+        #[cfg(not(wz_rustc_1_101_plus))]
+        RustcLinkage::Common => Linkage::Common,
     }
 }
 
@@ -526,6 +765,65 @@ pub fn atomic_rmw_op_from_rustc(op: AtomicRmwBinOp) -> AtomicRmwOp {
     }
 }
 
+/// Returns `true` for standard panic / assert / abort / OOM symbol names whose
+/// call blocks should be marked `cold` during MIR lowering.
+pub(crate) fn is_cold_or_panic_symbol(name: &str) -> bool {
+    if name.contains("panic")
+        && (name.contains("panicking")
+            || name.contains("panic_bounds_check")
+            || name.contains("panic_fmt")
+            || name.contains("panic_const")
+            || name.contains("panic_nounwind")
+            || name.contains("panic_in_cleanup")
+            || name.contains("rust_panic")
+            || name == "__rust_start_panic")
+    {
+        return true;
+    }
+    if name.contains("fail")
+        && (name.contains("slice_index_fail")
+            || name.contains("slice_end_index_len_fail")
+            || name.contains("slice_start_index_len_fail")
+            || name.contains("unwrap_failed")
+            || name.contains("expect_failed"))
+    {
+        return true;
+    }
+    name.contains("begin_unwind")
+        || name.contains("capacity_overflow")
+        || name.contains("unreachable_default_msg")
+        || name.contains("drop_slow")
+        || name.contains("handle_alloc_error")
+        || ((name.contains("raw_vec") || name.contains("RawVec")) && name.contains("handle_error"))
+        || matches!(name, "abort" | "_abort")
+}
+
+/// Returns the active working directory of an incremental compilation session across `1.99`–`1.102+`.
+#[inline]
+pub fn tcx_incr_comp_working_dir(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<std::path::PathBuf> {
+    let incr_sess = tcx.incr_comp_session?;
+    #[cfg(wz_rustc_1_100_plus)]
+    {
+        Some(incr_sess.new_session_directory.to_path_buf())
+    }
+    #[cfg(not(wz_rustc_1_100_plus))]
+    {
+        Some(incr_sess.session_directory.to_path_buf())
+    }
+}
+
+/// Invokes the `rustc_driver` compiler entrypoint across `1.99`–`1.102+`.
+#[inline]
+pub fn run_rustc_driver_with_callbacks(
+    args: &[String],
+    callbacks: &mut (dyn rustc_driver::Callbacks + Send),
+) {
+    #[cfg(wz_rustc_1_101_plus)]
+    rustc_driver::compiler_entrypoint(args, callbacks);
+    #[cfg(not(wz_rustc_1_101_plus))]
+    rustc_driver::run_compiler(args, callbacks);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +884,30 @@ mod tests {
             panic!("expected AArch64 features");
         };
         assert!(v84.neon && v84.crc && v84.lse && v84.rcpc && !v84.dotprod);
+    }
+
+    #[test]
+    fn effective_fn_opt_level_translates_optimize_attr_variants() {
+        use rustc_attr_ir::OptimizeAttr;
+        for sess in [
+            OptLevel::None,
+            OptLevel::Less,
+            OptLevel::Default,
+            OptLevel::Aggressive,
+            OptLevel::Size,
+            OptLevel::MinSize,
+        ] {
+            assert_eq!(opt_level_from_attr(sess, OptimizeAttr::Default), sess);
+            assert_eq!(
+                opt_level_from_attr(sess, OptimizeAttr::Speed),
+                OptLevel::Aggressive
+            );
+            assert_eq!(opt_level_from_attr(sess, OptimizeAttr::Size), OptLevel::Size);
+            assert_eq!(
+                opt_level_from_attr(sess, OptimizeAttr::DoNotOptimize),
+                OptLevel::None
+            );
+            assert_eq!(effective_fn_opt_level(sess, None), sess);
+        }
     }
 }

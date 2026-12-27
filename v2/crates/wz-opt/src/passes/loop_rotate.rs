@@ -271,6 +271,31 @@ impl FunctionPass for LoopRotatePass {
             }
         }
 
+        // Post-rotation cleanups: fuse final-update + single-pred latch guard blocks and
+        // thread integer reduction Phis through single-pred exit trampolines so downstream
+        // SIMD/reduction retry sees clean bottom-tested single-exit loops.
+        if any_changed || cfg_opt.level == OptLevel::Aggressive {
+            let (cfg_ref, dom_ref, loops_ref) = analyses.cfg_dom_loops(func);
+            let cfg_c = cfg_ref.clone();
+            let dom_c = dom_ref.clone();
+            let loops_c = loops_ref.clone();
+            if fuse_final_update_and_latch_guards(func, &cfg_c, &loops_c) {
+                any_changed = true;
+                func.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+            }
+            let (cfg_ref2, dom_ref2, loops_ref2) = analyses.cfg_dom_loops(func);
+            let cfg_c2 = cfg_ref2.clone();
+            let dom_c2 = dom_ref2.clone();
+            let loops_c2 = loops_ref2.clone();
+            if thread_integer_reductions_through_exits(func, &cfg_c2, &dom_c2, &loops_c2) {
+                any_changed = true;
+                func.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+            }
+            let _ = dom_c;
+        }
+
         if any_changed {
             Ok(PreservedAnalyses::NONE)
         } else {
@@ -279,47 +304,10 @@ impl FunctionPass for LoopRotatePass {
     }
 }
 
-/// A limit read only on entry to the body must be defined even if the
-/// loop is empty. Recognize a wrapping counter from an earlier loop, e.g.
-/// a vector length produced by successive pushes.
-fn defined_loop_limit(func: &Function, limit: ValueId) -> bool {
-    use crate::passes::util::const_int_of;
-    let Some(meta) = func.value_meta(limit) else {
-        return false;
-    };
-    if meta.flags.contains(ValueFlags::NO_UNDEF) || const_int_of(func, limit).is_some() {
-        return true;
-    }
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return false;
-    }
-    let phi = func.insts[meta.def as usize];
-    if phi.op != Opcode::Phi || phi.ops_len != 4 {
-        return false;
-    }
-    let mut initialized = false;
-    for (_, v) in func.phi_incomings(&phi) {
-        if const_int_of(func, v).is_some() {
-            initialized = true;
-            continue;
-        }
-        let Some(src) = func.value_meta(v) else {
-            return false;
-        };
-        if src.flags.contains(ValueFlags::IS_PARAM) {
-            return false;
-        }
-        let step = func.insts[src.def as usize];
-        if step.op != Opcode::Add || step.flags != InstFlags::NONE {
-            return false;
-        }
-        let ops = func.inst_raw_operands(&step);
-        if ops[0] != limit.raw() || const_int_of(func, ValueId::new(ops[1])).is_none() {
-            return false;
-        }
-    }
-    initialized
-}
+#[path = "loop_rotate_ext.rs"]
+mod loop_rotate_ext;
+use loop_rotate_ext::*;
+
 
 /// Combine consecutive tests of the same unsigned induction variable:
 ///   if i >= end { exit } else if i >= len { fail } else { work }

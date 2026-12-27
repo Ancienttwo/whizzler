@@ -111,6 +111,9 @@ pub fn object_bytes(m: &Module) -> Result<Vec<u8>, String> {
             DataSection::Rodata if relocs.is_empty() => SectionKind::Rodata,
             DataSection::Rodata => SectionKind::DataRelRo,
             DataSection::Tls => SectionKind::TlsData,
+            DataSection::InitArray => SectionKind::InitArray,
+            DataSection::PgoCnt => SectionKind::Custom(".wz_pgo_cnt".to_owned()),
+            DataSection::PgoMeta => SectionKind::Custom(".wz_pgo_meta".to_owned()),
             _ => SectionKind::Data,
         };
         let kind = if d.section == DataSection::Tls { SymbolKind::Tls } else { SymbolKind::Data };

@@ -24,6 +24,7 @@ pub(crate) const AREA_CAST_COMPANIONS: &str = "cast-companions";
 pub(crate) const AREA_YIELDS: &str = "yields";
 pub(crate) const AREA_FUSION: &str = "fusion";
 pub(crate) const AREA_MONO: &str = "mono";
+pub(crate) const AREA_PGO: &str = "pgo";
 pub(crate) const AREA_WZ: &str = "wz";
 pub(crate) const AREA_VETO: &str = "veto";
 pub(crate) const AREA_WHOLELIBS: &str = "wholelibs";
@@ -170,6 +171,11 @@ impl Depot {
         self.real_root().join(EDITION_AREA).join(AREA_MONO)
     }
 
+    /// Content-addressed `.wzpgo` profile storage (`<root>/ed1/pgo`).
+    pub fn pgo_dir(&self) -> PathBuf {
+        self.real_root().join(EDITION_AREA).join(AREA_PGO)
+    }
+
     /// Binary: LLVM-only markers.
     pub fn veto_dir(&self) -> PathBuf {
         self.real_root().join(EDITION_AREA).join(AREA_WZ).join(AREA_VETO)
@@ -305,6 +311,7 @@ mod tests {
         assert_eq!(depot.bare_path(&k), expected);
         assert_eq!(depot.fusion_dir(), root.join("ed1/fusion"));
         assert_eq!(depot.mono_dir(), root.join("ed1/mono"));
+        assert_eq!(depot.pgo_dir(), root.join("ed1/pgo"));
         assert_eq!(depot.veto_dir(), root.join("ed1/wz/veto"));
         assert_eq!(depot.wholelib_dir(), root.join("ed1/wz/wholelibs"));
         assert_eq!(depot.natives().base(), root.join("ed1/natives"));

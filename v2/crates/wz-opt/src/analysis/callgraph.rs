@@ -122,11 +122,12 @@ impl ColdTierMap {
         if n == 0 {
             return Self { tiers: Vec::new() };
         }
-        if func.meta.cold {
+        if func.meta.cold || func.pgo_entry_count == Some(0) {
             return Self {
                 tiers: vec![Tier::Cold; n],
             };
         }
+        let has_pgo = func.pgo_entry_count.is_some();
 
         let mut hard_cold = vec![false; n];
         let mut callee_cold = vec![false; n];
@@ -137,7 +138,10 @@ impl ColdTierMap {
             let bb = BlockId::from_usize(bb_idx);
             let blk = &func.blocks[bb_idx];
 
-            if blk.cold || is_in_cold_or_eh_region(func, blk.region) {
+            if blk.cold
+                || is_in_cold_or_eh_region(func, blk.region)
+                || (has_pgo && func.pgo_block_count(bb) == Some(0))
+            {
                 hard_cold[bb_idx] = true;
             }
 
@@ -279,6 +283,15 @@ impl ColdTierMap {
             let bb = BlockId::from_usize(bb_idx);
             if !warm[bb_idx] || hard_cold[bb_idx] || callee_cold[bb_idx] {
                 *tier_slot = Tier::Cold;
+            } else if has_pgo {
+                if func
+                    .pgo_block_count(bb)
+                    .is_some_and(|c| c >= crate::passes::pgo_util::PGO_HOT_BLOCK_THRESHOLD)
+                {
+                    *tier_slot = Tier::Hot;
+                } else {
+                    *tier_slot = Tier::Default;
+                }
             } else if loops.loop_depth(bb) > 0 {
                 *tier_slot = Tier::Hot;
             } else {
@@ -516,6 +529,23 @@ fn is_cold_symbol_name(name: &str) -> bool {
 /// Returns `true` if `pred` terminates with a conditional `Branch` whose weight metadata
 /// assigns `< 1%` probability to edge `pred -> target`.
 fn is_cold_branch_edge(func: &Function, pred: BlockId, target: BlockId) -> bool {
+    if func.pgo_entry_count.is_some() && !func.pgo_edge_counts.is_empty() {
+        let mut total: u64 = 0;
+        let mut edge_cnt: Option<u64> = None;
+        for &(s, d, c) in &func.pgo_edge_counts {
+            if s == pred {
+                total = total.saturating_add(c);
+                if d == target {
+                    edge_cnt = Some(edge_cnt.unwrap_or(0).saturating_add(c));
+                }
+            }
+        }
+        if let Some(ec) = edge_cnt
+            && total > 0
+        {
+            return ec == 0 || ec.saturating_mul(100) < total;
+        }
+    }
     let Some((true_w, false_w)) = func.branch_weight(pred) else {
         return false;
     };

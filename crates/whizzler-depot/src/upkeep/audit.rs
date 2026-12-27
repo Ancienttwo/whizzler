@@ -12,10 +12,14 @@ use crate::cast::companion::companion_blob_refs;
 use crate::fault::{DepotError, DepotResult, IntegrityFault};
 use crate::fsguard::{open_unfollowed, read_capped};
 use crate::hexkey::{digest_reader, HexKey};
-use crate::layout::{Depot, AREA_BARE, AREA_CASTS, AREA_CAST_COMPANIONS, AREA_LEDGER, AREA_SQUEEZED, AREA_YIELDS, ROSTER_LEAF};
+use crate::layout::{Depot, AREA_BARE, AREA_CASTS, AREA_CAST_COMPANIONS, AREA_LEDGER, AREA_PGO, AREA_SQUEEZED, AREA_YIELDS, ROSTER_LEAF};
 use crate::ledger::{rel_path_is_safe, Payload, UnitRecord, UNIT_RECORD_LIMIT_BYTES};
+use crate::pgo::{
+    parse_pgo_filename, validate_pgo_index_bytes, PGO_INDEX_LEAF, PGO_INDEX_LIMIT_BYTES, PGO_PROFILE_LIMIT_BYTES,
+};
 use crate::squeeze::unpack_inline;
 use crate::yields::codec::{SnapItem, YieldCard, CARD_LEAF, CARD_LIMIT_BYTES, OUTDIR_LEAF, PRINTOUT_LEAF};
+use wz_runtime::pgo::{WzPgoError, WzPgoProfile};
 
 /// Prefix of a yield entry still being built (D3.7 publication); never audited.
 const BUILD_DIR_PREFIX: &str = ".wz~";
@@ -213,6 +217,7 @@ impl AuditJob {
         if !depot.is_natives() {
             self.audit_casts(depot, &objects);
             self.audit_yields(depot);
+            self.audit_pgo(depot);
         }
     }
 
@@ -526,6 +531,82 @@ impl AuditJob {
             }
         }
         None
+    }
+
+    fn audit_pgo(&mut self, depot: &Depot) {
+        let pgo_path = depot.base().join(AREA_PGO);
+        let dir = match depot.seek_dir(&[AREA_PGO]) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return,
+            Err(_) => {
+                self.checked(depot, Tier::Objects);
+                self.flag(depot, Tier::Objects, AREA_PGO, &pgo_path, AuditReason::NotADirectory);
+                return;
+            }
+        };
+        let entries = match list_entries(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.unlistable(depot, Tier::Objects, &dir, &e);
+                return;
+            }
+        };
+        for entry in entries {
+            if entry.text() == PGO_INDEX_LEAF {
+                self.checked(depot, Tier::Objects);
+                if !entry.meta.is_file() {
+                    self.flag(depot, Tier::Objects, AREA_PGO, &entry.path, AuditReason::NotRegular);
+                    continue;
+                }
+                match read_regular(&entry.path, PGO_INDEX_LIMIT_BYTES) {
+                    Ok(bytes) if validate_pgo_index_bytes(&bytes) => {}
+                    Ok(_) => self.flag(depot, Tier::Objects, AREA_PGO, &entry.path, AuditReason::Undecodable),
+                    Err(Unread::Gone) => {}
+                    Err(Unread::Fault(reason)) => self.flag(depot, Tier::Objects, AREA_PGO, &entry.path, reason),
+                }
+                continue;
+            }
+            if !is_shard_name(entry.text()) {
+                self.checked(depot, Tier::Objects);
+                self.flag(depot, Tier::Objects, AREA_PGO, &entry.path, AuditReason::BadShard);
+                continue;
+            }
+            if !entry.names_plain_dir() {
+                self.checked(depot, Tier::Objects);
+                self.flag(depot, Tier::Objects, AREA_PGO, &entry.path, AuditReason::NotADirectory);
+                continue;
+            }
+            for item in self.list_shard(depot, Tier::Objects, &entry) {
+                self.checked(depot, Tier::Objects);
+                let Some(key) = parse_pgo_filename(item.text()).filter(|k| k.shard() == entry.text()) else {
+                    self.flag(depot, Tier::Objects, AREA_PGO, &item.path, AuditReason::BadName);
+                    continue;
+                };
+                if !item.meta.is_file() {
+                    self.flag(depot, Tier::Objects, AREA_PGO, &item.path, AuditReason::NotRegular);
+                    continue;
+                }
+                let bytes = match read_regular(&item.path, PGO_PROFILE_LIMIT_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(Unread::Gone) => continue,
+                    Err(Unread::Fault(reason)) => {
+                        self.flag(depot, Tier::Objects, AREA_PGO, &item.path, reason);
+                        continue;
+                    }
+                };
+                if blake3::hash(&bytes).to_hex().as_str() != key.as_str() {
+                    self.flag(depot, Tier::Objects, AREA_PGO, &item.path, AuditReason::ContentMismatch);
+                    continue;
+                }
+                if let Err(err) = WzPgoProfile::decode(&bytes) {
+                    let reason = match err {
+                        WzPgoError::ChecksumMismatch => AuditReason::ContentMismatch,
+                        _ => AuditReason::Undecodable,
+                    };
+                    self.flag(depot, Tier::Objects, AREA_PGO, &item.path, reason);
+                }
+            }
+        }
     }
 }
 

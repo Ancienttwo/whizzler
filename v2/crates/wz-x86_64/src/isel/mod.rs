@@ -22,8 +22,8 @@ use crate::cfg::MachCfg;
 use crate::enc::regs::{Cc, Gpr, GprSize, Scale, SymRef, SymReloc, VecWidth};
 use crate::regs::{preg_gpr, vec_reg_of};
 use crate::vcode::{
-    AluOp, FlagToken, MBlock, MKind, ScalarCvtKind, Switch128Data, SwitchJumpTableData, VAddr,
-    VCode, def_any, def_fixed, def_tied, use_any, use_fixed,
+    AluOp, BitMemOp, FlagToken, MBlock, MKind, ScalarCvtKind, Switch128Data, SwitchJumpTableData,
+    VAddr, VCode, def_any, def_fixed, def_tied, use_any, use_fixed,
 };
 
 /// Standard runtime helper names potentially referenced by instruction selection or frame emission.
@@ -318,9 +318,16 @@ pub(super) struct LowerCtx<'a> {
     pub folded_trunc_stores: FxHashSet<ValueId>,
     /// Both single-use results consumed by a memory increment at the store.
     folded_increments: FxHashSet<ValueId>,
-    /// Per-block cache of scaled `(index, factor)` (`factor` in `{3, 5, 9}`) LEA results shared across
-    /// chained `PtrOffset(PtrOffset(base, Mul(idx, factor << k)), disp)` memory accesses.
-    pub scaled_mul_cache: FxHashMap<(ValueId, u8), VReg>,
+    /// Single-use `Or`/`And`/`Xor` results folded with their single-use `Load` into
+    /// `MKind::BitMem` (`bts`/`btr`/`btc [addr], k`) at the matching `Store`.
+    pub folded_bit_mems: FxHashMap<ValueId, (BitMemOp, u8)>,
+    /// Single-use `Load` results consumed by a folded `MKind::BitMem`.
+    folded_bit_mem_loads: FxHashSet<ValueId>,
+    /// Immediate dominator of each RPO machine block (`idom[0] = 0`).
+    idom: Vec<MBlock>,
+    /// Dominator-scoped cache of scaled `(index, factor)` (`factor` in `{3, 5, 9}`) LEA results
+    /// shared across chained `PtrOffset(..., Mul(idx, factor << k))` accesses across blocks.
+    pub scaled_mul_cache: FxHashMap<(ValueId, u8), (MBlock, VReg)>,
     /// Active carry/borrow `EFLAGS.CF` state within the current basic block.
     pub pending_carry: Option<PendingCarry>,
     /// Rematerialized-or-already-materialized carry values in the current block.
@@ -357,9 +364,9 @@ pub(crate) fn lower_function_with_cfg(
 ) -> Result<LoweredFunc, CodegenError> {
     let features = match func.meta.target_features {
         CpuFeatures::X86_64(f) => f,
-        CpuFeatures::AArch64(_) => {
+        CpuFeatures::AArch64(_) | CpuFeatures::Wasm32(_) => {
             return Err(CodegenError::new(
-                "wz-x86_64: cannot lower function with AArch64 target features".to_owned(),
+                "wz-x86_64: cannot lower function with non-x86_64 target features".to_owned(),
             )
             .in_function(&func.name));
         }
@@ -404,6 +411,11 @@ pub(crate) fn lower_function_with_cfg(
     };
 
     let force_fp = seh.is_some();
+    let idom = if func.meta.opt_level.is_optimized() {
+        compute_mblock_idom(&cfg)
+    } else {
+        vec![u32::MAX; cfg.num_blocks()]
+    };
     let mut ctx = LowerCtx {
         mi,
         func,
@@ -430,6 +442,9 @@ pub(crate) fn lower_function_with_cfg(
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
         folded_increments: FxHashSet::default(),
+        folded_bit_mems: FxHashMap::default(),
+        folded_bit_mem_loads: FxHashSet::default(),
+        idom,
         scaled_mul_cache: FxHashMap::default(),
         pending_carry: None,
         carry_vreg_ready: FxHashMap::default(),
@@ -541,6 +556,7 @@ pub(super) fn single_reg_class(
             Ok(RegClass::Gpr64)
         }
         TypeId::F32 | TypeId::F64 => Ok(RegClass::Vec128),
+        TypeId::F16 if features.f16c && features.supports_avx() => Ok(RegClass::Gpr64),
         TypeId::F16 => Err(CodegenError::unsupported("scalar f16")),
         TypeId::F128 => Err(CodegenError::unsupported("scalar f128")),
         other => {
@@ -870,7 +886,8 @@ impl<'a> LowerCtx<'a> {
             self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();
             self.folded_increments.clear();
-            self.scaled_mul_cache.clear();
+            self.folded_bit_mems.clear();
+            self.folded_bit_mem_loads.clear();
             self.pending_carry = None;
             self.carry_vreg_ready.clear();
 
@@ -896,6 +913,12 @@ impl<'a> LowerCtx<'a> {
                 // This terminates the old value's live range before the update so regalloc can
                 // update in place without a copy, while also starting the memory load earlier.
                 self.hoist_early_pure_loads(&mut inst_ids);
+                // Sink pure single-use address computations (`PtrOffset`/`AddrOfSlot`/`IntToPtr`)
+                // forward directly next to their sole memory user to shorten address live ranges
+                // without disturbing hoisted loads or `CmpMemImm` adjacency (skipped at `-O0`).
+                if self.func.meta.opt_level.is_optimized() {
+                    self.sink_addr_computations(&mut inst_ids);
+                }
                 for &iid in &inst_ids {
                     let inst = self.func.insts[iid.index()];
                     if inst.op == Opcode::Select
@@ -1045,6 +1068,70 @@ impl<'a> LowerCtx<'a> {
                                 self.folded_increments.insert(inst.result);
                                 self.folded_increments.insert(next_inst.result);
                             }
+                        } else if matches!(next_inst.op, Opcode::Or | Opcode::And | Opcode::Xor)
+                            && matches!(ty, TypeId::I16 | TypeId::I32 | TypeId::I64)
+                            && self.total_uses[next_inst.result.index()] == 1
+                        {
+                            // Fold `load; or/and/xor (1<<k); store` into single-bit `bts`/`btr`/`btc [addr], k`.
+                            let mut store_pos = next_pos + 1;
+                            while store_pos < term_idx
+                                && is_pure_const_op(self.func.insts[inst_ids[store_pos].index()].op)
+                            {
+                                store_pos += 1;
+                            }
+                            if store_pos < term_idx {
+                                let store = self.func.insts[inst_ids[store_pos].index()];
+                                let bit_width = match ty {
+                                    TypeId::I16 => 16u32,
+                                    TypeId::I32 => 32u32,
+                                    _ => 64u32,
+                                };
+                                let width_mask = if bit_width == 64 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << bit_width) - 1
+                                };
+                                let bops = self.func.inst_raw_operands(&next_inst);
+                                let imm_opt = if bops[0] == inst.result.raw() {
+                                    self.const_int_val(ValueId::new(bops[1]))
+                                } else if bops[1] == inst.result.raw() {
+                                    self.const_int_val(ValueId::new(bops[0]))
+                                } else {
+                                    None
+                                };
+                                if store.op == Opcode::Store
+                                    && !store.flags.contains(wz_ir::InstFlags::VOLATILE)
+                                    && self.func.inst_raw_operands(&store)[..2]
+                                        == [self.func.inst_raw_operands(&inst)[0], next_inst.result.raw()]
+                                    && let Some(raw_imm) = imm_opt
+                                {
+                                    let imm_m = (raw_imm as u64) & width_mask;
+                                    let bit_match = match next_inst.op {
+                                        Opcode::Or if imm_m.is_power_of_two() => {
+                                            Some((BitMemOp::Set, imm_m.trailing_zeros() as u8))
+                                        }
+                                        Opcode::Xor if imm_m.is_power_of_two() => {
+                                            Some((BitMemOp::Complement, imm_m.trailing_zeros() as u8))
+                                        }
+                                        Opcode::And => {
+                                            let inv = (!imm_m) & width_mask;
+                                            if inv.is_power_of_two() {
+                                                Some((BitMemOp::Reset, inv.trailing_zeros() as u8))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some((bop, bit_idx)) = bit_match
+                                        && u32::from(bit_idx) < bit_width
+                                    {
+                                        self.folded_bit_mem_loads.insert(inst.result);
+                                        self.folded_bit_mems
+                                            .insert(next_inst.result, (bop, bit_idx));
+                                    }
+                                }
+                            }
                         } else if next_inst.op == Opcode::ICmp
                             && !self.fused_select_conds.contains(&next_inst.result)
                         {
@@ -1110,7 +1197,9 @@ impl<'a> LowerCtx<'a> {
                             || self.folded_cmp_loads.contains(&inst.result)
                             || self.folded_sext_loads.contains(&inst.result)
                             || self.folded_trunc_stores.contains(&inst.result)
-                            || self.folded_increments.contains(&inst.result))
+                            || self.folded_increments.contains(&inst.result)
+                            || self.folded_bit_mem_loads.contains(&inst.result)
+                            || self.folded_bit_mems.contains_key(&inst.result))
                     {
                         continue;
                     }
@@ -1430,6 +1519,7 @@ impl<'a> LowerCtx<'a> {
             | Opcode::Or
             | Opcode::Xor
             | Opcode::Not
+            | Opcode::Clz
             | Opcode::Shl
             | Opcode::LShr
             | Opcode::AShr
@@ -1624,6 +1714,87 @@ impl<'a> LowerCtx<'a> {
             }
             i += 1;
         }
+    }
+
+    /// Sinks pure single-use address computations (`PtrOffset`, `AddrOfSlot`, `IntToPtr`)
+    /// forward directly before their sole same-block `Load`/`Store`/`AtomicLoad`/`AtomicStore`
+    /// user so address live ranges stay short without disturbing `hoist_early_pure_loads`
+    /// or `CmpMemImm` adjacency.
+    fn sink_addr_computations(&self, inst_ids: &mut [InstId]) {
+        if inst_ids.len() < 3 {
+            return;
+        }
+        let term_idx = inst_ids.len() - 1;
+        let first_non_phi = inst_ids
+            .iter()
+            .position(|&iid| self.func.insts[iid.index()].op != Opcode::Phi)
+            .unwrap_or(term_idx);
+        if first_non_phi + 1 >= term_idx {
+            return;
+        }
+        let mut i = term_idx;
+        while i > first_non_phi {
+            i -= 1;
+            let iid = inst_ids[i];
+            let inst = self.func.insts[iid.index()];
+            if !matches!(
+                inst.op,
+                Opcode::PtrOffset | Opcode::AddrOfSlot | Opcode::IntToPtr
+            ) || !inst.result.is_valid()
+                || self.total_uses.get(inst.result.index()).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            // Locate the sole use later in this block; only sink into an adjacent memory op.
+            let mut use_pos = None;
+            for (pos, &uid) in inst_ids.iter().enumerate().take(term_idx).skip(i + 1) {
+                let uinst = self.func.insts[uid.index()];
+                if self
+                    .func
+                    .inst_raw_operands(&uinst)
+                    .contains(&inst.result.raw())
+                {
+                    if use_pos.is_some() {
+                        use_pos = None;
+                        break;
+                    }
+                    use_pos = Some(pos);
+                }
+            }
+            let Some(target_pos) = use_pos else {
+                continue;
+            };
+            if target_pos <= i + 1 {
+                continue;
+            }
+            let user_op = self.func.insts[inst_ids[target_pos].index()].op;
+            if !matches!(
+                user_op,
+                Opcode::Load | Opcode::Store | Opcode::AtomicLoad | Opcode::AtomicStore
+            ) {
+                continue;
+            }
+            // Move `inst_ids[i]` forward to `target_pos - 1` (immediately before the memory op).
+            // Pure SSA def moving forward strictly preserves operand dominance and never splits
+            // any `Load + ICmp` pair (the address precedes the load, not follows it).
+            inst_ids[i..target_pos].rotate_left(1);
+        }
+    }
+
+    /// Returns `true` if RPO machine block `dom` dominates `node`.
+    #[inline]
+    pub(super) fn dominates(&self, dom: MBlock, mut node: MBlock) -> bool {
+        if dom == node {
+            return true;
+        }
+        while node > dom {
+            let parent = self.idom[node as usize];
+            if parent == node {
+                return false;
+            }
+            node = parent;
+        }
+        node == dom
     }
 
     #[inline]
@@ -1873,6 +2044,21 @@ impl<'a> LowerCtx<'a> {
                         let bops = self.func.inst_raw_operands(&bdef);
                         let inner_base = ValueId::new(bops[0]);
                         let inner_off = ValueId::new(bops[1]);
+                        // Fold chained constant displacements `PtrOffset(PtrOffset(base, d1), d2)`
+                        // directly into `[base + (d1 + d2)]` when the sum fits in `disp32`.
+                        if let Some(d1) = self.const_imm32(inner_off, self.val_ty(inner_off))
+                            && let Some(total_disp) = d1.checked_add(disp)
+                        {
+                            let base_r = self.val_reg(inner_base)?;
+                            return Ok((
+                                VAddr::BaseDisp {
+                                    base_op: 0,
+                                    disp: total_disp,
+                                    seg: None,
+                                },
+                                vec![use_any(base_r)],
+                            ));
+                        }
                         if self.val_ty(inner_off) == TypeId::I64 {
                             if let Some((idx_v, scale)) =
                                 self.match_scaled_index_in_block(inner_off, def_bb)
@@ -1918,8 +2104,9 @@ impl<'a> LowerCtx<'a> {
                                             2 => Scale::S4,
                                             _ => Scale::S8,
                                         };
-                                        let scaled_r = if let Some(&cached) =
+                                        let scaled_r = if let Some(&(def_mb, cached)) =
                                             self.scaled_mul_cache.get(&(idx_v, f_u8))
+                                            && self.dominates(def_mb, self.cur_mblock)
                                         {
                                             cached
                                         } else {
@@ -1937,7 +2124,8 @@ impl<'a> LowerCtx<'a> {
                                                 },
                                                 &[def_any(tmp), use_any(idx_r), use_any(idx_r)],
                                             );
-                                            self.scaled_mul_cache.insert((idx_v, f_u8), tmp);
+                                            self.scaled_mul_cache
+                                                .insert((idx_v, f_u8), (self.cur_mblock, tmp));
                                             tmp
                                         };
                                         let base_r = self.val_reg(inner_base)?;
@@ -1968,6 +2156,48 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
             if off_ty == TypeId::I64 {
+                // Fold `PtrOffset(base, Add(scaled_idx, imm32))` directly into `[base + idx*scale + disp]`.
+                if let Some(adef) = self.same_block_def(off)
+                    && adef.op == Opcode::Add
+                {
+                    let aops = self.func.inst_raw_operands(&adef);
+                    let alhs = ValueId::new(aops[0]);
+                    let arhs = ValueId::new(aops[1]);
+                    let pair = self
+                        .const_imm32(arhs, TypeId::I64)
+                        .map(|d| (alhs, d))
+                        .or_else(|| self.const_imm32(alhs, TypeId::I64).map(|d| (arhs, d)));
+                    if let Some((idx_expr, disp)) = pair {
+                        if let Some((idx_v, scale)) =
+                            self.match_scaled_index_in_block(idx_expr, def_bb)
+                        {
+                            let base_r = self.val_reg(base)?;
+                            let idx_r = self.val_reg(idx_v)?;
+                            return Ok((
+                                VAddr::BaseIndexDisp {
+                                    base_op: 0,
+                                    index_op: 1,
+                                    scale,
+                                    disp,
+                                    seg: None,
+                                },
+                                vec![use_any(base_r), use_any(idx_r)],
+                            ));
+                        }
+                        let base_r = self.val_reg(base)?;
+                        let idx_r = self.val_reg(idx_expr)?;
+                        return Ok((
+                            VAddr::BaseIndexDisp {
+                                base_op: 0,
+                                index_op: 1,
+                                scale: Scale::S1,
+                                disp,
+                                seg: None,
+                            },
+                            vec![use_any(base_r), use_any(idx_r)],
+                        ));
+                    }
+                }
                 if let Some((idx_v, scale)) = self.match_scaled_index_in_block(off, def_bb) {
                     let base_r = self.val_reg(base)?;
                     let idx_r = self.val_reg(idx_v)?;
@@ -2072,7 +2302,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I16 => {
+            TypeId::I16 | TypeId::F16 => {
                 ops.push(def_any(dst));
                 self.vcode.push_inst(
                     MKind::Load {
@@ -2167,7 +2397,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I16 => {
+            TypeId::I16 | TypeId::F16 => {
                 ops.push(use_any(val));
                 self.vcode.push_inst(
                     MKind::Store {
@@ -3117,7 +3347,8 @@ impl<'a> LowerCtx<'a> {
         cases.sort_unstable_by_key(|&(k, _)| k);
         cases.dedup_by_key(|e| e.0);
 
-        let data = build_switch_table_data(cases, def_m);
+        let skip_peeling = self.func.meta.opt_level == wz_target::OptLevel::MinSize;
+        let data = build_switch_table_data(cases, def_m, skip_peeling);
         let clobbers = wz_regalloc::PRegSet::empty().with(preg_gpr(Gpr::R10));
         self.vcode.push_inst(
             MKind::SwitchJumpTable(Box::new(data)),
@@ -3319,9 +3550,63 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+/// Computes immediate dominators for RPO machine blocks (Cooper–Harvey–Kennedy).
+fn compute_mblock_idom(cfg: &MachCfg) -> Vec<MBlock> {
+    let n = cfg.num_blocks();
+    if n == 0 {
+        return Vec::new();
+    }
+    const UNDEF: MBlock = u32::MAX;
+    let mut idom = vec![UNDEF; n];
+    idom[0] = 0;
+
+    let intersect = |mut a: MBlock, mut b: MBlock, idom: &[MBlock]| -> MBlock {
+        while a != b {
+            while a > b {
+                a = idom[a as usize];
+            }
+            while b > a {
+                b = idom[b as usize];
+            }
+        }
+        a
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            let mut new_idom = UNDEF;
+            for &p in &cfg.blocks[b].preds {
+                if idom[p as usize] != UNDEF {
+                    new_idom = if new_idom == UNDEF {
+                        p
+                    } else {
+                        intersect(p, new_idom, &idom)
+                    };
+                }
+            }
+            if new_idom != UNDEF && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    for (b, d) in idom.iter_mut().enumerate() {
+        if *d == UNDEF {
+            *d = b as MBlock;
+        }
+    }
+    idom
+}
+
 /// Selects a compact PIC jump table with `0..=3` peeled sparse outliers per `07-wz-x86_64.md` §3.4,
 /// or falls back to a pure compare-and-branch list (`targets.is_empty()`) for sparse switches.
-fn build_switch_table_data(cases: Vec<(i64, MBlock)>, default: MBlock) -> SwitchJumpTableData {
+fn build_switch_table_data(
+    cases: Vec<(i64, MBlock)>,
+    default: MBlock,
+    skip_peeling: bool,
+) -> SwitchJumpTableData {
     const MAX_TABLE_ENTRIES: i128 = 4096;
     const MIN_CORE_CASES: usize = 4;
 
@@ -3338,8 +3623,9 @@ fn build_switch_table_data(cases: Vec<(i64, MBlock)>, default: MBlock) -> Switch
 
     let full_span = i128::from(cases[n - 1].0) - i128::from(cases[0].0) + 1;
     let mut best: Option<(usize, usize, i128)> = None;
+    let max_peel = if skip_peeling { 0usize } else { 3usize };
 
-    for peel in 0..=3usize {
+    for peel in 0..=max_peel {
         if n < MIN_CORE_CASES + peel {
             break;
         }
@@ -3401,625 +3687,4 @@ fn build_switch_table_data(cases: Vec<(i64, MBlock)>, default: MBlock) -> Switch
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ModuleCtx, compile_module};
-    use wz_ir::{
-        AtomicOrder, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module, verify_module,
-    };
-    use wz_target::{CallingConv, TargetSpec};
-
-    fn lower_and_compile(m: &Module) -> LoweredFunc {
-        verify_module(m).expect("test IR must verify");
-        let n_funcs = m.func_index.len();
-        let n_data = m.data_objects.len();
-        let func_syms: Vec<SymRef> = (0..n_funcs as u32).map(SymRef).collect();
-        let data_syms: Vec<SymRef> = ((n_funcs as u32)..((n_funcs + n_data) as u32))
-            .map(SymRef)
-            .collect();
-        let ctx = ModuleCtx {
-            func_syms: &func_syms,
-            data_syms: &data_syms,
-            extern_data: &[],
-            first_free_sym: (n_funcs + n_data) as u32,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            patchable_min_prefix: 0,
-        };
-        let mi = ModuleInfo::new(
-            m,
-            func_syms.clone(),
-            data_syms.clone(),
-            Vec::new(),
-            ctx.first_free_sym,
-        )
-        .with_pic(true);
-        let lowered = lower_function(&mi, &m.functions[0]).expect("lower_function");
-        let _compiled = compile_module(m, &ctx).expect("compile_module");
-        lowered
-    }
-
-    #[test]
-    fn dce_eliminates_dead_folded_lea_and_scaled_shift() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut m = Module::new(target);
-        let sig = Signature::new(
-            vec![TypeId::PTR, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::SysV64,
-        );
-        let fid = m.define_function("folded_mem", sig, Some(FunctionMeta::new(target.features)));
-        let f = m.defined_func_mut(fid).unwrap();
-        let bb = f.create_block();
-        let (p_base, p_idx) = (f.params[0], f.params[1]);
-        {
-            let mut b = FunctionBuilder::new(f);
-            let slot = b.create_slot(32, 8);
-            b.switch_to_block(bb);
-            let s_off = {
-                let base_slot = b.addr_of_slot(slot);
-                let disp = b.const_int(TypeId::I64, 16);
-                b.ptr_offset(base_slot, disp)
-            };
-            let shift3 = b.const_int(TypeId::I64, 3);
-            let scaled = b.binop(Opcode::Shl, InstFlags::NONE, p_idx, shift3);
-            let elem_ptr = b.ptr_offset(p_base, scaled);
-            let v = b.load(elem_ptr, TypeId::I64, 8);
-            b.store(s_off, v, 8);
-            let loaded = b.load(s_off, TypeId::I64, 8);
-            b.ret(&[loaded]);
-        }
-
-        let lowered = lower_and_compile(&m);
-        assert!(
-            !lowered.vcode.insts.iter().any(|mi| matches!(
-                mi.kind,
-                MKind::LeaSlot { .. }
-                    | MKind::LeaMem { .. }
-                    | MKind::AluRI {
-                        op: AluOp::Shl,
-                        ..
-                    }
-            )),
-            "dead folded LeaSlot/LeaMem/Shl must be eliminated: {:?}",
-            lowered.vcode.insts
-        );
-    }
-
-    #[test]
-    fn dce_preserves_flag_producing_overflow_add_and_atomic_addr() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        // Unused sum from AddOverflow: only overflow flag is returned!
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::I64, TypeId::I64],
-                vec![TypeId::I1],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("ovf_only", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let (a, b_v) = (f.params[0], f.params[1]);
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb);
-            let pair = b.int_overflow(Opcode::AddOverflow, true, a, b_v);
-            let ovf = b.extract_result(pair, 1);
-            b.ret(&[ovf]);
-
-            let lowered = lower_and_compile(&m);
-            assert!(
-                lowered.vcode.insts.iter().any(|mi| matches!(
-                    mi.kind,
-                    MKind::AluRR {
-                        op: AluOp::Add,
-                        ..
-                    }
-                )),
-                "flag-producing Add before SetCc must not be DCE'd: {:?}",
-                lowered.vcode.insts
-            );
-        }
-        // AtomicLoad preserves LeaSlot / LeaMem if needed
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::SysV64);
-            let fid = m.define_function("atomic_slot", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let p0 = f.params[0];
-            {
-                let mut b = FunctionBuilder::new(f);
-                let slot = b.create_slot(16, 8);
-                b.switch_to_block(bb);
-                let s_addr = b.addr_of_slot(slot);
-                let c8 = b.const_int(TypeId::I64, 8);
-                let p = b.ptr_offset(s_addr, c8);
-                b.store(p, p0, 8);
-                let v = b.atomic_load(p, TypeId::I64, 8, AtomicOrder::Acquire);
-                b.ret(&[v]);
-            }
-            let _ = lower_and_compile(&m);
-        }
-    }
-
-    #[test]
-    fn fused_icmp_select_with_intervening_sub_emits_cmp_cmov_only() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut m = Module::new(target);
-        let sig = Signature::new(
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::SysV64,
-        );
-        let fid = m.define_function("wrap_idx", sig, Some(FunctionMeta::new(target.features)));
-        let f = m.defined_func_mut(fid).unwrap();
-        let bb = f.create_block();
-        let x = f.params[0];
-        let cap = f.params[1];
-        let mut b = FunctionBuilder::new(f);
-        b.switch_to_block(bb);
-        let cmp = b.icmp(ICmpPred::Uge, x, cap);
-        let wrapped = b.sub(x, cap);
-        let res = b.select(cmp, wrapped, x);
-        b.ret(&[res]);
-
-        let lowered = lower_and_compile(&m);
-        assert!(
-            lowered.vcode.insts.iter().any(|mi| matches!(
-                mi.kind,
-                MKind::CmovCc {
-                    cc: Cc::Ae,
-                    size: GprSize::B64
-                }
-            )),
-            "expected fused CmovCc(Ae): {:?}",
-            lowered.vcode.insts
-        );
-        assert!(
-            !lowered
-                .vcode
-                .insts
-                .iter()
-                .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
-            "must not emit SetCc or Test for fused Select: {:?}",
-            lowered.vcode.insts
-        );
-    }
-
-    #[test]
-    fn fused_select_i128_and_f64_verify_and_elide_setcc_test() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        // i128 select with fused ICmp
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::I64, TypeId::I64, TypeId::I128, TypeId::I128],
-                vec![TypeId::I128],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("sel_i128", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let (a, b_v, t, fv) = (f.params[0], f.params[1], f.params[2], f.params[3]);
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb);
-            let cmp = b.icmp(ICmpPred::Slt, a, b_v);
-            let res = b.select(cmp, t, fv);
-            b.ret(&[res]);
-
-            let lowered = lower_and_compile(&m);
-            let cmov_count = lowered
-                .vcode
-                .insts
-                .iter()
-                .filter(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::L, .. }))
-                .count();
-            assert_eq!(cmov_count, 2, "expected 2 fused CmovCc(L) for i128");
-            assert!(
-                !lowered
-                    .vcode
-                    .insts
-                    .iter()
-                    .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
-                "must not emit SetCc or Test for fused i128 Select"
-            );
-        }
-        // f64 select with fused FCmp
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::F64, TypeId::F64, TypeId::F64, TypeId::F64],
-                vec![TypeId::F64],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("sel_f64", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let (a, b_v, t, fv) = (f.params[0], f.params[1], f.params[2], f.params[3]);
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb);
-            let cmp = b.fcmp(FCmpPred::Ogt, a, b_v);
-            let res = b.select(cmp, t, fv);
-            b.ret(&[res]);
-
-            let lowered = lower_and_compile(&m);
-            assert!(
-                lowered
-                    .vcode
-                    .insts
-                    .iter()
-                    .any(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::A, .. })),
-                "expected fused CmovCc(A) for f64 select: {:?}",
-                lowered.vcode.insts
-            );
-            assert!(
-                !lowered
-                    .vcode
-                    .insts
-                    .iter()
-                    .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
-                "must not emit SetCc or Test for fused f64 Select"
-            );
-        }
-    }
-
-    #[test]
-    fn folds_only_single_use_increments_at_the_same_address() {
-        for (same_addr, return_sum) in [(true, false), (false, false), (true, true)] {
-            let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::PTR, TypeId::PTR],
-                vec![TypeId::I64],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("inc", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let src = f.params[0];
-            let dst = if same_addr { src } else { f.params[1] };
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb);
-            let old = b.load(src, TypeId::I64, 8);
-            let one = b.const_int(TypeId::I64, 1);
-            let sum = b.add(old, one);
-            b.store(dst, sum, 8);
-            b.ret(&[if return_sum { sum } else { one }]);
-            let lowered = lower_and_compile(&m);
-            let folded = lowered.vcode.insts.iter().any(|mi| {
-                matches!(
-                    mi.kind,
-                    MKind::IncMem {
-                        size: GprSize::B64,
-                        ..
-                    }
-                )
-            });
-            assert_eq!(folded, same_addr && !return_sum);
-        }
-    }
-
-    #[test]
-    fn folds_const_interleaved_cmp_mem_imm_sext_load_and_trunc_store() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        // 1. Load(i32) -> ConstInt(-1) -> ICmp(eq) folds into CmpMemImm(B32, -1).
-        // 2. Trunc(i64 -> i32) -> Store(i32) folds directly into Store(B32) with no MovExtend copy.
-        // 3. Load(i32) -> SExt(i64) folds into Load(B32, signed: true).
-        let mut m = Module::new(target);
-        let sig = Signature::new(
-            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::SysV64,
-        );
-        let fid = m.define_function("folded_i32_ops", sig, Some(FunctionMeta::new(target.features)));
-        let f = m.defined_func_mut(fid).unwrap();
-        let bb0 = f.create_block();
-        let bb_t = f.create_block();
-        let bb_f = f.create_block();
-        let (base, idx, val64) = (f.params[0], f.params[1], f.params[2]);
-        let mut b = FunctionBuilder::new(f);
-        b.switch_to_block(bb0);
-        let c4 = b.const_int(TypeId::I64, 4);
-        let off = b.binop(Opcode::Mul, InstFlags::NONE, idx, c4);
-        let ptr = b.ptr_offset(base, off);
-        let ld = b.load(ptr, TypeId::I32, 4);
-        let neg1 = b.const_int(TypeId::I32, u32::MAX as u128);
-        let eq = b.icmp(ICmpPred::Eq, ld, neg1);
-        b.branch(eq, bb_t, bb_f);
-        b.switch_to_block(bb_t);
-        let tr = b.cast(Opcode::Trunc, val64, TypeId::I32);
-        b.store(ptr, tr, 4);
-        b.ret(&[val64]);
-        b.switch_to_block(bb_f);
-        let ld2 = b.load(ptr, TypeId::I32, 4);
-        let sx = b.cast(Opcode::SExt, ld2, TypeId::I64);
-        b.ret(&[sx]);
-
-        let lowered = lower_and_compile(&m);
-        assert!(
-            lowered.vcode.insts.iter().any(|mi| matches!(
-                mi.kind,
-                MKind::CmpMemImm {
-                    size: GprSize::B32,
-                    imm: -1,
-                    ..
-                }
-            )),
-            "expected CmpMemImm(B32, -1) across intervening ConstInt: {:?}",
-            lowered.vcode.insts
-        );
-        assert!(
-            lowered.vcode.insts.iter().any(|mi| matches!(
-                mi.kind,
-                MKind::Load {
-                    size: GprSize::B32,
-                    signed: true,
-                    ..
-                }
-            )),
-            "expected signed Load(B32) for SExt(Load): {:?}",
-            lowered.vcode.insts
-        );
-        assert!(
-            !lowered
-                .vcode
-                .insts
-                .iter()
-                .any(|mi| matches!(mi.kind, MKind::MovExtend { .. })),
-            "expected Trunc+Store and Load+SExt to elide MovExtend: {:?}",
-            lowered.vcode.insts
-        );
-    }
-
-    #[test]
-    fn cmp_mem_imm_inline_fill_and_early_load_hoist_verify() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        // 1. Load + ICmp(load, -1) folds into CmpMemImm.
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::PTR, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("cmp_mem", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb0 = f.create_block();
-            let bb_t = f.create_block();
-            let bb_f = f.create_block();
-            let (base, idx) = (f.params[0], f.params[1]);
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb0);
-            let c8 = b.const_int(TypeId::I64, 8);
-            let neg1 = b.const_int(TypeId::I64, u64::MAX as u128);
-            let off = b.binop(Opcode::Mul, InstFlags::NONE, idx, c8);
-            let ptr = b.ptr_offset(base, off);
-            let val = b.load(ptr, TypeId::I64, 8);
-            let eq = b.icmp(ICmpPred::Eq, val, neg1);
-            b.branch(eq, bb_t, bb_f);
-            b.switch_to_block(bb_t);
-            let one = b.const_int(TypeId::I64, 1);
-            b.ret(&[one]);
-            b.switch_to_block(bb_f);
-            let zero = b.const_int(TypeId::I64, 0);
-            b.ret(&[zero]);
-
-            let lowered = lower_and_compile(&m);
-            assert!(
-                lowered
-                    .vcode
-                    .insts
-                    .iter()
-                    .any(|mi| matches!(mi.kind, MKind::CmpMemImm { imm: -1, .. })),
-                "expected CmpMemImm(-1): {:?}",
-                lowered.vcode.insts
-            );
-        }
-
-        // 2. Dynamic Memset lowers to InlineFillDyn and compiles cleanly.
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::PTR, TypeId::I64],
-                vec![],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("fill_dyn", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let (dst, len) = (f.params[0], f.params[1]);
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb);
-            let byte = b.const_int(TypeId::I8, 0xff);
-            b.memset(dst, byte, len, 8, false);
-            b.ret(&[]);
-
-            let lowered = lower_and_compile(&m);
-            assert!(
-                lowered
-                    .vcode
-                    .insts
-                    .iter()
-                    .any(|mi| matches!(mi.kind, MKind::InlineFillDyn { byte: Some(0xff) })),
-                "expected InlineFillDyn(Some(0xff)): {:?}",
-                lowered.vcode.insts
-            );
-        }
-
-        // 3. Early pure-load hoisting moves load(buf[head]) ahead of wrap_add(head, 1).
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::PTR, TypeId::I64, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("pop_hoist", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb = f.create_block();
-            let [buf, head, cap] = [f.params[0], f.params[1], f.params[2]];
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb);
-            let h1 = {
-                let one = b.const_int(TypeId::I64, 1);
-                b.add(head, one)
-            };
-            let wrapped = {
-                let diff = b.sub(h1, cap);
-                let ge = b.icmp(ICmpPred::Uge, h1, cap);
-                b.select(ge, diff, h1)
-            };
-            let loaded = {
-                let stride = b.const_int(TypeId::I64, 8);
-                let off = b.binop(Opcode::Mul, InstFlags::NONE, head, stride);
-                let elem = b.ptr_offset(buf, off);
-                b.load(elem, TypeId::I64, 8)
-            };
-            let total = b.add(loaded, wrapped);
-            b.ret(&[total]);
-
-            let lowered = lower_and_compile(&m);
-            let load_pos = lowered
-                .vcode
-                .insts
-                .iter()
-                .position(|mi| matches!(mi.kind, MKind::Load { .. }))
-                .expect("expected Load");
-            let cmov_pos = lowered
-                .vcode
-                .insts
-                .iter()
-                .position(|mi| matches!(mi.kind, MKind::CmovCc { .. }))
-                .expect("expected CmovCc");
-            assert!(
-                load_pos < cmov_pos,
-                "pure Load should be hoisted before wrap_add CmovCc: load={load_pos}, cmov={cmov_pos}"
-            );
-        }
-    }
-
-    #[test]
-    fn r10_allocatable_switch_clobber_and_hot_latch_diamond_verify() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        // Verify R10 is allocatable in SysV64 and Win64 environments.
-        let feats = wz_target::X86_64Features::default();
-        let sysv = crate::regs::sysv64_env(feats, false);
-        let win64 = crate::regs::win64_env(feats, false);
-        assert!(
-            !sysv.reserved.contains(preg_gpr(Gpr::R10)),
-            "R10 must be allocatable on SysV64"
-        );
-        assert!(
-            !win64.reserved.contains(preg_gpr(Gpr::R10)),
-            "R10 must be allocatable on Win64"
-        );
-
-        // Dense switch jump table with live values across the switch verifies under regalloc.
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
-                vec![TypeId::I64],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("sw_r10", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let bb0 = f.create_block();
-            let bbs: Vec<_> = (0..5).map(|_| f.create_block()).collect();
-            let bb_def = f.create_block();
-            let (disc, x, y, z) = (f.params[0], f.params[1], f.params[2], f.params[3]);
-            let mut b = FunctionBuilder::new(f);
-            b.switch_to_block(bb0);
-            let cases: Vec<(u128, wz_ir::BlockId)> = bbs
-                .iter()
-                .enumerate()
-                .map(|(i, &bb)| (i as u128, bb))
-                .collect();
-            b.switch(disc, bb_def, cases);
-            for (i, &bb) in bbs.iter().enumerate() {
-                b.switch_to_block(bb);
-                let c = b.const_int(TypeId::I64, i as u128);
-                let t0 = b.add(x, y);
-                let t1 = b.add(t0, z);
-                let t2 = b.add(t1, c);
-                b.ret(&[t2]);
-            }
-            b.switch_to_block(bb_def);
-            let t0 = b.sub(x, y);
-            let t1 = b.add(t0, z);
-            b.ret(&[t1]);
-
-            let _ = lower_and_compile(&m);
-        }
-
-        // Loop with diamond (B -> T1 -> cold_grow -> T2 -> L -> hdr) compiles cleanly
-        // through hot-latch promotion and loop rotation.
-        {
-            let mut m = Module::new(target);
-            let sig = Signature::new(
-                vec![TypeId::PTR, TypeId::I64, TypeId::PTR],
-                vec![TypeId::I64],
-                CallingConv::SysV64,
-            );
-            let fid = m.define_function("hot_latch", sig, Some(FunctionMeta::new(target.features)));
-            let f = m.defined_func_mut(fid).unwrap();
-            let [bb_entry, bb_hdr, bb_body, bb_t1, bb_cold, bb_t2, bb_latch, bb_exit] =
-                std::array::from_fn(|_| f.create_block());
-            let [arr, n, out] = [f.params[0], f.params[1], f.params[2]];
-            let mut b = FunctionBuilder::new(f);
-
-            b.switch_to_block(bb_entry);
-            let init_zero = b.const_int(TypeId::I64, 0);
-            let step = b.const_int(TypeId::I64, 1);
-            b.jump(bb_hdr);
-
-            b.switch_to_block(bb_hdr);
-            let (idx_phi, idx) = b.phi(TypeId::I64, &[(bb_entry, init_zero)]);
-            let (acc_phi, acc) = b.phi(TypeId::I64, &[(bb_entry, init_zero)]);
-            let done = b.icmp(ICmpPred::Eq, idx, n);
-            b.branch(done, bb_exit, bb_body);
-
-            b.switch_to_block(bb_body);
-            let elem_ptr = {
-                let stride = b.const_int(TypeId::I64, 8);
-                let byte_off = b.binop(Opcode::Mul, InstFlags::NONE, idx, stride);
-                b.ptr_offset(arr, byte_off)
-            };
-            let is_unvis = {
-                let cur = b.load(elem_ptr, TypeId::I64, 8);
-                let sentinel = b.const_int(TypeId::I64, u64::MAX as u128);
-                b.icmp(ICmpPred::Eq, cur, sentinel)
-            };
-            b.branch(is_unvis, bb_t1, bb_latch);
-
-            b.switch_to_block(bb_t1);
-            b.store(elem_ptr, acc, 8);
-            let limit = b.const_int(TypeId::I64, 100);
-            let at_cap = b.icmp(ICmpPred::Eq, acc, limit);
-            b.branch(at_cap, bb_cold, bb_t2);
-
-            b.switch_to_block(bb_cold);
-            b.store(out, acc, 8);
-            b.jump(bb_t2);
-
-            b.switch_to_block(bb_t2);
-            let bumped = b.add(acc, step);
-            b.jump(bb_latch);
-
-            b.switch_to_block(bb_latch);
-            let (_, merged_acc) = b.phi(TypeId::I64, &[(bb_body, acc), (bb_t2, bumped)]);
-            let next_idx = b.add(idx, step);
-            b.jump(bb_hdr);
-
-            b.add_phi_incoming(idx_phi, bb_latch, next_idx);
-            b.add_phi_incoming(acc_phi, bb_latch, merged_acc);
-
-            b.switch_to_block(bb_exit);
-            b.ret(&[acc]);
-
-            let _ = lower_and_compile(&m);
-        }
-    }
-}
+mod tests;

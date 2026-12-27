@@ -692,8 +692,246 @@ pub(crate) fn resolve(
     out.spill_slots.max_align = max_align;
 
     rs.edits.sort_by_key(|e| (e.point, e.order));
+    if !fast_o0 && !rs.edits.is_empty() {
+        peephole_edits(a, info, out, &mut rs.edits);
+    }
     out.edits = std::mem::take(&mut rs.edits);
     Ok(())
+}
+
+/// Post-coloring per-block reload forwarding and redundant hoisted-edge-move elision.
+///
+/// Tracks exact live SSA values in every physical register (respecting `info.aliases` and
+/// `CallClobberSet`) and every spill slot (respecting byte-level slot overlap) using the
+/// exact abstract-interpretation discipline enforced by [`crate::verify`]:
+/// - `EdgeIn` on a single-predecessor block whose predecessor branches starts from the
+///   predecessor's exit state, then resets to `out.entry_locs(b)` so only values guaranteed
+///   across all predecessors are assumed inside the block body.
+/// - Redundant `Move`/`Reload`/`Remat`/`Spill` edits whose destination already holds the
+///   exact SSA value are dropped.
+/// - `Reload { slot, dst, class }` whose slot value is still live in another register `r`
+///   of the same `RegClass` is forwarded into a register-to-register `Move { from: r, to: dst, class }`.
+fn peephole_edits(
+    a: &Analysis,
+    info: &EnvInfo,
+    out: &AllocOutput,
+    edits: &mut Vec<PlacedEdit>,
+) {
+    #[derive(Clone)]
+    struct TrackState {
+        regs: [Option<u32>; PReg::NUM],
+        slots: Vec<Option<u32>>,
+    }
+
+    impl Default for TrackState {
+        fn default() -> Self {
+            Self {
+                regs: [None; PReg::NUM],
+                slots: Vec::new(),
+            }
+        }
+    }
+
+    let nb = a.block_insts.len();
+    let num_slots = out.spill_slots.slots.len();
+    let slot_overlap: Vec<Vec<u32>> = out
+        .spill_slots
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, sa)| {
+            out.spill_slots
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|&(j, sb)| {
+                    j != i
+                        && sa.offset < sb.offset + sb.size as i32
+                        && sb.offset < sa.offset + sa.size as i32
+                })
+                .map(|(j, _)| j as u32)
+                .collect()
+        })
+        .collect();
+
+    let write_reg = |st: &mut TrackState, r: PReg, val: Option<u32>| {
+        if !r.is_valid() {
+            return;
+        }
+        for &q in &info.aliases[r.index()] {
+            st.regs[q.index()] = None;
+        }
+        st.regs[r.index()] = val;
+    };
+
+    let write_slot = |st: &mut TrackState, s: SpillSlot, val: Option<u32>| {
+        let si = s.index();
+        if si >= st.slots.len() {
+            return;
+        }
+        for &o in &slot_overlap[si] {
+            st.slots[o as usize] = None;
+        }
+        st.slots[si] = val;
+    };
+
+    let entry_state = |bi: usize| -> TrackState {
+        let mut st = TrackState {
+            regs: [None; PReg::NUM],
+            slots: vec![None; num_slots],
+        };
+        for &(v, l) in out.entry_locs(crate::types::Block(bi as u32)) {
+            match l {
+                Loc::Reg(r) if r.is_valid() => st.regs[r.index()] = Some(v.0),
+                Loc::Stack(s) if s.index() < num_slots => st.slots[s.index()] = Some(v.0),
+                _ => {}
+            }
+        }
+        st
+    };
+
+    let process_edit = |st: &mut TrackState, mut pe: PlacedEdit, kept: &mut Vec<PlacedEdit>| {
+        match pe.edit {
+            Edit::Move { from, to, .. } => {
+                if from == to {
+                    return;
+                }
+                let val = if from.is_valid() {
+                    st.regs[from.index()]
+                } else {
+                    None
+                };
+                if val.is_some() && to.is_valid() && st.regs[to.index()] == val {
+                    return;
+                }
+                write_reg(st, to, val);
+                kept.push(pe);
+            }
+            Edit::Reload { slot, dst, class } => {
+                let val = st.slots.get(slot.index()).copied().flatten();
+                if let Some(v) = val {
+                    if dst.is_valid() && st.regs[dst.index()] == Some(v) {
+                        return;
+                    }
+                    // Forward reload from another live register of the exact same RegClass.
+                    let mut fwd = None;
+                    for (ri, &cell) in st.regs.iter().enumerate() {
+                        if cell == Some(v) && info.class_of[ri] == Some(class) {
+                            fwd = Some(PReg(ri as u8));
+                            break;
+                        }
+                    }
+                    if let Some(src_reg) = fwd {
+                        pe.edit = Edit::Move {
+                            from: src_reg,
+                            to: dst,
+                            class,
+                        };
+                    }
+                    write_reg(st, dst, Some(v));
+                    kept.push(pe);
+                } else {
+                    write_reg(st, dst, None);
+                    kept.push(pe);
+                }
+            }
+            Edit::Remat { dst, vreg, .. } => {
+                if dst.is_valid() && st.regs[dst.index()] == Some(vreg.0) {
+                    return;
+                }
+                write_reg(st, dst, Some(vreg.0));
+                kept.push(pe);
+            }
+            Edit::Spill { src, slot, .. } => {
+                let val = if src.is_valid() {
+                    st.regs[src.index()]
+                } else {
+                    None
+                };
+                if val.is_some()
+                    && slot.index() < st.slots.len()
+                    && st.slots[slot.index()] == val
+                {
+                    return;
+                }
+                write_slot(st, slot, val);
+                kept.push(pe);
+            }
+        }
+    };
+
+    let mut exit_states: Vec<Option<TrackState>> = vec![None; nb];
+    let mut kept = Vec::with_capacity(edits.len());
+    let mut ei = 0usize;
+    let mut clob_cur = 0usize;
+
+    for bi in 0..nb {
+        let (bs, be) = a.block_insts[bi];
+        let head = 2 * bs;
+        let head_edge = bi > 0
+            && a.preds[bi].len() == 1
+            && a.succs[a.preds[bi][0] as usize].len() > 1;
+        let mut st = if head_edge {
+            let pred = a.preds[bi][0] as usize;
+            let mut pred_st = exit_states[pred].clone().unwrap_or_default();
+            while ei < edits.len()
+                && edits[ei].point.0 == head
+                && edits[ei].phase() == EditPhase::EdgeIn
+            {
+                process_edit(&mut pred_st, edits[ei], &mut kept);
+                ei += 1;
+            }
+            entry_state(bi)
+        } else {
+            entry_state(bi)
+        };
+
+        for i in bs..be {
+            let up = 2 * i;
+            while ei < edits.len() && edits[ei].point.0 == up {
+                process_edit(&mut st, edits[ei], &mut kept);
+                ei += 1;
+            }
+            // Apply call clobbers strictly before defs (exact `verify.rs` order).
+            while clob_cur < a.call_clobbers.len() && a.call_clobbers[clob_cur].0 < i {
+                clob_cur += 1;
+            }
+            if clob_cur < a.call_clobbers.len() && a.call_clobbers[clob_cur].0 == i {
+                let mask = a.call_clobbers[clob_cur].1;
+                for p in mask.iter() {
+                    for &q in &info.aliases[p.index()] {
+                        st.regs[q.index()] = None;
+                    }
+                }
+            }
+            let plans = a.plans_of(i);
+            let allocs = out.inst_allocs(crate::types::Inst(i));
+            for (plan, &r) in plans.iter().zip(allocs) {
+                match *plan {
+                    OpPlan::DefReg(v)
+                    | OpPlan::DefTiedNc(v)
+                    | OpPlan::DefFixed(v, _)
+                    | OpPlan::EcReg(v)
+                    | OpPlan::EcFixed(v, _) => {
+                        write_reg(&mut st, r, Some(v.0));
+                    }
+                    _ => {}
+                }
+            }
+            let dp = up + 1;
+            while ei < edits.len() && edits[ei].point.0 == dp {
+                process_edit(&mut st, edits[ei], &mut kept);
+                ei += 1;
+            }
+        }
+        exit_states[bi] = Some(st);
+    }
+
+    // Preserve any trailing edits defensively (should be empty for valid RPO blocks).
+    if ei < edits.len() {
+        kept.extend_from_slice(&edits[ei..]);
+    }
+    *edits = kept;
 }
 
 /// Computes `clobbered_callee_saved` from the final operand allocations and edits.
@@ -794,5 +1032,89 @@ mod tests {
         assert_eq!(spills2.len(), 1, "spill must never be duplicated: {:?}", out2.edits);
         assert_eq!(spills2[0].point, InstPoint(1), "spill must remain eager at def: {:?}", out2.edits);
         assert_eq!(spills2[0].phase(), EditPhase::DefSpill);
+    }
+
+    #[test]
+    fn peephole_forwards_reloads_and_elides_redundant_edge_moves_safely() {
+        let mut env = MachineEnv::empty();
+        env.classes[Gpr64.index()] = ClassRegs {
+            preferred_caller_saved: vec![PReg(0), PReg(1), PReg(2)],
+            non_preferred_callee_saved: Vec::new(),
+            scratch: vec![PReg(8)],
+        };
+        env.reserved = PRegSet::empty().with(PReg(31));
+        let info = EnvInfo::new(&env);
+        let clob = caller_saved_set(&env);
+
+        // Build a small function with 1 block and a call so we can test `peephole_edits`
+        // directly on synthetic edit sequences (forwarding, elision, clobber invalidation,
+        // and overlapping spill slot invalidation).
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let v0 = t.vreg(Gpr64);
+        let v1 = t.vreg(Gpr64);
+        t.inst(b0, vec![Def(v0, AnyReg)]); // i0
+        t.inst(b0, vec![Use(v0, AnyReg)]); // i1
+        t.call(b0, vec![CallClobberSet(clob)]); // i2
+        t.inst(b0, vec![Def(v1, AnyReg)]); // i3
+        t.inst(b0, vec![Use(v0, AnyReg), Use(v1, AnyReg)]); // i4
+        let f = t.finish();
+        let an = crate::analysis::analyze(&f, &info).unwrap();
+
+        let mut out = AllocOutput {
+            inst_op_start: vec![0, 1, 2, 3, 4, 6],
+            allocs: vec![PReg(0), PReg(1), PReg::INVALID, PReg(2), PReg(0), PReg(2)],
+            block_entry_start: vec![0, 0],
+            ..AllocOutput::default()
+        };
+        out.spill_slots.slots = vec![
+            SpillSlotDesc { offset: 0, size: 8, align: 8, class: Gpr64 },
+            SpillSlotDesc { offset: 0, size: 8, align: 8, class: Gpr64 }, // overlaps ss0!
+        ];
+        out.spill_slots.frame_size = 16;
+        out.spill_slots.max_align = 8;
+
+        let mut edits = vec![
+            // DefSpill after i0: spill p0 -> ss0
+            PlacedEdit {
+                point: InstPoint::def_pt(crate::types::Inst(0)),
+                order: PlacedEdit::order_key(EditPhase::DefSpill, 0),
+                edit: Edit::Spill { src: PReg(0), slot: SpillSlot(0), class: Gpr64 },
+            },
+            // Redundant reload before i1 into p0 (already holds v0) -> must be DROPPED
+            PlacedEdit {
+                point: InstPoint::use_pt(crate::types::Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                edit: Edit::Reload { slot: SpillSlot(0), dst: PReg(0), class: Gpr64 },
+            },
+            // Reload before i1 into p1 while p0 still holds v0 -> must FORWARD to Move(p0 -> p1)
+            PlacedEdit {
+                point: InstPoint::use_pt(crate::types::Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::OperandCopy, 0),
+                edit: Edit::Reload { slot: SpillSlot(0), dst: PReg(1), class: Gpr64 },
+            },
+            // After call i2 (clobbers p0/p1/p2), reload ss0 -> p0 MUST remain Reload
+            PlacedEdit {
+                point: InstPoint::use_pt(crate::types::Inst(4)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                edit: Edit::Reload { slot: SpillSlot(0), dst: PReg(0), class: Gpr64 },
+            },
+        ];
+
+        peephole_edits(&an, &info, &out, &mut edits);
+        assert_eq!(edits.len(), 3, "redundant reload should be dropped: {edits:?}");
+        assert!(matches!(edits[0].edit, Edit::Spill { src: PReg(0), slot: SpillSlot(0), .. }));
+        assert_eq!(
+            edits[1].edit,
+            Edit::Move { from: PReg(0), to: PReg(1), class: Gpr64 },
+            "live slot reload should forward to register Move"
+        );
+        assert_eq!(
+            edits[2].edit,
+            Edit::Reload { slot: SpillSlot(0), dst: PReg(0), class: Gpr64 },
+            "post-call reload must NOT forward across CallClobberSet"
+        );
+        out.edits = edits;
+        crate::verify(&f, &env, &out).expect("peepholed output must verify");
     }
 }

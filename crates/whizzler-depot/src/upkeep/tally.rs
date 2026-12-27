@@ -14,7 +14,7 @@ use crate::fault::{DepotError, DepotResult};
 use crate::hexkey::HexKey;
 use crate::layout::{
     Depot, AREA_BARE, AREA_CASTS, AREA_CAST_COMPANIONS, AREA_DOCK, AREA_FUSION, AREA_LATCHES, AREA_LEDGER, AREA_MONO,
-    AREA_SICKBAY, AREA_SQUEEZED, AREA_WZ, AREA_YIELDS,
+    AREA_PGO, AREA_SICKBAY, AREA_SQUEEZED, AREA_WZ, AREA_YIELDS,
 };
 
 /// One directory entry, never followed.
@@ -196,9 +196,9 @@ pub(super) fn ledger_files(depot: &Depot) -> Vec<LedgerFile> {
 
 /// Areas whose directory must be a real directory (never a symlink) for trim and
 /// audit to act on this instance.
-const VETTED_AREAS: [&str; 12] = [
+const VETTED_AREAS: [&str; 13] = [
     AREA_LEDGER, AREA_CASTS, AREA_CAST_COMPANIONS, AREA_YIELDS, AREA_BARE, AREA_SQUEEZED, AREA_FUSION, AREA_MONO,
-    AREA_DOCK, AREA_LATCHES, AREA_SICKBAY, AREA_WZ,
+    AREA_PGO, AREA_DOCK, AREA_LATCHES, AREA_SICKBAY, AREA_WZ,
 ];
 
 /// Fails when the instance's base (`ed1/`, or the natives base) or any area directory

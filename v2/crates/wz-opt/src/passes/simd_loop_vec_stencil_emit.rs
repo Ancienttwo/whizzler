@@ -461,6 +461,7 @@ pub(crate) fn emit_stencil_map(func: &mut Function, p: &StencilMapPlan, target: 
         (Arch::AArch64, _) => 2,
         (Arch::X86_64, false) => 2,
         (Arch::X86_64, true) => 1,
+        (Arch::Wasm32, _) => unreachable!("stencil plans require 64-bit addresses"),
     };
     let stride_u = lanes * unroll;
     let elem_shift = p.elem_bytes.trailing_zeros() as u128;

@@ -23,7 +23,7 @@
 //! spills live at negative offsets `[rsp - 128 .. rsp)` with `stack_alloc == 0`.
 
 use wz_ir::StackSlot;
-use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, PRegSet, RematKind, SpillSlotTable};
+use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, PRegSet, RegClass, RematKind, SpillSlotTable};
 use wz_target::ObjectFormat;
 
 use crate::abi::{AbiKind, SYSV64_RED_ZONE_SIZE, WIN64_CHKSTK_THRESHOLD, WIN64_SHADOW_SPACE};
@@ -54,6 +54,13 @@ pub struct FrameLayout {
     pub uses_fp: bool,
     /// Whether this function is a SysV64 leaf using the 128-byte red zone (`stack_alloc == 0`).
     pub uses_red_zone: bool,
+    /// Dynamic vector stack realignment (`0` = standard 16B ABI alignment, `32` = AVX2, `64` = AVX-512).
+    /// When non-zero, `uses_fp` is forced (`rbp` frame pointer), prologue executes `and rsp, -align`,
+    /// epilogue restores `mov rsp, rbp`, and wide vector spills/reloads use aligned `vmovdqa`/`vmovdqa64`.
+    pub stack_realign: u32,
+    /// Pre-realignment Win64 XMM save area allocation above `rbp` (non-zero only when
+    /// `stack_realign > 0 && !saved_xmms.is_empty()`).
+    pub xmm_save_alloc: u32,
     /// Whether the Win64 prologue must probe stack pages via `__chkstk`.
     pub needs_chkstk: bool,
     /// Win64 MSVC SEH frame role (controls prologue order, `UnwindHelp`, and `rbp` slot base).
@@ -82,6 +89,20 @@ pub struct FrameLayout {
 }
 
 impl FrameLayout {
+    /// Returns the dynamic stack realignment (`64`, `32`, or `0`) warranted by wide
+    /// `Vec512`/`Vec256` spill slots in `spills`.
+    pub fn desired_stack_realign(spills: &SpillSlotTable) -> u32 {
+        let mut align = 0u32;
+        for s in &spills.slots {
+            match s.class {
+                RegClass::Vec512 => return 64,
+                RegClass::Vec256 => align = align.max(32),
+                _ => {}
+            }
+        }
+        align
+    }
+
     /// Computes the frame layout for a function after `wz-regalloc`.
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
@@ -280,6 +301,8 @@ impl FrameLayout {
                     abi,
                     uses_fp: false,
                     uses_red_zone: true,
+                    stack_realign: 0,
+                    xmm_save_alloc: 0,
                     needs_chkstk: false,
                     seh_kind: SehFrameKind::None,
                     saved_gprs: Vec::new(),
@@ -353,25 +376,50 @@ impl FrameLayout {
             SehFrameKind::None
         };
 
-        // Win64 callee-saved XMM6..15 slots (16-byte aligned!)
-        let mut saved_xmms = Vec::with_capacity(xmm_nums.len());
-        if !xmm_nums.is_empty() {
-            cursor = align_up(cursor, 16);
-            for n in xmm_nums {
-                saved_xmms.push((n, cursor as i32));
-                cursor = cursor.saturating_add(16);
-            }
-        }
+        // Dynamic 32B/64B stack realignment for wide AVX2/AVX-512 vector spills
+        // (only when RBP frame pointer is active and not a Win64 SEH parent/funclet).
+        let stack_realign = if uses_fp && !is_seh_parent && !is_seh_funclet {
+            Self::desired_stack_realign(spills)
+        } else {
+            0
+        };
 
-        // Align total stack so post-prologue RSP is 16-byte aligned whenever needed
-        // (mandatory if has_calls, any 16B XMM save, or stack_alloc > 0).
-        // On entry, caller `call` pushed 8B return address => `rsp % 16 == 8`.
-        // Pushing `num_pushes` GPRs gives `(8 + num_pushes*8) % 16`.
+        // Win64 callee-saved XMM6..15 slots (16-byte aligned!).
+        // When `stack_realign > 0`, place Win64 XMM saves in a pre-realignment area right above
+        // `rbp` so `UWOP_SAVE_XMM128` offsets stay exact relative to `rbp` after `and rsp, -align`.
         let num_pushes = saved_gprs.len() as u32 + u32::from(uses_fp);
         let push_bytes = num_pushes * 8;
-        let need_align16 = has_calls || cursor > 0 || !saved_xmms.is_empty();
+        let mut saved_xmms = Vec::with_capacity(xmm_nums.len());
+        let xmm_save_alloc = if stack_realign > 0 && !xmm_nums.is_empty() {
+            let mut xcur = 0u32;
+            for n in xmm_nums {
+                saved_xmms.push((n, xcur as i32));
+                xcur = xcur.saturating_add(16);
+            }
+            let misalign = (8 + push_bytes + xcur) % 16;
+            if misalign == 0 {
+                xcur
+            } else {
+                xcur + (16 - misalign)
+            }
+        } else {
+            if !xmm_nums.is_empty() {
+                cursor = align_up(cursor, 16);
+                for n in xmm_nums {
+                    saved_xmms.push((n, cursor as i32));
+                    cursor = cursor.saturating_add(16);
+                }
+            }
+            0
+        };
+
+        // Align total stack so post-prologue RSP is 16-byte aligned (or `stack_realign`-byte
+        // aligned when dynamic realignment is active).
+        let need_align16 = has_calls || cursor > 0 || !saved_xmms.is_empty() || stack_realign > 0;
         let stack_alloc = if !need_align16 {
             0
+        } else if stack_realign > 0 {
+            align_up(cursor, stack_realign)
         } else {
             let misalign = (8 + push_bytes + cursor) % 16;
             if misalign == 0 {
@@ -382,7 +430,7 @@ impl FrameLayout {
         };
 
         let needs_chkstk = abi == AbiKind::Win64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
-        let rsp_to_ret_addr = (push_bytes + stack_alloc) as i32;
+        let rsp_to_ret_addr = (push_bytes + xmm_save_alloc + stack_alloc) as i32;
 
         // Sanity check: no saved GPR overlaps RSP.
         debug_assert!(
@@ -395,6 +443,8 @@ impl FrameLayout {
             abi,
             uses_fp,
             uses_red_zone: false,
+            stack_realign,
+            xmm_save_alloc,
             needs_chkstk,
             seh_kind,
             saved_gprs,
@@ -416,6 +466,14 @@ impl FrameLayout {
     pub const fn incoming_arg_rsp_offset(&self, in_arg_disp: i32) -> i32 {
         // Return address sits at `[rsp + rsp_to_ret_addr]`; caller's pre-call RSP is `+8` above it.
         self.rsp_to_ret_addr + 8 + in_arg_disp
+    }
+
+    /// Returns the `[rbp + disp]` offset of caller incoming stack argument at `in_arg_disp`
+    /// when `stack_realign > 0` (`rbp` points right below `xmm_save_alloc` + `saved_gprs` + `saved rbp`).
+    #[inline]
+    pub fn incoming_arg_rbp_offset(&self, in_arg_disp: i32) -> i32 {
+        let num_pushes = self.saved_gprs.len() as i32 + i32::from(self.uses_fp);
+        self.xmm_save_alloc as i32 + num_pushes * 8 + 8 + in_arg_disp
     }
 
     /// Returns the `[rsp + disp]` offset of IR `StackSlot(slot) + disp`.
@@ -538,6 +596,7 @@ fn block_is_fast_path_clean(
             MKind::Load { addr, .. }
             | MKind::Store { addr, .. }
             | MKind::IncMem { addr, .. }
+            | MKind::BitMem { addr, .. }
             | MKind::LockRmw { addr, .. }
             | MKind::LockCmpXchg { addr, .. }
             | MKind::LeaMem { addr }

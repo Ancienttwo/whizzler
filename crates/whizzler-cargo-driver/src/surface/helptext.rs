@@ -30,18 +30,24 @@ argument is forwarded to Cargo unchanged, in order.
       --on-demand                 Lazy dev codegen: emit machine code on demand
       --cpu <BUDGET>              CPU budget: adaptive (default), quiet, full,
                                   or a number of cores
+      --jobs-frontend <N>         Override parallel rustc frontend threads (-Zthreads)
+      --linker <LINKER>           Linker: auto (default), ld64, wild, mold, lld, system
+      --no-dev-dylib              Disable automatic dev-dylib linking for third-party crates
+      --explain-misses            Explain why unit cache keys missed after the build
 
 Commands:
   kit                 Show the installation
                         deploy | upgrade [stable|nightly|<tag>]
   checkup             Check that whizzler, its plugin and toolchain work together
   depot               Inspect and manage the depot (build store)
-                        info | where | trim | audit | share | pin | unpin
+                        info | where | trim | audit | doctor | explain | share | pin | unpin
   footprint [<dir>]   Show the real disk footprint of a directory
   timeline            Run a build and report where the time went
   pool                List or shut down compile daemon workers
                         list | shutdown
   live                Restart on changes or reload a Rust file or library in place
+  pgo                 Record, sample, import, inspect or clear PGO profiles
+                        record | sample | import | info | clear
   help [<command>]    Show help for a command ('whizzler help env' for variables)
 
 Options:
@@ -115,6 +121,9 @@ fn positional_note(words: &str, name: &str) -> &'static str {
         ("kit upgrade", _) => "stable, nightly or an exact tag such as v2.0.0",
         ("depot pin", _) => "The depot root to pin",
         ("footprint", _) => "The directory to measure (default: the current one)",
+        ("pgo record", _) => "Command and arguments to run while recording .wzpgo shards",
+        ("pgo sample", _) => "Command and arguments to sample with macOS sample or Linux perf",
+        ("pgo import", _) => "Path to a .wzpgo profile, macOS sample report, or Linux perf script output",
         ("help", _) => "A whizzler command, a Cargo command, or env",
         _ => "",
     }
@@ -218,7 +227,7 @@ mod tests {
 
     #[test]
     fn helptext_top_help_lists_every_command() {
-        for word in ["kit", "checkup", "depot", "footprint", "timeline", "pool", "live", "help"] {
+        for word in ["kit", "checkup", "depot", "footprint", "timeline", "pool", "live", "pgo", "help"] {
             assert!(TOP_HELP.contains(&format!("\n  {word}")), "{word}");
         }
         assert!(TOP_HELP.ends_with("Run 'whizzler <command> --help' for details on a command.\n"));

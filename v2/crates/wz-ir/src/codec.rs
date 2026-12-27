@@ -5,7 +5,8 @@ use core::fmt;
 use std::collections::HashMap;
 
 use wz_target::{
-    Abi, Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, Os, TargetSpec, X86_64Features,
+    Abi, Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, Os, TargetSpec, WasmFeatures,
+    X86_64Features,
 };
 
 use crate::func::{
@@ -52,8 +53,11 @@ const MIN_SECTIONS: u32 = 6;
 const MAX_SECTIONS: u32 = 7;
 // Optional trailing function extension flag byte (all 8 bits of `meta_bits` are assigned).
 const FUNC_EXT_PARAM_DEREF: u8 = 1 << 0;
+const FUNC_EXT_PGO_PROFILE: u8 = 1 << 1;
+const FUNC_EXT_LOCS: u8 = 1 << 2;
 
-// Hard anti-OOM element count ceilings (always also gated by remaining byte bounds).
+// Baseline anti-OOM element count ceilings, dynamically scaled with wire payload size
+// up to `HARD_MAX_ELEMENTS` (always also gated by remaining byte bounds).
 const MAX_STRINGS: usize = 1 << 22;
 const MAX_FUNCS: usize = 1 << 20;
 const MAX_DATA_OBJECTS: usize = 1 << 20;
@@ -63,6 +67,20 @@ const MAX_VALUES: usize = 1 << 24;
 const MAX_OPERANDS: usize = 1 << 26;
 const MAX_SLOTS: usize = 1 << 20;
 const MAX_AUX: usize = 1 << 22;
+const HARD_MAX_ELEMENTS: usize = 1 << 28;
+
+/// Computes the dynamic wire decode element budget scaled to `wire_bytes`, keeping at least
+/// `base_limit` for normal streams while allowing genuinely large wire payloads (e.g. merged
+/// FatLTO bundles) to scale up to `HARD_MAX_ELEMENTS`.
+#[inline]
+pub fn scaled_decode_budget(
+    base_limit: usize,
+    wire_bytes: usize,
+    min_bytes_per_item: usize,
+) -> usize {
+    let by_wire = wire_bytes.checked_div(min_bytes_per_item).unwrap_or(wire_bytes);
+    base_limit.max(by_wire).min(HARD_MAX_ELEMENTS)
+}
 
 /// Structured error returned by [`decode_module`] (zero panics on arbitrary inputs).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -328,7 +346,9 @@ impl<'a> Reader<'a> {
         let raw = self.uleb()?;
         let count =
             usize::try_from(raw).map_err(|_| CodecError::CountExceedsLimit { what, count: raw })?;
-        if count > max_limit {
+        let effective_limit =
+            scaled_decode_budget(max_limit, self.data.len(), min_bytes_per_item);
+        if count > effective_limit {
             return Err(CodecError::CountExceedsLimit { what, count: raw });
         }
         if min_bytes_per_item > 0 {
@@ -361,434 +381,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-// ===========================================================================
-// Authoritative wz-target wire tag mappings
-// ===========================================================================
-
-fn encode_arch(a: Arch) -> u8 {
-    match a {
-        Arch::AArch64 => 1,
-        Arch::X86_64 => 2,
-    }
-}
-
-fn decode_arch(raw: u8) -> Result<Arch, CodecError> {
-    match raw {
-        1 => Ok(Arch::AArch64),
-        2 => Ok(Arch::X86_64),
-        _ => Err(CodecError::InvalidTag {
-            what: "Arch",
-            raw: raw as u32,
-        }),
-    }
-}
-
-fn encode_os(os: Os) -> u8 {
-    match os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-        Os::Windows => 3,
-    }
-}
-
-fn decode_os(raw: u8) -> Result<Os, CodecError> {
-    match raw {
-        1 => Ok(Os::MacOs),
-        2 => Ok(Os::Linux),
-        3 => Ok(Os::Windows),
-        _ => Err(CodecError::InvalidTag {
-            what: "Os",
-            raw: raw as u32,
-        }),
-    }
-}
-
-fn encode_abi(abi: Abi) -> u8 {
-    match abi {
-        Abi::Default => 0,
-        Abi::Gnu => 1,
-        Abi::Musl => 2,
-        Abi::Msvc => 3,
-    }
-}
-
-fn decode_abi(raw: u8) -> Result<Abi, CodecError> {
-    match raw {
-        0 => Ok(Abi::Default),
-        1 => Ok(Abi::Gnu),
-        2 => Ok(Abi::Musl),
-        3 => Ok(Abi::Msvc),
-        _ => Err(CodecError::InvalidTag {
-            what: "Abi",
-            raw: raw as u32,
-        }),
-    }
-}
-
-fn encode_cc(cc: CallingConv) -> u8 {
-    match cc {
-        CallingConv::C => 0,
-        CallingConv::Rust => 1,
-        CallingConv::SysV64 => 2,
-        CallingConv::Win64 => 3,
-        CallingConv::Aapcs64 => 4,
-        CallingConv::AppleAapcs64 => 5,
-        CallingConv::Fast => 6,
-        CallingConv::Tail => 7,
-        CallingConv::Cold => 8,
-        CallingConv::PreserveMost => 9,
-        CallingConv::PreserveAll => 10,
-        CallingConv::Naked => 11,
-    }
-}
-
-fn decode_cc(raw: u8) -> Result<CallingConv, CodecError> {
-    match raw {
-        0 => Ok(CallingConv::C),
-        1 => Ok(CallingConv::Rust),
-        2 => Ok(CallingConv::SysV64),
-        3 => Ok(CallingConv::Win64),
-        4 => Ok(CallingConv::Aapcs64),
-        5 => Ok(CallingConv::AppleAapcs64),
-        6 => Ok(CallingConv::Fast),
-        7 => Ok(CallingConv::Tail),
-        8 => Ok(CallingConv::Cold),
-        9 => Ok(CallingConv::PreserveMost),
-        10 => Ok(CallingConv::PreserveAll),
-        11 => Ok(CallingConv::Naked),
-        _ => Err(CodecError::InvalidTag {
-            what: "CallingConv",
-            raw: raw as u32,
-        }),
-    }
-}
-
-fn encode_opt_level(level: OptLevel) -> u8 {
-    match level {
-        OptLevel::None => 0,
-        OptLevel::Less => 1,
-        OptLevel::Default => 2,
-        OptLevel::Aggressive => 3,
-        OptLevel::Size => 4,
-        OptLevel::MinSize => 5,
-    }
-}
-
-fn decode_opt_level(raw: u8) -> Result<OptLevel, CodecError> {
-    match raw {
-        0 => Ok(OptLevel::None),
-        1 => Ok(OptLevel::Less),
-        2 => Ok(OptLevel::Default),
-        3 => Ok(OptLevel::Aggressive),
-        4 => Ok(OptLevel::Size),
-        5 => Ok(OptLevel::MinSize),
-        _ => Err(CodecError::InvalidTag {
-            what: "OptLevel",
-            raw: raw as u32,
-        }),
-    }
-}
-
-fn encode_cpu_features(w: &mut Writer, f: CpuFeatures) {
-    match f {
-        CpuFeatures::AArch64(a) => {
-            w.u8(1);
-            let mut bits = 0u32;
-            if a.neon {
-                bits |= 1 << 0;
-            }
-            if a.dotprod {
-                bits |= 1 << 1;
-            }
-            if a.lse {
-                bits |= 1 << 2;
-            }
-            if a.fp16 {
-                bits |= 1 << 3;
-            }
-            if a.crc {
-                bits |= 1 << 4;
-            }
-            if a.sha2 {
-                bits |= 1 << 5;
-            }
-            if a.rcpc {
-                bits |= 1 << 6;
-            }
-            w.u32_le(bits);
-        }
-        CpuFeatures::X86_64(x) => {
-            w.u8(2);
-            let mut bits = 0u32;
-            if x.sse3 {
-                bits |= 1 << 0;
-            }
-            if x.ssse3 {
-                bits |= 1 << 1;
-            }
-            if x.sse41 {
-                bits |= 1 << 2;
-            }
-            if x.sse42 {
-                bits |= 1 << 3;
-            }
-            if x.popcnt {
-                bits |= 1 << 4;
-            }
-            if x.bmi1 {
-                bits |= 1 << 5;
-            }
-            if x.bmi2 {
-                bits |= 1 << 6;
-            }
-            if x.lzcnt {
-                bits |= 1 << 7;
-            }
-            if x.f16c {
-                bits |= 1 << 8;
-            }
-            if x.avx {
-                bits |= 1 << 9;
-            }
-            if x.avx2 {
-                bits |= 1 << 10;
-            }
-            if x.fma {
-                bits |= 1 << 11;
-            }
-            if x.avx512f {
-                bits |= 1 << 12;
-            }
-            if x.avx512bw {
-                bits |= 1 << 13;
-            }
-            if x.avx512dq {
-                bits |= 1 << 14;
-            }
-            if x.avx512vl {
-                bits |= 1 << 15;
-            }
-            if x.avx512vbmi {
-                bits |= 1 << 16;
-            }
-            if x.avx512vpopcntdq {
-                bits |= 1 << 17;
-            }
-            if x.xsave_xgetbv {
-                bits |= 1 << 18;
-            }
-            w.u32_le(bits);
-        }
-    }
-}
-
-fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, CodecError> {
-    let tag = r.u8()?;
-    let bits = r.u32_le()?;
-    match tag {
-        1 => {
-            if (bits & !0x7F) != 0 {
-                return Err(CodecError::InvalidTag {
-                    what: "Arm64Features",
-                    raw: bits,
-                });
-            }
-            Ok(CpuFeatures::AArch64(Arm64Features {
-                neon: (bits & (1 << 0)) != 0,
-                dotprod: (bits & (1 << 1)) != 0,
-                lse: (bits & (1 << 2)) != 0,
-                fp16: (bits & (1 << 3)) != 0,
-                crc: (bits & (1 << 4)) != 0,
-                sha2: (bits & (1 << 5)) != 0,
-                rcpc: (bits & (1 << 6)) != 0,
-            }))
-        }
-        2 => {
-            if (bits & !((1 << 19) - 1)) != 0 {
-                return Err(CodecError::InvalidTag {
-                    what: "X86_64Features",
-                    raw: bits,
-                });
-            }
-            Ok(CpuFeatures::X86_64(X86_64Features {
-                sse3: (bits & (1 << 0)) != 0,
-                ssse3: (bits & (1 << 1)) != 0,
-                sse41: (bits & (1 << 2)) != 0,
-                sse42: (bits & (1 << 3)) != 0,
-                popcnt: (bits & (1 << 4)) != 0,
-                bmi1: (bits & (1 << 5)) != 0,
-                bmi2: (bits & (1 << 6)) != 0,
-                lzcnt: (bits & (1 << 7)) != 0,
-                f16c: (bits & (1 << 8)) != 0,
-                avx: (bits & (1 << 9)) != 0,
-                avx2: (bits & (1 << 10)) != 0,
-                fma: (bits & (1 << 11)) != 0,
-                avx512f: (bits & (1 << 12)) != 0,
-                avx512bw: (bits & (1 << 13)) != 0,
-                avx512dq: (bits & (1 << 14)) != 0,
-                avx512vl: (bits & (1 << 15)) != 0,
-                avx512vbmi: (bits & (1 << 16)) != 0,
-                avx512vpopcntdq: (bits & (1 << 17)) != 0,
-                xsave_xgetbv: (bits & (1 << 18)) != 0,
-            }))
-        }
-        _ => Err(CodecError::InvalidTag {
-            what: "CpuFeatures",
-            raw: tag as u32,
-        }),
-    }
-}
-
-// ===========================================================================
-// Record encoders / decoders
-// ===========================================================================
-
-fn encode_sig(w: &mut Writer, sig: &Signature) {
-    w.u8(encode_cc(sig.calling_conv));
-    w.bool(sig.variadic);
-    w.uleb(sig.params.len() as u64);
-    for &p in &sig.params {
-        w.u16_le(p.raw());
-    }
-    w.uleb(sig.returns.len() as u64);
-    for &r in &sig.returns {
-        w.u16_le(r.raw());
-    }
-    // v2: ABI attributes (stored canonically; empty vectors mean "all plain").
-    w.uleb(sig.param_attrs.len() as u64);
-    for a in &sig.param_attrs {
-        encode_param_attrs(w, *a);
-    }
-    w.uleb(sig.ret_attrs.len() as u64);
-    for a in &sig.ret_attrs {
-        w.u8(encode_abi_ext(a.ext));
-    }
-}
-
-fn encode_abi_ext(ext: AbiExt) -> u8 {
-    match ext {
-        AbiExt::None => 0,
-        AbiExt::Zext => 1,
-        AbiExt::Sext => 2,
-    }
-}
-
-fn decode_abi_ext(raw: u8) -> Result<AbiExt, CodecError> {
-    match raw {
-        0 => Ok(AbiExt::None),
-        1 => Ok(AbiExt::Zext),
-        2 => Ok(AbiExt::Sext),
-        other => Err(CodecError::InvalidTag {
-            what: "AbiExt",
-            raw: u32::from(other),
-        }),
-    }
-}
-
-/// Param attr wire form: `u8` tag = `ext | (kind << 2)`; `ByVal` appends `uleb size, uleb align`.
-fn encode_param_attrs(w: &mut Writer, a: ParamAttrs) {
-    let kind_tag: u8 = match a.kind {
-        ParamKind::Plain => 0,
-        ParamKind::SRet => 1,
-        ParamKind::ByVal { .. } => 2,
-    };
-    w.u8(encode_abi_ext(a.ext) | (kind_tag << 2));
-    if let ParamKind::ByVal { size, align } = a.kind {
-        w.uleb(u64::from(size));
-        w.uleb(u64::from(align));
-    }
-}
-
-fn decode_param_attrs(r: &mut Reader<'_>) -> Result<ParamAttrs, CodecError> {
-    let tag = r.u8()?;
-    let ext = decode_abi_ext(tag & 0b11)?;
-    let kind = match tag >> 2 {
-        0 => ParamKind::Plain,
-        1 => ParamKind::SRet,
-        2 => ParamKind::ByVal {
-            size: r.uleb_u32()?,
-            align: r.uleb_u32()?,
-        },
-        _ => {
-            return Err(CodecError::InvalidTag {
-                what: "ParamAttrs",
-                raw: u32::from(tag),
-            });
-        }
-    };
-    Ok(ParamAttrs { ext, kind })
-}
-
-fn decode_sig(r: &mut Reader<'_>) -> Result<Signature, CodecError> {
-    let calling_conv = decode_cc(r.u8()?)?;
-    let variadic = r.bool()?;
-    let p_count = r.read_count("sig.params", MAX_VALUES, 2)?;
-    let mut params = Vec::with_capacity(p_count);
-    for _ in 0..p_count {
-        let raw = r.u16_le()?;
-        let ty = TypeId::from_raw(raw).ok_or(CodecError::InvalidTag {
-            what: "TypeId",
-            raw: raw as u32,
-        })?;
-        params.push(ty);
-    }
-    let r_count = r.read_count("sig.returns", 16, 2)?;
-    let mut returns = Vec::with_capacity(r_count);
-    for _ in 0..r_count {
-        let raw = r.u16_le()?;
-        let ty = TypeId::from_raw(raw).ok_or(CodecError::InvalidTag {
-            what: "TypeId",
-            raw: raw as u32,
-        })?;
-        returns.push(ty);
-    }
-    let pa_count = r.read_count("sig.param_attrs", MAX_VALUES, 1)?;
-    let mut param_attrs = Vec::with_capacity(pa_count);
-    for _ in 0..pa_count {
-        param_attrs.push(decode_param_attrs(r)?);
-    }
-    let ra_count = r.read_count("sig.ret_attrs", 16, 1)?;
-    let mut ret_attrs = Vec::with_capacity(ra_count);
-    for _ in 0..ra_count {
-        ret_attrs.push(RetAttrs {
-            ext: decode_abi_ext(r.u8()?)?,
-        });
-    }
-    // Attribute vectors are stored verbatim (the verifier enforces length / canonical form)
-    // so `decode(encode(M)) == M` holds even for not-yet-verified modules.
-    Ok(Signature {
-        params,
-        returns,
-        calling_conv,
-        variadic,
-        param_attrs,
-        ret_attrs,
-    })
-}
-
-fn encode_global_ref(w: &mut Writer, g: GlobalRef) {
-    match g {
-        GlobalRef::Data(d) => {
-            w.u8(0);
-            w.uleb(d.raw() as u64);
-        }
-        GlobalRef::Func(f) => {
-            w.u8(1);
-            w.uleb(f.raw() as u64);
-        }
-    }
-}
-
-fn decode_global_ref(r: &mut Reader<'_>) -> Result<GlobalRef, CodecError> {
-    match r.u8()? {
-        0 => Ok(GlobalRef::Data(DataId::new(r.uleb_u32()?))),
-        1 => Ok(GlobalRef::Func(FuncId::new(r.uleb_u32()?))),
-        other => Err(CodecError::InvalidTag {
-            what: "GlobalRef",
-            raw: other as u32,
-        }),
-    }
-}
+#[path = "codec_target.rs"]
+mod codec_target;
+use codec_target::*;
 
 fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut StringInterner<'a>) {
     w.uleb(func.id.raw() as u64);
@@ -1162,14 +757,48 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
     }
 
     // Optional trailing extension block (omitted completely when empty so existing
-    // WZIR v2 streams without `param_deref` remain bit-identical).
-    if !func.param_deref.is_empty() {
-        w.u8(FUNC_EXT_PARAM_DEREF);
-        w.uleb(func.param_deref.len() as u64);
-        for &(param_idx, bytes, align) in &func.param_deref {
-            w.uleb(param_idx as u64);
-            w.uleb(bytes as u64);
-            w.uleb(align as u64);
+    // WZIR v2 streams without `param_deref` or PGO metadata remain bit-identical).
+    let has_pgo = func.has_pgo_profile();
+    let ext_bits = if !func.param_deref.is_empty() { FUNC_EXT_PARAM_DEREF } else { 0 }
+        | if has_pgo { FUNC_EXT_PGO_PROFILE } else { 0 }
+        | if !func.locs.is_empty() { FUNC_EXT_LOCS } else { 0 };
+    if ext_bits != 0 {
+        w.u8(ext_bits);
+        if (ext_bits & FUNC_EXT_PARAM_DEREF) != 0 {
+            w.uleb(func.param_deref.len() as u64);
+            for &(param_idx, bytes, align) in &func.param_deref {
+                w.uleb(param_idx as u64);
+                w.uleb(bytes as u64);
+                w.uleb(align as u64);
+            }
+        }
+        if (ext_bits & FUNC_EXT_PGO_PROFILE) != 0 {
+            match func.pgo_entry_count {
+                Some(c) => {
+                    w.u8(1);
+                    w.uleb(c);
+                }
+                None => w.u8(0),
+            }
+            w.u64_le(func.pgo_cfg_hash);
+            w.uleb(func.pgo_block_counts.len() as u64);
+            for &(bb, count) in &func.pgo_block_counts {
+                w.uleb(bb.raw() as u64);
+                w.uleb(count);
+            }
+            w.uleb(func.pgo_edge_counts.len() as u64);
+            for &(src, dst, count) in &func.pgo_edge_counts {
+                w.uleb(src.raw() as u64);
+                w.uleb(dst.raw() as u64);
+                w.uleb(count);
+            }
+        }
+        if (ext_bits & FUNC_EXT_LOCS) != 0 {
+            w.uleb(func.locs.len() as u64);
+            for &(bb, line) in &func.locs {
+                w.uleb(bb.raw() as u64);
+                w.uleb(line as u64);
+            }
         }
     }
 }
@@ -1674,26 +1303,70 @@ fn decode_function(
 
     // Optional trailing extension block (`ext_bits: u8`). Earlier WZIR v2 function
     // bodies end immediately after `value_ranges`.
-    let param_deref = if r.remaining() > 0 {
+    let mut param_deref = Vec::new();
+    let mut pgo_entry_count = None;
+    let mut pgo_block_counts = Vec::new();
+    let mut pgo_edge_counts = Vec::new();
+    let mut pgo_cfg_hash = 0u64;
+    let mut locs = Vec::new();
+    if r.remaining() > 0 {
         let ext_bits = r.u8()?;
-        if ext_bits == 0 || (ext_bits & !FUNC_EXT_PARAM_DEREF) != 0 {
+        let allowed = FUNC_EXT_PARAM_DEREF | FUNC_EXT_PGO_PROFILE | FUNC_EXT_LOCS;
+        if ext_bits == 0 || (ext_bits & !allowed) != 0 {
             return Err(CodecError::InvalidTag {
                 what: "Function.ext_bits",
                 raw: ext_bits as u32,
             });
         }
-        let pd_count = r.read_count("func.param_deref", MAX_VALUES, 3)?;
-        let mut out = Vec::with_capacity(pd_count);
-        for _ in 0..pd_count {
-            let param_idx = r.uleb_u32()?;
-            let bytes = r.uleb_u32()?;
-            let align = r.uleb_u32()?;
-            out.push((param_idx, bytes, align));
+        if (ext_bits & FUNC_EXT_PARAM_DEREF) != 0 {
+            let pd_count = r.read_count("func.param_deref", MAX_VALUES, 3)?;
+            param_deref.reserve(pd_count);
+            for _ in 0..pd_count {
+                let param_idx = r.uleb_u32()?;
+                let bytes = r.uleb_u32()?;
+                let align = r.uleb_u32()?;
+                param_deref.push((param_idx, bytes, align));
+            }
         }
-        out
-    } else {
-        Vec::new()
-    };
+        if (ext_bits & FUNC_EXT_PGO_PROFILE) != 0 {
+            let entry_flag = r.u8()?;
+            pgo_entry_count = match entry_flag {
+                0 => None,
+                1 => Some(r.uleb()?),
+                other => {
+                    return Err(CodecError::InvalidTag {
+                        what: "Function.pgo_entry_count",
+                        raw: other as u32,
+                    });
+                }
+            };
+            pgo_cfg_hash = r.u64_le()?;
+            let bc_count = r.read_count("func.pgo_block_counts", MAX_BLOCKS, 2)?;
+            pgo_block_counts.reserve(bc_count);
+            for _ in 0..bc_count {
+                let bb = BlockId::new(r.uleb_u32()?);
+                let count = r.uleb()?;
+                pgo_block_counts.push((bb, count));
+            }
+            let ec_count = r.read_count("func.pgo_edge_counts", MAX_INSTS, 3)?;
+            pgo_edge_counts.reserve(ec_count);
+            for _ in 0..ec_count {
+                let src = BlockId::new(r.uleb_u32()?);
+                let dst = BlockId::new(r.uleb_u32()?);
+                let count = r.uleb()?;
+                pgo_edge_counts.push((src, dst, count));
+            }
+        }
+        if (ext_bits & FUNC_EXT_LOCS) != 0 {
+            let loc_count = r.read_count("func.locs", MAX_BLOCKS, 2)?;
+            locs.reserve(loc_count);
+            for _ in 0..loc_count {
+                let bb = BlockId::new(r.uleb_u32()?);
+                let line = r.uleb_u32()?;
+                locs.push((bb, line));
+            }
+        }
+    }
 
     r.ensure_eof("function body")?;
 
@@ -1720,6 +1393,11 @@ fn decode_function(
         branch_weights,
         value_ranges,
         param_deref,
+        pgo_entry_count,
+        pgo_block_counts,
+        pgo_edge_counts,
+        pgo_cfg_hash,
+        locs,
     };
     validate_decoded_function(&func, num_funcs, num_data)?;
     func.recompute_cfg();
@@ -1825,6 +1503,38 @@ fn validate_decoded_function(
     }
     for &(param_idx, _, _) in &func.param_deref {
         check_id_bound("param_deref.param_idx", param_idx, func.params.len())?;
+    }
+    if !func.pgo_block_counts.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(func.pgo_block_counts.len());
+        for &(bb, _) in &func.pgo_block_counts {
+            check_id_bound("pgo_block_counts.BlockId", bb.raw(), num_blocks)?;
+            if !seen.insert(bb) {
+                return Err(CodecError::InvalidRecord(format!(
+                    "duplicate pgo_block_counts key {bb}"
+                )));
+            }
+        }
+    }
+    if !func.pgo_edge_counts.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(func.pgo_edge_counts.len());
+        for &(src, dst, _) in &func.pgo_edge_counts {
+            check_id_bound("pgo_edge_counts.src.BlockId", src.raw(), num_blocks)?;
+            check_id_bound("pgo_edge_counts.dst.BlockId", dst.raw(), num_blocks)?;
+            if !seen.insert((src, dst)) {
+                return Err(CodecError::InvalidRecord(format!(
+                    "duplicate pgo_edge_counts key ({src}, {dst})"
+                )));
+            }
+        }
+    }
+    if !func.locs.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(func.locs.len());
+        for &(bb, _) in &func.locs {
+            check_id_bound("locs.BlockId", bb.raw(), num_blocks)?;
+            if !seen.insert(bb) {
+                return Err(CodecError::InvalidRecord(format!("duplicate locs key {bb}")));
+            }
+        }
     }
 
     for reg in &func.regions {
@@ -2432,6 +2142,16 @@ fn validate_decoded_function(
                     });
                 }
                 expect_exact_ops(inst_idx, inst.op, ops, 0)?;
+            }
+            Opcode::Prefetch => {
+                if inst.aux > 7 {
+                    return Err(CodecError::InvalidTag {
+                        what: "PrefetchAux",
+                        raw: inst.aux as u32,
+                    });
+                }
+                expect_exact_ops(inst_idx, inst.op, ops, 1)?;
+                check_id_bound("ValueId", ops[0], num_values)?;
             }
             Opcode::InlineAsm => {
                 if (inst.aux as usize) >= func.aux_asm.len() {

@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 pub const CAPTURE_LIMIT_BYTES: u64 = 16 << 20;
 
 /// Runs `cmd` to completion with stdin closed and stdout/stderr captured; kills it
+/// (and on Windows, all descendants via a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
 /// and returns `TimedOut` when it takes longer than `timeout`.
 pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     let mut child = cmd.stderr(Stdio::piped()).stdout(Stdio::piped()).stdin(Stdio::null()).spawn()?;
+    #[cfg(windows)]
+    let job_guard = windows_job::attach_kill_on_close(&child);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let active = u8::from(stdout_pipe.is_some()) + u8::from(stderr_pipe.is_some());
@@ -25,12 +28,121 @@ pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
         stderr_pipe.map(|pipe| drain_in_background(pipe, Arc::clone(&pending))),
     ];
     let Some(status) = wait_bounded_with_signal(&mut child, timeout, &pending)? else {
+        #[cfg(windows)]
+        drop(job_guard);
         reap_after_kill(&mut child);
         let why = format!("it did not finish within {} s", timeout.as_secs_f32().ceil());
         return Err(io::Error::new(io::ErrorKind::TimedOut, why));
     };
+    #[cfg(windows)]
+    drop(job_guard);
     let [stdout, stderr] = drains.map(|drain| drain.and_then(|thread| thread.join().ok()).unwrap_or_default());
     Ok(Output { status, stdout, stderr })
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(super) struct JobGuard(*mut c_void);
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned Win32 Job Object handle created in `attach_kill_on_close`.
+                // Closing the handle triggers `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, terminating
+                // the child and every surviving descendant process.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Creates an anonymous Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+    /// and assigns `child` to it. Returns `None` (best-effort) if nested job assignment is
+    /// disallowed by an older host OS policy.
+    pub(super) fn attach_kill_on_close(child: &Child) -> Option<JobGuard> {
+        // SAFETY: standard Win32 Job Object FFI calls with valid stack-allocated structs.
+        let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        let guard = JobGuard(job);
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_set = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                std::ptr::addr_of!(info).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok_set == 0 {
+            return None;
+        }
+        let ok_assign = unsafe { AssignProcessToJobObject(job, child.as_raw_handle().cast::<c_void>()) };
+        if ok_assign == 0 {
+            return None;
+        }
+        Some(guard)
+    }
 }
 
 /// Kills `child` and reaps it; a child that already exited is just reaped.

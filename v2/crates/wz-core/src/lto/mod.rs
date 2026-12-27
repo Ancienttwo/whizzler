@@ -1,0 +1,1227 @@
+#![allow(clippy::type_complexity)]
+//! ThinLTO, FatLTO, and cross-crate LTO engine over `wz-ir`.
+
+pub mod cross_crate;
+mod dedup_canon;
+mod dedup_pass;
+mod gc;
+mod merge;
+pub mod parallel_emit;
+mod partition;
+pub mod rlib_scan;
+mod thin_import;
+pub mod thin_session;
+
+pub use dedup_canon::*;
+pub use dedup_pass::*;
+pub use gc::*;
+pub use merge::*;
+pub use partition::*;
+pub use thin_import::*;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use wz_ir::{
+    AsmOperandKind, BlockId, CallTarget, DataId, DataSection, EhAux, EhClause, FuncEntry, FuncId,
+    Function, GlobalRef, InstFlags, Linkage, Module, Opcode,
+};
+use wz_target::{CallingConv, OptLevel};
+
+use crate::pre_lto::{ModuleSymbolSummary, WzModuleMeta};
+
+/// Name prefix for private/internal helper functions cloned locally into a destination
+/// CGU during ThinLTO cross-CGU importing; unreachable helpers are GC'd before emission.
+pub const THIN_CLONED_FN_PREFIX: &str = "__wz_thin_fn_";
+
+/// Shared ThinLTO analysis state returned by `WriteBackendMethods::run_thin_lto`.
+#[derive(Debug, Clone)]
+pub struct WzThinData {
+    /// Exported symbols preserved across ThinLTO internalization.
+    pub exported_symbols: HashSet<String>,
+    /// Additional symbols kept non-internal because another CGU imports or transitively
+    /// references them during ThinLTO cross-CGU inlining.
+    pub keep_external: HashSet<String>,
+    /// Per-module symbol summaries indexed parallel to `ThinShared::modules`.
+    pub summaries: Vec<ModuleSymbolSummary>,
+    /// Map from globally defined function symbol name to owning module index.
+    pub symbol_owners: HashMap<String, usize>,
+    /// Per-CGU import plan: `(owner_cgu_idx, func_name)` imported as `AvailableExternally`.
+    pub import_plans: Vec<Vec<(usize, String)>>,
+    /// Symbol names provably `nounwind` globally across all participating modules/partitions.
+    pub extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    /// Remaining uncompiled ThinLTO modules for dynamic CGU-aware concurrency leasing.
+    pub remaining_modules: Arc<AtomicUsize>,
+}
+
+/// Computes the globally sound set of symbol names that are provably `nounwind`
+/// across all participating module summaries.
+///
+/// A symbol is included ONLY if at least one module defines it and EVERY definition
+/// across all participating summaries reported it in `nounwind_funcs` (excluding
+/// interposable linkages `WeakAny`/`LinkOnceAny`/`Common`, local linkages,
+/// `AvailableExternally`, aliases, and interposable-tainted callers).
+pub fn compute_global_extern_nounwind(summaries: &[ModuleSymbolSummary]) -> FxHashSet<String> {
+    let mut status: FxHashMap<&str, bool> = FxHashMap::default();
+    for summary in summaries {
+        let nw: FxHashSet<&str> = summary.nounwind_funcs.iter().map(String::as_str).collect();
+        for sym in &summary.defined_funcs {
+            let is_nw = nw.contains(sym.as_str());
+            status
+                .entry(sym.as_str())
+                .and_modify(|all_nw| *all_nw &= is_nw)
+                .or_insert(is_nw);
+        }
+    }
+    status
+        .into_iter()
+        .filter(|&(_, all_nw)| all_nw)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+/// Extends [`compute_global_extern_nounwind`] with bounded monotonic fixed-point
+/// propagation over in-memory modules so multi-hop cross-partition `nounwind` call
+/// chains converge while preserving soundness against wire-only or conflicting definitions.
+pub fn compute_global_extern_nounwind_fixed_point<'a>(
+    summaries: &[ModuleSymbolSummary],
+    get_ir: impl Fn(usize) -> Option<&'a Module>,
+    max_rounds: usize,
+) -> FxHashSet<String> {
+    let mut global_nw = compute_global_extern_nounwind(summaries);
+    if summaries.len() < 2 || max_rounds == 0 {
+        return global_nw;
+    }
+
+    let mut def_mods: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (idx, summary) in summaries.iter().enumerate() {
+        for sym in &summary.defined_funcs {
+            let mods = def_mods.entry(sym.as_str()).or_default();
+            if mods.last().copied() != Some(idx) {
+                mods.push(idx);
+            }
+        }
+    }
+
+    let mod_has_ir: Vec<bool> = (0..summaries.len()).map(|i| get_ir(i).is_some()).collect();
+    let mod_calls_extern: Vec<FxHashSet<&'a str>> = (0..summaries.len())
+        .map(|i| {
+            let mut set = FxHashSet::default();
+            if let Some(ir) = get_ir(i) {
+                for ext in &ir.extern_funcs {
+                    if !wz_opt::passes::invoke_to_call::is_interposable_linkage(ext.linkage) {
+                        set.insert(ext.name.as_str());
+                    }
+                }
+            }
+            set
+        })
+        .collect();
+    let mut mod_nw_sets: Vec<FxHashSet<String>> = summaries
+        .iter()
+        .map(|s| s.nounwind_funcs.iter().cloned().collect())
+        .collect();
+    let mut newly_added: FxHashSet<String> = global_nw.clone();
+
+    for _round in 0..max_rounds {
+        if newly_added.is_empty() {
+            break;
+        }
+        let dirty_mods: Vec<usize> = (0..summaries.len())
+            .filter(|&i| {
+                if !mod_has_ir[i] {
+                    return false;
+                }
+                if mod_calls_extern[i].len() < newly_added.len() {
+                    mod_calls_extern[i]
+                        .iter()
+                        .any(|&s| newly_added.contains(s))
+                } else {
+                    newly_added
+                        .iter()
+                        .any(|s| mod_calls_extern[i].contains(s.as_str()))
+                }
+            })
+            .collect();
+        if dirty_mods.is_empty() {
+            break;
+        }
+
+        let updated: Vec<(usize, Vec<String>)> = dirty_mods
+            .into_iter()
+            .filter_map(|i| {
+                let ir = get_ir(i)?;
+                Some((
+                    i,
+                    crate::pre_lto::compute_module_nounwind_funcs_with_extern(
+                        ir,
+                        Some(&global_nw),
+                    ),
+                ))
+            })
+            .collect();
+
+        let mut next_added: FxHashSet<String> = FxHashSet::default();
+        for (i, new_list) in updated {
+            for name in new_list {
+                if mod_nw_sets[i].insert(name.clone())
+                    && !global_nw.contains(&name)
+                    && let Some(owners) = def_mods.get(name.as_str())
+                    && owners.iter().all(|&oi| mod_nw_sets[oi].contains(&name))
+                {
+                    next_added.insert(name);
+                }
+            }
+        }
+        for name in &next_added {
+            global_nw.insert(name.clone());
+        }
+        newly_added = next_added;
+    }
+
+    global_nw
+}
+
+/// Recomputes the globally sound `extern_nounwind` set over the actual post-promotion
+/// (or post-early-opt) partition modules, plus any optional non-partitioned wire-only
+/// summaries, using bounded monotonic fixed-point propagation.
+pub fn recompute_partitions_extern_nounwind(
+    partitions: &[(Module, WzModuleMeta)],
+    extra_wire_summaries: &[ModuleSymbolSummary],
+    max_rounds: usize,
+) -> Option<Arc<FxHashSet<String>>> {
+    if partitions.is_empty() && extra_wire_summaries.is_empty() {
+        return None;
+    }
+    let mut summaries: Vec<ModuleSymbolSummary> = if partitions.len() >= 4 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(partitions.len())
+            .max(1);
+        let chunk_size = partitions.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in partitions.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(ir, meta)| {
+                            ModuleSymbolSummary::from_ir_with_used(
+                                &meta.module_name,
+                                ir,
+                                &meta.used_symbols,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut out = Vec::with_capacity(partitions.len() + extra_wire_summaries.len());
+            for h in handles {
+                out.extend(h.join().expect("extern_nounwind summary worker panicked"));
+            }
+            out
+        })
+    } else {
+        let mut out = Vec::with_capacity(partitions.len() + extra_wire_summaries.len());
+        for (ir, meta) in partitions {
+            out.push(ModuleSymbolSummary::from_ir_with_used(
+                &meta.module_name,
+                ir,
+                &meta.used_symbols,
+            ));
+        }
+        out
+    };
+    if !extra_wire_summaries.is_empty() {
+        summaries.extend(extra_wire_summaries.iter().cloned());
+    }
+    let ext_nw = compute_global_extern_nounwind_fixed_point(
+        &summaries,
+        |idx| partitions.get(idx).map(|(ir, _)| ir),
+        max_rounds,
+    );
+    (!ext_nw.is_empty()).then(|| Arc::new(ext_nw))
+}
+
+/// Maximum byte payload size for cross-partition immutable `.rodata` importing
+/// (covers lookup tables such as `serde_json::ser::ESCAPE` and `blake3`'s 896-byte
+/// `MSG_SCHEDULE`, small string literals, and compact constant tables).
+pub const MAX_CROSS_PARTITION_RODATA_BYTES: usize = 2048;
+
+/// Imports small, defined, non-interposable, reloc-free immutable `.rodata` objects
+/// across ThinLTO partitions into matching extern `DataObject` declarations as
+/// `Linkage::AvailableExternally` so post-LTO passes (`ScanUnrollPass`,
+/// `InstCombinePass`, `ByteReductionsPass`, `GvnPass`) can inspect their constant bytes.
+///
+/// Any symbol with conflicting payloads or any non-rodata, writable, relocatable,
+/// interposable, oversized, link-section-overridden, or data-alias definition is excluded.
+/// Imported entries remain in `WzModuleMeta::extern_data` and are cleared back to empty
+/// `Linkage::External` declarations by `demote_available_externally_in_place` before
+/// backend object emission.
+pub fn import_immutable_rodata_into_partitions(
+    partitions: &mut [(Module, WzModuleMeta)],
+) -> usize {
+    if partitions.len() < 2 {
+        return 0;
+    }
+    let mut rodata_map: FxHashMap<String, Option<(Vec<u8>, u32)>> = FxHashMap::default();
+    for (ir, meta) in partitions.iter() {
+        let alias_links: FxHashMap<DataId, Linkage> = meta
+            .data_aliases
+            .iter()
+            .map(|&(aid, _, link, _)| (aid, link))
+            .collect();
+        for (di, d) in ir.data_objects.iter().enumerate() {
+            let did = DataId::from_usize(di);
+            let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
+            if eff_link == Linkage::AvailableExternally || is_local_linkage(eff_link) {
+                continue;
+            }
+            if meta.extern_data.contains(&did) {
+                if alias_links.contains_key(&did) {
+                    rodata_map.insert(d.name.clone(), None);
+                }
+                continue;
+            }
+            let eligible = !matches!(
+                eff_link,
+                Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+            ) && d.section == DataSection::Rodata
+                && !d.writable
+                && d.relocs.is_empty()
+                && !d.bytes.is_empty()
+                && d.bytes.len() <= MAX_CROSS_PARTITION_RODATA_BYTES
+                && !meta.data_link_sections.contains_key(&did);
+            if !eligible {
+                rodata_map.insert(d.name.clone(), None);
+                continue;
+            }
+            match rodata_map.entry(d.name.clone()) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(Some((d.bytes.clone(), d.align)));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if let Some((ref prev_bytes, ref mut prev_align)) = *e.get_mut() {
+                        if prev_bytes.as_slice() == d.bytes.as_slice() {
+                            *prev_align = (*prev_align).min(d.align);
+                        } else {
+                            *e.get_mut() = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut imported = 0usize;
+    for (dst_ir, dst_meta) in partitions.iter_mut() {
+        let alias_ids: FxHashSet<DataId> = dst_meta
+            .data_aliases
+            .iter()
+            .map(|&(aid, _, _, _)| aid)
+            .collect();
+        for (di, dst_obj) in dst_ir.data_objects.iter_mut().enumerate() {
+            let did = DataId::from_usize(di);
+            if !dst_meta.extern_data.contains(&did)
+                || alias_ids.contains(&did)
+                || !dst_obj.bytes.is_empty()
+                || !dst_obj.relocs.is_empty()
+                || dst_obj.linkage != Linkage::External
+                || dst_obj.section == DataSection::Tls
+                || dst_meta.data_link_sections.contains_key(&did)
+            {
+                continue;
+            }
+            if let Some(Some((src_bytes, src_align))) = rodata_map.get(&dst_obj.name) {
+                dst_obj.bytes = src_bytes.clone();
+                dst_obj.section = DataSection::Rodata;
+                dst_obj.writable = false;
+                dst_obj.align = (*src_align).max(1);
+                dst_obj.linkage = Linkage::AvailableExternally;
+                imported += 1;
+            }
+        }
+    }
+    imported
+}
+
+/// Import budgeting and prioritization parameters for ThinLTO cross-partition importing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinImportBudget {
+    pub max_always: usize,
+    pub max_hint: usize,
+    pub max_normal: usize,
+    pub max_single_caller_insts: usize,
+    pub max_funcs_per_cgu: usize,
+    pub max_insts_per_cgu: usize,
+    pub max_depth: usize,
+    pub max_nounwind_rounds: usize,
+    pub prioritize_single_caller: bool,
+}
+
+impl ThinImportBudget {
+    /// Default budget for `Auto`/`Thin` partitioned ThinLTO (preserves compile-time parity
+    /// across large multi-crate builds while extending `extern_nounwind` convergence to 6 rounds).
+    pub fn for_opt_level(opt_level: OptLevel) -> Self {
+        let (max_always, max_hint, max_normal, max_funcs_per_cgu, max_insts_per_cgu) =
+            match opt_level {
+                OptLevel::Size => (400usize, 140usize, 80usize, 64usize, 3_000usize),
+                OptLevel::Aggressive => (900usize, 280usize, 135usize, 200usize, 12_000usize),
+                _ => {
+                    // In `ThinLocal` and cross-crate partitioned ThinLTO at `-O2`, keep import
+                    // budgets monotonic (<= `-O3`) and aligned with `wz-opt`'s inline thresholds
+                    // so hot cross-crate helpers inline without bloating compile time or `.text`.
+                    (600usize, 240usize, 120usize, 160usize, 10_000usize)
+                }
+            };
+        Self {
+            max_always,
+            max_hint,
+            max_normal,
+            max_single_caller_insts: max_normal,
+            max_funcs_per_cgu,
+            max_insts_per_cgu,
+            max_depth: 3,
+            max_nounwind_rounds: 6,
+            prioritize_single_caller: false,
+        }
+    }
+
+    /// Widened single-caller-prioritizing budget for partitioned `Fat` + `codegen-units = 1`
+    /// crates (e.g. `just`, `bat`) so cross-partition single-caller helpers import into their
+    /// sole calling partition, inline during `early` opt, and get deleted by post-early GC.
+    pub fn for_fat_cgu1(opt_level: OptLevel) -> Self {
+        if opt_level == OptLevel::Size {
+            Self {
+                max_always: 400,
+                max_hint: 140,
+                max_normal: 80,
+                max_single_caller_insts: 140,
+                max_funcs_per_cgu: 192,
+                max_insts_per_cgu: 9_000,
+                max_depth: 3,
+                max_nounwind_rounds: 6,
+                prioritize_single_caller: true,
+            }
+        } else {
+            Self {
+                max_always: 900,
+                max_hint: 360,
+                max_normal: 220,
+                max_single_caller_insts: 360,
+                max_funcs_per_cgu: 600,
+                max_insts_per_cgu: 40_000,
+                max_depth: 3,
+                max_nounwind_rounds: 6,
+                prioritize_single_caller: true,
+            }
+        }
+    }
+}
+
+impl WzThinData {
+    pub fn build(exported_symbols: &[String], summaries: Vec<ModuleSymbolSummary>) -> Self {
+        let mut symbol_owners = HashMap::new();
+        for (idx, summary) in summaries.iter().enumerate() {
+            for sym in &summary.defined_funcs {
+                symbol_owners.entry(sym.clone()).or_insert(idx);
+            }
+        }
+        // Preserve any defined function (including `WeakOdr`/`LinkOnceOdr`) or alias
+        // referenced as extern by a CGU that does not own it so internalization never
+        // deletes cross-module callees even if ThinLTO declines to import them (e.g.
+        // OptLevel::MinSize, import budget cap, no_inline, size limit, or Green CGU).
+        let mut keep_external = HashSet::new();
+        for (dst_idx, summary) in summaries.iter().enumerate() {
+            for ext_sym in &summary.extern_funcs {
+                if symbol_owners.get(ext_sym).copied() != Some(dst_idx) {
+                    keep_external.insert(ext_sym.clone());
+                }
+            }
+        }
+        let ext_nw = compute_global_extern_nounwind(&summaries);
+        let extern_nounwind = (!ext_nw.is_empty()).then(|| Arc::new(ext_nw));
+        let n = summaries.len();
+        Self {
+            exported_symbols: exported_symbols.iter().cloned().collect(),
+            keep_external,
+            summaries,
+            symbol_owners,
+            import_plans: vec![Vec::new(); n],
+            extern_nounwind,
+            remaining_modules: Arc::new(AtomicUsize::new(n.max(1))),
+        }
+    }
+
+    /// Builds ThinLTO metadata together with deterministic per-CGU cross-CGU import plans
+    /// for functions eligible for `AvailableExternally` inlining using the default budget
+    /// for `opt_level`.
+    pub fn build_with_imports<'a>(
+        exported_symbols: &[String],
+        summaries: Vec<ModuleSymbolSummary>,
+        get_mod: impl Fn(
+            usize,
+        ) -> Option<(
+            &'a Module,
+            &'a FxHashSet<DataId>,
+            &'a FxHashMap<FuncId, String>,
+            &'a FxHashMap<DataId, String>,
+        )>,
+        opt_level: OptLevel,
+    ) -> Self {
+        Self::build_with_imports_budget(
+            exported_symbols,
+            summaries,
+            get_mod,
+            opt_level,
+            ThinImportBudget::for_opt_level(opt_level),
+        )
+    }
+
+    /// Builds ThinLTO metadata together with deterministic per-CGU cross-CGU import plans
+    /// controlled by an explicit [`ThinImportBudget`].
+    pub fn build_with_imports_budget<'a>(
+        exported_symbols: &[String],
+        summaries: Vec<ModuleSymbolSummary>,
+        get_mod: impl Fn(
+            usize,
+        ) -> Option<(
+            &'a Module,
+            &'a FxHashSet<DataId>,
+            &'a FxHashMap<FuncId, String>,
+            &'a FxHashMap<DataId, String>,
+        )>,
+        opt_level: OptLevel,
+        budget: ThinImportBudget,
+    ) -> Self {
+        let mut data = Self::build(exported_symbols, summaries);
+        if !opt_level.is_optimized() || opt_level == OptLevel::MinSize || data.summaries.len() < 2 {
+            return data;
+        }
+        let n = data.summaries.len();
+        let mods: Vec<
+            Option<(
+                &'a Module,
+                &'a FxHashSet<DataId>,
+                &'a FxHashMap<FuncId, String>,
+                &'a FxHashMap<DataId, String>,
+            )>,
+        > = (0..n).map(&get_mod).collect();
+        let ext_nw = compute_global_extern_nounwind_fixed_point(
+            &data.summaries,
+            |idx| mods.get(idx).copied().flatten().map(|(ir, _, _, _)| ir),
+            budget.max_nounwind_rounds,
+        );
+        data.extern_nounwind = (!ext_nw.is_empty()).then(|| Arc::new(ext_nw));
+
+        let ThinImportBudget {
+            max_always,
+            max_hint,
+            max_normal,
+            max_single_caller_insts,
+            max_funcs_per_cgu,
+            max_insts_per_cgu,
+            max_depth,
+            prioritize_single_caller,
+            ..
+        } = budget;
+
+        // Pre-index defined functions by name for every in-memory CGU so planning is O(1)/lookup.
+        let mut func_indices: Vec<Option<HashMap<&'a str, usize>>> = Vec::with_capacity(n);
+        for mod_opt in &mods {
+            let map = mod_opt.map(|(ir, _, _, _)| {
+                ir.functions
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, f)| (f.name.as_str(), fi))
+                    .collect::<HashMap<_, _>>()
+            });
+            func_indices.push(map);
+        }
+
+        // For `Fat + cgu=1` (`prioritize_single_caller`), precompute per-symbol definition
+        // multiplicity, cross-partition extern caller-partition counts, owner-local direct
+        // callers, and conservatively pinned/address-taken symbols across all in-memory modules
+        // so sole-caller cross-partition helpers import first and are deleted by post-early GC.
+        let all_mods_in_memory = mods.iter().all(Option::is_some);
+        let enable_single_caller = prioritize_single_caller && all_mods_in_memory;
+        let mut def_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut extern_caller_parts: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut pinned_syms: FxHashSet<String> = FxHashSet::default();
+        let mut owner_local_called: FxHashSet<&'a str> = FxHashSet::default();
+        let mut all_global_asm: Vec<&'a str> = Vec::new();
+        if enable_single_caller {
+            for exp in exported_symbols {
+                for v in root_name_variants(exp) {
+                    pinned_syms.insert(v.to_owned());
+                }
+            }
+            for (p_idx, summary) in data.summaries.iter().enumerate() {
+                for u in &summary.used_symbols {
+                    for v in root_name_variants(u) {
+                        pinned_syms.insert(v.to_owned());
+                    }
+                }
+                let mut seen_defs: FxHashSet<&str> = FxHashSet::default();
+                for sym in &summary.defined_funcs {
+                    if seen_defs.insert(sym.as_str()) {
+                        *def_counts.entry(sym.as_str()).or_insert(0) += 1;
+                    }
+                }
+                let mut seen_exts: FxHashSet<&str> = FxHashSet::default();
+                for ext_sym in &summary.extern_funcs {
+                    if seen_exts.insert(ext_sym.as_str())
+                        && data.symbol_owners.get(ext_sym).copied() != Some(p_idx)
+                    {
+                        *extern_caller_parts.entry(ext_sym.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mark_pinned_fid = |ir: &'a Module, fid: FuncId, pinned: &mut FxHashSet<String>| {
+                let name = match ir.func_index.get(fid.index()).copied() {
+                    Some(FuncEntry::Defined(fi)) => {
+                        ir.functions.get(fi as usize).map(|f| f.name.as_str())
+                    }
+                    Some(FuncEntry::Extern(ei)) => {
+                        ir.extern_funcs.get(ei as usize).map(|e| e.name.as_str())
+                    }
+                    None => None,
+                };
+                if let Some(name) = name {
+                    for v in root_name_variants(name) {
+                        pinned.insert(v.to_owned());
+                    }
+                }
+            };
+            for (mod_idx, mod_opt) in mods.iter().enumerate() {
+                let Some((ir, _, _, _)) = *mod_opt else {
+                    continue;
+                };
+                for asm in &ir.global_asm {
+                    all_global_asm.push(asm.as_str());
+                }
+                for a in &ir.aliases {
+                    for v in root_name_variants(&a.name) {
+                        pinned_syms.insert(v.to_owned());
+                    }
+                    mark_pinned_fid(ir, a.target, &mut pinned_syms);
+                }
+                for d in &ir.data_objects {
+                    for r in &d.relocs {
+                        if let GlobalRef::Func(fid) = r.target {
+                            mark_pinned_fid(ir, fid, &mut pinned_syms);
+                        }
+                    }
+                }
+                for f in &ir.functions {
+                    if f.meta.pin_identity {
+                        for v in root_name_variants(&f.name) {
+                            pinned_syms.insert(v.to_owned());
+                        }
+                    }
+                    if let Some(pers) = f.meta.personality {
+                        mark_pinned_fid(ir, pers, &mut pinned_syms);
+                    }
+                    for bi in 0..f.blocks.len() {
+                        for iid in f.block_insts(BlockId::from_usize(bi)) {
+                            let inst = f.insts[iid.index()];
+                            match inst.op {
+                                Opcode::AddrOfGlobal
+                                    if inst.ops_len == 1
+                                        && inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) =>
+                                {
+                                    let raw = f.operand_pool[inst.ops_start as usize];
+                                    mark_pinned_fid(ir, FuncId::new(raw), &mut pinned_syms);
+                                }
+                                Opcode::Call
+                                | Opcode::IndirectCall
+                                | Opcode::TailCall
+                                | Opcode::Invoke => {
+                                    if let Some(call) = f.aux_calls.get(inst.aux as usize)
+                                        && let CallTarget::Direct(fid) = call.target
+                                        && let Some(FuncEntry::Defined(tfi)) =
+                                            ir.func_index.get(fid.index()).copied()
+                                    {
+                                        let target_name = ir.functions[tfi as usize].name.as_str();
+                                        if data.symbol_owners.get(target_name).copied()
+                                            == Some(mod_idx)
+                                        {
+                                            owner_local_called.insert(target_name);
+                                        }
+                                    }
+                                }
+                                Opcode::LandingPad | Opcode::CatchSwitch => {
+                                    if let Some(EhAux::LandingPad {
+                                        personality,
+                                        clauses,
+                                        ..
+                                    }) = f.aux_eh.get(inst.aux as usize)
+                                    {
+                                        mark_pinned_fid(ir, *personality, &mut pinned_syms);
+                                        for clause in clauses {
+                                            match *clause {
+                                                EhClause::Catch(GlobalRef::Func(fid)) => {
+                                                    mark_pinned_fid(ir, fid, &mut pinned_syms);
+                                                }
+                                                EhClause::Filter(ref gs) => {
+                                                    for &g in gs {
+                                                        if let GlobalRef::Func(fid) = g {
+                                                            mark_pinned_fid(
+                                                                ir,
+                                                                fid,
+                                                                &mut pinned_syms,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                Opcode::InlineAsm => {
+                                    if let Some(asm) = f.aux_asm.get(inst.aux as usize) {
+                                        for op in &asm.operands {
+                                            if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {
+                                                mark_pinned_fid(ir, fid, &mut pinned_syms);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mods_ref = &mods;
+        let summaries_ref = &data.summaries;
+        let symbol_owners_ref = &data.symbol_owners;
+        let func_indices_ref = &func_indices;
+        let def_counts_ref = &def_counts;
+        let extern_caller_parts_ref = &extern_caller_parts;
+        let pinned_syms_ref = &pinned_syms;
+        let owner_local_called_ref = &owner_local_called;
+        let all_global_asm_ref = &all_global_asm;
+
+        let single_caller_tier = |sym_name: &str| -> u8 {
+            if !enable_single_caller {
+                return 0;
+            }
+            if def_counts_ref.get(sym_name).copied().unwrap_or(0) != 1 {
+                return 0;
+            }
+            if extern_caller_parts_ref.get(sym_name).copied().unwrap_or(0) != 1 {
+                return 0;
+            }
+            if root_name_variants(sym_name).any(|v| pinned_syms_ref.contains(v)) {
+                return 0;
+            }
+            if !all_global_asm_ref.is_empty()
+                && root_name_variants(sym_name)
+                    .any(|v| !v.is_empty() && all_global_asm_ref.iter().any(|asm| asm.contains(v)))
+            {
+                return 0;
+            }
+            if owner_local_called_ref.contains(sym_name) {
+                1
+            } else {
+                2
+            }
+        };
+
+        let plan_one_dst = |dst_idx: usize| -> (Vec<(usize, String)>, Vec<String>) {
+            // Count direct call sites in `dst_idx` so heavily called cross-CGU helpers
+            // (e.g. `Vec::extend_from_slice`, `parse_whitespace`) are imported first.
+            let mut call_counts: HashMap<String, usize> = HashMap::new();
+            if let Some((dst_ir, _, _, _)) = mods_ref[dst_idx] {
+                for f in &dst_ir.functions {
+                    for call in &f.aux_calls {
+                        if let CallTarget::Direct(fid) = call.target
+                            && let Some(FuncEntry::Extern(ei)) = dst_ir.func_index.get(fid.index())
+                        {
+                            *call_counts
+                                .entry(dst_ir.extern_funcs[*ei as usize].name.clone())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+
+            let mut initial: Vec<(u8, usize, bool, usize, String)> = Vec::new();
+            for ext_sym in &summaries_ref[dst_idx].extern_funcs {
+                if let Some(&owner) = symbol_owners_ref.get(ext_sym)
+                    && owner != dst_idx
+                {
+                    let freq = call_counts.get(ext_sym).copied().unwrap_or(0);
+                    let (always, hinted, eff_sz) = mods_ref[owner]
+                        .and_then(|(sir, _, _, _)| {
+                            let fi = func_indices_ref[owner]
+                                .as_ref()?
+                                .get(ext_sym.as_str())
+                                .copied()?;
+                            let sf = &sir.functions[fi];
+                            Some((
+                                sf.meta.always_inline,
+                                sf.meta.always_inline || sf.meta.inline_hint,
+                                count_import_insts(sf),
+                            ))
+                        })
+                        .unwrap_or((false, false, usize::MAX));
+                    // Priority tiers under `prioritize_single_caller`:
+                    //   3 = `always_inline`
+                    //   2 = sole cross-partition caller (1 def, 1 extern caller partition, no
+                    //       owner-local direct caller, not exported/used/addr-taken/alias/global_asm)
+                    //   1 = single extern caller partition (not pinned, has owner-local caller)
+                    //   0 = multi-caller / exported / address-taken / duplicate def
+                    let tier = if prioritize_single_caller && freq > 0 {
+                        if always {
+                            3
+                        } else {
+                            single_caller_tier(ext_sym)
+                        }
+                    } else {
+                        0
+                    };
+                    initial.push((tier, freq, hinted, eff_sz, ext_sym.clone()));
+                }
+            }
+            initial.sort_by(|a, b| {
+                if prioritize_single_caller {
+                    b.0.cmp(&a.0).then_with(|| {
+                        if a.0 > 0 {
+                            a.3.cmp(&b.3)
+                                .then(b.1.cmp(&a.1))
+                                .then(b.2.cmp(&a.2))
+                                .then(a.4.cmp(&b.4))
+                        } else {
+                            b.1.cmp(&a.1)
+                                .then(b.2.cmp(&a.2))
+                                .then(a.3.cmp(&b.3))
+                                .then(a.4.cmp(&b.4))
+                        }
+                    })
+                } else {
+                    b.1.cmp(&a.1)
+                        .then(b.2.cmp(&a.2))
+                        .then(a.3.cmp(&b.3))
+                        .then(a.4.cmp(&b.4))
+                }
+            });
+
+            let mut queue: VecDeque<(String, usize)> =
+                initial.into_iter().map(|(_, _, _, _, s)| (s, 0)).collect();
+
+            let mut visited: HashSet<String> = HashSet::new();
+            let mut plan: Vec<(usize, String)> = Vec::new();
+            let mut local_keeps: Vec<String> = Vec::new();
+            let mut budget_insts = 0usize;
+
+            while let Some((sym_name, depth)) = queue.pop_front() {
+                if plan.len() >= max_funcs_per_cgu || budget_insts >= max_insts_per_cgu {
+                    break;
+                }
+                if !visited.insert(sym_name.clone()) {
+                    continue;
+                }
+                let Some(&owner_idx) = symbol_owners_ref.get(&sym_name) else {
+                    continue;
+                };
+                if owner_idx == dst_idx {
+                    continue;
+                }
+                let Some((src_ir, src_ext_data, src_fn_secs, src_data_secs)) = mods_ref[owner_idx]
+                else {
+                    continue;
+                };
+                let Some(fi) = func_indices_ref[owner_idx]
+                    .as_ref()
+                    .and_then(|m| m.get(sym_name.as_str()).copied())
+                else {
+                    continue;
+                };
+                let func = &src_ir.functions[fi];
+
+                if func.blocks.is_empty()
+                    || func.meta.no_inline
+                    || func.sig.variadic
+                    || func.meta.calling_conv == CallingConv::Naked
+                    || !matches!(
+                        func.meta.linkage,
+                        Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+                    )
+                    || src_fn_secs.contains_key(&func.id)
+                {
+                    continue;
+                }
+
+                let live_insts = count_import_insts(func);
+                let is_sole_caller = single_caller_tier(&sym_name) == 2;
+                let limit = if func.meta.always_inline {
+                    max_always
+                } else if func.meta.inline_hint {
+                    max_hint
+                } else if is_sole_caller {
+                    max_single_caller_insts.max(max_normal)
+                } else {
+                    max_normal
+                };
+                if live_insts > limit || budget_insts + live_insts > max_insts_per_cgu {
+                    continue;
+                }
+
+                // Verify every function & data reference inside `func` (plus any directly
+                // called private/internal helper tree in `src_ir`) can be imported or cloned
+                // cleanly into `dst_idx`.
+                let mut keep_syms: Vec<String> = Vec::new();
+                let mut transitive_callees: Vec<String> = Vec::new();
+                let mut visited_helpers: HashSet<FuncId> = HashSet::new();
+                visited_helpers.insert(func.id);
+                let mut helper_insts = 0usize;
+                let max_helper_insts = max_hint.saturating_mul(2);
+                let refs_ok = verify_import_fn_refs(
+                    src_ir,
+                    src_ext_data,
+                    src_fn_secs,
+                    src_data_secs,
+                    func,
+                    &sym_name,
+                    depth,
+                    max_depth,
+                    0,
+                    max_hint,
+                    max_helper_insts,
+                    &mut helper_insts,
+                    &mut visited_helpers,
+                    &mut keep_syms,
+                    &mut transitive_callees,
+                );
+                if !refs_ok || budget_insts + live_insts + helper_insts > max_insts_per_cgu {
+                    continue;
+                }
+
+                local_keeps.push(sym_name.clone());
+                local_keeps.extend(keep_syms);
+                for callee in transitive_callees {
+                    if let Some(&callee_owner) = symbol_owners_ref.get(&callee)
+                        && callee_owner != dst_idx
+                    {
+                        queue.push_back((callee, depth + 1));
+                    }
+                }
+                budget_insts += live_insts + helper_insts;
+                plan.push((owner_idx, sym_name));
+            }
+
+            (plan, local_keeps)
+        };
+
+        if n >= 4 {
+            let workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(16)
+                .min(n)
+                .max(1);
+            let next_idx = AtomicUsize::new(0);
+            let batches: Vec<Vec<(usize, Vec<(usize, String)>, Vec<String>)>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                    for _ in 0..workers.saturating_sub(1) {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= n {
+                                    break;
+                                }
+                                let (plan, keeps) = plan_one_dst(idx);
+                                local.push((idx, plan, keeps));
+                            }
+                            local
+                        }));
+                    }
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n {
+                            break;
+                        }
+                        let (plan, keeps) = plan_one_dst(idx);
+                        local.push((idx, plan, keeps));
+                    }
+                    let mut out = Vec::with_capacity(workers);
+                    out.push(local);
+                    for h in handles {
+                        out.push(h.join().expect("ThinLTO import planning worker panicked"));
+                    }
+                    out
+                });
+            let mut ordered: Vec<Option<(Vec<(usize, String)>, Vec<String>)>> =
+                (0..n).map(|_| None).collect();
+            for batch in batches {
+                for (idx, plan, keeps) in batch {
+                    ordered[idx] = Some((plan, keeps));
+                }
+            }
+            for (dst_idx, entry) in ordered.into_iter().enumerate() {
+                if let Some((plan, keeps)) = entry {
+                    data.import_plans[dst_idx] = plan;
+                    data.keep_external.extend(keeps);
+                }
+            }
+        } else {
+            for dst_idx in 0..n {
+                let (plan, keeps) = plan_one_dst(dst_idx);
+                data.import_plans[dst_idx] = plan;
+                data.keep_external.extend(keeps);
+            }
+        }
+
+        data
+    }
+}
+
+/// Recursively verifies that every function and data reference of `func` (including
+/// directly called private/internal helper functions up to depth 6) can be imported or
+/// cloned cleanly into another CGU without breaking symbol visibility or pointer identity.
+#[allow(clippy::too_many_arguments)]
+fn verify_import_fn_refs(
+    src_ir: &Module,
+    src_ext_data: &FxHashSet<DataId>,
+    src_fn_secs: &FxHashMap<FuncId, String>,
+    src_data_secs: &FxHashMap<DataId, String>,
+    func: &Function,
+    root_name: &str,
+    cross_depth: usize,
+    max_cross_depth: usize,
+    helper_depth: usize,
+    max_helper_single: usize,
+    max_helper_total: usize,
+    helper_insts: &mut usize,
+    visited_helpers: &mut HashSet<FuncId>,
+    keep_syms: &mut Vec<String>,
+    transitive_callees: &mut Vec<String>,
+) -> bool {
+    let (direct_fids, addr_fids, ref_dids) = collect_function_global_refs(func);
+
+    // Address-taken / EH / inline-asm function references must stay globally visible
+    // (never cloned, preserving function-pointer identity across CGUs).
+    for sfid in addr_fids {
+        match src_ir.func_index.get(sfid.index()).copied() {
+            Some(FuncEntry::Defined(rfi)) => {
+                let rf = &src_ir.functions[rfi as usize];
+                if !matches!(
+                    rf.meta.linkage,
+                    Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+                ) {
+                    return false;
+                }
+                keep_syms.push(rf.name.clone());
+            }
+            Some(FuncEntry::Extern(rei)) => {
+                keep_syms.push(src_ir.extern_funcs[rei as usize].name.clone());
+            }
+            None => return false,
+        }
+    }
+
+    for sfid in direct_fids {
+        match src_ir.func_index.get(sfid.index()).copied() {
+            Some(FuncEntry::Defined(rfi)) => {
+                let rf = &src_ir.functions[rfi as usize];
+                if matches!(
+                    rf.meta.linkage,
+                    Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+                ) {
+                    keep_syms.push(rf.name.clone());
+                    if cross_depth < max_cross_depth && rf.name != root_name {
+                        transitive_callees.push(rf.name.clone());
+                    }
+                } else {
+                    // Private/internal helper called directly: clone locally into destination CGU.
+                    if visited_helpers.contains(&sfid) {
+                        continue;
+                    }
+                    if helper_depth >= 6
+                        || rf.blocks.is_empty()
+                        || rf.sig.variadic
+                        || rf.meta.calling_conv == CallingConv::Naked
+                        || src_fn_secs.contains_key(&rf.id)
+                    {
+                        return false;
+                    }
+                    let rf_insts = count_import_insts(rf);
+                    if rf_insts > max_helper_single
+                        || *helper_insts + rf_insts > max_helper_total
+                    {
+                        return false;
+                    }
+                    visited_helpers.insert(sfid);
+                    *helper_insts += rf_insts;
+                    if !verify_import_fn_refs(
+                        src_ir,
+                        src_ext_data,
+                        src_fn_secs,
+                        src_data_secs,
+                        rf,
+                        root_name,
+                        cross_depth,
+                        max_cross_depth,
+                        helper_depth + 1,
+                        max_helper_single,
+                        max_helper_total,
+                        helper_insts,
+                        visited_helpers,
+                        keep_syms,
+                        transitive_callees,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            Some(FuncEntry::Extern(rei)) => {
+                let ext = &src_ir.extern_funcs[rei as usize];
+                keep_syms.push(ext.name.clone());
+                if cross_depth < max_cross_depth && ext.name != root_name {
+                    transitive_callees.push(ext.name.clone());
+                }
+            }
+            None => return false,
+        }
+    }
+
+    let mut checked_ro: HashSet<DataId> = HashSet::new();
+    for sdid in ref_dids {
+        if !data_ref_importable(
+            src_ir,
+            src_ext_data,
+            src_data_secs,
+            sdid,
+            0,
+            &mut checked_ro,
+            keep_syms,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Counts substantive IR instructions for ThinLTO import budgeting, skipping zero-cost
+/// constants, lifetime markers, slot/global address materializations, and trivial jumps/returns.
+fn count_import_insts(func: &Function) -> usize {
+    let mut n = 0usize;
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            match func.insts[iid.index()].op {
+                Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::ConstVec
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd
+                | Opcode::Jump
+                | Opcode::Return
+                | Opcode::ExtractResult
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal => {}
+                _ => n += 1,
+            }
+        }
+    }
+    n
+}
+
+/// Verifies that `sdid` (and any transitive `DataReloc` targets inside private `Rodata`,
+/// such as `&core::panic::Location` pointing to a filename string literal) can be imported
+/// or cloned cleanly into another CGU.
+fn data_ref_importable(
+    src_ir: &Module,
+    src_ext_data: &FxHashSet<DataId>,
+    src_data_secs: &FxHashMap<DataId, String>,
+    sdid: DataId,
+    depth: usize,
+    visiting: &mut HashSet<DataId>,
+    keep_syms: &mut Vec<String>,
+) -> bool {
+    let Some(sd) = src_ir.data_objects.get(sdid.index()) else {
+        return false;
+    };
+    let is_global_vis = src_ext_data.contains(&sdid)
+        || matches!(
+            sd.linkage,
+            Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+        );
+    if is_global_vis {
+        keep_syms.push(sd.name.clone());
+        return true;
+    }
+    // Guard against cloning zero-byte data alias placeholders whose targets live elsewhere.
+    if sd.bytes.is_empty() && sd.relocs.is_empty() && sd.section == DataSection::Rodata {
+        return false;
+    }
+    if sd.section != DataSection::Rodata
+        || sd.writable
+        || sd.bytes.len() > 65536
+        || src_data_secs.contains_key(&sdid)
+    {
+        return false;
+    }
+    if sd.relocs.is_empty() {
+        return true;
+    }
+    if depth >= 4 || !visiting.insert(sdid) {
+        return false;
+    }
+    for reloc in &sd.relocs {
+        match reloc.target {
+            GlobalRef::Data(target_did) => {
+                if !data_ref_importable(
+                    src_ir,
+                    src_ext_data,
+                    src_data_secs,
+                    target_did,
+                    depth + 1,
+                    visiting,
+                    keep_syms,
+                ) {
+                    visiting.remove(&sdid);
+                    return false;
+                }
+            }
+            GlobalRef::Func(target_fid) => match src_ir.func_index.get(target_fid.index()).copied()
+            {
+                Some(FuncEntry::Defined(rfi)) => {
+                    let rf = &src_ir.functions[rfi as usize];
+                    if !matches!(
+                        rf.meta.linkage,
+                        Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+                    ) {
+                        visiting.remove(&sdid);
+                        return false;
+                    }
+                    keep_syms.push(rf.name.clone());
+                }
+                Some(FuncEntry::Extern(rei)) => {
+                    keep_syms.push(src_ir.extern_funcs[rei as usize].name.clone());
+                }
+                None => {
+                    visiting.remove(&sdid);
+                    return false;
+                }
+            },
+        }
+    }
+    visiting.remove(&sdid);
+    true
+}
+

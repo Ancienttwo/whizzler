@@ -96,21 +96,44 @@ fn user_ctx(toolchain_arg: Option<String>, knobs: Knobs) -> Ctx {
 }
 
 fn run_user_command(args: Vec<OsString>) -> RunCode {
-    // Every knob is read through `Knobs`: empty or whitespace-only means unset (§12.3).
-    let env = envplan::user_child_env();
-    let knobs = Knobs::read(&env);
-    let line = match read_command_line(&args, knobs.cpu_budget.as_deref()) {
+    // Fast-exit paths (`--help`, `help`, `help env`, `-V`/`-vV`) parse CLI arguments using
+    // only a single `WHIZZLER_CPU_BUDGET` env lookup, deferring `current_exe().canonicalize()`,
+    // `home_base()`, `current_dir()`, and full environment cloning until actually needed.
+    let env_budget = std::env::var(envplan::names::CPU_BUDGET)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let line = match read_command_line(&args, env_budget.as_deref()) {
         Ok(line) => line,
         Err(said) => return Voice::for_stderr().usage(&said),
     };
-    let ctx = user_ctx(line.toolchain, knobs);
     match line.invocation {
         Errand::TopHelp => chores::help_cmd::print_top_help(),
         Errand::CommandHelp(spec) => chores::help_cmd::print_command_help(spec),
         Errand::EnvHelp => chores::help_cmd::print_env_help(),
-        Errand::CargoHelp(command) => chores::help_cmd::print_cargo_help(&ctx, &command),
-        Errand::Version { detail } => chores::version::print_version(&ctx, detail),
-        Errand::Utility(matches) => chores::run_chore(&ctx, &matches),
-        Errand::Cargo(run) => frontdesk::drive_with_env(&ctx, run, env),
+        Errand::Version { detail } => {
+            let self_exe = std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .unwrap_or_else(|_| PathBuf::from(toolfacts::run::exe_leaf("whizzler")));
+            chores::version::print_version_for_exe(&self_exe, detail)
+        }
+        Errand::CargoHelp(command) => {
+            let env = envplan::user_child_env();
+            let knobs = Knobs::read(&env);
+            let ctx = user_ctx(line.toolchain, knobs);
+            chores::help_cmd::print_cargo_help(&ctx, &command)
+        }
+        Errand::Utility(matches) => {
+            let env = envplan::user_child_env();
+            let knobs = Knobs::read(&env);
+            let ctx = user_ctx(line.toolchain, knobs);
+            chores::run_chore(&ctx, &matches)
+        }
+        Errand::Cargo(run) => {
+            let env = envplan::user_child_env();
+            let knobs = Knobs::read(&env);
+            let ctx = user_ctx(line.toolchain, knobs);
+            frontdesk::drive_with_env(&ctx, run, env)
+        }
     }
 }

@@ -3,6 +3,7 @@
 //! `pick` chooses the toolchain, `banner` reads (and remembers) its `rustc -vV`,
 //! `engine` finds, judges and fingerprints the plugin, `view` is what `checkup` shows.
 
+pub mod adapter_fetch;
 mod banner;
 mod engine;
 mod pick;
@@ -48,19 +49,117 @@ impl ToolchainPick {
         self.sysroot.join("lib")
     }
 
-    /// The rustc identity: SHA-256 hex over the `-vV` banner and the rustc path.
+    /// Path-free rustc identity (`whizzler-rustc-identity/k2`): hashes the `-vV` banner
+    /// plus the content digest of `rustc_driver` (or `libstd` metadata when present,
+    /// falling back to the `rustc` binary itself). Identical toolchains installed at
+    /// different paths (`stable` vs `1.100.1`, moved toolchains, containers) share 100%
+    /// of unit cache entries!
     pub fn tc_print(&self) -> String {
         let mut sha = wz_runtime::conductor::sha256::Sha256::new();
-        sha.field(b"whizzler-rustc-identity/k1");
+        sha.field(b"whizzler-rustc-identity/k2");
         sha.field(self.compiler_banner.as_bytes());
-        sha.field(self.rustc.as_os_str().as_encoded_bytes());
+        if let Some((kind, digest)) = self.primary_compiler_content_digest() {
+            sha.field(kind.as_bytes());
+            sha.field(digest);
+        } else {
+            // Only if no binary/library is readable (e.g. synthetic unit tests), fall back
+            // to the compiler banner's release/commit fields rather than an absolute path.
+            sha.field(b"banner-only");
+            sha.field(self.release.as_bytes());
+            sha.field(self.commit.as_deref().unwrap_or("").as_bytes());
+            sha.field(self.host.as_bytes());
+        }
         sha.hex()
+    }
+
+    fn primary_compiler_content_digest(&self) -> Option<(&'static str, [u8; 32])> {
+        // On Windows `rustc_driver-*.dll` lives under `<sysroot>/bin`, whereas on Unix
+        // `librustc_driver-*.{dylib,so}` lives under `<sysroot>/lib`.
+        if let Some(driver) = find_rustc_driver(&self.lib_dir()).or_else(|| find_rustc_driver(&self.tools_dir()))
+            && let Some(digest) = digest_file_cached(&driver)
+        {
+            return Some(("rustc_driver", digest));
+        }
+        let target_lib = self.sysroot.join("lib").join("rustlib").join(&self.host).join("lib");
+        if let Some(std_rlib) = find_libstd_rlib(&target_lib)
+            && let Some(digest) = digest_file_cached(&std_rlib)
+        {
+            return Some(("libstd", digest));
+        }
+        digest_file_cached(&self.rustc).map(|digest| ("rustc", digest))
     }
 
     /// The toolchain name, or the release when unnamed.
     pub fn display_name(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.release.clone())
     }
+}
+
+fn find_rustc_driver(lib_dir: &Path) -> Option<PathBuf> {
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(lib_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    (name.starts_with("librustc_driver") && (name.ends_with(".dylib") || name.ends_with(".so")))
+                        || (name.starts_with("rustc_driver") && name.ends_with(".dll"))
+                })
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn find_libstd_rlib(target_lib_dir: &Path) -> Option<PathBuf> {
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(target_lib_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with("libstd-") && name.ends_with(".rlib"))
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn digest_file_cached(path: &Path) -> Option<[u8; 32]> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type DigestCache = Mutex<HashMap<(PathBuf, u64, u128), [u8; 32]>>;
+    static CACHE: OnceLock<DigestCache> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let cache_key = (path.to_path_buf(), meta.len(), mtime_ns);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
+        return Some(hit);
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finish();
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, digest);
+    Some(digest)
 }
 
 pub(crate) const V2_PREFIX: &str = "whizzler-v2:";
@@ -101,4 +200,54 @@ pub fn engine_id_of(plugin: &Path, home: &Path) -> Option<String> {
 /// What `checkup` reports about the active toolchain.
 pub fn checkup_view(ctx: &Ctx) -> Option<ToolchainView> {
     view::survey(ctx)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn tc_print_is_path_free_for_identical_compilers_and_changes_on_upgrade() {
+        let base = crate::chores::burrow::scratch_den("tc-print-path-free");
+        let dir_a = base.join("stable/bin");
+        let dir_b = base.join("1.100.1/bin");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let rustc_a = dir_a.join("rustc");
+        let rustc_b = dir_b.join("rustc");
+        let rustc_c = dir_b.join("rustc-upgraded");
+        std::fs::write(&rustc_a, b"identical-rustc-binary-bytes-v1").unwrap();
+        std::fs::write(&rustc_b, b"identical-rustc-binary-bytes-v1").unwrap();
+        std::fs::write(&rustc_c, b"upgraded-rustc-binary-bytes-v2").unwrap();
+
+        let make = |rustc: PathBuf, release: &str| ToolchainPick {
+            name: None,
+            source: "default".into(),
+            toolchain_file: None,
+            rustc,
+            cargo: base.join("cargo"),
+            rustdoc: base.join("rustdoc"),
+            sysroot: base.join("sysroot"),
+            host: "aarch64-apple-darwin".into(),
+            release: release.into(),
+            commit: Some("abcdef0123456789".into()),
+            compiler_banner: format!("rustc {release} (abcdef012 2026-11-13)\nhost: aarch64-apple-darwin\n"),
+            nightly: false,
+        };
+
+        let pick_a = make(rustc_a, "1.100.1");
+        let pick_b = make(rustc_b, "1.100.1");
+        let pick_c = make(rustc_c, "1.100.2");
+        assert_eq!(
+            pick_a.tc_print(),
+            pick_b.tc_print(),
+            "identical rustc installed at different paths must share unit cache identity"
+        );
+        assert_ne!(
+            pick_a.tc_print(),
+            pick_c.tc_print(),
+            "different compiler binary/version must produce distinct identity"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

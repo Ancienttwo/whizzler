@@ -100,11 +100,11 @@ fn sweep_stamp_path(home: &Path) -> PathBuf {
 /// True when the last `$TMPDIR` leftover sweep is missing or older than [`SWEEP_INTERVAL_SECS`].
 pub fn sweep_is_due(home: &Path, now: SystemTime) -> bool {
     let stamp = sweep_stamp_path(home);
-    !std::fs::metadata(stamp)
+    std::fs::metadata(stamp)
         .ok()
         .and_then(|meta| meta.modified().ok())
         .and_then(|mtime| now.duration_since(mtime).ok())
-        .is_some_and(|age| age < Duration::from_secs(SWEEP_INTERVAL_SECS))
+        .is_none_or(|age| age >= Duration::from_secs(SWEEP_INTERVAL_SECS))
 }
 
 /// Updates the rate-limit stamp under `<home>/cache/tmp-sweep.stamp`.

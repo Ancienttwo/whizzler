@@ -30,6 +30,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   WHIZZLER_TOOLCHAIN: "1.101.0"
+  WHIZZLER_NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+  # Split release packaging (TS-1603): single shared libwhizzler_core + thin per-toolchain
+  # adapter tarballs (`whizzler-adapter-<tag>-<tc>-<target>.tar.gz`) for the active matrix.
+  WHIZZLER_ADAPTER_TOOLCHAINS: "1.99.1 1.100.1 1.101.0 nightly-2026-11-13"
+  WHIZZLER_CORE_ABI_VERSION: "1"
 
 jobs:
   prepare:
@@ -118,18 +123,21 @@ jobs:
             whizzler_cc: whizzler-cc
             daemon: whizzlerd-v2
             plugin: librustc_codegen_whizzler_v2.so
+            core_lib: libwhizzler_core.so
           - runs_on: [self-hosted, macOS, ARM64, whizzler]
             target: aarch64-apple-darwin
             whizzler: whizzler
             whizzler_cc: whizzler-cc
             daemon: whizzlerd-v2
             plugin: librustc_codegen_whizzler_v2.dylib
+            core_lib: libwhizzler_core.dylib
           - runs_on: [self-hosted, Windows, X64, whizzler]
             target: x86_64-pc-windows-msvc
             whizzler: whizzler.exe
             whizzler_cc: whizzler-cc.exe
             daemon: whizzlerd-v2.exe
             plugin: rustc_codegen_whizzler_v2.dll
+            core_lib: whizzler_core.dll
     runs-on: ${{ matrix.runs_on }}
     env:
       WHIZZLER_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
@@ -162,10 +170,67 @@ jobs:
       - name: Build whizzler conductor and whizzler-cc (release)
         run: cargo build --release -p whizzler-conductor -p whizzler-cc --locked
 
+      - name: Build shared libwhizzler_core (when wz-core crate is present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "v2/crates/wz-core/Cargo.toml" ]; then
+            cargo build --manifest-path v2/crates/wz-core/Cargo.toml --release --locked
+          fi
+
       - name: Build wz-mir plugin and whizzlerd-v2 daemon (release)
         env:
           RUSTC_BOOTSTRAP: "1"
         run: cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+
+      - name: Build thin per-toolchain adapters (1.99.1, 1.100.1, 1.101.0, nightly-2026-11-13)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then PY="python"; else PY="python3"; fi
+          mkdir -p dist/adapter-meta
+          CORE_LIB_PATH="target/release/${{ matrix.core_lib }}"
+          if [ ! -f "$CORE_LIB_PATH" ]; then
+            CORE_LIB_PATH="v2/crates/wz-core/target/release/${{ matrix.core_lib }}"
+          fi
+          if [ ! -f "$CORE_LIB_PATH" ]; then
+            CORE_LIB_PATH="v2/crates/wz-mir/target/release/${{ matrix.core_lib }}"
+          fi
+          # When wz-core shared library is present, build and package thin per-toolchain
+          # adapter archives (`whizzler-adapter-<tag>-<tc>-<target>.tar.gz`) against the
+          # single shared libwhizzler_core (ZERO duplicate core libs in adapter tarballs).
+          if [ -f "$CORE_LIB_PATH" ]; then
+            for TC in ${WHIZZLER_ADAPTER_TOOLCHAINS}; do
+              rustup toolchain install "$TC" --profile minimal --no-self-update -c rustc-dev -c llvm-tools
+              if [ "$TC" = "${WHIZZLER_TOOLCHAIN}" ]; then
+                ADAPTER_PLUGIN="v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+                ADAPTER_DAEMON="v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
+              else
+                RUSTC_BOOTSTRAP=1 cargo +"$TC" build \
+                  --manifest-path v2/crates/wz-mir/Cargo.toml \
+                  --target-dir "v2/crates/wz-mir/target-adapter-$TC" \
+                  --release --locked
+                ADAPTER_PLUGIN="v2/crates/wz-mir/target-adapter-$TC/release/${{ matrix.plugin }}"
+                ADAPTER_DAEMON="v2/crates/wz-mir/target-adapter-$TC/release/${{ matrix.daemon }}"
+              fi
+              if [ "${RUNNER_OS:-}" = "macOS" ]; then
+                codesign --force --sign - "$ADAPTER_PLUGIN"
+                codesign --force --sign - "$ADAPTER_DAEMON"
+              fi
+              rustc +"$TC" -vV > "rustc-vv-$TC.txt"
+              "$PY" scripts/package_release.py package-adapter \
+                --tag "${WHIZZLER_BUILD_TAG}" \
+                --target "${{ matrix.target }}" \
+                --toolchain "$TC" \
+                --core-abi-version "${WHIZZLER_CORE_ABI_VERSION}" \
+                --plugin "$ADAPTER_PLUGIN" \
+                --whizzlerd "$ADAPTER_DAEMON" \
+                --rustc-vv-file "rustc-vv-$TC.txt" \
+                --source-date-epoch "${SOURCE_DATE_EPOCH}" \
+                --out-dir dist \
+                --meta-out "dist/adapter-meta/$TC.json"
+            done
+          fi
 
       - name: Ad-hoc sign macOS binaries
         if: runner.os == 'macOS'
@@ -176,6 +241,11 @@ jobs:
           codesign --force --sign - "target/release/${{ matrix.whizzler_cc }}"
           codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
           codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          for CORE in "target/release/${{ matrix.core_lib }}" "v2/crates/wz-core/target/release/${{ matrix.core_lib }}" "v2/crates/wz-mir/target/release/${{ matrix.core_lib }}"; do
+            if [ -f "$CORE" ]; then
+              codesign --force --sign - "$CORE"
+            fi
+          done
 
       - name: Run release smoke test & LLVM differential parity (Unix)
         if: runner.os != 'Windows'
@@ -214,6 +284,22 @@ jobs:
           set -euo pipefail
           if [ "${RUNNER_OS:-}" = "Windows" ]; then PY="python"; else PY="python3"; fi
           rustc +1.101.0 -vV > rustc-vv.txt
+          EXTRA_ARGS=()
+          CORE_LIB_PATH="target/release/${{ matrix.core_lib }}"
+          if [ ! -f "$CORE_LIB_PATH" ]; then
+            CORE_LIB_PATH="v2/crates/wz-core/target/release/${{ matrix.core_lib }}"
+          fi
+          if [ ! -f "$CORE_LIB_PATH" ]; then
+            CORE_LIB_PATH="v2/crates/wz-mir/target/release/${{ matrix.core_lib }}"
+          fi
+          if [ -f "$CORE_LIB_PATH" ]; then
+            EXTRA_ARGS+=(--core-lib "$CORE_LIB_PATH" --core-abi-version "${WHIZZLER_CORE_ABI_VERSION}")
+          fi
+          for META in dist/adapter-meta/*.json; do
+            if [ -f "$META" ]; then
+              EXTRA_ARGS+=(--adapter-meta "$META")
+            fi
+          done
           "$PY" scripts/package_release.py package \
             --tag "${WHIZZLER_BUILD_TAG}" \
             --target "${{ matrix.target }}" \
@@ -226,9 +312,10 @@ jobs:
             --plugin "v2/crates/wz-mir/target/release/${{ matrix.plugin }}" \
             --rustc-vv-file rustc-vv.txt \
             --source-date-epoch "${SOURCE_DATE_EPOCH}" \
-            --out-dir dist
+            --out-dir dist \
+            "${EXTRA_ARGS[@]}"
 
-      - name: Upload packaged archive to draft GitHub Release
+      - name: Upload packaged archives to draft GitHub Release
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

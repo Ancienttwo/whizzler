@@ -14,7 +14,8 @@ use crate::envplan::names;
 use crate::seams::CpuBudget;
 
 pub use seats::{
-    active_unit_count, clamp_child_qos, register_active_unit, take_seat, ActiveUnitGuard, SeatBoard, SeatHold,
+    active_unit_count, clamp_child_qos, memory_capped_seats, probe_host_memory, register_active_unit, take_seat,
+    ActiveUnitGuard, MemorySnapshot, SeatBoard, SeatHold, SeatWaitReason, DEFAULT_SEAT_MEMORY_BYTES,
     SCHEDULER_LEAF,
 };
 
@@ -57,6 +58,28 @@ pub fn dynamic_direct_zthreads(active_units: usize, host_cpus: usize) -> u32 {
     raw.min(cpus) as u32
 }
 
+/// Applies an explicit CLI `--jobs-frontend N` override onto a planned [`CpuPlan`].
+pub fn apply_frontend_jobs_override(plan: &mut CpuPlan, cli_frontend: Option<u32>) {
+    if let Some(n) = cli_frontend.filter(|n| *n > 0) {
+        plan.frontend_threads = n;
+    }
+}
+
+/// Scales a [`CpuPlan`]'s `seats` and `jobs` gently when live available host memory is
+/// tighter than `seats * DEFAULT_SEAT_MEMORY_BYTES` (joint CPU+RAM concurrency ceiling).
+pub fn apply_memory_ceiling(plan: &mut CpuPlan, mem: Option<MemorySnapshot>, explicit_jobs: bool) -> bool {
+    let Some(mem) = mem else {
+        return false;
+    };
+    let (capped, constrained) = memory_capped_seats(plan.seats, mem.available_bytes, DEFAULT_SEAT_MEMORY_BYTES);
+    if constrained {
+        plan.seats = capped;
+        if !explicit_jobs {
+            plan.jobs = plan.jobs.min(capped).max(1);
+        }
+    }
+    constrained
+}
 /// The resolved budget for one build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuPlan {
