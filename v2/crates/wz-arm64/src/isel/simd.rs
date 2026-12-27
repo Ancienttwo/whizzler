@@ -993,9 +993,8 @@ impl Lower<'_> {
         let d = if lane.is_int() {
             self.vumov(elem_size(lane), rv, idx)
         } else if idx == 0 {
-            let d = self.new_f();
-            self.mov(d, rv);
-            d
+            // Scalar FP reads the low lane of the same SIMD register.
+            rv
         } else {
             let d = self.new_f();
             self.real(|o| A64Inst::VecDupElement {

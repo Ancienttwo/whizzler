@@ -446,7 +446,8 @@ pub const POOL_SHUTDOWN: VerbSheet = VerbSheet {
 pub const LIVE: VerbSheet = VerbSheet {
     usage: &[
         "[+toolchain] live [--debounce <DURATION>] [--no-restart | --hot] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
-        "[+toolchain] live --native [-p <PACKAGE>] [--bin <NAME>] [--offline] [-- <APP-ARGS>...]",
+        "[+toolchain] live --native [-p <PACKAGE>] [--bin <NAME>] [-F <FEATURES>] [--offline] [-- <APP-ARGS>...]",
+        "live --native --restart <TICKET>",
         "[+toolchain] live --hot-file <FILE> [OPTIONS] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
         "[+toolchain] live --hot-crate <DIR> [OPTIONS] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
     ],
@@ -461,6 +462,12 @@ pub const LIVE: VerbSheet = VerbSheet {
         SurfaceSwitch {
             long: "--native", short: None, value: None,
             help: "Reload compatible Rust functions in the running app (development only, macOS/Linux)",
+        },
+        SurfaceSwitch {
+            long: "--restart",
+            short: None,
+            value: Some(("TICKET", SwitchOperand::Free)),
+            help: "Approve one prepared native revision from another terminal. Restarting loses in-memory state",
         },
         SurfaceSwitch {
             long: "--hot",
@@ -486,8 +493,11 @@ pub const LIVE: VerbSheet = VerbSheet {
         &["live"],
         "Run the app and watch for changes (Unix).",
         "By default each save triggers a rebuild and restart. --native prepares a private development build \
-         and loads compatible function bodies from trusted local crates as native libraries. Unsupported \
-         edits leave the current app running. Run hot modes from the host package directory. \
+         and loads compatible code from trusted local crates as native libraries. Use -F or --features \
+         to select Cargo features. Unsupported \
+         edits leave the current app running while a fresh executable builds. Only the printed \
+         --restart command replaces that app. Tickets expire after five minutes or on the next edit. \
+         Run hot modes from the host package directory. \
          --hot-file and --hot-crate use a temporary dev build and the wasm32-unknown-unknown Rust target. \
          Choose a function taking &str and returning String, bool or a supported integer or option. \
          Whizzler selects render or the only compatible function by default. Restart for host changes.",

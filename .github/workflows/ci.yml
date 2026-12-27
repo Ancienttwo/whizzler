@@ -169,6 +169,13 @@ jobs:
           --test lowering_regressions
           --test e2e_rustc_interpreter
 
+      - name: Check strict Rust assembler operands and relocations (macOS ARM64)
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          WHIZZLER_BACKEND_PLUGIN: ${{ github.workspace }}/v2/crates/wz-mir/target/release/${{ matrix.dylib }}
+          WHIZZLER_CORE_LIB: ${{ github.workspace }}/target/release/${{ matrix.core_lib }}
+        run: python3 bench/asm_conformance --strict --native
+
       - name: Run wz-mir native ARM64 e2e tests (macOS ARM64)
         if: matrix.target == 'aarch64-apple-darwin'
         env:

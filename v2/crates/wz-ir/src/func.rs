@@ -380,9 +380,15 @@ impl Function {
     pub fn new(
         id: FuncId,
         name: impl Into<String>,
-        sig: Signature,
+        mut sig: Signature,
         mut meta: FunctionMeta,
     ) -> Self {
+        // A naked definition still has a source-level ABI (e.g. extern "C").
+        // Both MIR paths mark its body in metadata. Preserve that override so
+        // neither inlining nor frame lowering treats it as an ordinary function.
+        if meta.calling_conv == CallingConv::Naked {
+            sig.calling_conv = CallingConv::Naked;
+        }
         meta.calling_conv = sig.calling_conv;
         let mut params = Vec::with_capacity(sig.params.len());
         let mut values = Vec::with_capacity(sig.params.len());

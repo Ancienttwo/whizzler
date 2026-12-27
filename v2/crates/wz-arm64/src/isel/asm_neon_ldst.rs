@@ -3,9 +3,9 @@
 //! crypto, MTE, and RNG inline-asm parser and encoder.
 
 use crate::CodegenError;
-use crate::vcode::AsmStep;
+use crate::vcode::{AsmGpr, AsmStep};
 
-use super::asm::ArgSlot;
+use super::asm::{ArgSlot, parse_gpr_operand};
 use super::asm_neon_ext::{
     ExtVArr, parse_const_imm, parse_fixed_gpr, parse_vreg_arr, raw_step,
 };
@@ -152,6 +152,26 @@ fn parse_vec_list(
         }));
     }
 
+    // A range is another spelling of a consecutive list, e.g. {v8.4s-v11.4s}.
+    if let [item] = items.as_slice()
+        && let Some((start, end)) = item.split_once('-')
+    {
+        let invalid = || CodegenError::unsupported("inline asm invalid vector register range");
+        let (vt, arr) = parse_vreg_arr(start.trim()).ok_or_else(invalid)?;
+        let (last, end_arr) = parse_vreg_arr(end.trim()).ok_or_else(invalid)?;
+        let count = ((last + 32 - vt) & 31) + 1;
+        if arr != end_arr || !(2..=4).contains(&count) {
+            return Err(invalid());
+        }
+        return Ok(Some(ParsedVecList {
+            vt,
+            n_regs: count,
+            arr: Some(arr),
+            lane_elem: None,
+            next_idx: end_idx + 1,
+        }));
+    }
+
     // Arranged vector list `{vN.arr, vN+1.arr, ...}`
     let mut first_reg = 0u8;
     let mut first_arr = ExtVArr::B16;
@@ -292,17 +312,37 @@ fn parse_neon_ldst(
     let list = parse_vec_list(ops, 0, slots)?.ok_or_else(|| {
         CodegenError::unsupported(&format!("inline asm `{mnemonic}` expects vector list"))
     })?;
-    if ops.len() != list.next_idx + 1 {
-        return Err(CodegenError::unsupported(&format!(
-            "inline asm `{mnemonic}` expects `[xN]` memory operand"
-        )));
+    let invalid_mem = || CodegenError::unsupported("inline asm expected [Xn] or [SP] base");
+    let (mem, post) = match &ops[list.next_idx..] {
+        [mem] => (*mem, None),
+        [mem, inc] => (*mem, Some(*inc)),
+        _ => return Err(invalid_mem()),
+    };
+    let inner = mem.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')).ok_or_else(invalid_mem)?;
+    let (rn, size) = parse_gpr_operand(inner, slots)?;
+    if size != crate::enc::Size::X || matches!(rn, AsmGpr::Fixed(r) if r.is_zr()) {
+        return Err(invalid_mem());
     }
-    let rn = parse_base_mem(ops[list.next_idx]).ok_or_else(|| {
-        CodegenError::unsupported(&format!(
-            "inline asm `{mnemonic}` invalid memory operand `{}`",
-            ops[list.next_idx]
-        ))
-    })?;
+    let transfer = |base: u32, bytes_per_reg: u32| {
+        let mut base_word = base | u32::from(list.vt);
+        if let Some(inc) = post {
+            // Rm=31 selects the implicit byte count (XZR is its register spelling).
+            let rm = if let Ok((AsmGpr::Fixed(reg), crate::enc::Size::X)) = parse_gpr_operand(inc, slots) {
+                if reg.is_sp() { return Err(invalid_mem()); }
+                reg.hw()
+            } else {
+                if parse_const_imm(inc, slots)? != i128::from(bytes_per_reg * u32::from(list.n_regs)) {
+                    return Err(CodegenError::unsupported("inline asm invalid NEON post-increment"));
+                }
+                31
+            };
+            base_word |= (1 << 23) | (rm << 16);
+        }
+        match rn {
+            AsmGpr::Fixed(reg) => raw_step(base_word | (reg.hw() << 5)),
+            AsmGpr::Op(_) => Ok(AsmStep::RawGpr { base_word, rn, rd: None }),
+        }
+    };
 
     // Replicating loads: ld1r / ld2r / ld3r / ld4r
     if let Some(stem) = mnemonic.strip_suffix('r') {
@@ -333,7 +373,7 @@ fn parse_neon_ldst(
             | (r << 21)
             | (opcode << 13)
             | (arr.size_code() << 10);
-        return raw_step(enc_rd_rn(base, list.vt, rn));
+        return transfer(base, 1 << arr.size_code());
     }
 
     let is_load = mnemonic.starts_with("ld");
@@ -390,7 +430,7 @@ fn parse_neon_ldst(
             | (opcode << 13)
             | (s_bit << 12)
             | (size_bits << 10);
-        return raw_step(enc_rd_rn(base, list.vt, rn));
+        return transfer(base, 1 << elem_sz);
     }
 
     // Multiple-structure load/store: `ld1`/`st1` (1..=4 regs) and `ld2..4`/`st2..4` (2..=4 regs)
@@ -420,7 +460,7 @@ fn parse_neon_ldst(
     let q = arr.is_q() as u32;
     let l = u32::from(is_load);
     let base = 0x0c00_0000 | (q << 30) | (l << 22) | (opcode << 12) | (arr.size_code() << 10);
-    raw_step(enc_rd_rn(base, list.vt, rn))
+    transfer(base, 8 << q)
 }
 
 fn parse_tbl_tbx(

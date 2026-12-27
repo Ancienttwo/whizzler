@@ -5,6 +5,8 @@ use super::*;
 
 #[path = "index_ranges/descending.rs"]
 mod descending;
+#[path = "index_ranges/halving.rs"]
+mod halving;
 
 #[path = "sparse_scan.rs"]
 pub(super) mod sparse_scan;
@@ -36,6 +38,18 @@ pub(super) fn counter(
     dom: &DomTree,
     lp: &crate::analysis::LoopInfo,
 ) -> Option<(ValueId, Interval)> {
+    counter_from(f, cfg, dom, lp, |v, _| {
+        const_int_of(f, v).map(|(k, _)| (k, k))
+    })
+}
+
+fn counter_from(
+    f: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    lp: &crate::analysis::LoopInfo,
+    mut bounds: impl FnMut(ValueId, BlockId) -> Option<(u128, u128)>,
+) -> Option<(ValueId, Interval)> {
     let hdr = lp.header;
     let &[back] = lp.latches.as_slice() else {
         return None;
@@ -60,7 +74,8 @@ pub(super) fn counter(
     if !matches!(pred, ICmpPred::Slt | ICmpPred::Ult) {
         return None;
     }
-    let (hi, width) = const_int_of(f, end)?;
+    let width = f.value_type(end)?.int_bits()?;
+    let (_, hi) = bounds(end, hdr)?;
     if width > 64 || hi >= sign_bit(width) {
         return None;
     }
@@ -77,7 +92,11 @@ pub(super) fn counter(
         if p == back {
             step = Some(v);
         } else {
-            lo = Some(const_int_of(f, v)?.0);
+            let (min, max) = bounds(v, p)?;
+            if max > hi {
+                return None;
+            }
+            lo = Some(min);
         }
     }
     let lo = lo?;
@@ -104,6 +123,7 @@ fn bisect(
     cfg: &CfgInfo,
     dom: &DomTree,
     lp: &crate::analysis::LoopInfo,
+    known: &Ranges<'_>,
 ) -> Option<(ValueId, ValueId, Interval, BlockId)> {
     let hdr = lp.header;
     let &[back] = lp.latches.as_slice() else {
@@ -125,7 +145,17 @@ fn bisect(
         return None;
     }
     let c = ValueId::new(c);
-    let (lo, hi) = operands(f, c, Opcode::ICmp)?;
+    let (test, hi) = operands(f, c, Opcode::ICmp)?;
+    // A guarded search for adjacent endpoints tests lo + 1 < hi and
+    // can use mid directly as its new lower endpoint.
+    let lo = if let Some((x, k)) = operands(f, test, Opcode::Add) {
+        if const_int_of(f, k)?.0 != 1 {
+            return None;
+        }
+        x
+    } else {
+        test
+    };
     let pred = ICmpPred::from_u16(f.insts[f.value_meta(c)?.def as usize].aux)?;
     if !matches!(pred, ICmpPred::Slt | ICmpPred::Ult) || lo == hi {
         return None;
@@ -140,7 +170,23 @@ fn bisect(
             return None;
         }
         let inc = f.phi_incomings(&phi);
-        let (start, w) = const_int_of(f, inc.iter().find(|x| x.0 != back)?.1)?;
+        let &(pre, initial) = inc.iter().find(|x| x.0 != back)?;
+        let w = f.value_type(initial)?.int_bits()?;
+        let start = if let Some((x, _)) = const_int_of(f, initial) {
+            x
+        } else if v == hi {
+            // An outer index gives a bound on the upper endpoint only
+            // when its own strict test dominates the incoming edge.
+            let &(range, guard, false) = known.counters.get(&initial)? else {
+                return None;
+            };
+            if range.lo < 0 || range.hi <= range.lo || !dom.dominates(guard, pre) {
+                return None;
+            }
+            (range.hi - 1) as u128
+        } else {
+            return None;
+        };
         let upd = inc.iter().find(|x| x.0 == back)?.1;
         let u = f.value_meta(upd)?;
         if u.flags.contains(ValueFlags::IS_PARAM) {
@@ -160,15 +206,21 @@ fn bisect(
         } else {
             return None;
         };
-        Some((start, w, ValueId::new(next)))
+        Some((
+            start,
+            w,
+            ValueId::new(next),
+            const_int_of(f, initial).is_none(),
+        ))
     };
-    let (l, width, next_lo) = parts(lo)?;
-    let (r, _, mid) = parts(hi)?;
+    let (l, width, next_lo, _) = parts(lo)?;
+    let (r, _, mid, variable) = parts(hi)?;
     // At the largest valid interval, lo+hi is bounded by 2*end-1.
-    if !(2..=64).contains(&width)
+    if !(3..=64).contains(&width)
         || l >= r
+        || (variable && l != 0)
         || r > sign_bit(width) / 2
-        || !is_step_plus_one(f, mid, next_lo)
+        || !(is_step_plus_one(f, mid, next_lo) || (test != lo && next_lo == mid))
     {
         return None;
     }
@@ -242,8 +294,11 @@ fn countdown(
 struct Ranges<'a> {
     f: &'a Function,
     dom: &'a DomTree,
+    guarded: FxHashMap<ValueId, (BlockId, Interval)>,
     counters: FxHashMap<ValueId, (Interval, BlockId, bool)>,
     cache: FxHashMap<ValueId, Option<Interval>>,
+    // For a loop with i < n - d, i + d is strictly below n in the body.
+    complements: FxHashMap<ValueId, (ValueId, i128)>,
 }
 
 impl Ranges<'_> {
@@ -259,6 +314,11 @@ impl Ranges<'_> {
                 }
             }
             return Some(r);
+        }
+        if let Some(&(body, range)) = self.guarded.get(&v)
+            && self.dom.dominates(body, use_bb)
+        {
+            return Some(range);
         }
         if let Some(&cached) = self.cache.get(&v) {
             return cached;
@@ -288,6 +348,23 @@ impl Ranges<'_> {
         }
         let inst = &f.insts[m.def as usize];
         let bb = f.inst_links[m.def as usize].block;
+        if inst.op == Opcode::Select && inst.flags == InstFlags::NONE {
+            let &[cond, x, y] = f.inst_raw_operands(inst) else {
+                return None;
+            };
+            let (x, y) = (ValueId::new(x), ValueId::new(y));
+            let c = ValueId::new(cond);
+            if operands(f, c, Opcode::ICmp)? != (x, y)
+                || f.insts[f.value_meta(c)?.def as usize].aux != ICmpPred::Slt as u16
+            {
+                return None;
+            }
+            let (a, b) = (self.get(x, depth, bb)?, self.get(y, depth, bb)?);
+            return Some(Interval {
+                lo: a.lo.min(b.lo),
+                hi: a.hi.min(b.hi),
+            });
+        }
         if !matches!(
             inst.op,
             Opcode::Add
@@ -345,7 +422,18 @@ impl Ranges<'_> {
             Opcode::Shl if x.lo >= 0 && y.lo == y.hi && (0..i128::from(width)).contains(&y.lo) => {
                 (x.lo << y.lo, x.hi << y.lo)
             }
-            Opcode::Add => (x.lo + y.lo, x.hi + y.hi),
+            Opcode::Add => {
+                let mut upper = x.hi + y.hi;
+                for (iv, delta) in [(lhs, rhs), (rhs, lhs)] {
+                    if let Some(&(other, limit)) = self.complements.get(&iv)
+                        && delta == other
+                        && self.dom.dominates(self.counters[&iv].1, bb)
+                    {
+                        upper = upper.min(limit - 1);
+                    }
+                }
+                (x.lo + y.lo, upper)
+            }
             Opcode::Sub => (x.lo - y.hi, x.hi - y.lo),
             Opcode::Mul if x.lo >= 0 && y.lo >= 0 => (x.lo * y.lo, x.hi * y.hi),
             Opcode::SDiv if y.lo == y.hi && y.lo > 0 => (x.lo / y.lo, x.hi / y.lo),
@@ -355,13 +443,71 @@ impl Ranges<'_> {
     }
 }
 
+// Signed remainders retain the sign of the dividend. A test for
+// divisibility ignores it. A test against half the modulus can only
+// fail for nonnegative dividends whose highest remainder bit is set.
+fn fold_remainder_test(f: &mut Function, id: InstId) -> Option<()> {
+    let cmp = f.insts[id.index()];
+    if cmp.op != Opcode::ICmp || cmp.flags != InstFlags::NONE {
+        return None;
+    }
+    let (rem, k) = operands(f, cmp.result, Opcode::ICmp)?;
+    let (mut x, d) = operands(f, rem, Opcode::SRem)?;
+    let (d, width) = const_int_of(f, d)?;
+    if width > 64 || d < 2 || !d.is_power_of_two() || d >= sign_bit(width) {
+        return None;
+    }
+    let (k, _) = const_int_of(f, k)?;
+    let pred = ICmpPred::from_u16(cmp.aux)?;
+    let (mask, pred) = match pred {
+        ICmpPred::Eq | ICmpPred::Ne if k == 0 => {
+            if let Some((source, larger)) = operands(f, x, Opcode::SRem)
+                && const_int_of(f, larger)
+                    .is_some_and(|(m, _)| m >= d && m < sign_bit(width) && m.is_multiple_of(d))
+            {
+                x = source;
+            }
+            (d - 1, pred)
+        }
+        ICmpPred::Slt if k == d / 2 => (sign_bit(width) | k, ICmpPred::Ne),
+        ICmpPred::Sge if k == d / 2 => (sign_bit(width) | k, ICmpPred::Eq),
+        _ => return None,
+    };
+    let ty = f.value_type(x)?;
+    let mask = insert_const_int_before(f, id, ty, mask);
+    let test = insert(f, id, Opcode::And, ty, x, mask);
+    f.operand_pool[cmp.ops_start as usize] = test.raw();
+    f.insts[id.index()].aux = pred as u16;
+    Some(())
+}
+
 pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &LoopForest) -> bool {
     let descending_changed = descending::simplify(f, cfg, dom, loops);
+    let mut tests = Vec::new();
+    let mut uses = None;
     let mut bounds = Vec::new();
     let mut candidates = vec![];
     for &bb in cfg.rpo() {
         for id in f.block_insts(bb) {
             let inst = &f.insts[id.index()];
+            if inst.op == Opcode::ICmp
+                && inst.aux != ICmpPred::Ult as u16
+                && let Some((lhs, _)) = operands(f, inst.result, inst.op)
+                && operands(f, lhs, Opcode::SRem).is_some()
+            {
+                // Keep shared equality dispatches together for the late
+                // remainder switch pass. Splitting off case zero prevents
+                // the entire chain from becoming conditional selects.
+                if !matches!(
+                    ICmpPred::from_u16(inst.aux),
+                    Some(ICmpPred::Eq | ICmpPred::Ne)
+                ) || uses.get_or_insert_with(|| crate::passes::util::value_use_counts(f))
+                    [lhs.index()]
+                    == 1
+                {
+                    tests.push(id);
+                }
+            }
             if inst.op == Opcode::ICmp
                 && inst.aux == ICmpPred::Ult as u16
                 && let Some((lhs, rhs)) = operands(f, inst.result, inst.op)
@@ -389,8 +535,10 @@ pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &L
     let mut ranges = Ranges {
         f,
         dom,
+        guarded: FxHashMap::default(),
         counters: FxHashMap::default(),
         cache: FxHashMap::default(),
+        complements: FxHashMap::default(),
     };
     for lp in &loops.loops {
         if let Some((iv, range)) = counter(f, cfg, dom, lp) {
@@ -398,9 +546,36 @@ pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &L
             ranges
                 .counters
                 .insert(iv, (range, BlockId::new(f.inst_raw_operands(br)[1]), false));
-        } else if let Some((lo, hi, r, body)) = bisect(f, cfg, dom, lp) {
+        } else if let Some((lo, hi, r, body)) = bisect(f, cfg, dom, lp, &ranges) {
             ranges.counters.insert(lo, (r, body, false));
             ranges.counters.insert(hi, (r, body, true));
+        }
+    }
+    // LoopForest visits outer loops before their children.
+    for lp in loops.loops.iter().filter(|lp| lp.parent.is_some()) {
+        // Inner triangular loops often start at the previous row's
+        // counter plus one. Use bounds valid on the incoming edge only.
+        if let Some((iv, r)) = counter_from(f, cfg, dom, lp, |v, bb| {
+            let r = ranges.get(v, 12, bb)?;
+            Some((r.lo.try_into().ok()?, r.hi.try_into().ok()?))
+        }) {
+            let br = &f.insts[f.blocks[lp.header.index()].last_inst.index()];
+            ranges
+                .counters
+                .insert(iv, (r, BlockId::new(f.inst_raw_operands(br)[1]), false));
+            // Only record a relation if the subtraction is proven
+            // nonnegative, representable, and uses exactly this delta.
+            let cond = ValueId::new(f.inst_raw_operands(br)[0]);
+            if let Some((_, end)) = operands(f, cond, Opcode::ICmp)
+                && let Some((n, d)) = operands(f, end, Opcode::Sub)
+                && let Some((n, w)) = const_int_of(f, n)
+                && n < sign_bit(w)
+                && ranges
+                    .get(d, 12, lp.header)
+                    .is_some_and(|v| v.lo >= 0 && v.hi <= n as i128)
+            {
+                ranges.complements.insert(iv, (d, n as i128));
+            }
         }
     }
     for lp in &loops.loops {
@@ -412,6 +587,12 @@ pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &L
                 .counters
                 .insert(iv, (Interval { lo: 0, hi: init.hi }, body, true));
         }
+    }
+    if candidates
+        .iter()
+        .any(|&(id, _, _)| f.insts[id.index()].op == Opcode::SDiv)
+    {
+        halving::infer(&mut ranges, cfg, loops);
     }
     let proven: Vec<_> = bounds
         .into_iter()
@@ -449,6 +630,10 @@ pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &L
                 rewrites.push((id, lhs, k, Some((*div, before))));
             }
         }
+    }
+    let mut folded = false;
+    for id in tests {
+        folded |= fold_remainder_test(f, id).is_some();
     }
     for &id in &proven {
         let i = &mut f.insts[id.index()];
@@ -489,7 +674,7 @@ pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &L
         inst.ops_start = ops_start;
         inst.ops_len = ops_len;
     }
-    descending_changed || !rewrites.is_empty() || !proven.is_empty()
+    folded || descending_changed || !rewrites.is_empty() || !proven.is_empty()
 }
 
 fn insert(
@@ -581,6 +766,8 @@ mod tests {
         let i = TypeId::I64;
         for (start, end, delta, divisor, safe) in [
             (0, 32, 1, 2, true),
+            (0, 32, 0, 2, true),
+            (3, 26, 0, 2, true),
             (13, 31, 1, 2, true),
             (0, 1 << 62, 1, 2, true),
             (0, (1 << 62) + 1, 1, 2, false),
@@ -602,7 +789,13 @@ mod tests {
             b.switch_to_block(h);
             let (a, lo) = b.phi(i, &[(entry, l)]);
             let (z, hi) = b.phi(i, &[(entry, r)]);
-            let test = b.icmp(ICmpPred::Slt, lo, hi);
+            let lower = if delta == 0 {
+                let one = b.const_int(i, 1);
+                b.add(lo, one)
+            } else {
+                lo
+            };
+            let test = b.icmp(ICmpPred::Slt, lower, hi);
             b.branch(test, body, out);
             b.switch_to_block(body);
             let sum = b.add(lo, hi);
@@ -610,7 +803,7 @@ mod tests {
             let check = b.icmp(ICmpPred::Ult, mid, r);
             b.branch(check, back, fail);
             b.switch_to_block(back);
-            let advance = b.add(mid, step);
+            let advance = if delta == 0 { mid } else { b.add(mid, step) };
             let cmp = b.icmp(ICmpPred::Slt, mid, x);
             let nl = b.select(cmp, advance, lo);
             let nh = b.select(cmp, hi, mid);
@@ -650,3 +843,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "index_ranges/derived_tests.rs"]
+mod derived_tests;

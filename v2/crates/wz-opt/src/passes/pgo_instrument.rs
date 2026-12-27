@@ -202,15 +202,11 @@ fn is_eligible_for_pgo_instrumentation(func: &Function) -> bool {
         return false;
     }
     let bb0_first = func.blocks[0].first_inst;
-    if bb0_first.is_valid()
+    !(bb0_first.is_valid()
         && func
             .insts
             .get(bb0_first.index())
-            .is_some_and(|i| i.op.is_eh_pad())
-    {
-        return false;
-    }
-    true
+            .is_some_and(|i| i.op.is_eh_pad()))
 }
 
 #[derive(Copy, Clone, Debug)]

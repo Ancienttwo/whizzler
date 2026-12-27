@@ -1,8 +1,14 @@
 //! Build the host and validate saves using the selected Cargo toolchain in
-//! private trees. Link only closed, data-only functions into the live images.
+//! private trees. Each live image and its local dependencies share a single
+//! guest runtime, bound to the original process before the image can run.
+
+mod image;
+mod incremental;
 
 use super::{
-    source::{Layout, Patch},
+    recipe::{Inputs, Recipes},
+    restart::Commands,
+    source::Layout,
     tree::{Files, write_tree},
 };
 use crate::{seams::Ctx, toolchain::ToolchainPick};
@@ -10,8 +16,10 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::AtomicBool,
 };
 use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
@@ -24,6 +32,9 @@ pub(super) struct Build {
     pub layout: Layout,
     pub key: String,
     offline: bool,
+    features: Vec<String>,
+    inputs: Inputs,
+    outputs: incremental::Outputs,
 }
 
 // The loader keeps successful handles open. Unlink the scratch files after
@@ -49,6 +60,7 @@ struct Unit {
     manifest: PathBuf,
     edition: String,
     deps: Vec<(String, usize)>,
+    macros: BTreeMap<String, PathBuf>,
 }
 
 fn array(v: &Value) -> io::Result<&[Value]> {
@@ -74,8 +86,11 @@ fn graph(
     cwd: &Path,
     package_name: Option<&str>,
     bin: Option<&str>,
+    mut cargo: Command,
+    commands: &Commands<'_>,
 ) -> io::Result<(String, String, Vec<Unit>)> {
     let mut libraries = BTreeMap::new();
+    let mut macros = BTreeMap::new();
     let mut binaries = Vec::new();
     let mut deps = BTreeMap::new();
     let packages = array(&meta["packages"])?;
@@ -100,6 +115,9 @@ fn graph(
         let name = string(&p["name"])?;
         for t in array(&p["targets"])? {
             let kinds = array(&t["kind"])?;
+            if kinds.iter().any(|k| k == "proc-macro") {
+                macros.insert(package_id, local(&t["src_path"], dir)?);
+            }
             let binary = kinds.iter().any(|k| k == "bin");
             if !binary && !kinds.iter().any(|k| k == "lib" || k == "rlib") {
                 continue;
@@ -112,6 +130,7 @@ fn graph(
                 manifest: manifest.clone(),
                 edition: string(&t["edition"])?.to_owned(),
                 deps: Vec::new(),
+                macros: BTreeMap::new(),
             };
             if binary {
                 let selected = package_name.map_or_else(
@@ -140,19 +159,37 @@ fn graph(
             }
         }
     }
+    let mut macro_deps = BTreeMap::new();
     for node in array(&meta["resolve"]["nodes"])? {
         let mut links = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut local_macros = BTreeMap::new();
         for dep in array(&node["deps"])? {
             let id = string(&dep["pkg"])?;
-            if libraries.contains_key(id)
-                && array(&dep["dep_kinds"])?
-                    .iter()
-                    .any(|k| k["kind"].is_null())
+            if !array(&dep["dep_kinds"])?
+                .iter()
+                .any(|k| k["kind"].is_null())
             {
-                links.push((string(&dep["name"])?.to_owned(), id));
+                continue;
+            }
+            let alias = string(&dep["name"])?;
+            if libraries.contains_key(id) {
+                links.push((alias.to_owned(), id));
+            }
+            // A crate-wide #[macro_use] can shadow a standard macro in any
+            // descendant. Retain only uniquely resolved local proc-macro roots
+            // for the source check. Never link them into a replacement.
+            if !seen.insert(alias) {
+                local_macros.remove(alias);
+            } else if let Some(root) = macros.get(id) {
+                local_macros.insert(alias.to_owned(), root.clone());
             }
         }
-        deps.insert(string(&node["id"])?, links);
+        let owner = string(&node["id"])?;
+        if !local_macros.is_empty() {
+            macro_deps.insert(owner, local_macros);
+        }
+        deps.insert(owner, links);
     }
     if binaries.len() != 1 {
         return Err(io::Error::other(
@@ -160,12 +197,43 @@ fn graph(
         ));
     }
     let (pkg, bin, id, app) = binaries.pop().unwrap();
+    // Metadata unifies features across the workspace, including other apps
+    // which may enable optional dependencies missing in this particular bin.
+    // Only walk paths Cargo selected for this package on the host. The actual
+    // --extern records from the build below must confirm every selected edge.
+    let active = if deps.values().any(|v| !v.is_empty()) {
+        let tree = commands.run(cargo.args([
+            "--locked",
+            "-p",
+            &pkg,
+            "--edges",
+            "normal,no-proc-macro",
+            "--prefix",
+            "depth",
+            "--format",
+            "|{p}",
+            "--color",
+            "never",
+        ]))?;
+        if !tree.status.success() {
+            return Err(io::Error::other("could not select native dependencies"));
+        }
+        active_paths(&tree.stdout, dir)?
+    } else {
+        BTreeMap::new()
+    };
     let mut units = vec![app];
     let mut index = BTreeMap::new();
     let mut ids = vec![id];
     let mut i = 0;
     while i < units.len() {
+        units[i].macros = macro_deps.get(ids[i]).cloned().unwrap_or_default();
         let mut links = deps.get(ids[i]).cloned().unwrap_or_default();
+        links.retain(|(_, id)| {
+            active
+                .get(&units[i].manifest)
+                .is_some_and(|edges| edges.contains(&libraries[id].manifest))
+        });
         if i == 0
             && let Some(unit) = libraries.get(id)
         {
@@ -184,7 +252,45 @@ fn graph(
     Ok((pkg, bin, units))
 }
 
-fn cargo(tc: &ToolchainPick, dir: &Path, offline: bool) -> Command {
+fn active_paths(bytes: &[u8], dir: &Path) -> io::Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+    let mut edges: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut stack = Vec::<Option<PathBuf>>::new();
+    for line in std::str::from_utf8(bytes)
+        .map_err(io::Error::other)?
+        .lines()
+    {
+        let (level, package) = line
+            .split_once('|')
+            .ok_or_else(|| io::Error::other("missing dependency depth"))?;
+        let depth = level.parse::<usize>().map_err(io::Error::other)?;
+        if depth > stack.len() {
+            return Err(io::Error::other("missing parent dependency"));
+        }
+        stack.truncate(depth);
+        let local = package
+            .trim_end_matches(" (*)")
+            .split_once(" (")
+            .and_then(|(_, p)| p.strip_suffix(')'))
+            .and_then(|p| Path::new(p).strip_prefix(dir).ok())
+            .map(|p| p.join("Cargo.toml"));
+        if let (Some(Some(parent)), Some(child)) = (stack.last(), &local) {
+            edges
+                .entry(parent.clone())
+                .or_default()
+                .insert(child.clone());
+        }
+        stack.push(local);
+    }
+    Ok(edges)
+}
+
+fn cargo(
+    tc: &ToolchainPick,
+    dir: &Path,
+    offline: bool,
+    action: &str,
+    features: &[String],
+) -> Command {
     let mut cmd = Command::new(&tc.cargo);
     crate::envplan::user_child_env().apply(&mut cmd);
     cmd.current_dir(dir)
@@ -192,6 +298,7 @@ fn cargo(tc: &ToolchainPick, dir: &Path, offline: bool) -> Command {
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env("CARGO_TARGET_DIR", dir.with_extension("target"))
+        .env("CARGO_BUILD_BUILD_DIR", dir.with_extension("target"))
         .stdin(Stdio::null());
     if let Some(name) = &tc.name {
         cmd.env("RUSTUP_TOOLCHAIN", name);
@@ -199,22 +306,38 @@ fn cargo(tc: &ToolchainPick, dir: &Path, offline: bool) -> Command {
     if offline {
         cmd.arg("--offline");
     }
+    cmd.arg(action);
+    for feature in features {
+        cmd.arg("--features").arg(feature);
+    }
     cmd
 }
 
-fn install_runtime(root: &Path, key: &str, units: &[Unit], host: &mut Files) -> io::Result<()> {
+fn install_runtime(
+    root: &Path,
+    key: &str,
+    units: &[Unit],
+    host: &mut Files,
+    layout: &Layout,
+) -> io::Result<()> {
+    let static_count = layout.static_count;
+    let slots = layout.count;
     let gate = root.join("gate");
     fs::create_dir(&gate)?;
     for (file, body) in [
         ("lib.rs", include_str!("host.rs")),
+        ("migration.rs", include_str!("migration.rs")),
         ("scope.rs", include_str!("scope.rs")),
+        ("loader.rs", include_str!("loader.rs")),
         ("abi.rs", include_str!("abi.rs")),
     ] {
         fs::write(gate.join(file), body)?;
     }
     fs::write(
         gate.join("session.rs"),
-        format!("pub const KEY:&str={key:?}; pub const DIR:&str={root:?};"),
+        format!(
+            "pub const KEY:&str={key:?}; pub const DIR:&str={root:?}; pub const STATICS:usize={static_count}; pub const SLOTS:usize={slots};"
+        ),
     )?;
     fs::write(
         gate.join("Cargo.toml"),
@@ -227,10 +350,32 @@ edition="2021"
 path="lib.rs"
 "#,
     )?;
+    if static_count != 0 {
+        // Follow Cargo's actual aliases, including a binary's own library.
+        // A diamond dependency must contribute its statics exactly once.
+        let mut visited = BTreeSet::new();
+        for unit in units {
+            let code = host.edit(&unit.root)?;
+            code.extend_from_slice(
+                br#"
+#[doc(hidden)]
+pub fn __wz_collect_all(__sink: &mut ::wz_native_gate::Statics) {
+    crate::__wz_collect(__sink);
+"#,
+            );
+            for (alias, dep) in &unit.deps {
+                if !visited.insert(*dep) {
+                    continue;
+                }
+                code.extend_from_slice(
+                    format!("::r#{alias}::__wz_collect_all(__sink);\n").as_bytes(),
+                );
+            }
+            code.extend_from_slice(b"}\n");
+        }
+    }
     for path in units.iter().map(|u| &u.manifest).collect::<BTreeSet<_>>() {
-        let content = host
-            .get_mut(path)
-            .ok_or_else(|| io::Error::other("manifest missing from workspace"))?;
+        let content = host.edit(path)?;
         let mut doc = std::str::from_utf8(content)
             .map_err(io::Error::other)?
             .parse::<DocumentMut>()
@@ -259,81 +404,173 @@ path="lib.rs"
     Ok(())
 }
 
+// Compile the common runtime once, outside the workspace. Linking the same
+// rlib into the entire tree of each cdylib gives even transitive calls one
+// set of bindings. An embedded module per crate would leave unbound copies.
+fn build_guest(
+    tc: &ToolchainPick,
+    root: &Path,
+    static_count: usize,
+    commands: &Commands<'_>,
+) -> io::Result<()> {
+    let guest = root.join("guest");
+    fs::create_dir(&guest)?;
+    fs::write(guest.join("abi.rs"), include_str!("abi.rs"))?;
+    fs::write(guest.join("guest.rs"), include_str!("guest.rs"))?;
+    let mut modules = String::from("pub mod abi; pub mod guest;");
+    if static_count != 0 {
+        fs::write(guest.join("counters.rs"), include_str!("counters.rs"))?;
+        modules.push_str("pub mod counters;");
+    }
+    fs::write(guest.join("lib.rs"), modules)?;
+    let mut cmd = Command::new(&tc.rustc);
+    crate::envplan::user_child_env().apply(&mut cmd);
+    if !commands
+        .run(cmd.current_dir(&guest).stdin(Stdio::null()).args([
+            "--crate-name",
+            "wz_native_guest",
+            "--crate-type=rlib",
+            "--edition=2021",
+            "-Cpanic=unwind",
+            "lib.rs",
+        ]))?
+        .status
+        .success()
+    {
+        return Err(io::Error::other(
+            "could not build the native reload runtime",
+        ));
+    }
+    Ok(())
+}
+
 impl Build {
     pub fn prepare(
         ctx: &Ctx,
         root: &Path,
         files: &Files,
         cwd: &Path,
-        pkg: Option<&str>,
-        bin: Option<&str>,
-        offline: bool,
+        opts: &super::Options,
+        cancel: &AtomicBool,
     ) -> io::Result<(Self, PathBuf)> {
+        let commands = Commands { root, cancel };
         let tc = crate::toolchain::pick_toolchain(ctx, &crate::envplan::user_child_env(), None)
             .map_err(|e| io::Error::other(e.text))?;
         let check = root.join("check");
-        write_tree(&check, files)?;
-        let meta = cargo(&tc, &check, offline)
-            .args([
-                "metadata",
+        super::tree::write_tree_cancellable(&check, files, cancel)?;
+        let meta = commands.run(
+            cargo(&tc, &check, opts.offline, "metadata", &opts.features).args([
                 "--format-version=1",
                 "--filter-platform",
                 &tc.host,
-            ])
-            .stderr(Stdio::inherit())
-            .output()?;
+            ]),
+        )?;
         if !meta.status.success() {
             return Err(io::Error::other(
                 "could not resolve the private Cargo workspace",
             ));
         }
+        let metadata = serde_json::from_slice(&meta.stdout)?;
         let (pkg, bin, mut units) = graph(
-            &serde_json::from_slice(&meta.stdout)?,
+            &metadata,
             &check,
             cwd,
-            pkg,
-            bin,
+            opts.pkg.as_deref(),
+            opts.bin.as_deref(),
+            cargo(&tc, &check, opts.offline, "tree", &opts.features),
+            &commands,
         )?;
         let key = crate::session::mint_token_hex();
         let mut host = files.clone();
         let roots = units.iter().map(|u| u.root.clone()).collect::<Vec<_>>();
-        let layout = Layout::prepare(files, &mut host, &roots)?;
-        install_runtime(root, &key, &units, &mut host)?;
+        let deps = units
+            .iter()
+            .map(|u| u.deps.iter().map(|(_, unit)| *unit).collect())
+            .collect::<Vec<_>>();
+        let mut layout = Layout::prepare_with_deps(files, &mut host, &roots, &deps)?;
+        install_runtime(root, &key, &units, &mut host, &layout)?;
+        build_guest(&tc, root, layout.static_count, &commands)?;
         let tree = root.join("host");
-        write_tree(&tree, &host)?;
+        super::tree::write_tree_cancellable(&tree, &host, cancel)?;
         // Reuse the exact dependency resolution selected in the private copy.
         if check.join("Cargo.lock").is_file() {
             fs::copy(check.join("Cargo.lock"), tree.join("Cargo.lock"))?;
         }
-        let result = cargo(&tc, &tree, offline)
-            .env("RUSTC_WRAPPER", super::recipe::recorder(root)?)
-            .args([
-                "build",
-                "-p",
-                &pkg,
-                "--bin",
-                &bin,
-                "--message-format=json-render-diagnostics",
-            ])
-            .stderr(Stdio::inherit())
-            .output()?;
+        // APFS clones can retain the old mtime of *different* bytes. Fresh
+        // gate keys invalidate normal units, but Cargo might otherwise reuse
+        // an old local build script, macro, build dependency or generated file.
+        // Keep the warm registry dependencies. Scope eviction explicitly to
+        // packages in the private resolution and this inactive target.
+        let target = root.join("host.target");
+        if target.is_dir() {
+            let mut clean = cargo(&tc, &tree, opts.offline, "clean", &[]);
+            clean.arg("--quiet").arg("--target-dir").arg(&target);
+            let mut selected = BTreeSet::new();
+            for package in array(&metadata["packages"])? {
+                if package["source"].is_null() {
+                    selected.insert(string(&package["name"])?);
+                }
+            }
+            if selected.is_empty() {
+                return Err(io::Error::other("missing native workspace packages"));
+            }
+            for name in selected {
+                clean.arg("-p").arg(name);
+            }
+            if !commands.run(&mut clean)?.status.success() {
+                return Err(io::Error::other("could not refresh native build inputs"));
+            }
+        }
+        let result = commands.run(
+            cargo(&tc, &tree, opts.offline, "build", &opts.features)
+                .env("RUSTC_WRAPPER", super::recipe::recorder(root)?)
+                .args([
+                    "-p",
+                    &pkg,
+                    "--bin",
+                    &bin,
+                    "--message-format=json-render-diagnostics",
+                ]),
+        )?;
         if !result.status.success() {
             return Err(io::Error::other("temporary native host build failed"));
         }
-        let mut recipes = super::recipe::Recipes::read(root, &tc.host)?;
-        for (index, unit) in units.iter_mut().enumerate() {
-            unit.flags = recipes.take(&unit.manifest, &unit.name, index == 0)?;
+        let mut recipes = Recipes::read(root, &tc.host, &result.stdout)?;
+        for index in 0..units.len() {
+            let unit = &units[index];
+            let expected = unit
+                .deps
+                .iter()
+                .map(|(alias, dep)| (alias.clone(), units[*dep].manifest.clone()))
+                .collect();
+            let flags = recipes.take(&unit.manifest, &unit.name, index == 0, expected)?;
+            if unit.edition != "2015" {
+                layout.imports(index, &unit.root, &flags, &unit.macros);
+            }
+            units[index].flags = flags;
         }
         let exe = result
             .stdout
             .split(|b| *b == b'\n')
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
             .find_map(|v| {
-                (v["target"]["name"] == bin)
-                    .then(|| v["executable"].as_str().map(PathBuf::from))
-                    .flatten()
+                (v["reason"] == "compiler-artifact"
+                    && v["target"]["name"] == bin
+                    && v["manifest_path"].as_str().map(Path::new)
+                        == Some(tree.join(&units[0].manifest).as_path()))
+                .then(|| v["executable"].as_str().map(PathBuf::from))
+                .flatten()
             })
             .ok_or_else(|| io::Error::other("Cargo did not emit the requested binary"))?;
+        let meta = fs::symlink_metadata(&exe)?;
+        if !exe.starts_with(root.join("host.target"))
+            || exe.canonicalize()? != exe
+            || !meta.is_file()
+            || meta.permissions().mode() & 0o111 == 0
+        {
+            return Err(io::Error::other("missing private native executable"));
+        }
+        recipes.inputs.freeze(exe.clone())?;
         Ok((
             Self {
                 root: root.to_owned(),
@@ -343,22 +580,30 @@ impl Build {
                 pkg,
                 key,
                 layout,
-                offline,
+                offline: opts.offline,
+                features: opts.features.clone(),
+                inputs: recipes.inputs,
+                outputs: incremental::Outputs::default(),
             },
             exe,
         ))
     }
 
+    pub fn validate_fixed(&self) -> io::Result<()> {
+        self.inputs.validate_fixed()
+    }
+
     pub fn compile(
-        &self,
+        &mut self,
         base: &Files,
         files: &Files,
         revision: usize,
         can_load: bool,
     ) -> io::Result<Candidate> {
-        let patch = self.layout.diff(base, files, &self.key)?;
+        let mut patch = self.layout.diff(base, files, &self.key)?;
+        let width = if patch.wide { "W" } else { "" };
         let mut candidate = Candidate {
-            message: format!("{revision} "),
+            message: format!("{width}{revision} "),
             size: 0,
             images: Vec::new(),
         };
@@ -373,34 +618,50 @@ impl Build {
         let check = self.root.join("check");
         // Check the real source, including unchanged callers and type inference,
         // before the smaller isolated link. Never compile from the user's tree.
-        for path in patch.files.keys() {
+        // The previous check may have touched a different set of files
+        // (including one now undone). Always refresh the full application.
+        for path in self.layout.paths() {
             let dest = check.join(path);
-            if fs::read(&dest)? != files[path] {
-                fs::write(dest, &files[path])?;
+            let bytes = files.read(path)?;
+            if fs::read(&dest)? != bytes {
+                fs::write(dest, bytes)?;
             }
         }
-        if !cargo(&self.tc, &check, self.offline)
-            .args(["check", "-p", &self.pkg, "--bin", &self.bin, "--quiet"])
-            .status()?
-            .success()
-        {
-            return Err(io::Error::other("the edited app did not compile"));
+        let checked = cargo(&self.tc, &check, self.offline, "check", &self.features)
+            .args([
+                "--locked",
+                "-p",
+                &self.pkg,
+                "--bin",
+                &self.bin,
+                "--quiet",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !checked.status.success() {
+            // A failed check of the real app rules out a replacement too.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the edited app did not compile",
+            ));
         }
+        self.inputs.validate(&self.root, &checked.stdout)?;
         if patch.groups.is_empty() {
             return Ok(candidate);
         }
-        let dir = self.root.join("code");
-        write_tree(&dir, &patch.files)?;
-        fs::write(self.root.join("abi.rs"), include_str!("abi.rs"))?;
-        fs::write(self.root.join("guest.rs"), include_str!("guest.rs"))?;
-        let mut done = BTreeSet::new();
+        self.write_sources(&mut patch.files)?;
         for (index, (&unit, ids)) in patch.groups.iter().enumerate() {
             let file = self.root.join(format!(
                 "v{revision}_{index}.{}",
                 std::env::consts::DLL_EXTENSION
             ));
             candidate.images.push(file.clone());
-            self.link(&patch, &dir, unit, &mut done, Some(&file))?;
+            let product = self.link(unit, true, revision, patch.registry_only.get(&unit))?;
+            // Never give the loader a writable cache entry. Each revision
+            // gets a fresh inode, even when its contents were reused.
+            fs::copy(product, &file)?;
+            image::check(&file)?;
             candidate.size += fs::metadata(file)?.len();
             candidate.message.push_str(
                 &ids.iter()
@@ -410,64 +671,7 @@ impl Build {
             );
             candidate.message.push(' ');
         }
+        self.inputs.validate_fixed()?;
         Ok(candidate)
-    }
-
-    fn link(
-        &self,
-        patch: &Patch,
-        dir: &Path,
-        i: usize,
-        done: &mut BTreeSet<usize>,
-        output: Option<&Path>,
-    ) -> io::Result<()> {
-        if output.is_none() && !done.insert(i) {
-            return Ok(());
-        }
-        let unit = &self.units[i];
-        let mut cmd = Command::new(&self.tc.rustc);
-        crate::envplan::user_child_env().apply(&mut cmd);
-        cmd.current_dir(dir).stdin(Stdio::null()).args(&unit.flags);
-        for (name, dep) in &unit.deps {
-            self.link(patch, dir, *dep, done, None)?;
-            cmd.arg("--extern")
-                .arg(format!("{name}=libwz_unit_{dep}.rlib"));
-        }
-        let path = dir.join(&unit.root);
-        let mut text = patch.files[&unit.root].clone();
-        text.extend(
-            format!(
-                "\nmod __wz {{ #[path={:?}] pub mod abi; #[path={:?}] pub mod guest; }}",
-                self.root.join("abi.rs"),
-                self.root.join("guest.rs")
-            )
-            .as_bytes(),
-        );
-        fs::write(&path, text)?;
-        let name = format!("wz_unit_{i}");
-        let kind = if output.is_some() { "cdylib" } else { "rlib" };
-        cmd.args([
-            "--crate-name",
-            &name,
-            "--crate-type",
-            kind,
-            "--edition",
-            &unit.edition,
-            "-L",
-            "dependency=.",
-            "-Awarnings",
-            "-Cpanic=unwind",
-        ])
-        .arg(&unit.root);
-        if let Some(path) = output {
-            cmd.arg("-o").arg(path);
-        }
-        if !cmd.status()?.success() {
-            return Err(io::Error::other(format!(
-                "{} needs code outside the isolated native functions",
-                unit.root.display()
-            )));
-        }
-        Ok(())
     }
 }

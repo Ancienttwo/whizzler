@@ -42,6 +42,22 @@ use rustc_codegen_whizzler_v2::rmeta_loader::{CachingMetadataLoader, extract_rli
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+// The daemon and its test inputs must use the same standard library.
+fn build_sysroot() -> String {
+    option_env!("WZ_MIR_BUILD_SYSROOT")
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            Command::new("rustup")
+                .args(["run", "1.101.0", "rustc", "--print", "sysroot"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .expect("resolve build sysroot")
+}
+
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("wz_mir_subsys_{tag}_{}_{n}", std::process::id()));
@@ -400,23 +416,11 @@ fn whizzlerd_v2_unix_socket_auth_ping_compile_and_shutdown() {
     .stderr(Stdio::piped());
 
     // Ensure macOS dynamic loader finds `librustc_driver.dylib` from the matching sysroot.
-    let sysroot_opt = option_env!("WZ_MIR_BUILD_SYSROOT")
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            Command::new("rustup")
-                .args(["run", "1.101.0", "rustc", "--print", "sysroot"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        });
-    if let Some(sysroot) = sysroot_opt {
-        let lib_dir = Path::new(&sysroot).join("lib");
-        if lib_dir.is_dir() {
-            cmd.env("DYLD_FALLBACK_LIBRARY_PATH", &lib_dir);
-            cmd.env("LD_LIBRARY_PATH", &lib_dir);
-        }
+    let sysroot = build_sysroot();
+    let lib_dir = Path::new(&sysroot).join("lib");
+    if lib_dir.is_dir() {
+        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", &lib_dir);
+        cmd.env("LD_LIBRARY_PATH", &lib_dir);
     }
 
     let mut daemon = ChildGuard(Some(cmd.spawn().expect("spawn whizzlerd-v2")));
@@ -493,19 +497,6 @@ fn whizzlerd_v2_unix_socket_auth_ping_compile_and_shutdown() {
             "#[unsafe(no_mangle)] pub extern \"C\" fn inc(x: i64) -> i64 { x + 1 }\n",
         )
         .unwrap();
-
-        let sysroot = option_env!("WZ_MIR_BUILD_SYSROOT")
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                Command::new("rustup")
-                    .args(["run", "1.101.0", "rustc", "--print", "sysroot"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            })
-            .expect("resolve build sysroot");
 
         let mut s = UnixStream::connect(&sock_path).unwrap();
         s.write_all(format!("AUTH {token}\n").as_bytes()).unwrap();
@@ -602,18 +593,7 @@ fn whizzlerd_v2_windows_loopback_auth_ping_compile_captures_stdio_and_shutdown()
     let endpoint_path = tmp.0.join("whizzlerd-v2.endpoint");
     let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    let sysroot = option_env!("WZ_MIR_BUILD_SYSROOT")
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            Command::new("rustup")
-                .args(["run", "1.101.0", "rustc", "--print", "sysroot"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        })
-        .expect("resolve build sysroot");
+    let sysroot = build_sysroot();
 
     let daemon_exe = PathBuf::from(env!("CARGO_BIN_EXE_whizzlerd-v2"));
     let mut cmd = Command::new(&daemon_exe);
@@ -628,7 +608,7 @@ fn whizzlerd_v2_windows_loopback_auth_ping_compile_captures_stdio_and_shutdown()
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
 
-    // Ensure the Windows loader locates `rustc_driver-*.dll` from the nightly sysroot.
+    // Ensure the Windows loader locates `rustc_driver-*.dll` from the build sysroot.
     let mut path_entries = vec![
         Path::new(&sysroot).join("bin"),
         Path::new(&sysroot).join("lib"),
@@ -801,13 +781,7 @@ fn mir_lowering_blocks_unfreeze_noalias_honors_optimize_attr_prefetch_and_black_
     let sock_path = tmp.0.join("w2a.sock");
     let token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
-    let sysroot = Command::new("rustup")
-        .args(["run", "nightly-2026-11-13", "rustc", "--print", "sysroot"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .expect("resolve nightly-2026-11-13 sysroot");
+    let sysroot = build_sysroot();
 
     let daemon_exe = env!("CARGO_BIN_EXE_whizzlerd-v2");
     let mut cmd = Command::new(daemon_exe);

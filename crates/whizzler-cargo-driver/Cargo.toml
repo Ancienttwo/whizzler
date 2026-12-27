@@ -31,5 +31,6 @@ toml_edit = { workspace = true, features = ["display"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+object = { workspace = true }
 proc-macro2 = { version = "1", features = ["span-locations"] }
-syn = { version = "3", features = ["full"] }
+syn = { version = "3", features = ["full", "visit"] }

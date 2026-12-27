@@ -127,6 +127,7 @@ pub(super) fn shorten(f: &mut Function, cfg: &CfgInfo, lp: &LoopInfo) -> Option<
     };
     // Every other carried value must be updated by the same strict test.
     // Equal candidates may not change even the index of the first match.
+    let mut phi_inputs = Vec::new();
     let mut best = None;
     let mut condition = None;
     for id in f.block_insts(h) {
@@ -139,6 +140,7 @@ pub(super) fn shorten(f: &mut Function, cfg: &CfgInfo, lp: &LoopInfo) -> Option<
             continue;
         }
         let updated = incoming(f, h, old, back)?;
+        phi_inputs.push((id, updated));
         if incoming(f, back, updated, body)? != old {
             return None;
         }
@@ -260,14 +262,18 @@ pub(super) fn shorten(f: &mut Function, cfg: &CfgInfo, lp: &LoopInfo) -> Option<
         0,
         &[safe.raw(), end.raw(), len.raw()],
     );
-    let skip = emit(
-        f,
-        site,
-        Opcode::Select,
-        I,
-        0,
-        &[done.raw(), cut_end.raw(), next.raw()],
-    );
-    replace_use_in_inst(f, iv_id, next, skip);
+    // A rare shortcut must not serialize the next load on the result
+    // of the current load. Keep the ordinary backedge a unit stride.
+    phi_inputs.push((iv_id, cut_end));
+    f.unlink_inst(site);
+    let mut b = FunctionBuilder::new(f);
+    let shortcut = b.create_block();
+    b.switch_to_block(back);
+    b.branch(done, shortcut, h);
+    b.switch_to_block(shortcut);
+    b.jump(h);
+    for (id, val) in phi_inputs {
+        b.add_phi_incoming(id, shortcut, val);
+    }
     Some(())
 }

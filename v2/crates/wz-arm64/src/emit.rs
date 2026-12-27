@@ -318,11 +318,8 @@ pub fn emit_function_with_opt_syms_and_scratch(
         }
     }
 
-    // Deduplicate identical landing-pad split blocks (e.g. multiple `Invoke` unwind edges
-    // targeting the same IR `LandingPad` that each save `(x0, x1)` to `lp_obj(pad)` and
-    // jump to `pad`). Redirecting identical split blocks to a single canonical block removes
-    // duplicate trampoline stubs from `__TEXT,__text` AND gives consecutive invokes the same
-    // landing-pad offset so `unwind.rs` coalesces their LSDA call-site entries.
+    // Share identical landing-pad edge transfers. Consecutive invokes with the
+    // same landing-pad offset can then share an LSDA call-site entry.
     if !skip_opts && !l.landing_pads.is_empty() && patchable_min_prefix == 0 {
         #[derive(PartialEq, Eq, Hash)]
         enum LpStep {
@@ -531,6 +528,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
             } else {
                 seen_lp.insert(sig, b);
             }
+        }
+        if layout.shrink_wrap.is_none() && !l.has_inline_asm {
+            l.vcode.skip_unreachable_returns(&mut skip_block, &mut resolved_target);
         }
     }
 
@@ -4612,18 +4612,13 @@ impl Emitter<'_> {
                         offset,
                     });
                 }
-                AsmStep::SysCache { base_word, rt } => {
-                    let rt = self.resolve_asm_gpr(i, rt);
-                    let rt_bits = if rt.is_zr() { 31u32 } else { rt.hw() };
-                    self.a.emit(A64Inst::RawWord(base_word | rt_bits));
+                AsmStep::SysCache { base_word, rt } =>
+                    self.a.emit(A64Inst::RawWord(base_word | self.resolve_asm_gpr(i, rt).hw())),
+                AsmStep::RawGpr { base_word, rn, rd } => {
+                    let rd = rd.map_or(0, |r| self.resolve_asm_gpr(i, r).hw());
+                    self.a.emit(A64Inst::RawWord(base_word | (self.resolve_asm_gpr(i, rn).hw() << 5) | rd));
                 }
-                AsmStep::RawVec3 {
-                    base_word,
-                    rd,
-                    rn,
-                    rm,
-                    rm_low16,
-                } => {
+                AsmStep::RawVec3 { base_word, rd, rn, rm, rm_low16 } => {
                     let rd = self.resolve_asm_fpr(i, rd).hw();
                     let rn = self.resolve_asm_fpr(i, rn).hw();
                     let rm = self.resolve_asm_fpr(i, rm).hw();
@@ -4756,6 +4751,7 @@ impl Emitter<'_> {
                 AsmStep::Label(slot) => {
                     self.a.bind(asm_labels[slot as usize]);
                 }
+                AsmStep::BranchSym(sym) => self.a.b_sym(sym, 0),
                 AsmStep::Branch { cond, label_slot } => {
                     let target = asm_labels[label_slot as usize];
                     match cond {

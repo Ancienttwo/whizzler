@@ -410,7 +410,7 @@ fn only_comparison_consumers_ignore_zero_and_nan_signs() {
 fn batches_multi_block_fp_recurrences_strictly() {
     use {FCmpPred as Fc, ICmpPred as Ic, Opcode as Op};
     let (target, s) = (TargetSpec::parse("aarch64-apple-darwin").unwrap(), STRICT);
-    for store in [false, true] {
+    for (store, direct) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut mb = ModuleBuilder::new(target);
         let id = mb.declare_function("sph", vec![I, F], vec![I], CallingConv::Rust);
         let mut b = mb.build_function(id);
@@ -451,10 +451,10 @@ fn batches_multi_block_fp_recurrences_strictly() {
         let radius_sq = b.binop(Op::FAdd, s, radial_sq, zz);
         let r = b.unop(Op::FSqrt, s, radius_sq);
         let outside = b.fcmp(Fc::Ogt, r, f2);
-        b.branch(outside, er, g2);
+        b.branch(outside, if direct { jn } else { er }, g2);
         b.switch_to_block(g2);
         let at_origin = b.fcmp(Fc::Oeq, r, fz);
-        b.branch(at_origin, er, body);
+        b.branch(at_origin, if direct { jn } else { er }, body);
         b.switch_to_block(body);
         let (c0, s0) = (b.binop(Op::FDiv, s, zv, r), b.binop(Op::FDiv, s, rxy, r));
         let project = b.fcmp(Fc::Ogt, rxy, fz);
@@ -492,13 +492,21 @@ fn batches_multi_block_fp_recurrences_strictly() {
             b.add_phi_incoming(pi, lt, v);
         }
         let iterate = b.icmp(Ic::Slt, k1, lim);
-        b.branch(iterate, h, ex);
-        b.switch_to_block(er);
-        b.jump(jn);
-        b.switch_to_block(ex);
-        b.jump(jn);
+        b.branch(iterate, h, if direct { jn } else { ex });
+        for edge in [er, ex] {
+            b.switch_to_block(edge);
+            if direct {
+                b.unreachable();
+            } else {
+                b.jump(jn);
+            }
+        }
         b.switch_to_block(jn);
-        let steps = b.phi(I, &[(er, k), (ex, k1)]).1;
+        let steps = if direct {
+            b.phi(I, &[(h, k), (g2, k), (lt, k1)]).1
+        } else {
+            b.phi(I, &[(er, k), (ex, k1)]).1
+        };
         let shifted = b.mul(acc, lim);
         let acc1 = b.add(shifted, steps);
         b.add_phi_incoming(ii, jn, i1);
@@ -588,6 +596,18 @@ fn batches_multi_block_fp_recurrences_strictly() {
             );
         }
     }
+    check_state_exit(false, false);
+}
+
+#[test]
+fn top_tested_state_exit_cannot_skip_header_side_effects() {
+    check_state_exit(true, false);
+    check_state_exit(true, true);
+}
+
+fn check_state_exit(top: bool, effect: bool) {
+    use {FCmpPred as Fc, ICmpPred as Ic, Opcode as Op};
+    let (target, s) = (TargetSpec::parse("aarch64-apple-darwin").unwrap(), STRICT);
     let mut mb = ModuleBuilder::new(target);
     let id = mb.declare_function("march", vec![I, F], vec![F], CallingConv::Rust);
     let mut b = mb.build_function(id);
@@ -615,6 +635,16 @@ fn batches_multi_block_fp_recurrences_strictly() {
     b.jump(h);
     b.switch_to_block(h);
     let ((ki, k), (ti, t)) = (b.phi(TypeId::I32, &[(out, z32)]), b.phi(F, &[(out, fz)]));
+    if top {
+        if effect {
+            let slot = b.create_slot(8, 8);
+            let ptr = b.addr_of_slot(slot);
+            b.store(ptr, t, 8);
+        }
+        let iterate = b.icmp(Ic::Slt, k, l32);
+        b.branch(iterate, ex, jn);
+        b.switch_to_block(ex);
+    }
     let k1 = b.add(k, o32);
     let unit_t = b.binop(Op::FDiv, s, t, len);
     let scaled_x = b.binop(Op::FMul, s, cx, t);
@@ -628,7 +658,7 @@ fn batches_multi_block_fp_recurrences_strictly() {
     let dist = b.unop(Op::FSqrt, s, dist_sq);
     let d = b.binop(Op::FSub, s, dist, f1);
     let hit = b.fcmp(Fc::Olt, d, fe);
-    b.branch(hit, er, g2);
+    b.branch(hit, if top { jn } else { er }, g2);
     b.switch_to_block(g2);
     let too_far = b.fcmp(Fc::Ogt, t, f10);
     b.branch(too_far, tr, lt);
@@ -636,16 +666,26 @@ fn batches_multi_block_fp_recurrences_strictly() {
     let t1 = b.binop(Op::FAdd, s, t, d);
     b.add_phi_incoming(ki, lt, k1);
     b.add_phi_incoming(ti, lt, t1);
-    let iterate = b.icmp(Ic::Slt, k1, l32);
-    b.branch(iterate, h, ex);
+    if top {
+        b.jump(h);
+    } else {
+        let iterate = b.icmp(Ic::Slt, k1, l32);
+        b.branch(iterate, h, ex);
+    }
     b.switch_to_block(tr);
     b.jump(er);
     b.switch_to_block(er);
     b.jump(jn);
-    b.switch_to_block(ex);
-    b.jump(jn);
+    if !top {
+        b.switch_to_block(ex);
+        b.jump(jn);
+    }
     b.switch_to_block(jn);
-    let final_t = b.phi(F, &[(er, t), (ex, t1)]).1;
+    let final_t = if top {
+        t
+    } else {
+        b.phi(F, &[(er, t), (ex, t1)]).1
+    };
     let acc1 = b.binop(Op::FAdd, s, acc, final_t);
     b.add_phi_incoming(ii, jn, i1);
     b.add_phi_incoming(ai, jn, acc1);
@@ -672,11 +712,10 @@ fn batches_multi_block_fp_recurrences_strictly() {
             InterpConfig::default(),
         )
         .unwrap();
-        assert!(contains(
-            a.defined_func(id).unwrap(),
-            Op::VecSelect,
-            TypeId::V128_F64
-        ));
+        assert_eq!(
+            contains(a.defined_func(id).unwrap(), Op::VecSelect, TypeId::V128_F64),
+            !effect
+        );
     }
 }
 
@@ -883,3 +922,6 @@ fn folds_abs_through_single_add_or_sub_only_for_comparisons() {
         .unwrap();
     }
 }
+
+#[path = "recurrence/tests.rs"]
+mod multiple;

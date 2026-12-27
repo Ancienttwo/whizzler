@@ -803,3 +803,109 @@ fn ld1r_and_ld3_over_const_ptr_offset_keep_base_materialized() {
         OptLevel::Aggressive
     );
 }
+
+#[test]
+fn pairwise_f64_add_requires_matching_shuffle_inputs() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let v = TypeId::V128_F64;
+    for swapped in [false, true] {
+        let mut m = Module::new(target);
+        let fid = m.define_function(
+            "sum_pairs",
+            Signature::new(vec![v, v], vec![v], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (a, b) = (f.params[0], f.params[1]);
+        let mut fb = FunctionBuilder::new(f);
+        fb.switch_to_block(bb);
+        let left = fb.vec_shuffle(a, b, &[0, 2]);
+        let right = if swapped {
+            fb.vec_shuffle(b, a, &[1, 3])
+        } else {
+            fb.vec_shuffle(a, b, &[1, 3])
+        };
+        let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, left, right);
+        fb.ret(&[sum]);
+        let words = compile_words(&m);
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| w & 0xffe0_fc00 == 0x6e60_d400)
+                .count(),
+            usize::from(!swapped),
+            "{words:x?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_float_selects_share_the_comparison_flags() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let v = TypeId::F64;
+    let mut m = Module::new(target);
+    let fid = m.define_function(
+        "pair_select",
+        Signature::new(vec![v, v], vec![v], CallingConv::Aapcs64),
+        Some(FunctionMeta::new(target.features)),
+    );
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (a, b) = (f.params[0], f.params[1]);
+    let mut fb = FunctionBuilder::new(f);
+    fb.switch_to_block(bb);
+    let cmp = fb.fcmp(wz_ir::FCmpPred::Olt, a, b);
+    let lo = fb.select(cmp, a, b);
+    let hi = fb.select(cmp, b, a);
+    let diff = fb.binop(Opcode::FSub, InstFlags::NONE, hi, lo);
+    fb.ret(&[diff]);
+    let words = compile_words(&m);
+    // Two FCSELs, no TST of a materialized boolean between FCMP and FCSEL.
+    assert_eq!(
+        words
+            .iter()
+            .filter(|&&w| w & 0xffe0_0c00 == 0x1e60_0c00)
+            .count(),
+        2,
+        "{words:x?}"
+    );
+    assert!(
+        !words.iter().any(|&w| w & 0xffff_fc1f == 0x7200_001f),
+        "{words:x?}"
+    );
+}
+
+#[test]
+fn extracting_the_low_float_lane_needs_no_simd_copy() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut m = Module::new(target);
+    let fid = m.define_function(
+        "sum_lanes",
+        Signature::new(
+            vec![TypeId::V128_F64],
+            vec![TypeId::F64],
+            CallingConv::Aapcs64,
+        ),
+        Some(FunctionMeta::new(target.features)),
+    );
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let v = f.params[0];
+    let mut fb = FunctionBuilder::new(f);
+    fb.switch_to_block(bb);
+    let lo = fb.vec_extract_lane(v, 0);
+    let hi = fb.vec_extract_lane(v, 1);
+    let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, lo, hi);
+    fb.ret(&[sum]);
+    let words = compile_words(&m);
+    // The scalar add must read the low half of the incoming vector.
+    assert!(
+        words.iter().any(|&w| w & 0xffe0_ffe0 == 0x1e60_2800),
+        "{words:x?}"
+    );
+    assert!(
+        !words.iter().any(|&w| w & 0xffe0_ffe0 == 0x4ea0_1c00),
+        "{words:x?}"
+    );
+}

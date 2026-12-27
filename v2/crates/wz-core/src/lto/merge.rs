@@ -816,13 +816,27 @@ pub fn select_reachable_modules(
 /// deduplication (so LTO callers can strip dead functions first, run `optimize_pre_lto`,
 /// and then call [`dedup_identical_functions`] over the simplified live functions).
 pub fn select_reachable_modules_with_dedup(
-    mut inputs: Vec<LtoInputModule>,
+    inputs: Vec<LtoInputModule>,
     external_roots: &HashSet<String>,
     run_dedup: bool,
 ) -> Vec<LtoInputModule> {
+    select_with_body_check(inputs, external_roots, run_dedup, &[])
+        .expect("fully decoded input cannot contain skipped bodies")
+}
+
+/// A stale or incomplete summary must never turn a reachable definition into an
+/// empty body. Return None to retry eagerly before optimizing or emitting anything.
+pub(super) fn select_with_body_check(
+    mut inputs: Vec<LtoInputModule>,
+    external_roots: &HashSet<String>,
+    run_dedup: bool,
+    skipped: &[Vec<bool>],
+) -> Option<Vec<LtoInputModule>> {
     if inputs.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
+    // -O0 structural dedup inspects bodies before this traversal.
+    debug_assert!(!run_dedup || skipped.is_empty());
     disambiguate_internal_symbols_inner(&mut inputs, run_dedup);
 
     // Build canonical global ownership maps.
@@ -1210,6 +1224,9 @@ pub fn select_reachable_modules_with_dedup(
     while let Some(item) = queue.pop_front() {
         match item {
             ReachItem::Func(m_idx, fi) => {
+                if skipped.get(m_idx).and_then(|mask| mask.get(fi)) == Some(&true) {
+                    return None;
+                }
                 let func = &inputs[m_idx].ir.functions[fi];
                 let (direct_fids, addr_fids, ref_dids) = collect_function_global_refs(func);
                 for fid in direct_fids.into_iter().chain(addr_fids) {
@@ -1365,6 +1382,5 @@ pub fn select_reachable_modules_with_dedup(
             kept.push(im);
         }
     }
-    kept
+    Some(kept)
 }
-

@@ -2,12 +2,27 @@
 //! drive the test. No timing assumptions about the compiler or the watcher.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "native_live/actions.rs"]
+mod actions;
+
+#[path = "native_live/restart.rs"]
+mod restart;
+#[path = "native_live/reuse.rs"]
+mod reuse;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
+
+#[path = "native_live/broad.rs"]
+mod broad;
+#[path = "native_live/conversion.rs"]
+mod conversion;
+#[path = "native_live/leaf.rs"]
+mod leaf;
 
 const MAIN: &str = include_str!("native_live/notebook.rs");
 const LIB: &str = "pub fn decorate(s: &str) -> String { format!(\"({s})\") }\n";
@@ -40,6 +55,39 @@ labels = []
 "#;
 
 struct Project(PathBuf);
+
+// Write complete files outside the watched workspace. In particular, a slow
+// truncate/write or crate setup must not become a separate live revision.
+impl Project {
+    fn stage(&self, files: &[(&Path, &str)]) -> Save {
+        let mut save = Save(Vec::new());
+        for (i, &(path, text)) in files.iter().enumerate() {
+            let staged = self.0.join(format!("save-{i}"));
+            fs::write(&staged, text).unwrap();
+            save.rename(staged, path.to_owned());
+        }
+        save
+    }
+
+    fn save(&self, files: &[(&Path, &str)]) {
+        self.stage(files).publish();
+    }
+}
+
+struct Save(Vec<(PathBuf, PathBuf)>);
+
+impl Save {
+    fn rename(&mut self, from: PathBuf, to: PathBuf) {
+        self.0.push((from, to));
+    }
+
+    fn publish(self) {
+        for (from, to) in self.0 {
+            fs::rename(from, to).unwrap();
+        }
+    }
+}
+
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -258,25 +306,29 @@ fn main(){
     live.finish();
 }
 
+const ROOT: &str = "pub mod render;\npub use render::decorate;\npub static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n";
+
+fn notebook(p: &Project, rules: &str, root: &str, render: &str) -> (PathBuf, PathBuf) {
+    let workspace = p.0.join("workspace");
+    let main = workspace.join("notebook/src/main.rs");
+    let lib = workspace.join("rules/src/render.rs");
+    fs::create_dir_all(main.parent().unwrap()).unwrap();
+    fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    fs::write(workspace.join("Cargo.toml"), WORKSPACE).unwrap();
+    fs::write(workspace.join("notebook/Cargo.toml"), MANIFEST).unwrap();
+    fs::write(workspace.join("rules/Cargo.toml"), rules).unwrap();
+    fs::write(workspace.join("rules/src/lib.rs"), root).unwrap();
+    fs::write(&main, MAIN).unwrap();
+    fs::write(&lib, render).unwrap();
+    (main, lib)
+}
+
 #[test]
 fn saved_callback_and_suspended_futures_survive_reload_rejection_and_undo() {
     let p = project();
     let workspace = p.0.join("workspace");
-    let main = workspace.join("notebook/src/main.rs");
-    let lib = workspace.join("rules/src/render.rs");
     let manifest = workspace.join("notebook/Cargo.toml");
-    fs::create_dir_all(main.parent().unwrap()).unwrap();
-    fs::create_dir_all(lib.parent().unwrap()).unwrap();
-    fs::write(workspace.join("Cargo.toml"), WORKSPACE).unwrap();
-    fs::write(&manifest, MANIFEST).unwrap();
-    fs::write(workspace.join("rules/Cargo.toml"), RULES).unwrap();
-    fs::write(
-        workspace.join("rules/src/lib.rs"),
-        "pub mod render;\npub use render::decorate;\npub static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n",
-    )
-    .unwrap();
-    fs::write(&main, MAIN).unwrap();
-    fs::write(&lib, LIB).unwrap();
+    let (main, lib) = notebook(&p, RULES, ROOT, LIB);
 
     let mut live = Session::start(&p, &["--offline", "--debounce=100ms", "--", "notebook"]);
     live.frame("pending", "1:(hello) A-(hello) -");
@@ -324,8 +376,20 @@ fn saved_callback_and_suspended_futures_survive_reload_rejection_and_undo() {
     fs::write(&manifest, format!("{MANIFEST}\n# changed\n")).unwrap();
     live.expect("kept the previous");
     live.frame("resume", "11:[HELLO] B-[HELLO] v2:B-[HELLO]/B-[HELLO]");
-    // This is valid, ordinary Rust. It cannot be copied into a second image
-    // without access to the original app's static, so it must fail closed.
+    // The callback advances CALLS to 12. The edited title borrows five
+    // counts for the dependency call and returns them before the next
+    // callback, preserving the notebook's invariant on every frame.
+    fs::write(
+        &main,
+        v3.replace(
+            r#"format!("C-{}", labels::decorate(name))"#,
+            r#"let old = labels::CALLS.fetch_add(5, Ordering::SeqCst);
+            let label = labels::decorate(name);
+            let updated = labels::CALLS.fetch_sub(5, Ordering::SeqCst);
+            format!("C-{old}/{label}/{updated}")"#,
+        ),
+    )
+    .unwrap();
     fs::write(
         &lib,
         r#"pub fn decorate(s: &str) -> String {
@@ -334,9 +398,8 @@ fn saved_callback_and_suspended_futures_survive_reload_rejection_and_undo() {
     )
     .unwrap();
     fs::write(&manifest, MANIFEST).unwrap();
-    let reason = live.expect("kept the previous");
-    assert!(reason.contains("outside the isolated native functions"));
-    live.frame("show", "12:[HELLO] B-[HELLO] -");
+    live.expect("Reloaded native");
+    live.frame("show", "12:12:HELLO C-12/17:HELLO/17 -");
     fs::write(&lib, &bracket).unwrap();
     fs::write(
         &main,
@@ -366,4 +429,161 @@ fn saved_callback_and_suspended_futures_survive_reload_rejection_and_undo() {
     );
     assert!(!workspace.join("target").exists());
     assert!(!workspace.join("Cargo.lock").exists());
+}
+
+#[test]
+fn dependency_and_saved_callback_share_host_writes_even_after_undo() {
+    // Same plain notebook, including its invariant on CALLS. This version of
+    // rules displays a separate running total through the saved callback.
+    let p = project();
+    let workspace = p.0.join("workspace");
+    let rules =
+        format!("{RULES}\n[dependencies]\ndigits = {{ package = \"itoa\", version = \"1\" }}\n");
+    let root = format!(
+        "{ROOT}mod metrics;\npub use metrics::TOTAL;\npub static OTHER: std::sync::Mutex<usize> = std::sync::Mutex::new(0);\n"
+    );
+    let original = r#"pub fn decorate(s: &str) -> String {
+        format!("{s}@{}", crate::TOTAL.load(std::sync::atomic::Ordering::Relaxed))
+    }"#;
+    let (main, lib) = notebook(&p, &rules, &root, original);
+    let metrics = workspace.join("rules/src/metrics.rs");
+    let counter = "use std::sync::atomic::AtomicUsize;\npub static TOTAL: AtomicUsize = AtomicUsize::new(40);\n";
+    fs::write(&metrics, counter).unwrap();
+    let mut live = Session::start(&p, &["--offline", "--debounce=150ms", "--", "notebook"]);
+    live.frame("show", "1:hello@40 A-hello@40 -");
+
+    // Updates in the executable, reads in two copies of its local dependency
+    // and a renamed registry dependency in the new implementation of decorate.
+    let edit = MAIN
+        .replace(
+            r#"format!("A-{}", labels::decorate(name))"#,
+            r#"format!("B-{name}")"#,
+        )
+        .replace(
+            "Ok((items.to_vec(),",
+            r#"
+            let mut out = items.to_vec();
+            let old = labels::TOTAL.fetch_add(items.len(), Ordering::AcqRel);
+            out.push(format!("{old}->{}", labels::decorate(item)));
+            Ok((out,"#,
+        )
+        .replace(
+            r#"format!("{first}/{}", title(&name))"#,
+            r#"
+            let old = labels::TOTAL.fetch_add(10, Ordering::SeqCst);
+            format!("{first}/{old}->{}", labels::decorate(&name))"#,
+        );
+    let render = r#"pub fn decorate(s: &str) -> String {
+        let total = crate::TOTAL.load(std::sync::atomic::Ordering::Acquire);
+        format!("[{s}@{}]", digits::Buffer::new().format(total))
+    }"#;
+    p.save(&[(&main, &edit), (&lib, render)]);
+    live.expect("Reloaded native");
+    live.frame("pending", "2:[HELLO@40] B-HELLO -");
+    live.frame("list", "3:[HELLO@42] B-HELLO é,☀,40->[é@42]:é");
+
+    // Changing the original allocation, or reaching unrelated state from a
+    // valid Rust body, must leave both the code and the live value alone.
+    p.save(&[(&metrics, &counter.replace("40", "90"))]);
+    live.expect("kept the previous");
+    live.frame("list", "4:[HELLO@44] B-HELLO é,☀,42->[é@44]:é");
+    let outside = original.replace(
+        "crate::TOTAL.load(std::sync::atomic::Ordering::Relaxed)",
+        "*crate::OTHER.lock().unwrap()",
+    );
+    p.save(&[(&lib, &outside), (&metrics, counter)]);
+    let reason = live.expect("kept the previous");
+    assert!(reason.contains("outside the isolated native functions"));
+    live.frame("show", "5:[HELLO@44] B-HELLO -");
+
+    // The original host reads 44 after undo. A suspended task then finishes
+    // on another thread using the old image and writes 54 into that same word.
+    p.save(&[(&main, MAIN), (&lib, original)]);
+    live.expect("Restored native");
+    live.frame("show", "6:HELLO@44 A-HELLO@44 -");
+    live.frame("resume", "7:HELLO@54 A-HELLO@54 B-HELLO/44->[HELLO@54]");
+    live.frame("list", "8:HELLO@54 A-HELLO@54 é,☀:é");
+    live.finish();
+    assert_eq!(fs::read_to_string(&main).unwrap(), MAIN);
+    assert_eq!(fs::read_to_string(&lib).unwrap(), original);
+    assert_eq!(fs::read_to_string(&metrics).unwrap(), counter);
+    assert_eq!(
+        fs::read_to_string(workspace.join("rules/src/lib.rs")).unwrap(),
+        root
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("rules/Cargo.toml")).unwrap(),
+        rules
+    );
+    assert!(!workspace.join("target").exists());
+    assert!(!workspace.join("Cargo.lock").exists());
+}
+
+#[test]
+fn only_real_atomic_words_bind_and_concurrent_calls_use_the_host_address() {
+    let p = project();
+    let workspace = p.0.join("workspace");
+    let main = workspace.join("src/main.rs");
+    fs::create_dir_all(main.parent().unwrap()).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='counter'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    // This lookalike dereferences to an atomic but changes the operation.
+    // Registering by spelling or by coercion would silently bypass its method.
+    let app = r#"
+use std::sync::atomic::{AtomicUsize as Word, Ordering};
+struct AtomicUsize(Word);
+impl std::ops::Deref for AtomicUsize {
+    type Target = Word;
+    fn deref(&self) -> &Word { &self.0 }
+}
+impl AtomicUsize {
+    fn fetch_add(&self, n: usize, order: Ordering) -> usize {
+        self.0.fetch_add(n * 2, order)
+    }
+}
+static OTHER: AtomicUsize = AtomicUsize(Word::new(0));
+type Count = Word;
+static TOTAL: Count = Word::new(0);
+
+fn add(n: usize) -> usize {
+    TOTAL.fetch_add(n, Ordering::Relaxed);
+    TOTAL.as_ptr() as usize
+}
+fn main() {
+    let saved: fn(usize) -> usize = add;
+    let address = TOTAL.as_ptr() as usize;
+    for line in std::io::stdin().lines() {
+        line.unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        assert_eq!(saved(1), address);
+                    }
+                });
+            }
+        });
+        println!("frame {} {:p} {} {}", std::process::id(), TOTAL.as_ptr(),
+            TOTAL.load(Ordering::Relaxed), OTHER.load(Ordering::Relaxed));
+    }
+}
+"#;
+    fs::write(&main, app).unwrap();
+    let mut live = Session::start(&p, &["--offline"]);
+    live.frame("show", "100 0");
+    let edit = app.replace("TOTAL.fetch_add(n,", "TOTAL.fetch_add(3 * n,");
+    fs::write(&main, &edit).unwrap();
+    live.expect("Reloaded native");
+    live.frame("show", "400 0");
+    fs::write(&main, edit.replace("TOTAL.fetch_add", "OTHER.fetch_add")).unwrap();
+    live.expect("kept the previous");
+    live.frame("show", "700 0");
+    fs::write(&main, app).unwrap();
+    live.expect("Restored native");
+    live.frame("show", "800 0");
+    live.finish();
+    assert_eq!(fs::read_to_string(main).unwrap(), app);
 }

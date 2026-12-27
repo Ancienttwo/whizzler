@@ -9,11 +9,26 @@ use crate::passes::util::{
 };
 use wz_ir::ICmpPred;
 
+#[path = "streams/carry.rs"]
+mod carry;
+#[path = "streams/fuse.rs"]
+pub(super) mod fuse;
+#[path = "streams/sweep.rs"]
+pub(super) mod sweep;
+
 const I: TypeId = TypeId::I64;
 const F: TypeId = TypeId::F64;
 const V: TypeId = TypeId::V128_F64;
 
+struct Fold {
+    phi: ValueId,
+    update: ValueId,
+    term: ValueId,
+    accumulator_first: bool,
+}
+
 struct StreamPlan {
+    fold: Option<Fold>,
     header: BlockId,
     latch: BlockId,
     iv: ValueId,
@@ -28,6 +43,7 @@ struct StreamPlan {
     ops: Vec<Inst>,
     dst: ValueId,
     result: ValueId,
+    second: Option<(ValueId, ValueId)>,
 }
 
 fn binary(f: &Function, v: ValueId, op: Opcode) -> Option<(ValueId, ValueId)> {
@@ -42,6 +58,11 @@ fn binary(f: &Function, v: ValueId, op: Opcode) -> Option<(ValueId, ValueId)> {
 }
 
 fn analyze(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
+    // Fusion and sweeps have a single loop-carried index.
+    analyze_stream(f, graph, lp).filter(|p| p.fold.is_none())
+}
+
+fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
     let &[latch] = lp.latches.as_slice() else {
         return None;
     };
@@ -70,17 +91,27 @@ fn analyze(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
     if !outside(first) {
         return None;
     }
-    let affine = |v: ValueId| {
+    let unit = |v: ValueId| {
         v == iv
             || binary(f, v, Opcode::Add)
                 .is_some_and(|(a, b)| (a == iv && outside(b)) || (b == iv && outside(a)))
             || binary(f, v, Opcode::Sub).is_some_and(|(a, b)| a == iv && outside(b))
     };
+    // A row origin plus an induction variable can itself be the
+    // center of several shifted streams. All adds/subs are wrapping.
+    let affine = |v: ValueId| {
+        unit(v)
+            || binary(f, v, Opcode::Add)
+                .is_some_and(|(a, b)| (unit(a) && outside(b)) || (unit(b) && outside(a)))
+            || binary(f, v, Opcode::Sub).is_some_and(|(a, b)| unit(a) && outside(b))
+    };
+    let mut second = None;
     let mut stable = FxHashSet::default();
     let mut checks = vec![];
     let mut unchecked = vec![];
     let mut reads = vec![];
     let mut ops = vec![];
+    let mut fold = None;
     let mut dst = None;
     let mut bb = header;
     let mut visited = 0;
@@ -102,14 +133,44 @@ fn analyze(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
             let words = f.inst_raw_operands(&inst);
             match inst.op {
                 Opcode::Phi if inst.result == iv => {}
+                Opcode::Phi
+                    if header == latch
+                        && fold.is_none()
+                        && f.value_type(inst.result) == Some(F)
+                        && words.len() == 4 =>
+                {
+                    let update = incoming(f, inst, latch)?;
+                    let (a, b) = binary(f, update, Opcode::FAdd)?;
+                    let accumulator_first = a == inst.result;
+                    if !accumulator_first && b != inst.result {
+                        return None;
+                    }
+                    fold = Some(Fold {
+                        phi: inst.result,
+                        update,
+                        term: if accumulator_first { b } else { a },
+                        accumulator_first,
+                    });
+                }
+                Opcode::FAdd if fold.as_ref().is_some_and(|x| x.update == inst.result) => {
+                    // No other local expression may depend on this sum.
+                    // Leave it out of the vector sources and fold lanes in order.
+                }
                 Opcode::Add | Opcode::Sub | Opcode::Shl | Opcode::PtrOffset | Opcode::ICmp => {}
                 Opcode::Load | Opcode::Store => {
-                    // The single write must follow all loads and checks.
-                    if dst.is_some() || words.last() != Some(&8) {
+                    // Both stores must follow every check. A later read
+                    // cannot bypass a write to the exact same address.
+                    if second.is_some() || words.last() != Some(&8) {
                         return None;
                     }
                     let addr = ValueId::new(words[0]);
+                    if dst.is_some_and(|(ptr, _)| ptr == addr) {
+                        return None;
+                    }
                     if outside(addr) && inst.op == Opcode::Load {
+                        if dst.is_some() {
+                            return None;
+                        }
                         if !matches!(f.value_type(inst.result)?, F | I | TypeId::PTR) {
                             return None;
                         }
@@ -138,7 +199,11 @@ fn analyze(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
                         if bb != latch || !sources.contains(&result) {
                             return None;
                         }
-                        dst = Some((addr, result));
+                        if dst.is_none() {
+                            dst = Some((addr, result));
+                        } else {
+                            second = Some((addr, result));
+                        }
                     } else {
                         if f.value_type(inst.result) != Some(F) {
                             return None;
@@ -199,16 +264,27 @@ fn analyze(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
         bb = t;
     };
     let (dst, result) = dst?;
-    if reads.len() > 8
-        || ops.len() > 16
-        || !ops
-            .iter()
-            .any(|i| matches!(i.op, Opcode::FAdd | Opcode::FSub | Opcode::FMul))
+    if reads.len() > 16
+        || ops.len() > 40
+        || second.is_none()
+            && !ops
+                .iter()
+                .any(|i| matches!(i.op, Opcode::FAdd | Opcode::FSub | Opcode::FMul))
     {
         return None;
     }
-    reads.retain(|&(addr, _)| addr != dst);
+    if let Some(acc) = &fold {
+        if !sources.contains(&acc.term) {
+            return None;
+        }
+        // Exact read-before-write pairs are lane local. The guard below
+        // still tests both outputs against each other and all other reads.
+        reads.retain(|&(addr, _)| addr != dst && second.is_none_or(|(d, _)| addr != d));
+    } else if second.is_none() {
+        reads.retain(|&(addr, _)| addr != dst);
+    }
     Some(StreamPlan {
+        fold,
         header,
         latch,
         iv,
@@ -221,6 +297,7 @@ fn analyze(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
         ops,
         dst,
         result,
+        second,
     })
 }
 
@@ -241,6 +318,45 @@ fn branch(f: &mut Function, bb: BlockId, t: BlockId, other: BlockId) -> InstId {
 
 fn set_cond(f: &mut Function, id: InstId, c: ValueId) {
     f.operand_pool[f.insts[id.index()].ops_start as usize] = c.raw();
+}
+
+// All accesses have stride eight. Merge halo streams with a common
+// base and index into a conservative byte envelope for the alias checks.
+// Relative offsets are computed modulo 2^64, just like the scalar IR.
+// Distances for the alias checks use the same modular arithmetic.
+fn read_ranges(f: &Function, reads: &[(ValueId, bool)]) -> Vec<(ValueId, bool, u64)> {
+    let mut ranges = Vec::new();
+    let mut groups = Vec::<(ValueId, ValueId, i64, i64, ValueId)>::new();
+    for &(ptr, varying) in reads {
+        let Some((base, idx, 3)) = def(f, ptr)
+            .and_then(|i| fields::parts(f, i))
+            .filter(|_| varying)
+        else {
+            ranges.push((ptr, varying, 0));
+            continue;
+        };
+        let (center, shift) = [Opcode::Add, Opcode::Sub]
+            .into_iter()
+            .find_map(|op| {
+                let (a, b) = binary(f, idx, op)?;
+                let k = i32::try_from(const_int_of(f, b)?.0).ok()? as i64;
+                Some((a, if op == Opcode::Add { k } else { -k }))
+            })
+            .unwrap_or((idx, 0));
+        if let Some(g) = groups.iter_mut().find(|g| g.0 == base && g.1 == center) {
+            if shift < g.2 {
+                g.2 = shift;
+                g.4 = ptr;
+            }
+            g.3 = g.3.max(shift);
+        } else {
+            groups.push((base, center, shift, shift, ptr));
+        }
+    }
+    for (_, _, lo, hi, ptr) in groups {
+        ranges.push((ptr, true, ((hi - lo) * 8) as u64));
+    }
+    ranges
 }
 
 fn emit(f: &mut Function, p: StreamPlan) {
@@ -264,6 +380,9 @@ fn emit(f: &mut Function, p: StreamPlan) {
     );
     set_cond(f, first_trip, first);
     add_edge(f, p.iv, prefix, p.next);
+    if let Some(acc) = &p.fold {
+        add_edge(f, acc.phi, prefix, acc.update);
+    }
     rename_phi_pred(f, p.header, p.latch, check);
     let val = |f: &mut Function, op, a: ValueId, b: ValueId| {
         before(f, guard, op, I, &[a.raw(), b.raw()], 0)
@@ -285,29 +404,43 @@ fn emit(f: &mut Function, p: StreamPlan) {
         |f: &mut Function, a: ValueId| before(f, guard, Opcode::PtrToInt, I, &[a.raw()], 0);
     let one = insert_const_int_before(f, guard, I, 1);
     let eight = insert_const_int_before(f, guard, I, 8);
-    let three = insert_const_int_before(f, guard, I, 3);
-    let mask = insert_const_int_before(f, guard, I, (u64::MAX - 3) as u128);
-    let min = insert_const_int_before(f, guard, I, 15);
-    let limit = val(f, Opcode::Sub, p.end, min);
-    let mut ok = cmp(f, ICmpPred::Ult, p.iv, limit);
-    // At least one iteration always remains on the scalar path.
-    let remain = val(f, Opcode::Sub, p.end, p.next);
-    let space = val(f, Opcode::Sub, remain, one);
-    let count = val(f, Opcode::And, space, mask);
-    let next_scalar = val(f, Opcode::Add, p.next, count);
-    let bytes = val(f, Opcode::Shl, count, three);
-    let span = val(f, Opcode::Add, bytes, eight);
+    let (mut ok, count, next_scalar, span) = if let Some((first, 64)) = const_int_of(f, p.first)
+        && let Some((end, 64)) = const_int_of(f, p.end)
+        && first + 15 < end
+    {
+        let n = (end - first - 2) & !3;
+        (
+            cmp(f, ICmpPred::Eq, p.iv, p.first),
+            insert_const_int_before(f, guard, I, n),
+            insert_const_int_before(f, guard, I, first + 1 + n),
+            insert_const_int_before(f, guard, I, (n + 1) * 8),
+        )
+    } else {
+        let three = insert_const_int_before(f, guard, I, 3);
+        let mask = insert_const_int_before(f, guard, I, (u64::MAX - 3) as u128);
+        let min = insert_const_int_before(f, guard, I, 15);
+        let limit = val(f, Opcode::Sub, p.end, min);
+        let ok = cmp(f, ICmpPred::Ult, p.iv, limit);
+        // At least one iteration always remains on the scalar path.
+        let remain = val(f, Opcode::Sub, p.end, p.next);
+        let space = val(f, Opcode::Sub, remain, one);
+        let count = val(f, Opcode::And, space, mask);
+        let next_scalar = val(f, Opcode::Add, p.next, count);
+        let bytes = val(f, Opcode::Shl, count, three);
+        let span = val(f, Opcode::Add, bytes, eight);
+        (ok, count, next_scalar, span)
+    };
     // Every stream advanced by count must stay in its original slice,
     // without wrapping either the subscript or the scaled byte offset.
     let max = insert_const_int_before(f, guard, I, (i64::MAX as u128 >> 3) - 1_048_576);
     let mut seen = FxHashSet::default();
-    for idx in p.unchecked {
+    for &idx in &p.unchecked {
         if seen.insert(idx) {
             let fits = cmp(f, ICmpPred::Ule, idx, max);
             ok = both(f, ok, fits);
         }
     }
-    for (idx, bound) in p.checks {
+    for &(idx, bound) in &p.checks {
         if seen.insert(idx) {
             let fits = cmp(f, ICmpPred::Ule, idx, max);
             ok = both(f, ok, fits);
@@ -318,33 +451,78 @@ fn emit(f: &mut Function, p: StreamPlan) {
     }
     // Check disjoint half-open intervals, including the first scalar
     // store. Otherwise a cached scalar or a buffer header could be stale.
-    let dst = address(f, p.dst);
-    let dst_end = val(f, Opcode::Add, dst, span);
-    let valid = cmp(f, ICmpPred::Ugt, dst_end, dst);
-    ok = both(f, ok, valid);
-    for (ptr, varying) in p.reads {
-        let src = address(f, ptr);
-        let end = val(f, Opcode::Add, src, if varying { span } else { eight });
-        let valid = cmp(f, ICmpPred::Ugt, end, src);
-        let below = cmp(f, ICmpPred::Ule, end, dst);
-        let above = cmp(f, ICmpPred::Ule, dst_end, src);
-        let apart = before(
-            f,
-            guard,
-            Opcode::Or,
-            TypeId::I1,
-            &[below.raw(), above.raw()],
-            0,
-        );
-        let safe = both(f, valid, apart);
-        ok = both(f, ok, safe);
+    // Check each output against all inputs and against earlier outputs.
+    // A possible alias takes the original scalar path.
+    let mut reads = read_ranges(f, &p.reads);
+    // On AArch64 bits 56..63 can be tags. In the ring of untagged
+    // addresses two ranges overlap iff src - dst falls in
+    // [1 - src_len, dst_len - 1]. Shift this interval down to zero.
+    // Both lengths are bounded well below 2^55 by analyze and read_ranges.
+    let mask = insert_const_int_before(f, guard, I, (1u128 << 56) - 1);
+    for (output, _) in std::iter::once((p.dst, p.result)).chain(p.second) {
+        let dst = address(f, output);
+        for &(ptr, varying, extra) in &reads {
+            let src = address(f, ptr);
+            let len = if extra != 0 {
+                let extra = insert_const_int_before(f, guard, I, extra.into());
+                val(f, Opcode::Add, span, extra)
+            } else if varying {
+                span
+            } else {
+                eight
+            };
+            let last = val(f, Opcode::Sub, len, one);
+            let delta = val(f, Opcode::Sub, src, dst);
+            let shifted = val(f, Opcode::Add, delta, last);
+            let distance = val(f, Opcode::And, shifted, mask);
+            let bound = val(f, Opcode::Add, span, last);
+            let apart = cmp(f, ICmpPred::Uge, distance, bound);
+            ok = both(f, ok, apart);
+        }
+        reads.push((output, true, 0));
     }
     set_cond(f, guard, ok);
     let initial = before(f, again, Opcode::Phi, I, &[check.raw(), eight.raw()], 0);
-    let mut splats = FxHashMap::default();
     let stride = insert_const_int_before(f, guard, I, 32);
+    body(f, &p, guard, again, initial, 2, &FxHashMap::default());
+    let step = before(f, again, Opcode::Add, I, &[initial.raw(), stride.raw()], 0);
+    add_edge(f, initial, vector, step);
+    let cont = before(
+        f,
+        again,
+        Opcode::ICmp,
+        TypeId::I1,
+        &[step.raw(), span.raw()],
+        ICmpPred::Ult as u16,
+    );
+    set_cond(f, again, cont);
+    add_edge(f, p.iv, vector, next_scalar);
+}
+
+fn body(
+    f: &mut Function,
+    p: &StreamPlan,
+    guard: InstId,
+    again: InstId,
+    initial: ValueId,
+    chunks: usize,
+    remap: &FxHashMap<u32, ValueId>,
+) {
+    let mut splats = FxHashMap::default();
+    let mut sum = p.fold.as_ref().map(|acc| {
+        let check = f.inst_links[guard.index()].block;
+        before(
+            f,
+            again,
+            Opcode::Phi,
+            F,
+            &[check.raw(), acc.update.raw()],
+            0,
+        )
+    });
+    let initial_sum = sum;
     let mut offset = initial;
-    for chunk in 0..2 {
+    for chunk in 0..chunks {
         if chunk != 0 {
             let step = insert_const_int_before(f, guard, I, 16);
             offset = before(f, again, Opcode::Add, I, &[offset.raw(), step.raw()], 0);
@@ -358,7 +536,7 @@ fn emit(f: &mut Function, p: StreamPlan) {
                     again,
                     Opcode::PtrOffset,
                     TypeId::PTR,
-                    &[addr, offset.raw()],
+                    &[remap.get(&addr).map_or(addr, |v| v.raw()), offset.raw()],
                     0,
                 )
             })
@@ -388,38 +566,49 @@ fn emit(f: &mut Function, p: StreamPlan) {
             };
             lanes.insert(op.result.raw(), v);
         }
-        let out = pointer(f, p.dst.raw());
-        let (ops_start, ops_len) = f.push_operands(&[out.raw(), lanes[&p.result.raw()].raw(), 8]);
-        f.insert_inst_before(
-            again,
-            Inst {
-                op: Opcode::Store,
-                flags: InstFlags::NONE,
-                aux: 0,
-                result: ValueId::INVALID,
-                ops_start,
-                ops_len,
-            },
-        );
+        if let (Some(acc), Some(mut partial)) = (&p.fold, sum) {
+            let terms = lanes[&acc.term.raw()];
+            for lane in 0..2 {
+                let t = before(f, again, Opcode::VecExtractLane, F, &[terms.raw()], lane);
+                let args = if acc.accumulator_first {
+                    [partial, t]
+                } else {
+                    [t, partial]
+                };
+                partial = before(f, again, Opcode::FAdd, F, &args.map(ValueId::raw), 0);
+            }
+            sum = Some(partial);
+        }
+        for (output, value) in std::iter::once((p.dst, p.result)).chain(p.second) {
+            let out = pointer(f, output.raw());
+            let (ops_start, ops_len) = f.push_operands(&[out.raw(), lanes[&value.raw()].raw(), 8]);
+            f.insert_inst_before(
+                again,
+                Inst {
+                    op: Opcode::Store,
+                    flags: InstFlags::NONE,
+                    aux: 0,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                },
+            );
+        }
     }
-    let step = before(f, again, Opcode::Add, I, &[initial.raw(), stride.raw()], 0);
-    add_edge(f, initial, vector, step);
-    let cont = before(
-        f,
-        again,
-        Opcode::ICmp,
-        TypeId::I1,
-        &[step.raw(), span.raw()],
-        ICmpPred::Ult as u16,
-    );
-    set_cond(f, again, cont);
-    add_edge(f, p.iv, vector, next_scalar);
+    if let (Some(acc), Some(start), Some(end)) = (&p.fold, initial_sum, sum) {
+        let vector = f.inst_links[again.index()].block;
+        add_edge(f, start, vector, end);
+        add_edge(f, acc.phi, vector, end);
+    }
 }
 
 pub(super) fn transform(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> bool {
-    let Some(plan) = analyze(f, g, lp) else {
+    let Some(plan) = analyze_stream(f, g, lp) else {
         return false;
     };
+    if plan.fold.is_none() && carry::forward(f, lp, &plan).is_some() {
+        return true;
+    }
     emit(f, plan);
     true
 }

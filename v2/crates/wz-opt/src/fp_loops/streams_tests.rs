@@ -6,12 +6,13 @@ use wz_target::{OptLevel, TargetSpec};
 #[test]
 fn guarded_updates_preserve_overlap_bounds_and_scalar_tails() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-    for (volatile, wrong_index, extra_store, proven) in [
-        (false, false, false, true),
-        (false, false, false, false),
-        (true, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
+    for (volatile, wrong_index, extra_store, proven, fold) in [
+        (false, false, false, true, true),
+        (false, false, false, true, false),
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (false, true, false, false, false),
+        (false, false, true, false, false),
     ] {
         let mut mb = ModuleBuilder::new(target);
         let fid = mb.declare_function(
@@ -46,6 +47,7 @@ fn guarded_updates_preserve_overlap_bounds_and_scalar_tails() {
         b.jump(head);
         b.switch_to_block(head);
         let (phi, iv) = b.phi(I, &[]);
+        let acc = fold.then(|| b.phi(F, &[(entry, scale)]));
         let next = b.add(iv, one);
         let x = b.add(src, iv);
         if let Some(fail) = fail {
@@ -80,6 +82,12 @@ fn guarded_updates_preserve_overlap_bounds_and_scalar_tails() {
         if extra_store {
             b.store(ptr, old, 8);
         }
+        let final_sum = acc.map(|(phi, val)| {
+            let sq = b.binop(Opcode::FMul, InstFlags::NONE, updated, updated);
+            let sum = b.binop(Opcode::FAdd, InstFlags::NONE, val, sq);
+            b.add_phi_incoming(phi, latch, sum);
+            sum
+        });
         let again = b.icmp(ICmpPred::Slt, next, end);
         b.branch(again, head, exit);
         b.add_phi_incoming(phi, entry, begin);
@@ -91,7 +99,11 @@ fn guarded_updates_preserve_overlap_bounds_and_scalar_tails() {
         }
         b.switch_to_block(exit);
         // Consume every stored bit, even when a bounds check exits early.
-        let mut result = b.const_int(I, 0);
+        let mut result = if let Some(v) = final_sum {
+            b.cast(Opcode::Bitcast, v, I)
+        } else {
+            b.const_int(I, 0)
+        };
         let factor = b.const_int(I, 103);
         for ptr in addresses {
             let v = b.load(ptr, F, 8);
@@ -132,6 +144,86 @@ fn guarded_updates_preserve_overlap_bounds_and_scalar_tails() {
             ] {
                 let args = [a, b, start, n].map(InterpValue::i64);
                 diff_check_module(&m, &after, fid, &args, InterpConfig::default()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn dependent_rows_forward_only_the_immediate_predecessor() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    for distance in [1, 2] {
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("row", vec![I, I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [entry, head, exit] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let row = b.param(0);
+        let start = b.param(1);
+        let one = b.const_int(I, 1);
+        let delta = b.const_int(I, distance);
+        let three = b.const_int(I, 3);
+        let limit = b.const_int(I, 33);
+        let weight = b.const_f64(0.5);
+        let slot = b.create_slot(48 * 8, 8);
+        let base = b.addr_of_slot(slot);
+        for k in 0..48 {
+            let bytes = b.const_int(I, k * 8);
+            let addr = b.ptr_offset(base, bytes);
+            let v = b.const_f64(k as f64 + 0.25);
+            b.store(addr, v, 8);
+        }
+        b.jump(head);
+        b.switch_to_block(head);
+        let (idx, i) = b.phi(I, &[(entry, start)]);
+        let next = b.add(i, one);
+        let center = b.add(i, row);
+        let left = b.sub(center, delta);
+        let [src, dst] = [left, center].map(|k| {
+            let off = b.binop(Opcode::Shl, InstFlags::NONE, k, three);
+            b.ptr_offset(base, off)
+        });
+        let prev = b.load(src, F, 8);
+        let old = b.load(dst, F, 8);
+        let scaled = b.binop(Opcode::FMul, InstFlags::NONE, prev, weight);
+        let v = b.binop(Opcode::FSub, InstFlags::NONE, scaled, old);
+        b.store(dst, v, 8);
+        let again = b.icmp(ICmpPred::Slt, next, limit);
+        b.branch(again, head, exit);
+        b.add_phi_incoming(idx, head, next);
+        b.switch_to_block(exit);
+        let bits = b.cast(Opcode::Bitcast, v, I);
+        b.ret(&[bits]);
+        b.finish();
+        let m = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &m,
+            &FpLoops,
+            fid,
+            &[InterpValue::i64(2), InterpValue::i64(0)],
+            cfg,
+            InterpConfig::default(),
+        )
+        .unwrap();
+        verify_module(&after).unwrap();
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(
+            f.insts
+                .iter()
+                .any(|i| i.op == Opcode::Phi && f.value_type(i.result) == Some(F)),
+            distance == 1
+        );
+        for row in [3, 9, 15] {
+            for start in [-1, 0, 1, 8, 18, 32] {
+                diff_check_module(
+                    &m,
+                    &after,
+                    fid,
+                    &[row, start].map(InterpValue::i64),
+                    InterpConfig::default(),
+                )
+                .unwrap();
             }
         }
     }

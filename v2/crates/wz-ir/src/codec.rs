@@ -803,52 +803,24 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
     }
 }
 
+mod header;
+
 fn decode_function(
     r: &mut Reader<'_>,
     strings: &[String],
     num_funcs: usize,
     num_data: usize,
+    keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
 ) -> Result<Function, CodecError> {
-    let id = FuncId::new(r.uleb_u32()?);
-    let name = r.read_str(strings)?.to_owned();
-    let sig = decode_sig(r)?;
-
-    // FunctionMeta
-    let opt_level = decode_opt_level(r.u8()?)?;
-    let calling_conv = decode_cc(r.u8()?)?;
-    let target_features = decode_cpu_features(r)?;
-    let meta_bits = r.u8()?;
-    let has_branch_weights = (meta_bits & (1 << 6)) != 0;
-    let has_value_ranges = (meta_bits & (1 << 7)) != 0;
-    let personality = if (meta_bits & (1 << 5)) != 0 {
-        Some(FuncId::new(r.uleb_u32()?))
-    } else {
-        None
-    };
-    let linkage_raw = r.u8()?;
-    let linkage = Linkage::from_u8(linkage_raw).ok_or(CodecError::InvalidTag {
-        what: "Linkage",
-        raw: linkage_raw as u32,
-    })?;
-    let vis_raw = r.u8()?;
-    let visibility = Visibility::from_u8(vis_raw).ok_or(CodecError::InvalidTag {
-        what: "Visibility",
-        raw: vis_raw as u32,
-    })?;
-    let meta = FunctionMeta {
-        opt_level,
-        calling_conv,
-        target_features,
-        cold: (meta_bits & (1 << 0)) != 0,
-        inline_hint: (meta_bits & (1 << 1)) != 0,
-        no_inline: (meta_bits & (1 << 2)) != 0,
-        always_inline: (meta_bits & (1 << 3)) != 0,
-        address_significant: (meta_bits & (1 << 4)) != 0,
-        personality,
-        linkage,
-        visibility,
-        pin_identity: false,
-    };
+    let header::Header { id, name, sig, meta, has_branch_weights, has_value_ranges } =
+        header::decode(r, strings)?;
+    if !keep_body(&name, meta.linkage) {
+        check_id_bound("FuncId", id.raw(), num_funcs)?;
+        if let Some(p) = meta.personality {
+            check_id_bound("FuncId", p.raw(), num_funcs)?;
+        }
+        return Ok(Function::new(id, name, sig, meta));
+    }
 
     // Params
     let param_count = r.read_count("func.params", MAX_VALUES, 1)?;
@@ -2333,7 +2305,7 @@ pub fn encode_module(module: &Module) -> Vec<u8> {
 /// Decodes a `WZIR` v2 binary buffer with strict BLAKE3 verification, bounds checking,
 /// and anti-OOM protections. Guaranteed never to panic on arbitrary byte slices.
 pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
-    decode_module_inner(bytes, true)
+    decode_module_inner(bytes, true, &mut |_, _| true)
 }
 
 /// Decodes a `WZIR` v2 binary buffer while skipping the inner BLAKE3 trailer check.
@@ -2343,10 +2315,25 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
 /// Call ONLY on slices whose outer container integrity digest has just been verified
 /// (for example, a `WzirBitcode` record extracted via `LtoEnvelopeRef::decode`).
 pub fn decode_module_unchecked(bytes: &[u8]) -> Result<Module, CodecError> {
-    decode_module_inner(bytes, false)
+    decode_module_inner(bytes, false, &mut |_, _| true)
 }
 
-fn decode_module_inner(bytes: &[u8], verify_checksum: bool) -> Result<Module, CodecError> {
+/// Decode a verified container's indexed WZIR records, visiting headers in definition
+/// order. A false decision skips the body (including its internal validation) but keeps
+/// the definition slot and signature so references and metadata retain their IDs.
+/// The caller must discard these placeholders before optimization or emission.
+pub fn decode_module_selective_unchecked(
+    bytes: &[u8],
+    keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
+) -> Result<Module, CodecError> {
+    decode_module_inner(bytes, false, keep_body)
+}
+
+fn decode_module_inner(
+    bytes: &[u8],
+    verify_checksum: bool,
+    keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
+) -> Result<Module, CodecError> {
     if bytes.len() < FIXED_HEADER_LEN + BLAKE3_TRAILER_LEN {
         return Err(CodecError::UnexpectedEof);
     }
@@ -2705,7 +2692,7 @@ fn decode_module_inner(bytes: &[u8], verify_checksum: bool) -> Result<Module, Co
     let mut functions = Vec::with_capacity(fn_count);
     for (off, end) in fn_ranges {
         let mut fr = Reader::new(&func_bodies_sec[off as usize..end as usize]);
-        functions.push(decode_function(&mut fr, &strings, num_funcs, num_data)?);
+        functions.push(decode_function(&mut fr, &strings, num_funcs, num_data, keep_body)?);
     }
 
     Ok(Module {

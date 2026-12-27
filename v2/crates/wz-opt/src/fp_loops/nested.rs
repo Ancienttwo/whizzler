@@ -1,6 +1,6 @@
 //! Batch adjacent iterations around a pure counted FP recurrence.
 //! Each SIMD lane advances one recurrence. The latch folds the completed
-//! terms into the scalar accumulator in the original iteration order.
+//! terms into a scalar in order or writes one result per input element.
 //! A range guard retains the original loop for aliases and short inputs.
 use super::strict_vec::{fp_op_arity, is_strict_f64_vec_op};
 use super::*;
@@ -74,8 +74,8 @@ fn is_add_one(f: &Function, v: ValueId, iv: ValueId) -> bool {
         return false;
     };
     let (a, b) = (ValueId::new(a), ValueId::new(b));
-    (a == iv && const_int_of(f, b) == Some((1, 64)))
-        || (b == iv && const_int_of(f, a) == Some((1, 64)))
+    let one = |x| const_int_of(f, x).is_some_and(|(n, _)| n == 1);
+    (a == iv && one(b)) || (b == iv && one(a))
 }
 
 fn is_scaled_8(f: &Function, v: ValueId, iv: ValueId) -> bool {
@@ -133,7 +133,7 @@ fn match_counted_lt(
     } else {
         matches!(eff_pred, ICmpPred::Sge | ICmpPred::Uge) || (allow_ne && eff_pred == ICmpPred::Eq)
     };
-    (ok && f.value_type(limit) == Some(I)).then_some(limit)
+    (ok && matches!(f.value_type(limit), Some(I | TypeId::I32))).then_some(limit)
 }
 
 enum VecOp {
@@ -221,9 +221,10 @@ struct NestedPlan {
     inner_ops: Vec<InnerOp>,
     latch_ops: Vec<VecOp>,
     dst_ptr: ValueId,
-    reduce_op: Opcode,
-    reduce_term: ValueId,
-    acc_first: bool,
+    // A scalar fold records the op and which operand is loop-carried.
+    // Otherwise the destination is a contiguous output stream.
+    reduction: Option<(Opcode, bool)>,
+    output: ValueId,
 }
 
 fn parse_vec_op(
@@ -582,7 +583,7 @@ fn analyze_nested(
             return None;
         }
         let ty = f.value_type(inst.result)?;
-        if !matches!(ty, I | F) {
+        if !matches!(ty, I | TypeId::I32 | F) {
             return None;
         }
         raw_inner_phis.push((
@@ -658,17 +659,17 @@ fn analyze_nested(
                 back,
             });
             uniform_vals.insert(res);
-            if ty == I
+            if matches!(ty, I | TypeId::I32)
                 && is_add_one(f, back, res)
-                && let Some((s_bits, 64)) = const_int_of(f, init)
+                && let Some((s_bits, _)) = const_int_of(f, init)
                 && (0..=1_000_000).contains(&(s_bits as i64))
                 && let Some(lim) = match_counted_lt(f, inner_cond, back, inner_cont_true, true)
             {
-                if let Some((l_bits, 64)) = const_int_of(f, lim) {
+                if let Some((l_bits, _)) = const_int_of(f, lim) {
                     if ((s_bits as i64) + 1..=1_000_000).contains(&(l_bits as i64)) {
                         found_counted_iv = true;
                     }
-                } else if outside(lim) && dom_pre(lim) {
+                } else if ty == I && outside(lim) && dom_pre(lim) {
                     inner_limit_guard = Some((s_bits, lim));
                     found_counted_iv = true;
                 }
@@ -776,6 +777,15 @@ fn analyze_nested(
             local_const_set.insert(inst.result);
             continue;
         }
+        if inst.op == Opcode::PtrOffset
+            && inst.flags == InstFlags::NONE
+            && ops.len() == 2
+            && j_scaled.contains(&unwrap(ops[1]))
+            && (is_ext(unwrap(ops[0]), &local_const_set) || inv_addr_set.contains(&unwrap(ops[0])))
+        {
+            stream_ptrs.insert(inst.result, unwrap(ops[0]));
+            continue;
+        }
         if matches!(
             inst.op,
             Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Shl | Opcode::PtrOffset
@@ -849,12 +859,18 @@ fn analyze_nested(
         }
         latch_ops.push(vop);
     }
-    let (_, dst_ptr) = loaded_acc?;
-    let (new_acc, reduce_op, reduce_term, acc_first) = reduced?;
     let (store_ptr, store_val) = stored?;
-    if store_ptr != dst_ptr || store_val != new_acc {
-        return None;
-    }
+    let (dst_ptr, output, reduction) = match (loaded_acc, reduced) {
+        (Some((_, ptr)), Some((new_acc, op, term, first)))
+            if store_ptr == ptr && store_val == new_acc =>
+        {
+            (ptr, term, Some((op, first)))
+        }
+        (None, None) if !stream_bases.is_empty() && latch_var_f64.contains(&store_val) => {
+            (*stream_ptrs.get(&store_ptr)?, store_val, None)
+        }
+        _ => return None,
+    };
     let mut used_before_latch = FxHashSet::default();
     for op in &hdr_ops {
         match op {
@@ -922,9 +938,8 @@ fn analyze_nested(
         inner_ops,
         latch_ops,
         dst_ptr,
-        reduce_op,
-        reduce_term,
-        acc_first,
+        reduction,
+        output,
     })
 }
 
@@ -1034,6 +1049,20 @@ pub(super) fn concrete_inputs(
             | Opcode::ConstInt
             | Opcode::ConstFloat
             | Opcode::Load => continue,
+            // An allocator result can reach the loop through an integer phi.
+            // A mandatory load or store already observes the reconstructed
+            // address on entry, even if the allocation call has no noundef
+            // annotation. Keep rejecting pointers on optional paths.
+            Opcode::IntToPtr
+                if !outer
+                    .blocks
+                    .contains(&f.inst_links[f.values[v.index()].def as usize].block)
+                    && required
+                        .get_or_insert_with(|| required_on_entry(f, outer.header, entry, mandatory))
+                        .contains(&v) =>
+            {
+                continue;
+            }
             Opcode::Phi | Opcode::PtrOffset | Opcode::FPToSISat | Opcode::FPToUISat => (),
             Opcode::Shl | Opcode::LShr | Opcode::AShr => {
                 let &[_, amount] = f.inst_raw_operands(&i) else {
@@ -1212,7 +1241,7 @@ fn validate_plan(f: &Function, dom: &DomTree, outer: &LoopInfo, plan: &NestedPla
             }
         }
     }
-    latch_f64.contains(&plan.reduce_term)
+    latch_f64.contains(&plan.output)
 }
 
 fn choose_chunks(plan: &NestedPlan) -> usize {
@@ -1243,9 +1272,16 @@ fn choose_chunks(plan: &NestedPlan) -> usize {
     for vop in &plan.latch_ops {
         vec_op_uses(vop, &mut used);
     }
-    used.insert(plan.reduce_term);
+    used.insert(plan.output);
     used.retain(|v| hdr_live.contains(v));
-    if plan.varying_phis.len() <= 2 && used.len() <= 4 && plan.inner_ops.len() <= 24 {
+    if plan.reduction.is_none()
+        && plan.limit_j_const.is_none_or(|c| c >= 8)
+        && plan.varying_phis.len() <= 2
+        && used.len() <= 1
+        && plan.inner_ops.len() <= 12
+    {
+        4
+    } else if plan.varying_phis.len() <= 2 && used.len() <= 4 && plan.inner_ops.len() <= 24 {
         2
     } else {
         1

@@ -1,0 +1,129 @@
+# family, LLVM bytes in memory order (- means rejection), assembly (tab-separated)
+# Arm A64 boundary and alias probes, Hex regressions and optional extensions
+Base	20fc3f91	add x0, x1, #4095
+Base	fe074091	add x30, sp, #1, lsl #12
+Base	-	add x0, x2, #4097
+Base	62040011	add w2, w3, #1
+Base	-	add x0, w1, #1
+Base	1e0400d1	sub x30, x0, #1
+Base	e00301aa	mov x0, x1
+Base	210080d2	mov x1, #1
+Base	03008052	mov w3, #0
+Base	e00301aa	orr x0, xzr, x1
+Base	49010153	lsl w9, w10, #31
+Base	-	lsl w9, w10, #32
+Base	1f0000f1	cmp x0, #0
+Base	e40700f9	str x4, [sp, #8]
+Base	03c05fb8	ldr w3, [x0, #-4]
+Base	-	add x32, x0, x1
+Base	-	ubfx w0, w1, #30, #3
+NEON	a071404c	ld1 {v0.16b}, [x13]
+NEON	a0a1df4c	ld1 {v0.16b, v1.16b}, [x13], #32
+NEON	00299f4c	st1 {v0.4s-v3.4s}, [x8], #64
+NEON	00299f4c	st1 {v0.4s, v1.4s, v2.4s, v3.4s}, [x8], #64
+NEON	ffa3400c	ld1 {v31.8b, v0.8b}, [sp]
+NEON	1f1cdf4d	ld1 {v31.b}[15], [x0], #1
+NEON	c087404d	ld1 {v0.d}[1], [x30]
+NEON	-	ld1 {v0.h}[8], [sp]
+NEON	-	ld1 {v0.16b}, [x0], #15
+NEON	-	ld1 {v0.8b, v2.8b}, [sp]
+NEON	-	ld1 {v0.16b}, [w0]
+NEON	-	ld1 {v32.16b}, [x0]
+NEON	2070c24c	ld1 {v0.16b}, [x1], x2
+NEON	7ec8ff4d	ld2r {v30.4s, v31.4s}, [x3], #8
+NEON	4184a34e	add v1.4s, v2.4s, v3.4s
+NEON	4338014e	zip1 v3.16b, v2.16b, v1.16b
+FP16	20c8f86e	fcmge v0.8h, v1.8h, #0.0
+FP16	-	fcmge v0.8h, v1.8h, #1.0
+FP16	2078210e	fcvtl v0.4s, v1.4h
+FP16	2214404e	fadd v2.8h, v1.8h, v0.8h
+Atomics	20fcdfc8	ldar x0, [x1]
+Atomics	feff9f88	stlr w30, [sp]
+Atomics	62fce1c8	casal x1, x2, [x3]
+Atomics	-	cas w0, x1, [x2]
+Atomics	-	ldaxr x1, [x2, #8]
+Branch	c0035fd6	ret
+Branch	40015fd6	ret x10
+Branch	20001fd6	br x1
+Branch	20013fd6	blr x9
+Branch	-	br w1
+System	1f2003d5	nop
+System	3f2003d5	yield
+System	df3f03d5	isb
+System	bf3b03d5	dmb ish
+System	40e03bd5	mrs x0, cntvct_el0
+System	-	dmb #16
+SVE	e0e31825	ptrue p0.b
+SVE	2000e204	add z0.d, z1.d, z2.d
+SVE	-	ptrue p16.b
+SME	7f4703d5	smstart
+SME	ff0008c0	zero {za}
+SME	-	smstart invalid
+System	-	msr CURRENTEL, x3
+Base	697b6638	ldrb w9, [x27, x6, lsl #0]
+Base	8cfb3f38	strb w12, [x28, xzr, sxtx #0]
+Branch	2e000054	b.al 2f
+Branch	21000035	cbnz w1, 2f
+Branch	21001836	tbz w1, #3, 2f
+CCIDX	400039d5	mrs x0, CCSIDR2_EL1
+System	23a11cd5	msr MAIR2_EL2, x3
+System	29a13ed5	mrs x9, MAIR2_EL3
+Base	b177140b	add w17, w29, w20, lsl #(31-2)
+Base	416023ab	adds x1, x2, w3, uxtx
+NEON	41a4080f	sxtl.8h v1, v2
+Base	620800d1	add x2, x3, #-2
+Base	-	add x1, x2, w3, uxtx
+Base	-	add w1, w2, w3, lsr #32
+Base	-	add sp, sp, x1, lsl #5
+Base	-	sub x0, x1, x2, asr #64
+Base	-	add x1, x2, #1, lsl #1
+Base	-	ubfiz x0, x1, #63, #2
+Base	-	sbfiz w1, w2, #31, #0
+Base	-	ldnp x2, x3, [sp, #512]
+Base	-	ldr x0, [x0], #8
+Base	-	ldrsw w1, [sp]
+Base	-	ldur x1, [sp, #256]
+Base	-	str d2, [x4, #-257]!
+Branch	-	tbz w1, #32, 2f
+Branch	0200fcb7	tbnz x2, #63, #-32768
+Branch	14008090	adrp x20, #-4294967296
+Branch	-	adrp x20, #4095
+Branch	2200009c	ldr q2, 2f
+Branch	360000d8	prfm #22, 2f
+System	03203cd5	mrs x3, TTBR0_EL2
+System	03211cd5	msr VTTBR_EL2, x3
+System	e3002bd5	mrs x3, S1_3_C0_C0_7
+System	-	msr MIDR_EL1, x1
+System	-	msr ID_AA64PFR0_EL1, x1
+System	-	msr SPSel, #16
+System	-	mrs x2, dbgbvr16_el1
+System	-	mrs x2, pmevcntr31_el0
+Atomics	e103e0f8	ldaddal x0, x1, [sp]
+Atomics	-	ldaddal w0, x1, [sp]
+Atomics	-	swpb x2, x3, [x0]
+Atomics	bf127478	stclrlh w20, [x21]
+NEON	-	ld1 {v0.16b}, [x1], w2
+NEON	-	ld1 {v0.16b}, [x1], sp
+NEON	ff6b9e4c	st1 {v31.4s-v1.4s}, [sp], x30
+NEON	-	ins v1.b[16], v2.b[0]
+NEON	-	umov x1, v0.s[1]
+NEON	-	srshr v0.4s, v1.4s, #0
+NEON	-	sqshl v0.8b, v1.8b, #8
+NEON	-	shrn2 v0.8b, v1.8h, #1
+FP16	-	fmla h0, h1, v16.h[1]
+FP16	-	fcmge v0.8h, v1.4h, #0.0
+FP16	-	fmov h0, #1.03125
+FP16	-	fccmp h0, h1, #16, eq
+SVE	-	add z4.b, p7/m, z5.b, z31.b
+SVE	ffbf68a4	ld1b z31.d, p7/z, [sp, #-8, mul vl]
+SVE	-	ptrue p0.d, #32
+SME	-	zero {za0.h, za1.s}
+SME	-	zero {za2.h}
+SME	550008c0	zero {za0.s, za2.s}
+Base	-	ldrb x4, [sp]
+Base	-	strh x6, [x0]
+Base	e9ffdf79	ldrsh w9, [sp, #4094]
+Base	6a2c8038	ldrsb x10, [x3, #2]!
+Branch	3f000010	adr xzr, 2f
+System	29a13cd5	mrs x9, MAIR2_EL2
+FP16	09fe030f	fmov v9.4h, #1.0

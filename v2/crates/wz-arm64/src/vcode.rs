@@ -151,6 +151,8 @@ pub enum AsmStep {
     LoadStorePair { op: PairOp, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr, mode: PairMode, offset: i16 },
     LoadStorePairFp { load: bool, size: FpMemSize, rt: AsmFpr, rt2: AsmFpr, rn: AsmGpr, mode: PairMode, offset: i16 },
     SysCache { base_word: u32, rt: AsmGpr },
+    /// Encoded instruction with Rn (bits 9:5) and optional Rd (4:0) supplied at emission.
+    RawGpr { base_word: u32, rn: AsmGpr, rd: Option<AsmGpr> },
     /// Raw AArch64 vector instruction with 3 register slots (`Rd` bits 4:0, `Rn` bits 9:5, `Rm` bits 20:16).
     /// When `rm_low16` is true, `Rm` is a 4-bit `v0..v15` register (bits 19:16) so bit 20 (`M`) is preserved.
     RawVec3 { base_word: u32, rd: AsmFpr, rn: AsmFpr, rm: AsmFpr, rm_low16: bool },
@@ -158,6 +160,7 @@ pub enum AsmStep {
     LoadExclusive { acquire: bool, size: MemSize, rt: AsmGpr, rn: AsmGpr },
     StoreExclusive { release: bool, size: MemSize, rs: AsmGpr, rt: AsmGpr, rn: AsmGpr },
     Branch { cond: Option<Cond>, label_slot: u32 },
+    BranchSym(SymRef),
     Adr { rd: AsmGpr, label_slot: u32 },
     Ret(AsmGpr),
     Br(AsmGpr),
@@ -442,6 +445,39 @@ pub struct VCode {
 }
 
 impl VCode {
+    /// Drop the dead normal edge of an invoke that can only unwind. The call
+    /// and its exception edge still emit normally, including both LSDA labels.
+    /// Leave a real instruction after the call so LR stays inside the function.
+    pub(crate) fn skip_unreachable_returns(&self, skip: &mut [bool], target: &mut [usize]) {
+        let last = self.blocks.iter().rposition(|b| {
+            b.start < b.end && matches!(
+                self.insts[b.end as usize - 1].kind,
+                MKind::Ret | MKind::TailCall { .. } | MKind::Invoke { .. }
+            )
+        });
+        let Some(last) = last else { return };
+        for (p, pred) in self.blocks[..last].iter().enumerate() {
+            if skip[p] || pred.start == pred.end {
+                continue;
+            }
+            let MKind::Invoke { normal, unwind, .. } = self.insts[pred.end as usize - 1].kind
+            else { continue };
+            let n = normal as usize;
+            let block = &self.blocks[n];
+            // Never redirect a shared exit, an explicit trap, or a handler.
+            if n <= p || normal == unwind || skip[n] || block.preds.as_slice() != [Block(p as u32)]
+                || block.end != block.start + 1
+                || !matches!(self.insts[block.start as usize].kind, MKind::Unreachable { .. })
+            {
+                continue;
+            }
+            // The next live block is just an address for the unused normal label.
+            // Each scan stops no later than the next invoke (which cannot be skipped).
+            skip[n] = true;
+            target[n] = (p + 1..=last).find(|&i| !skip[i]).expect("live return PC");
+        }
+    }
+
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
         self.classes.push(class);
         self.remat.push(None);
@@ -1253,6 +1289,43 @@ mod dce_tests {
     fn vinst_size_is_compact() {
         const { assert!(core::mem::size_of::<MKind>() <= 24) };
         const { assert!(core::mem::size_of::<VInst>() <= 48) };
+    }
+
+    #[test]
+    fn invoke_keeps_shared_and_terminal_return_addresses() {
+        let mut vc = VCode::default();
+        let invoke = MKind::Invoke {
+            tgt: CallTgt::Sym(SymRef(1)),
+            normal: 1,
+            unwind: 2,
+            unwind_ir: wz_ir::BlockId::new(2),
+        };
+        for kind in [invoke, MKind::Unreachable { imm: 1 }, MKind::Ret] {
+            let start = vc.insts.len() as u32;
+            vc.insts.push(VInst {
+                is_call: start == 0,
+                kind,
+                ops_start: 0,
+                ops_len: 0,
+                move_dst: VInst::NO_MOVE,
+                move_src: VInst::NO_MOVE,
+                ir_inst: None,
+            });
+            vc.blocks.push(VBlock { start, end: start + 1, ..VBlock::default() });
+        }
+        vc.blocks[1].preds = vec![Block(0), Block(2)];
+        let mut skip = [false; 3];
+        let mut targets = [0, 1, 2];
+        vc.skip_unreachable_returns(&mut skip, &mut targets);
+        assert_eq!(skip, [false; 3]);
+        vc.blocks[1].preds.pop();
+        vc.insts[2].kind = MKind::Unreachable { imm: 1 };
+        vc.skip_unreachable_returns(&mut skip, &mut targets);
+        assert_eq!(skip, [false; 3]);
+        vc.insts[2].kind = MKind::Ret;
+        vc.skip_unreachable_returns(&mut skip, &mut targets);
+        assert_eq!(skip, [false, true, false]);
+        assert_eq!(targets[1], 2);
     }
 
     #[test]

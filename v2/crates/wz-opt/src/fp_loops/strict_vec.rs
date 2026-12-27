@@ -563,7 +563,26 @@ fn concrete_lanes(f: &Function, mut work: Vec<ValueId>) -> bool {
         if !seen.insert(v) {
             continue;
         }
-        if seen.len() > 1024 || f.value_type(v) != Some(F) {
+        if seen.len() > 1024 {
+            return false;
+        }
+        // A wrapping integer induction starting at a concrete constant is
+        // defined on every trip. Follow its inputs with the same cycle guard.
+        if matches!(f.value_type(v), Some(TypeId::I64 | TypeId::I32)) {
+            let Some(i) = def(f, v) else { return false };
+            if i.flags != InstFlags::NONE {
+                return false;
+            }
+            match i.op {
+                Opcode::ConstInt | Opcode::ConstZero => {}
+                Opcode::Phi | Opcode::Add | Opcode::Sub => {
+                    for_each_inst_value_use(f, &i, |x| work.push(x))
+                }
+                _ => return false,
+            }
+            continue;
+        }
+        if f.value_type(v) != Some(F) {
             return false;
         }
         if f.value_meta(v)
@@ -581,8 +600,9 @@ fn concrete_lanes(f: &Function, mut work: Vec<ValueId>) -> bool {
                 let &[arg] = f.inst_raw_operands(&i) else {
                     return false;
                 };
-                if crate::passes::util::const_int_of(f, ValueId::new(arg)).is_none() {
-                    return false;
+                let arg = ValueId::new(arg);
+                if crate::passes::util::const_int_of(f, arg).is_none() {
+                    work.push(arg);
                 }
             }
             op if (op == Opcode::Phi || is_strict_f64_vec_op(op)) && i.flags == InstFlags::NONE => {
@@ -698,6 +718,19 @@ pub(super) fn slp_block(
             if ctx.slp_op(v).is_some() && seen_roots.insert(v) && store_roots.len() < 32 {
                 store_roots.push(v);
             }
+        }
+    }
+    // Independently updated state can feed the next trip without ever
+    // passing through memory. Consider its backedge values alongside stores.
+    for &id in &ids[..first_non_phi_idx] {
+        let phi = ctx.f.insts[id.index()];
+        if store_roots.len() < 32
+            && ctx.f.value_type(phi.result) == Some(F)
+            && let Some(v) = incoming(ctx.f, phi, bb)
+            && ctx.slp_op(v).is_some()
+            && seen_roots.insert(v)
+        {
+            store_roots.push(v);
         }
     }
     let mut scored = Vec::new();

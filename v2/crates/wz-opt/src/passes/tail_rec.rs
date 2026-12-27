@@ -132,10 +132,11 @@ impl FunctionPass for TailRecPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let cfg_changed = has_self_call
-            && (convert_self_recursion_to_loop(func)
-                || (_cfg.level == wz_target::OptLevel::Aggressive
-                    && recursive_leaves::expand(func)));
+        // Match regular recursion before a tail backedge obscures its shape.
+        let expanded = has_self_call
+            && _cfg.level == wz_target::OptLevel::Aggressive
+            && recursive_leaves::expand(func);
+        let cfg_changed = (has_self_call && convert_self_recursion_to_loop(func)) || expanded;
         let (marked_tail, tail_cfg_changed) = if has_tail_call_candidate {
             mark_tail_calls(func, module, analyses.func_sigs())
         } else {
@@ -458,39 +459,17 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
     true
 }
 
-/// If `term` is `Jump(target)` into a return-only merge block (`Phi*`, `LifetimeEnd*`, `Return`)
-/// distinct from `bb`, returns `(target, ret_inst)`.
+/// Use the same return-edge proof as sibling tail calls. An unrolled
+/// recursive loop may still have empty jumps between its last call and
+/// a shared void return. The edge to disconnect is the first one.
 fn match_ret_merge_block(func: &Function, bb: BlockId, term: Inst) -> Option<(BlockId, Inst)> {
     if term.op != Opcode::Jump {
         return None;
     }
-    let &raw_target = func.inst_raw_operands(&term).first()?;
-    let target = BlockId::new(raw_target);
-    if target.is_invalid()
-        || target == bb
-        || target.index() >= func.blocks.len()
-        || is_in_eh_region(func, func.blocks[target.index()].region)
-    {
-        return None;
-    }
-    let mut seen_non_phi = false;
-    let mut found_ret: Option<Inst> = None;
-    for m_iid in func.block_insts(target) {
-        if found_ret.is_some() {
-            return None;
-        }
-        let m_inst = func.insts[m_iid.index()];
-        match m_inst.op {
-            Opcode::Phi if !seen_non_phi => {}
-            Opcode::LifetimeEnd => seen_non_phi = true,
-            Opcode::Return => {
-                seen_non_phi = true;
-                found_ret = Some(m_inst);
-            }
-            _ => return None,
-        }
-    }
-    found_ret.map(|r| (target, r))
+    let target = BlockId::new(*func.inst_raw_operands(&term).first()?);
+    super::hot_split_sig::find_tail_merge_return_block(func, bb, target, |b| {
+        is_in_eh_region(func, func.blocks[b.index()].region)
+    })
 }
 
 fn prev_non_lifetime(func: &Function, mut iid: InstId) -> InstId {

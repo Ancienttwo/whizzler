@@ -90,9 +90,10 @@ impl Bridge {
             || !s.generics.params.is_empty()
             || s.generics.where_clause.is_some()
             || f.attrs.iter().any(|a| {
-                !["doc", "allow", "inline", "must_use"]
-                    .iter()
-                    .any(|n| a.path().is_ident(n))
+                matches!(a.style, syn::AttrStyle::Inner(_))
+                    || !["doc", "allow", "inline", "must_use"]
+                        .iter()
+                        .any(|n| a.path().is_ident(n))
             })
         {
             return None;
@@ -142,7 +143,7 @@ impl Bridge {
         })
     }
 
-    pub(super) fn host(&self, id: usize, body: &str) -> String {
+    pub(super) fn host(&self, id: usize) -> (String, &'static str) {
         let mut encode = String::new();
         for arg in &self.args {
             let name = &arg.name;
@@ -171,9 +172,15 @@ impl Bridge {
         }}"
         );
         if self.asynchronous {
-            format!("{{ ::wz_native_gate::scoped(async move {{ {dispatch} {body} }}).await }}")
+            (
+                format!("::wz_native_gate::scoped(async move {{ {dispatch} "),
+                "}).await",
+            )
         } else {
-            format!("{{ let __wz_guard = ::wz_native_gate::enter(); {dispatch} {body} }}")
+            (
+                format!("let __wz_guard = ::wz_native_gate::enter(); {dispatch} "),
+                "",
+            )
         }
     }
 

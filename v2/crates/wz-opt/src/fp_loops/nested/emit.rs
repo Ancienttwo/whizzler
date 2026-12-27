@@ -142,9 +142,9 @@ fn emit_vec_op(
 }
 
 pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
-    // The pair of vector loads is separated by 16 bytes. Rounding the
+    // Adjacent vector chunks are separated by 16 bytes. Rounding the
     // iteration bound with a mask also requires a power-of-two width.
-    assert!(matches!(chunks, 1 | 2));
+    assert!(matches!(chunks, 1 | 2 | 4));
     let width = chunks * 2;
     let tail = match plan.limit_j_const {
         Some(c) if c.is_multiple_of(width as u128) => TailKind::None,
@@ -298,7 +298,13 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
                 let sh = insert_const_int_before(f, gt, I, 3);
                 before(f, gt, Opcode::Shl, I, &[vec_end.raw(), sh.raw()], 0)
             };
-            let eight = insert_const_int_before(f, gt, I, 8);
+            // A streamed destination writes the entire vectorized prefix.
+            // Check both directions, including partial overlap in either one.
+            let dst_span = if plan.reduction.is_some() {
+                insert_const_int_before(f, gt, I, 8)
+            } else {
+                span
+            };
             let mask56 = insert_const_int_before(f, gt, I, (1u128 << 56) - 1);
             let dst_i = before(f, gt, Opcode::PtrToInt, I, &[dst_ptr.raw()], 0);
             for &base in &plan.stream_bases {
@@ -321,7 +327,7 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
                     gt,
                     Opcode::ICmp,
                     BIT,
-                    &[ad.raw(), eight.raw()],
+                    &[ad.raw(), dst_span.raw()],
                     ICmpPred::Uge as u16,
                 );
                 add_cond(f, c1);
@@ -346,9 +352,15 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
     let step_i = insert_const_int_before(f, pre_term, I, width as u128);
     let three_i =
         (!plan.stream_bases.is_empty()).then(|| insert_const_int_before(f, pre_term, I, 3));
-    let sixteen_i = (chunks > 1 && !plan.stream_bases.is_empty())
-        .then(|| insert_const_int_before(f, pre_term, I, 16));
-    let acc_init = before(f, pre_term, Opcode::Load, F, &[dst_ptr.raw(), 8], 0);
+    let mut offsets = [ValueId::INVALID; 4];
+    if !plan.stream_bases.is_empty() {
+        for (c, v) in offsets.iter_mut().enumerate().take(chunks).skip(1) {
+            *v = insert_const_int_before(f, pre_term, I, 16 * c as u128);
+        }
+    }
+    let acc_init = plan
+        .reduction
+        .map(|_| before(f, pre_term, Opcode::Load, F, &[dst_ptr.raw(), 8], 0));
     let iv_op = plan.hdr_ops.iter().find_map(|op| match *op {
         HdrOp::IvToFp { op, .. } => Some(op),
         _ => None,
@@ -382,14 +394,16 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
         &[vec_pre.raw(), zero_i.raw()],
         0,
     );
-    let acc_phi = before(
-        f,
-        hdr_term,
-        Opcode::Phi,
-        F,
-        &[vec_pre.raw(), acc_init.raw()],
-        0,
-    );
+    let acc_phi = acc_init.map(|acc_init| {
+        before(
+            f,
+            hdr_term,
+            Opcode::Phi,
+            F,
+            &[vec_pre.raw(), acc_init.raw()],
+            0,
+        )
+    });
     let jbase = iv_op.map(|op| {
         let jf = before(f, hdr_term, op, F, &[j_vec.raw()], 0);
         before(f, hdr_term, Opcode::VecSplat, V, &[jf.raw()], 0)
@@ -472,7 +486,7 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
                                 hdr_term,
                                 Opcode::PtrOffset,
                                 TypeId::PTR,
-                                &[p0.raw(), sixteen_i.unwrap().raw()],
+                                &[p0.raw(), offsets[c].raw()],
                                 0,
                             )
                         };
@@ -673,7 +687,7 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
                                 latch_term,
                                 Opcode::PtrOffset,
                                 TypeId::PTR,
-                                &[p0.raw(), sixteen_i.unwrap().raw()],
+                                &[p0.raw(), offsets[c].raw()],
                                 0,
                             )
                         };
@@ -709,24 +723,60 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
             );
         }
     }
-    let mut acc = acc_phi;
-    for vmap in &vec_vals {
-        let term_v = vmap[&plan.reduce_term];
-        for lane in 0..2u16 {
-            let t = before(
-                f,
-                latch_term,
-                Opcode::VecExtractLane,
-                F,
-                &[term_v.raw()],
-                lane,
-            );
-            let args = if plan.acc_first {
-                [acc.raw(), t.raw()]
+    if let (Some(acc_phi), Some((op, acc_first))) = (acc_phi, plan.reduction) {
+        let mut acc = acc_phi;
+        for vmap in &vec_vals {
+            let term_v = vmap[&plan.output];
+            for lane in 0..2u16 {
+                let t = before(
+                    f,
+                    latch_term,
+                    Opcode::VecExtractLane,
+                    F,
+                    &[term_v.raw()],
+                    lane,
+                );
+                let args = if acc_first {
+                    [acc.raw(), t.raw()]
+                } else {
+                    [t.raw(), acc.raw()]
+                };
+                acc = before(f, latch_term, op, F, &args, 0);
+            }
+        }
+        add_edge(f, acc_phi, vec_latch, acc);
+        emit_store_before(f, exit_term, dst_ptr, acc);
+    } else {
+        let offset = before(
+            f,
+            latch_term,
+            Opcode::Shl,
+            I,
+            &[j_vec.raw(), three_i.unwrap().raw()],
+            0,
+        );
+        let first = before(
+            f,
+            latch_term,
+            Opcode::PtrOffset,
+            TypeId::PTR,
+            &[dst_ptr.raw(), offset.raw()],
+            0,
+        );
+        for (c, values) in vec_vals.iter().enumerate() {
+            let ptr = if c == 0 {
+                first
             } else {
-                [t.raw(), acc.raw()]
+                before(
+                    f,
+                    latch_term,
+                    Opcode::PtrOffset,
+                    TypeId::PTR,
+                    &[first.raw(), offsets[c].raw()],
+                    0,
+                )
             };
-            acc = before(f, latch_term, plan.reduce_op, F, &args, 0);
+            emit_store_before(f, latch_term, ptr, values[&plan.output]);
         }
     }
     let j_next = before(
@@ -738,7 +788,7 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
         0,
     );
     add_edge(f, j_vec, vec_latch, j_next);
-    add_edge(f, acc_phi, vec_latch, acc);
+
     let more = before(
         f,
         latch_term,
@@ -749,7 +799,6 @@ pub(super) fn emit_nested(f: &mut Function, plan: NestedPlan, chunks: usize) {
     );
     set_branch_cond(f, latch_term, more);
 
-    emit_store_before(f, exit_term, dst_ptr, acc);
     if matches!(tail, TailKind::Dynamic) {
         let has_tail = before(
             f,

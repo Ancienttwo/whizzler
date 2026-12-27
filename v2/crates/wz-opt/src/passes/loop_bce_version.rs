@@ -26,6 +26,8 @@ use crate::pipeline::{
 
 #[path = "checked_fill.rs"]
 mod checked_fill;
+#[path = "cursor_bounds.rs"]
+mod cursor_bounds;
 #[path = "two_stream_merge.rs"]
 mod two_stream_merge;
 #[path = "monotone_tail.rs"]
@@ -80,6 +82,8 @@ struct VersionPlan {
     iv_start: ValueId,
     iv_end: ValueId,
     signed_stride: Option<ValueId>,
+    signed_cursor: bool,
+    cold_after_exit: Vec<BlockId>,
     check_ty: TypeId,
     checks: Vec<MatchedCheck>,
     rotate_fast: Option<FastRotatePlan>,
@@ -611,6 +615,7 @@ fn analyze_loop_bce_version(
 
     let mut matched_iv = None;
     let mut signed_stride = None;
+    let mut signed_cursor = false;
     for iid in func.block_insts(hdr) {
         let phi = func.insts[iid.index()];
         if phi.op != Opcode::Phi {
@@ -653,7 +658,18 @@ fn analyze_loop_bce_version(
             continue;
         }
         let tested = if top_tested { phi.result } else { iv_next };
+        let mut unit_cursor = false;
+        let mut stride = None;
         let iv_end = match eff_pred {
+            ICmpPred::Slt
+                if top_tested
+                    && ecl == tested
+                    && lp.latches.len() == 1
+                    && is_step_one(func, iv_next, tested) =>
+            {
+                unit_cursor = true;
+                ecr
+            }
             ICmpPred::Slt if top_tested && ecl == tested && lp.latches.len() == 1 => {
                 // A variable stride is useful for strided memory walks. Keep
                 // it invariant, and guard its direction and final increment.
@@ -678,7 +694,7 @@ fn analyze_loop_bce_version(
                 if loop_defs.contains(&step) || const_int_of(func, step).is_some() {
                     continue;
                 }
-                signed_stride = Some(step);
+                stride = Some(step);
                 ecr
             }
             _ if !is_step_one(func, iv_next, phi.result) => continue,
@@ -689,6 +705,8 @@ fn analyze_loop_bce_version(
         if loop_defs.contains(&iv_end) || func.value_type(iv_end) != Some(ty) {
             continue;
         }
+        signed_cursor = unit_cursor;
+        signed_stride = stride;
         matched_iv = Some((ty, phi.result, iv_start, iv_end, iv_next));
         break;
     }
@@ -696,6 +714,21 @@ fn analyze_loop_bce_version(
 
     // Every cold exit branch in the loop must match a hoistable monotonic bounds check,
     // and all matched checks must agree on integer width (`I64` or `I32`, >= `iv_ty`).
+    let mut cursor_match = None;
+    if signed_cursor {
+        if cold_exit_branches.len() != 2
+            || cfg_info.preds(exit_bb) != [hdr]
+            || func.insts[ph_term.index()].op != Opcode::Jump
+            || !cursor_bounds::can_rotate(func, lp, iv_next)
+        {
+            return None;
+        }
+        cursor_match = Some(cursor_bounds::find(
+            func, cfg_info, lp, ph, iv_start, iv_end, iv_phi,
+        )?);
+    }
+    let mut primary = false;
+    let mut secondary = false;
     let mut checks = Vec::with_capacity(cold_exit_branches.len());
     let mut check_ty: Option<TypeId> = None;
     for (branch_bb, cond, hot_succ, hot_on_true) in cold_exit_branches {
@@ -730,7 +763,20 @@ fn analyze_loop_bce_version(
             Some(prev) if prev == cty => {}
             _ => return None,
         }
-        let kind = match_bound_index(func, idx_v, iv_phi, len_v, &loop_defs)?;
+        let kind = if let Some((cursor, len)) = cursor_match {
+            if len != len_v || cty != iv_ty || (idx_v != iv_phi && idx_v != cursor) {
+                return None;
+            }
+            primary |= idx_v == iv_phi;
+            secondary |= idx_v == cursor;
+            BoundCheckKind::ScaledAffine {
+                shift: 0,
+                const_off: 0,
+                len,
+            }
+        } else {
+            match_bound_index(func, idx_v, iv_phi, len_v, &loop_defs)?
+        };
         checks.push(MatchedCheck {
             branch_bb,
             hot_succ,
@@ -738,6 +784,9 @@ fn analyze_loop_bce_version(
         });
     }
     let check_ty = check_ty?;
+    if signed_cursor && !(primary && secondary) {
+        return None;
+    }
 
     // For a runtime stride handle only the direct bounds check on
     // the counter, with matching widths and no offset.
@@ -769,6 +818,7 @@ fn analyze_loop_bce_version(
     // from the original loop. Other cold blocks (e.g. diagnostics after
     // the normal exit) can also run after a fast or empty loop. The
     // live-out repair below skips terminal blocks, so reject any such use.
+    let mut cold_after_exit = Vec::new();
     let require_local = signed_stride.is_some()
         || cfg_info
             .preds(exit_bb)
@@ -780,6 +830,12 @@ fn analyze_loop_bce_version(
             continue;
         }
         if is_cold_terminal_block(func, bb, &loop_set) {
+            // A failure reached exclusively from the normal exit sees the
+            // merged cursor too. Keep in-loop panic operands on the slow path.
+            if signed_cursor && cfg_info.preds(bb) == [exit_bb] {
+                cold_after_exit.push(bb);
+                continue;
+            }
             if cfg_info.preds(bb).iter().all(|p| loop_set.contains(p)) {
                 continue;
             }
@@ -870,7 +926,12 @@ fn analyze_loop_bce_version(
         if hdr_pure && !hdr_non_phi_defs.is_empty() {
             'escape_scan: for bi in 0..func.blocks.len() {
                 let bb = BlockId::from_usize(bi);
-                if loop_set.contains(&bb) || is_cold_terminal_block(func, bb, &loop_set) {
+                // Post-exit diagnostics can run after rotation. Only header
+                // phis have a replacement for the skipped final header visit.
+                if loop_set.contains(&bb)
+                    || (is_cold_terminal_block(func, bb, &loop_set)
+                        && !cold_after_exit.contains(&bb))
+                {
                     continue;
                 }
                 for iid in func.block_insts(bb) {
@@ -916,6 +977,9 @@ fn analyze_loop_bce_version(
     {
         return None;
     }
+    if signed_cursor && rotate_fast.is_none() {
+        return None;
+    }
     Some(VersionPlan {
         ph,
         hdr,
@@ -925,6 +989,8 @@ fn analyze_loop_bce_version(
         iv_start,
         iv_end,
         signed_stride,
+        signed_cursor,
+        cold_after_exit,
         check_ty,
         checks,
         rotate_fast,
@@ -1128,6 +1194,26 @@ fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
         &[iv_start_ext.raw(), iv_end_ext.raw()],
         ICmpPred::Ult as u16,
     );
+    if p.signed_cursor {
+        // Together signed and unsigned start < end imply the same sign.
+        // Empty or sign-crossing ranges retain the original checked loop.
+        let entered = append_val(
+            func,
+            guard_bb,
+            Opcode::ICmp,
+            TypeId::I1,
+            &[p.iv_start.raw(), p.iv_end.raw()],
+            ICmpPred::Slt as u16,
+        );
+        ok = append_val(
+            func,
+            guard_bb,
+            Opcode::And,
+            TypeId::I1,
+            &[ok.raw(), entered.raw()],
+            0,
+        );
+    }
     if let Some(stride) = p.signed_stride {
         // start <u end <= signed_max makes both endpoints nonnegative.
         // stride <= signed_max - end ensures even the update from end-1
@@ -1222,7 +1308,11 @@ fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
         !(shift == 0 && max_c == 0 && reverse_checks.iter().any(|&(_, rlen)| rlen == len))
     });
 
+    // The incoming edge for the cursor pair already proves end <u len.
     for (shift, len, max_c) in affine_groups {
+        if p.signed_cursor {
+            continue;
+        }
         if shift > 0 && max_c < (1u64 << shift) {
             // Exact single-check fast path: `iv_end_ext <= (len >> shift)`.
             let csh = append_const(func, guard_bb, cty, u128::from(shift));
@@ -1548,14 +1638,14 @@ fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
         let fast_latch_term = func.blocks[fast_latch.index()].last_inst;
         func.unlink_inst(fast_latch_term);
 
-        // If `fast_iv_next` has no non-PHI uses inside the cloned fast loop, sink it to the end
-        // of `fast_latch` (after all body uses of `iv`) so regalloc coalesces `iv` and `iv_next`.
+        // Only header phis read the increment on the backedge. An internal phi can read it
+        // before the latch, so count that use when deciding whether to sink the increment.
         let fast_set_tmp: FxHashSet<BlockId> = block_map.values().copied().collect();
         let mut iv_next_used_in_body = false;
         'use_scan: for &fbb in &fast_set_tmp {
             for iid in func.block_insts(fbb) {
                 let inst = func.insts[iid.index()];
-                if inst.op == Opcode::Phi {
+                if fbb == fast_hdr && inst.op == Opcode::Phi {
                     continue;
                 }
                 for_each_inst_value_use(func, &inst, |u| {
@@ -1639,7 +1729,7 @@ fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
             || fast_set.contains(&bb)
             || bb == guard_bb
             || bb == slow_bridge
-            || is_cold_terminal_block(func, bb, &loop_set)
+            || (is_cold_terminal_block(func, bb, &loop_set) && !p.cold_after_exit.contains(&bb))
         {
             continue;
         }

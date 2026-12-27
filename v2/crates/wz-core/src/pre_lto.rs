@@ -1741,6 +1741,14 @@ pub fn decode_wzlt_module_with_externs(bytes: &[u8]) -> Result<(Module, FxHashSe
 /// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v2 bytes)
 /// back into a `(wz_ir::Module, WzModuleMeta)` pair preserving every side table.
 pub fn decode_wzlt_bundle_full(bytes: &[u8]) -> Result<(Module, WzModuleMeta), String> {
+    decode_wzlt_bundle_selective(bytes, &mut |_, _| true)
+}
+
+/// Only summarized WZLT members may skip bodies. Raw legacy WZIR is always eager.
+pub(crate) fn decode_wzlt_bundle_selective(
+    bytes: &[u8],
+    keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
+) -> Result<(Module, WzModuleMeta), String> {
     if bytes.starts_with(b"WZLT") {
         let env =
             LtoEnvelopeRef::decode(bytes).map_err(|e| format!("invalid WZLT v1 envelope: {e}"))?;
@@ -1748,8 +1756,8 @@ pub fn decode_wzlt_bundle_full(bytes: &[u8]) -> Result<(Module, WzModuleMeta), S
             .first_of_kind(RecordKind::WzirBitcode)
             .ok_or_else(|| "WZLT v1 envelope missing WzirBitcode record".to_string())?;
         // Outer `WZLT` BLAKE3 digest was just verified by `LtoEnvelopeRef::decode`, so skip
-        // the redundant inner `WZIR` trailer hash while keeping all structural checks.
-        let ir = wz_ir::codec::decode_module_unchecked(rec.payload)
+        // the redundant inner `WZIR` trailer hash. All record ranges are still checked.
+        let ir = wz_ir::codec::decode_module_selective_unchecked(rec.payload, keep_body)
             .map_err(|e| format!("invalid WZIR v2 payload inside WZLT: {e}"))?;
         let mut meta = WzModuleMeta {
             pre_lto_optimized: (env.flags() & WZLT_FLAG_PRE_LTO_DONE) != 0,

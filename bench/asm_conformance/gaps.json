@@ -1,0 +1,118 @@
+{
+  "gas/advsimd-fp16.s": {
+    "missing": "",
+    "sha256": "7312c59313caf92b85691aadc7e14223ee8cf5d3cee5908e1a3757a2714e7b45"
+  },
+  "gas/float-fp16.s": {
+    "missing": "",
+    "sha256": "bd756779b6d06c75cec9f48598060d8431dd395d9b8b89526c8c88f7f4a0673b"
+  },
+  "gas/ldst-exclusive.s": {
+    "missing": "",
+    "sha256": "e276061d4ce9ad5870393861ccb8030e91c43c4920cf9a533dae78abb261cea1"
+  },
+  "gas/ldst-reg-reg-offset.s": {
+    "missing": "",
+    "sha256": "ac12838fd4b5b1d686c40962544ce691a000a68d7d11cc85c48335602b1057ef"
+  },
+  "llvm/SME/smstart.s": {
+    "missing": "",
+    "sha256": "97fb201dd62b1781c5fab6016fbc1699670d53681185aef0acf64f1a5f29d917"
+  },
+  "llvm/SME/zero.s": {
+    "missing": "",
+    "sha256": "4b1d6fe59293f0e34ba7606849f0a18c65ff10025b5911e6b5f599626dfcf248"
+  },
+  "llvm/SVE/add.s": {
+    "missing": "",
+    "sha256": "43fbd9694e634ef3d45cbe7a766405699b959767efa753d82885d3fd5793259b"
+  },
+  "llvm/SVE/ld1b.s": {
+    "missing": "",
+    "sha256": "2d52ccec3cf6964fe7d982135321cc1ab0e85bc939e196c989b8ee4ac9342f60"
+  },
+  "llvm/SVE/ptrue.s": {
+    "missing": "",
+    "sha256": "578fcd7f64e5a430b89bdc86418c9f4f4609474a8f9e2f48d90fdb55cc6850b5"
+  },
+  "llvm/arm64-aliases.s": {
+    "missing": "",
+    "sha256": "220b25c87b96c8ce6a536cd7cf6a388f59fb1b095b43be82f76788591e320e36"
+  },
+  "llvm/arm64-arithmetic-encoding.s": {
+    "missing": "",
+    "sha256": "dc6896dae09f4dd7f82f1c821fd7424ad1e017b5ce61ae1e0aad42cc1f8ce026"
+  },
+  "llvm/arm64-bitfield-encoding.s": {
+    "missing": "",
+    "sha256": "3ab2c787321c0f27ed059321d8d67deff71fdf0749ed2fa1fbc3191f7952cb74"
+  },
+  "llvm/arm64-branch-encoding.s": {
+    "missing": "",
+    "sha256": "f04e9dfe0edc9a46314d8793fd13af758b54d8cf2c648105386127f8f4a54721"
+  },
+  "llvm/arm64-logical-encoding.s": {
+    "missing": "",
+    "sha256": "426565901ef85afc7750d3f05ce85639a7326ec2feed9adf6462e01a9bd3779d"
+  },
+  "llvm/arm64-system-encoding.s": {
+    "missing": "",
+    "sha256": "91ed9afb3f5622e07b3d0d7a879044f7ae0b74f80343424df25cfb12b63097f9"
+  },
+  "llvm/armv8.1a-lse.s": {
+    "missing": "",
+    "sha256": "97c7053e9a12113c8cf9b4ae49ce9c076f7d320b81cfb60ebe5da7e5f2d942f1"
+  },
+  "llvm/basic-a64-instructions.s": {
+    "missing": "",
+    "sha256": "f2c36522135b914a97950a9ad2915773c0c00df9631ec6a6338d2fd293e56e4c"
+  },
+  "llvm/fullfp16-diagnostics.s": {
+    "missing": "",
+    "sha256": "669c7ee3b59d6216c753c0c64690166fe5d7ae23de1e5be62108ef592a8b1a0d"
+  },
+  "llvm/fullfp16-neon-neg.s": {
+    "missing": "",
+    "sha256": "09d47c9a83423afd141c9d31095e72138b4d1c870dfc1ef48259018744ceda11"
+  },
+  "llvm/neon-add-sub-instructions.s": {
+    "missing": "",
+    "sha256": "2c07f26a697fba6ba022e0b5aad9d8013f8009d02989979901c72e1e6525cbab"
+  },
+  "llvm/neon-bitwise-instructions.s": {
+    "missing": "",
+    "sha256": "b91aa0d85efae1b5a63b02324c3b7d8bdfcecbcbc63eb4e234aecfae3c7e4b2a"
+  },
+  "llvm/neon-compare-instructions.s": {
+    "missing": "",
+    "sha256": "e91509153b8fc8579c300f742e31dd6de86b3af04737b13f6a6a7d0fbbf468d8"
+  },
+  "llvm/neon-mul-div-instructions.s": {
+    "missing": "",
+    "sha256": "246bc24f2a9cb39669ed1abd483fe89381752bd6f2123b21cab4e511d37f4917"
+  },
+  "llvm/neon-simd-copy.s": {
+    "missing": "",
+    "sha256": "2276f80b885fc0d30748563173ec11c3811d9e022d3112c757fc5cfb846c19c4"
+  },
+  "llvm/neon-simd-ldst-multi-elem.s": {
+    "missing": "",
+    "sha256": "72708c5b52aa52048b38f53868f2f0760517c28c74d85de170b65e6de6bce5ba"
+  },
+  "llvm/neon-simd-ldst-one-elem.s": {
+    "missing": "",
+    "sha256": "a974daeb079ff1b565baf562f3289fb2574f0c994e326aae9454aab7b0b44410"
+  },
+  "llvm/neon-simd-post-ldst-multi-elem.s": {
+    "missing": "",
+    "sha256": "7abafa7d7f9b050c5f0191ec59ccadb7dd2b5c41c4820815d285129bc65e3b1a"
+  },
+  "llvm/neon-simd-shift.s": {
+    "missing": "",
+    "sha256": "3999cf4b7e7b1443c4fcc794630bffc19820717f30caabff50fdb706e8d39ed8"
+  },
+  "regressions.tsv": {
+    "missing": "",
+    "sha256": "1a6b296d0dee22dc8e41f7dc09de33b93fc2e97f8766f93d92107f194cd55110"
+  }
+}

@@ -470,6 +470,10 @@ fn enc_vec_unary(c: &mut Chk, op: VecUnOp, arr: VArr, rd: VReg, rn: VReg) -> u32
         let sz = u32::from(matches!(arr, VArr::S2 | VArr::S4));
         return two_misc(u32::from(op == Fcvtn2), 0, sz, 0b10110, rd, rn);
     }
+    if op == FcmgtZero && matches!(arr, VArr::H4 | VArr::H8) {
+        // FP16 two-register miscellaneous uses a separate opcode space.
+        return 0x0ef8_c800 | (q << 30) | (rn.hw() << 5) | rd.hw();
+    }
     // FP: (U, size_hi, opcode); size = size_hi:sz
     let (u, hi, opcode) = match op {
         Fabs => (0, 1, 0b01111),
@@ -859,11 +863,11 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
         }
         Adr { rd, offset } => {
             let imm = c.s(i64::from(offset), 21, "adr offset out of range (±1 MiB)");
-            ((imm & 3) << 29) | (0b10000 << 24) | ((imm >> 2) << 5) | c.gp(rd)
+            ((imm & 3) << 29) | (0b10000 << 24) | ((imm >> 2) << 5) | c.zr(rd)
         }
         Adrp { rd, pages } => {
             let imm = c.s(i64::from(pages), 21, "adrp page delta out of range (±4 GiB)");
-            (1 << 31) | ((imm & 3) << 29) | (0b10000 << 24) | ((imm >> 2) << 5) | c.gp(rd)
+            (1 << 31) | ((imm & 3) << 29) | (0b10000 << 24) | ((imm >> 2) << 5) | c.zr(rd)
         }
 
         // -------------------------------------------------------- memory
@@ -1133,14 +1137,15 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
                 _ => None,
             };
             if let Some((u, hi, opcode)) = simd_scalar {
-                c.req(
-                    matches!(size, FpSize::S | FpSize::D),
-                    "scalar SIMD FP op requires S or D",
-                );
-                let sz = u32::from(size == FpSize::D);
-                0x5E20_0800
+                // The half-precision two-register encoding also sets bits 20:19.
+                let base = match size {
+                    FpSize::H => 0x5E78_0800,
+                    FpSize::S => 0x5E20_0800,
+                    FpSize::D => 0x5E60_0800,
+                };
+                base
                     | (u << 29)
-                    | (((hi << 1) | sz) << 22)
+                    | (hi << 23)
                     | (opcode << 12)
                     | (rn.hw() << 5)
                     | rd.hw()
@@ -1168,16 +1173,14 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
         }
         FpBinary { op, size, rd, rn, rm } => {
             if matches!(op, FpBinOp::Frecps | FpBinOp::Frsqrts) {
-                c.req(
-                    matches!(size, FpSize::S | FpSize::D),
-                    "scalar frecps/frsqrts requires S or D",
-                );
-                let a = u32::from(op == FpBinOp::Frsqrts);
-                let sz = u32::from(size == FpSize::D);
-                0x5E20_0400
-                    | (((a << 1) | sz) << 22)
+                let base = match size {
+                    FpSize::H => 0x5E40_3C00,
+                    FpSize::S => 0x5E20_FC00,
+                    FpSize::D => 0x5E60_FC00,
+                };
+                base
+                    | (u32::from(op == FpBinOp::Frsqrts) << 23)
                     | (rm.hw() << 16)
-                    | (0b11111 << 11)
                     | (rn.hw() << 5)
                     | rd.hw()
             } else {
@@ -1503,5 +1506,5 @@ fn fmov_gpr_check(c: &mut Chk, size: FpSize, int_size: Size) {
 
 fn sysreg_bits(reg: SysReg) -> u32 {
     let (op0, op1, crn, crm, op2) = reg.fields();
-    ((op0 - 2) << 19) | (1 << 20) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5)
+    (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5)
 }

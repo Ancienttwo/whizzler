@@ -522,10 +522,69 @@ pub fn select_reachable_rlib_members<'a>(
     pending_summaries: &[&'a WzSymbolSummary],
     external_roots: &HashSet<String>,
 ) -> Vec<bool> {
+    select_rlib_definitions(local_summaries, pending_summaries, external_roots, false).0
+}
+
+/// WZRS v1 numbers internal/private functions first in local_nodes. Its global
+/// function list is also in WZIR order, followed by global aliases. Keep the two
+/// ordinals separate from FuncId, which can include interleaved declarations.
+#[derive(Default)]
+pub(super) struct BodySelection {
+    globals: Vec<bool>,
+    locals: Vec<bool>,
+}
+
+impl BodySelection {
+    pub(super) fn decode(
+        &self,
+        member: &PendingWzirMember,
+    ) -> Result<(wz_ir::Module, crate::pre_lto::WzModuleMeta, Vec<bool>), String> {
+        let Some(summary) = member.summary.as_ref().filter(|_| {
+            !self.globals.is_empty() || !self.locals.is_empty()
+        }) else {
+            let (ir, meta) = decode_wzlt_bundle_full(&member.bytes)?;
+            return Ok((ir, meta, Vec::new()));
+        };
+        let (mut global, mut local) = (0, 0);
+        let mut skipped = Vec::new();
+        let (ir, meta) = crate::pre_lto::decode_wzlt_bundle_selective(
+            &member.bytes,
+            &mut |name, linkage| {
+                let keep = match linkage {
+                    IrLinkage::AvailableExternally => true,
+                    IrLinkage::Internal | IrLinkage::Private => {
+                        let keep = self.locals.get(local).copied().unwrap_or(true);
+                        local += 1;
+                        keep
+                    }
+                    _ => {
+                        let keep = summary.defined_funcs.get(global).is_none_or(|s| s != name)
+                            || self.globals.get(global).copied().unwrap_or(true);
+                        global += 1;
+                        keep
+                    }
+                };
+                skipped.push(!keep);
+                keep
+            },
+        )?;
+        Ok((ir, meta, skipped))
+    }
+}
+
+/// Reuse the same traversal for member selection and optional per-definition
+/// decoding. A shared symbol marks all candidate owners, leaving canonical
+/// linkage resolution to merge. No symbol strings survive the summary pass here.
+pub(super) fn select_rlib_definitions<'a>(
+    local_summaries: &'a [WzSymbolSummary],
+    pending_summaries: &[&'a WzSymbolSummary],
+    external_roots: &HashSet<String>,
+    select_bodies: bool,
+) -> (Vec<bool>, Vec<BodySelection>) {
     let n_local = local_summaries.len();
     let total = n_local + pending_summaries.len();
     if pending_summaries.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let all_summaries: Vec<&'a WzSymbolSummary> = local_summaries
@@ -563,7 +622,12 @@ pub fn select_reachable_rlib_members<'a>(
 
     let mut live = vec![false; total];
     let mut visited_g: FxHashSet<&'a str> = FxHashSet::default();
-    let mut visited_l: FxHashSet<(usize, u32)> = FxHashSet::default();
+    // Local node IDs are dense WZRS ordinals. Mark them in place and pass the
+    // same masks to the decoder, avoiding a hash table and a second local scan.
+    let mut visited_l: Vec<Vec<bool>> = all_summaries
+        .iter()
+        .map(|s| vec![false; s.local_nodes.len()])
+        .collect();
     let mut global_q: VecDeque<&'a str> = VecDeque::new();
     let mut local_q: VecDeque<(usize, u32)> = VecDeque::new();
 
@@ -579,9 +643,12 @@ pub fn select_reachable_rlib_members<'a>(
         };
     let enqueue_local = |m: usize,
                          lid: u32,
-                         visited_l: &mut FxHashSet<(usize, u32)>,
+                         visited_l: &mut [Vec<bool>],
                          local_q: &mut VecDeque<(usize, u32)>| {
-        if visited_l.insert((m, lid)) {
+        if let Some(seen) = visited_l[m].get_mut(lid as usize)
+            && !*seen
+        {
+            *seen = true;
             local_q.push_back((m, lid));
         }
     };
@@ -643,7 +710,27 @@ pub fn select_reachable_rlib_members<'a>(
         }
     }
 
-    live.split_off(n_local)
+    let members = live.split_off(n_local);
+    let bodies = if select_bodies {
+        pending_summaries
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if !members[i] || s.has_global_asm {
+                    return BodySelection::default();
+                }
+                BodySelection {
+                    globals: s.defined_funcs.iter()
+                        .map(|name| visited_g.contains(name.as_str()))
+                        .collect(),
+                    locals: std::mem::take(&mut visited_l[n_local + i]),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (members, bodies)
 }
 
 pub fn is_rust_mangled_symbol(name: &str) -> bool {
@@ -817,3 +904,6 @@ pub fn write_native_only_rlib_archive(
     temp_archives.push(out_path.clone());
     Ok(Some(out_path))
 }
+
+#[cfg(test)]
+mod tests;

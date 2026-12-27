@@ -1,0 +1,7 @@
+Package {
+    name: "matched"
+    src: "."
+    entry: "matched.main"
+    deps: []
+    ffi: Ffi { symbols: ["paired_*"] }
+}

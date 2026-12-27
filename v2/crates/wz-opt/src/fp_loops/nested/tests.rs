@@ -233,7 +233,8 @@ fn nested_2lane_step_no_guard_and_proof_gap_fallbacks() {
     //       2 = bad uniform phi backedge (j_iv), 3 = volatile load, 4 = FM_REASSOC
     // 5..=7 = unused arm with poison/undef, 8 = input load on a recurrence backedge.
     // 9 = a caller-supplied operand only read on an untaken select arm.
-    for mode in 0..=9u8 {
+    // 10 = an invariant stream address reconstructed from its integer representation.
+    for mode in 0..=10u8 {
         let mut mb = ModuleBuilder::new(target);
         let fid = mb.declare_function("nested_mode", vec![F], vec![I], CallingConv::Rust);
         let mut b = mb.build_function(fid);
@@ -257,7 +258,7 @@ fn nested_2lane_step_no_guard_and_proof_gap_fallbacks() {
             _ => None,
         };
         let width = b.const_int(I, 64);
-        let input = if mode == 8 {
+        let input = if matches!(mode, 8 | 10) {
             let data = b.create_slot(64, 8);
             let base = b.addr_of_slot(data);
             for k in 0..6 {
@@ -265,7 +266,12 @@ fn nested_2lane_step_no_guard_and_proof_gap_fallbacks() {
                 let ptr = b.ptr_offset(base, off);
                 b.store(ptr, seed, 8);
             }
-            Some(base)
+            Some(if mode == 10 {
+                let raw = b.cast(Opcode::PtrToInt, base, I);
+                b.cast(Opcode::IntToPtr, raw, TypeId::PTR)
+            } else {
+                base
+            })
         } else {
             None
         };
@@ -362,7 +368,7 @@ fn nested_2lane_step_no_guard_and_proof_gap_fallbacks() {
         let f = after.defined_func(fid).unwrap();
         assert_eq!(
             has_op(f, Opcode::FDiv, V),
-            mode < 2 || mode == 8,
+            mode < 2 || matches!(mode, 8 | 10),
             "mode {mode}"
         );
         if mode == 9 {
@@ -390,6 +396,94 @@ fn nested_2lane_step_no_guard_and_proof_gap_fallbacks() {
                 InterpConfig::default(),
             )
             .unwrap();
+        }
+    }
+}
+
+#[test]
+fn stream_output_preserves_shifted_aliases_and_partial_vectors() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let fid = mb.declare_function("stream_recurrence", vec![I, I], vec![I], CallingConv::Rust);
+    let mut b = mb.build_function(fid);
+    let (n, dst_off) = (b.param(0), b.param(1));
+    let slot = b.create_slot(48 * 8, 8);
+    let [entry, header, inner, latch, exit] = std::array::from_fn(|_| b.create_block());
+    b.switch_to_block(entry);
+    let base = b.addr_of_slot(slot);
+    let zero = b.const_int(I, 0);
+    let one = b.const_int(I, 1);
+    let three = b.const_int(I, 3);
+    let start = b.const_int(TypeId::I32, 0);
+    let step = b.const_int(TypeId::I32, 1);
+    let limit = b.const_int(TypeId::I32, 7);
+    let half = b.const_float_bits(F, 0.5f64.to_bits() as u128);
+    for i in 0..48 {
+        let off = b.const_int(I, i * 8);
+        let ptr = b.ptr_offset(base, off);
+        let value = b.const_float_bits(F, (0.31 * i as f64 - 4.2).to_bits() as u128);
+        b.store(ptr, value, 8);
+    }
+    let offset = b.const_int(I, 64);
+    let input = b.ptr_offset(base, offset);
+    let output = b.ptr_offset(base, dst_off);
+    b.jump(header);
+
+    b.switch_to_block(header);
+    let (j_phi, j) = b.phi(I, &[(entry, zero)]);
+    let next = b.add(j, one);
+    let bytes = b.binop(Opcode::Shl, InstFlags::NONE, j, three);
+    let src = b.ptr_offset(input, bytes);
+    let x = b.load(src, F, 8);
+    b.jump(inner);
+    b.switch_to_block(inner);
+    let (k_phi, k) = b.phi(TypeId::I32, &[(header, start)]);
+    let (val_phi, val) = b.phi(F, &[(header, x)]);
+    let inc = b.add(k, step);
+    let scaled = b.binop(Opcode::FMul, InstFlags::NONE, val, half);
+    let updated = b.binop(Opcode::FAdd, InstFlags::NONE, scaled, x);
+    b.add_phi_incoming(k_phi, inner, inc);
+    b.add_phi_incoming(val_phi, inner, updated);
+    let again = b.icmp(ICmpPred::Slt, inc, limit);
+    b.branch(again, inner, latch);
+    b.switch_to_block(latch);
+    let dst = b.ptr_offset(output, bytes);
+    b.store(dst, updated, 8);
+    b.add_phi_incoming(j_phi, latch, next);
+    let more = b.icmp(ICmpPred::Slt, next, n);
+    b.branch(more, header, exit);
+    b.switch_to_block(exit);
+    let mut sum = zero;
+    for i in 0..48 {
+        let offset = b.const_int(I, i * 8);
+        let ptr = b.ptr_offset(base, offset);
+        let value = b.load(ptr, F, 8);
+        let bits = b.cast(Opcode::Bitcast, value, I);
+        sum = b.mul(sum, three);
+        sum = b.add(sum, bits);
+    }
+    b.ret(&[sum]);
+    b.finish();
+    let before = mb.finish();
+    verify_module(&before).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    let args = |n, off| [InterpValue::i64(n), InterpValue::i64(off)];
+    let after = diff_check_pass(
+        &before,
+        &FpLoops,
+        fid,
+        &args(16, 208),
+        cfg,
+        InterpConfig::default(),
+    )
+    .unwrap();
+    let f = after.defined_func(fid).unwrap();
+    assert!(has_op(f, Opcode::FMul, V));
+    assert!(has_add_const(f, 8));
+    for n in [1, 7, 8, 9, 15, 16, 17] {
+        for off in [0, 56, 64, 72, 120, 208] {
+            diff_check_module(&before, &after, fid, &args(n, off), InterpConfig::default())
+                .unwrap();
         }
     }
 }

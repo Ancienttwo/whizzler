@@ -364,7 +364,7 @@ pub enum SysReg {
     CntvctEl0,
     CntfrqEl0,
     /// Architectural/implementation-defined system register encoded directly via
-    /// `(op0, op1, CRn, CRm, op2)` (`S<op0>_<op1>_C<CRn>_C<CRm>_<op2>`, `op0 in 2..=3`).
+    /// `(op0, op1, CRn, CRm, op2)` (`S<op0>_<op1>_C<CRn>_C<CRm>_<op2>`, `op0 in 0..=3`).
     Raw {
         op0: u8,
         op1: u8,

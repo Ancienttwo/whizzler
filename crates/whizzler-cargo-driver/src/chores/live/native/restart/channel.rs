@@ -1,0 +1,466 @@
+//! The first grant releases main. An app can then exec itself once at
+//! startup, closing its control stream but retaining the owned child PID.
+use super::super::{Build, read_byte, watch};
+use std::{
+    io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::FileTypeExt,
+            net::{UnixListener, UnixStream},
+        },
+    },
+    process::Child,
+    sync::{Arc, OnceLock, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+const ATTACH: Duration = Duration::from_secs(15);
+// The owned stream must close within STARTUP. Loading a large debug
+// executable on a slow volume can take minutes *after* close-on-exec.
+const STARTUP: Duration = Duration::from_secs(90);
+const EXEC_LOAD: Duration = Duration::from_secs(5 * 60);
+
+fn disconnected(stream: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: the stream and byte remain live for this nonblocking peek.
+    // Never consume bytes intended for the publication protocol.
+    unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            std::ptr::from_mut(&mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        ) == 0
+    }
+}
+
+// A second instance of the instrumented binary knows the same build key.
+// Check the kernel's peer identity before reading any bytes from a client.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn owned(stream: &UnixStream, pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    let (level, option, mut peer) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0 as libc::pid_t);
+    #[cfg(target_os = "linux")]
+    let (level, option, mut peer) = (
+        libc::SOL_SOCKET,
+        libc::SO_PEERCRED,
+        libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        },
+    );
+    let size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    let mut len = size;
+    // SAFETY: stream is live and the target-specific buffer has exactly
+    // the type and size required by this socket option.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            level,
+            option,
+            std::ptr::from_mut(&mut peer).cast(),
+            &mut len,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let peer = peer.pid;
+    rc == 0 && len == size && u32::try_from(peer) == Ok(pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn owned(_: &UnixStream, _: u32) -> bool {
+    false
+}
+
+struct Startup {
+    listener: UnixListener,
+    until: Instant,
+    hello: Vec<u8>,
+    closed: Arc<OnceLock<Instant>>,
+}
+
+impl Startup {
+    fn path(&self) -> io::Result<std::path::PathBuf> {
+        self.listener
+            .local_addr()?
+            .as_pathname()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| io::Error::other("missing native socket path"))
+    }
+
+    // A concurrent fork can retain a descriptor until exec. Unlink the
+    // private socket before granting or publishing so even that descriptor
+    // cannot accept a new connection by name. Existing streams stay valid.
+    fn unbind(&self) -> io::Result<()> {
+        let path = self.path()?;
+        if !std::fs::symlink_metadata(&path)?.file_type().is_socket() {
+            return Err(io::Error::other("native socket was replaced"));
+        }
+        std::fs::remove_file(path)
+    }
+
+    // Timestamp close-on-exec independently of slow workspace scans. This
+    // observer cannot accept, send, grant access or extend its own deadline.
+    fn observe(&self, stream: &UnixStream) -> io::Result<()> {
+        let stream = stream.try_clone()?;
+        let closed = Arc::downgrade(&self.closed);
+        let until = self.until;
+        std::thread::Builder::new()
+            .name("native-startup".into())
+            .spawn(move || {
+                while closed.strong_count() != 0 && Instant::now() < until {
+                    if disconnected(&stream) {
+                        if let Some(closed) = closed.upgrade() {
+                            let _ = closed.set(Instant::now());
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })?;
+        Ok(())
+    }
+
+    fn loading(&mut self, stream: &UnixStream) -> bool {
+        if disconnected(stream) {
+            let _ = self.closed.set(Instant::now());
+        }
+        if let Some(&when) = self.closed.get()
+            && when < self.until
+        {
+            self.until = when + EXEC_LOAD;
+            return true;
+        }
+        false
+    }
+
+    fn check(&self, app: &mut Child, stop: &AtomicBool) -> io::Result<()> {
+        if watch::ctrl_c_seen(stop) {
+            return Err(io::Error::other("native attachment interrupted"));
+        }
+        if Instant::now() >= self.until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "native attachment timed out",
+            ));
+        }
+        if let Some(status) = app.try_wait()? {
+            return Err(io::Error::other(format!(
+                "native app exited before attachment ({status})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn accept(&self, pid: u32) -> io::Result<Option<UnixStream>> {
+        match self.listener.accept() {
+            Ok((stream, _)) => Ok(owned(&stream, pid).then_some(stream)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn wait(&self, app: &mut Child, stop: &AtomicBool) -> io::Result<UnixStream> {
+        loop {
+            self.check(app, stop)?;
+            if let Some(stream) = self.accept(app.id())? {
+                return Ok(stream);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn reconnect(
+        &self,
+        incoming: &mut Option<UnixStream>,
+        current: &mut UnixStream,
+        app: &mut Child,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
+        let stream = match incoming {
+            Some(stream) => stream,
+            None => incoming.insert(self.wait(app, stop)?),
+        };
+        if self.read_hello(stream, app, stop)? != self.hello {
+            return Err(io::Error::other("native handshake changed on exec"));
+        }
+        self.unbind()?;
+        stream.write_all(b"+")?;
+        std::mem::swap(current, stream);
+        Ok(())
+    }
+
+    fn read_hello(
+        &self,
+        stream: &mut UnixStream,
+        app: &mut Child,
+        stop: &AtomicBool,
+    ) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0; self.hello.len()];
+        let mut rest = buf.as_mut_slice();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        stream.set_nonblocking(true)?;
+        while !rest.is_empty() {
+            self.check(app, stop)?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("native handshake timed out"));
+            }
+            match stream.read(rest) {
+                Ok(0) => return Err(io::Error::other("incomplete native handshake")),
+                Ok(n) => rest = &mut rest[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        self.check(app, stop)?;
+        Ok(buf)
+    }
+}
+
+pub(in super::super) struct Channel {
+    stream: UnixStream,
+    startup: Option<Startup>,
+    expired: Option<std::path::PathBuf>,
+}
+
+impl Build {
+    pub(in super::super) fn attach(
+        &mut self,
+        listener: UnixListener,
+        app: &mut Child,
+        stop: &AtomicBool,
+    ) -> io::Result<Channel> {
+        let greeting = format!("{} {}\n", self.key, app.id());
+        let mut startup = Startup {
+            listener,
+            until: Instant::now() + ATTACH,
+            hello: vec![0; greeting.len() + self.layout.static_count],
+            closed: Arc::default(),
+        };
+        let mut stream = startup.wait(app, stop)?;
+        startup.hello = startup.read_hello(&mut stream, app, stop)?;
+        let mask = startup
+            .hello
+            .strip_prefix(greeting.as_bytes())
+            .ok_or_else(|| io::Error::other("invalid native handshake"))?;
+        self.layout.identify_counters(mask)?;
+        Ok(Channel {
+            stream,
+            startup: Some(startup),
+            expired: None,
+        })
+    }
+}
+
+impl Channel {
+    pub fn release(&mut self) -> io::Result<()> {
+        if let Some(startup) = &mut self.startup {
+            startup.until = Instant::now() + STARTUP;
+            startup.observe(&self.stream)?;
+        }
+        self.stream.write_all(b"+")
+    }
+
+    pub fn finish(&mut self, commit: bool) -> io::Result<u8> {
+        // Never let a new copy of the original host impersonate a live
+        // generation, even after undo. A lost commit cannot be replayed.
+        if commit {
+            if let Some(startup) = self.startup.take() {
+                startup.unbind()?;
+            }
+            if let Some(path) = self.expired.take() {
+                std::fs::remove_file(path)?;
+            }
+        }
+        self.stream
+            .write_all(if commit { b"+\n" } else { b"-\n" })?;
+        read_byte(&mut self.stream)
+    }
+
+    // A late copy must never attach. If this host is still unpatched,
+    // allow only its exact greeting to continue without reload support.
+    // The controller revokes this fallback before sending any commit.
+    fn expire(&mut self, startup: &Startup) -> io::Result<()> {
+        let path = startup.path()?.with_file_name("expired");
+        std::fs::File::create_new(&path)?.write_all(&startup.hello)?;
+        self.expired = Some(path);
+        startup.unbind()
+    }
+
+    pub fn poll(&mut self, app: &mut Child, stop: &AtomicBool) -> io::Result<bool> {
+        let Some(mut startup) = self.startup.take() else {
+            if self.expired.is_some() && disconnected(&self.stream) {
+                return Err(io::Error::other("native startup re-exec window expired"));
+            }
+            return Ok(false);
+        };
+        let mut incoming = startup.accept(app.id())?;
+        if !startup.loading(&self.stream) {
+            if Instant::now() >= startup.until {
+                self.expire(&startup)?;
+            } else {
+                self.startup = Some(startup);
+            }
+            return Ok(false);
+        }
+        // Avoid competing with the system loader for disk bandwidth. Stay
+        // responsive to interrupts and follow the exact child as it loads.
+        match startup.reconnect(&mut incoming, &mut self.stream, app, stop) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                // Keep the incoming socket open until an expired host can
+                // see its timeout marker on return from the grant read.
+                if e.kind() == io::ErrorKind::TimedOut && Instant::now() >= startup.until {
+                    self.expire(&startup)?;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn stage(&mut self, message: &str, app: &mut Child, stop: &AtomicBool) -> io::Result<u8> {
+        let send = |stream: &mut UnixStream| {
+            writeln!(stream, "{message}")?;
+            read_byte(stream)
+        };
+        match send(&mut self.stream) {
+            // Exec can race compilation or the very first stage request. A
+            // stage has no publication effect and can be retried exactly once.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                if self.poll(app, stop)? {
+                    send(&mut self.stream)
+                } else {
+                    Err(e)
+                }
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::session::mint_token_hex;
+    use std::path::Path;
+
+    #[test]
+    fn close_during_a_slow_scan_is_timed_from_the_owned_stream() {
+        let path = Path::new("/tmp").join(format!("wz-exec-{}", mint_token_hex()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let mut startup = Startup {
+            listener,
+            until: Instant::now() + STARTUP,
+            hello: vec![],
+            closed: Arc::default(),
+        };
+        startup.observe(&stream).unwrap();
+        assert!(!startup.loading(&stream));
+        drop(peer);
+        // No watcher poll while the scan runs. The independent observer
+        // must record EOF before the first poll after the deadline.
+        let limit = Instant::now() + Duration::from_secs(5);
+        while startup.closed.get().is_none() {
+            assert!(Instant::now() < limit, "missed close-on-exec");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let closed = *startup.closed.get().unwrap();
+        startup.until = closed + Duration::from_nanos(1);
+        assert!(Instant::now() > startup.until);
+        assert!(startup.loading(&stream));
+        assert_eq!(startup.until, closed + EXEC_LOAD);
+        // A close at or after the cutoff cannot start a new window.
+        startup.until = closed;
+        assert!(!startup.loading(&stream));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn expiry_allows_only_the_unpatched_original_and_commit_revokes_it() {
+        let dir = Path::new("/tmp").join(format!("wz-expiry-{}", mint_token_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("control");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut app = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let hello = format!("key {}\n\x01\x00", app.id()).into_bytes();
+        let mut channel = Channel {
+            stream,
+            startup: Some(Startup {
+                listener,
+                until: Instant::now(),
+                hello: hello.clone(),
+                closed: Arc::default(),
+            }),
+            expired: None,
+        };
+        assert!(!channel.poll(&mut app, &AtomicBool::new(false)).unwrap());
+        assert!(UnixStream::connect(&path).is_err());
+        let marker = dir.join("expired");
+        assert_eq!(std::fs::read(&marker).unwrap(), hello);
+        peer.write_all(b"..").unwrap();
+        assert_eq!(channel.finish(false).unwrap(), b'.');
+        assert!(marker.exists());
+        assert_eq!(channel.finish(true).unwrap(), b'.');
+        assert!(!marker.exists());
+        assert!(app.wait().unwrap().success());
+        assert!(!path.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_kernel_peer_can_attach_and_publication_closes_the_listener() {
+        let path = Path::new("/tmp").join(format!("wz-peer-{}", mint_token_hex()));
+        let listener = UnixListener::bind(&path).unwrap();
+        // Model a concurrent fork holding the listener until exec. The name
+        // must become unreachable even while the extra descriptor is live.
+        let inherited = listener.try_clone().unwrap();
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut channel = Channel {
+            stream,
+            startup: Some(Startup {
+                listener,
+                until: Instant::now() + STARTUP,
+                hello: vec![],
+                closed: Arc::default(),
+            }),
+            expired: None,
+        };
+        let startup = channel.startup.as_ref().unwrap();
+        let pid = std::process::id();
+        // A claimed PID alone must never authorize even a well-formed peer.
+        let mut stranger = UnixStream::connect(&path).unwrap();
+        writeln!(stranger, "key {}", pid + 1).unwrap();
+        assert!(startup.accept(pid + 1).unwrap().is_none());
+        let _client = UnixStream::connect(&path).unwrap();
+        assert!(startup.accept(pid).unwrap().is_some());
+
+        peer.write_all(b"..").unwrap();
+        assert_eq!(channel.finish(false).unwrap(), b'.');
+        assert!(channel.startup.is_some());
+        assert_eq!(channel.finish(true).unwrap(), b'.');
+        assert!(channel.startup.is_none());
+        assert!(UnixStream::connect(&path).is_err());
+        assert!(!path.exists());
+        drop(inherited);
+    }
+}

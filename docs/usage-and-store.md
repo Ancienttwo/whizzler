@@ -146,7 +146,8 @@ Upgrading from an older whizzler: the new binary never reads or deletes the prev
 
 Run `whizzler live --native` in a trusted Cargo project on macOS or Linux.
 Select one binary with `-p PACKAGE` and `--bin NAME` when needed. The command
-also accepts `--offline`, `--debounce` (150 ms by default) and app arguments
+also accepts Cargo features (`--features` or `-F`), `--offline`,
+`--debounce` (150 ms by default) and app arguments
 after `--`. For example, `whizzler live --native -p editor --bin editor -- notes.txt`
 opens the document once. Save a compatible Rust edit and trigger the action
 again in the same app. Startup code and already rendered views don't rerun.
@@ -155,17 +156,98 @@ Whizzler uses Cargo and the selected Rust toolchain to prepare a private
 development build. It inserts dispatch code into the binary and reachable
 local libraries. The original project needs no dependency, annotation,
 configuration, or registration call. Its sources, manifest, lockfile and
-build directory stay in place. Each candidate goes through Cargo checking
-and a separate native library build. The driver rechecks the workspace
-before activation. The running process switches the entire set of function
-entries together. The normal build and release profiles have no live runtime.
+build directory stay in place. For an edit, Cargo checks the complete app
+before Whizzler builds the replacement libraries. The driver rechecks the
+workspace before activation. The running process switches the affected
+entries together. Restoring the launch sources selects the original code.
+The normal build and release profiles have no live runtime.
+
+The private build keeps Cargo's dependency artifacts and a separate rustc
+incremental directory per replacement crate and output kind. Repeated saves
+can reuse object files within a changed crate and whole libraries from
+unchanged neighbors. Whizzler checks the selected features, compiler inputs
+and dependency artifacts, including files read by build scripts. Reuse ends
+when the session ends. For an independent edit such as changing a formatting
+expression that calls a registry dependency, Whizzler can build just the
+edited entries with their original imports. Unrelated macros elsewhere in
+the workspace then stay out of the replacement.
 
 | Edit or action | Behavior |
 | --- | --- |
 | Change the body of a supported free function | Calls through its original entry, including a saved function pointer, pick up the implementation on the next invocation. A closure saved in the app keeps its captures. |
 | Edit several local crates or add a private helper used by an edited body | All replacements must compile and load together. A later edit to a dependency also rebuilds prior replacements that use it. |
+| Change a method, generic helper or private result behind an unchanged entry | Whizzler rebuilds the affected callers together when it can account for every use. A saved callback to the outer entry stays valid. |
+| Read or update an existing static `AtomicUsize` | The app, saved callbacks and replacements share the original counter. Undo restores code and keeps the current value. |
 | Suspend a task, save and resume on another thread | An instrumented async function keeps the generation from its first poll through completion or cancellation. Fresh tasks see the new code. Synchronous calls nested inside an instrumented call share its version. |
-| Break compilation, change a signature or layout, or depend on unavailable host state | Whizzler reports the rejection. The app continues using the last accepted code. Repair the edit to continue, or undo to restore the launch version. Restart manually for structural changes. |
+| Break compilation | The last working version keeps running. Fix the source or undo to retry. |
+| Change the entry's signature, add a dependency or edit startup code | Whizzler explains why it kept the current version and prepares a fresh executable in the background. A successful build offers a restart. |
+
+**Approving a restart**
+
+Keep working while the replacement builds. When Whizzler prints `Ready`,
+save any in-memory work you want to keep. Run the exact printed command
+in a second terminal within five minutes.
+
+```sh
+whizzler live --native --restart <ticket>
+```
+
+The ticket applies once to that build and session. A newer save or undo
+invalidates it. The running app keeps its standard input. An approved
+restart starts a new process with the same arguments, so unsaved state
+can be lost. The watcher stays attached for subsequent saves.
+
+Some apps execute their own binary again during startup. Whizzler allows
+one reconnect under the same process ID before the first live change.
+The original connection must close within 90 seconds of launch. The app
+then has up to five minutes to finish loading. If Whizzler reports that
+reload is unavailable after a startup timeout, save your work before
+starting another session.
+
+For example, if the local dependency `labels` already exposes a counter and
+a formatter, an edited body can use both directly.
+
+```rust
+fn title(name: &str) -> String {
+    use std::sync::atomic::Ordering;
+    let previous = labels::CALLS.fetch_add(1, Ordering::Relaxed);
+    format!("{} {}", previous + 1, labels::decorate(name))
+}
+```
+
+Whizzler binds each loaded library to the original counter before switching
+functions. A suspended task keeps its original code and sees the current
+counter when it resumes. A rejected save leaves the previous code active.
+
+**A narrow case for changing live data**
+
+Whizzler can also recognize a private, single-field record owned by a
+binary with simple reads and updates. For example, in the
+[conversion fixture](../crates/whizzler-cargo-driver/tests/native_live/conversion.rs)
+changing `value: u32` to `value: u64` preserves the count.
+
+```rust
+struct Count { value: u32 }
+static COUNT: std::sync::Mutex<Count> = std::sync::Mutex::new(Count { value: 10 });
+
+fn add() -> u64 {
+    let mut count = COUNT.lock().unwrap();
+    count.value += 1;
+    u64::from(count.value)
+}
+```
+
+This proof covers one private record declared in a binary root with no
+submodules. The initializer must be a literal. Each accessor must be a
+private synchronous `fn() -> u64` that reads the field through
+`lock().unwrap()`, optionally assigning or adding an integer literal.
+The rest of the workspace can contain other crates.
+
+The host must account for every use and have exclusive access at the
+switch. A pending action holding any old version prevents conversion.
+Undo keeps writes made after the edit. If the current count exceeds
+`u32::MAX`, undo leaves the wider version active. Arbitrary structs, shared locks and escaped
+references are outside this conversion.
 
 **Current limits**
 
@@ -176,28 +258,45 @@ entries together. The normal build and release profiles have no live runtime.
   `&T` are copied by value. Pointer identity and spare capacity of those
   copies are outside the contract. Mutable references and application
   objects stay in the host. Replacement futures must be `Send`.
-- The replacement must compile with the standard library and extracted
-  local functions. Discovery follows ordinary `mod` declarations. The
+- Replacements can call extracted local functions and use Rust libraries
+  from a package registry that Cargo already built for this target. Whizzler
+  uses the dependency names and compiled artifacts from that build. Use
+  registry dependencies for stateless work such as formatting. Their own
+  globals can be separate in each library. New dependencies, procedural
+  macros and extra native link inputs can require a restart.
+- Shared counters must be immutable `static` declarations of `AtomicUsize`
+  in the app or its local libraries. Use ordinary shared atomic operations
+  such as `load` and `fetch_add`. The replacement uses a view of the original
+  storage. Changing the declaration or initializer requires a restart.
+  Other statics, locks and thread-local values stay in the host.
+- Discovery follows ordinary `mod` declarations. The
   entry point, methods, generic or macro-generated functions, conditionally
-  declared items, external libraries and data declarations aren't reloadable
-  entries. Imports or calls that require those definitions can prevent an
-  isolated build. Host statics are never cloned into replacement code.
-- Only a prepared function or task pins a version. Separate top-level calls
-  can see different saves. A long-lived instrumented task can hold an older
-  version indefinitely. Calls made inside a native replacement stay with
-  that image. A saved callback in the host works through the original entry.
-- This mode expects ordinary workspace-local sources, up to 128 MiB and
-  65,536 entries, without symlinks or special files. It skips Git metadata
-  and the root `target` directory. Changes to other inputs, including
-  work files written by the app inside the workspace, may require a restart.
-  Build scripts and compile-time paths see a temporary copy. Native reload
-  needs a host build with unwinding enabled.
+  declared items, registry libraries and data declarations aren't standalone
+  reloadable entries. For example, a saved `fn(u32) -> String` can pick up
+  changes to a private calculation using a generic type and an inherent
+  method. A saved pointer directly to the changed generic function, an
+  ambiguous caller or an instance of the changed type held by the host can
+  prevent that update. Host statics stay in the original process.
+- Version pinning starts at an instrumented action. Nested calls, polls,
+  cancellation and recognized worker submissions keep that action's
+  version. Separate top-level calls can see different saves. A long-lived
+  task can hold an older version indefinitely. Arbitrary executors and
+  queue implementations may establish separate actions. A saved callback
+  in the host works through the original entry.
+- The private workspace streams and verifies inputs on disk, including
+  generated assets and executable scripts. The limits are 16 GiB and
+  524,288 entries. Keep symbolic links inside the workspace and avoid
+  cycles and special files. Git metadata and Cargo build output are
+  excluded. Changes to other inputs, including files written by the app
+  inside the workspace, may require a restart. Build scripts and compile-time
+  paths see a temporary copy. Native reload needs a host build with
+  unwinding enabled.
 - Native code runs with the app's privileges. Passing the build checks
   cannot prevent logic errors, panics, aborts or side effects in the new
-  code. There is no process restart, state migration or rollback of those
-  effects. To protect pending work the host keeps loaded images until
-  exit. After 128 batches or 512 MiB of library files, further loads
-  require a manual restart. A partially loaded batch counts toward the limit.
+  code. Undo cannot reverse those effects. To protect pending work the
+  host keeps loaded images until exit. After 128 batches or 512 MiB
+  of library files, further loads require an approved restart.
+  A partially loaded batch counts toward the limit.
 
 The [native integration test](../crates/whizzler-cargo-driver/tests/native_live.rs)
 creates a two-package workspace with a [plain Rust binary](../crates/whizzler-cargo-driver/tests/native_live/notebook.rs).
@@ -206,7 +305,13 @@ reload, invalid edits, recovery and undo. It saves a callback, wakes a
 pending task on another thread, and checks that cancellation releases
 its saved waker. A second test holds a build open while another save
 arrives and verifies that the superseded code never reaches the callback.
-Run both with
+The [caller tests](../crates/whizzler-cargo-driver/tests/native_live/broad.rs)
+exercise binary and library changes. The [incremental tests](../crates/whizzler-cargo-driver/tests/native_live/reuse.rs)
+check object reuse and invalidate changed inputs even when timestamps match.
+The [action tests](../crates/whizzler-cargo-driver/tests/native_live/actions.rs)
+cover callbacks and worker handoffs. The [restart tests](../crates/whizzler-cargo-driver/tests/native_live/restart.rs)
+exercise explicit approval, canceled builds and startup reattachment.
+Run the native suite with
 `cargo test --locked -p whizzler-conductor --test native_live -- --nocapture`.
 
 ### In-process hot reload

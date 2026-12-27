@@ -433,10 +433,7 @@ pub fn dev_dylib_eligible_for_build(inputs: &DevDylibBuildInputs<'_>) -> bool {
     // Native Linux glibc or macOS only (never Windows, musl, wasm, or cross-compilation).
     let native_os_ok =
         inputs.host.contains("-apple-darwin") || inputs.host.ends_with("-unknown-linux-gnu");
-    if !native_os_ok || inputs.targets.iter().any(|t| t != inputs.host) {
-        return false;
-    }
-    true
+    native_os_ok && inputs.targets.iter().all(|target| target == inputs.host)
 }
 
 /// Per-unit fail-closed check for third-party registry `-O0` dev-dylib linking:

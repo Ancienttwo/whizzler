@@ -4,6 +4,66 @@
 use super::*;
 
 impl Lower<'_> {
+    pub(crate) fn plan_vec_select(&mut self, bb: BlockId, inst: &Inst) {
+        if let Some((_, fvs)) = self.match_vec_abs(bb, inst) {
+            for fv in fvs.into_iter().flatten() {
+                self.fused[fv.index()] = true;
+            }
+        } else if let Some((_, _, _, fvs)) = self.match_vec_select_abd(bb, inst) {
+            for fv in fvs.into_iter().flatten() {
+                self.fused[fv.index()] = true;
+            }
+        } else if let Some((mask, _, _, _)) = self.match_vec_minmax(bb, inst)
+            && self.uses[mask.index()] == 1
+            && self.in_block(mask, bb)
+        {
+            self.fused[mask.index()] = true;
+        }
+    }
+
+    // Adding the even and odd lanes of two packed pairs is exactly FADDP.
+    // The two source shuffles must agree on both input order and lane order.
+    pub(crate) fn pairwise_add_inputs(
+        &self,
+        bb: BlockId,
+        inst: &Inst,
+    ) -> Option<(ValueId, ValueId, ValueId, ValueId)> {
+        let &[a, b] = self.f.inst_raw_operands(inst) else {
+            return None;
+        };
+        let (a, b) = (ValueId::new(a), ValueId::new(b));
+        let shuffle = |v: ValueId, expected: [u8; 2]| {
+            if self.use_count(v) != 1 || !self.in_block(v, bb) {
+                return None;
+            }
+            let s = self.def_inst(v)?;
+            if s.op != Opcode::VecShuffle
+                || self.f.aux_shuffles.get(s.aux as usize)?.as_slice() != expected
+            {
+                return None;
+            }
+            let &[x, y] = self.f.inst_raw_operands(s) else {
+                return None;
+            };
+            Some((ValueId::new(x), ValueId::new(y)))
+        };
+        let (x, y) = shuffle(a, [0, 2])?;
+        (shuffle(b, [1, 3])? == (x, y)).then_some((x, y, a, b))
+    }
+
+    pub(crate) fn lower_pairwise_add(&mut self, res: ValueId) -> Result<bool, CodegenError> {
+        let Some((x, y, _, _)) = self
+            .def_inst(res)
+            .and_then(|i| self.pairwise_add_inputs(self.cur_ir(), i))
+        else {
+            return Ok(false);
+        };
+        let (a, b) = (self.reg(x)?, self.reg(y)?);
+        let out = self.vbin(VecBinOp::Faddp, VArr::D2, a, b);
+        self.set(res, vec![out]);
+        Ok(true)
+    }
+
     /// Matches `VecSelect(ICmp(Ugt|Uge|Ult|Ule|Sgt|Sge|Slt|Sle, x, y), Sub(x, y), Sub(y, x))`
     /// -> NEON `uabd`/`sabd`.
     pub(crate) fn match_vec_select_abd(
@@ -1616,8 +1676,8 @@ impl Lower<'_> {
         let rbase = self.reg(plan.base_ptr)?;
         let n = usize::from(plan.n);
         let mut pairs = Vec::with_capacity(n);
-        for k in 0..n {
-            let rv = self.reg(plan.fields[k])?;
+        for (k, &field) in plan.fields[..n].iter().enumerate() {
+            let rv = self.reg(field)?;
             pairs.push((rv, pv(VEC_STRUCT_BASE + k as u8)));
         }
         let deduped = self.dedup_fixed(pairs);

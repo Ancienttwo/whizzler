@@ -257,12 +257,12 @@ fn linked_record(info: &[u8], slot: &TextSlot, base: u64) -> Option<(u32, u32, u
         let (address, encoding) = page_encoding(info, page, first, start, end)?;
         let descriptors =
             info.get(word(rows, prev + 8)? as usize..word(rows, prev + 20)? as usize)?;
-        if descriptors.len() % 8 != 0 {
+        let (descriptors, []) = descriptors.as_chunks::<8>() else {
             return None;
-        }
+        };
         let mut matching = descriptors
-            .chunks_exact(8)
-            .filter(|r| word(r, 0).is_some_and(|v| (address..end).contains(&v)));
+            .iter()
+            .filter(|&r| word(r, 0).is_some_and(|v| (address..end).contains(&v)));
         // The linker coalesces adjacent ordinary rows with identical encodings.
         // A cleanup is function-relative, so it always needs its own exact row.
         if plain_frame(encoding) {
@@ -558,6 +558,7 @@ mod tests {
             (0, 2),
             (20, u32::MAX),
             (24, u32::MAX),
+            (56, 69), // One complete LSDA descriptor and one trailing byte.
             (60, 0x111),
             (PAGE, 4),
             (PAGE + 16, (2 << 24) | 0x10),

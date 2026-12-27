@@ -14,6 +14,8 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
+#[path = "sink_cold_args.rs"]
+mod cold_args;
 #[path = "sink_remat.rs"]
 mod sink_remat;
 
@@ -29,7 +31,7 @@ impl FunctionPass for SinkColdDefsPass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         opt_cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -147,12 +149,7 @@ impl FunctionPass for SinkColdDefsPass {
         let want_post_inc =
             matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive) && has_ptr_offset;
         let want_gpr_sched = matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive);
-        if !want_addr_sink
-            && !want_exit_sink
-            && !want_cond_pure
-            && !want_post_inc
-            && !want_gpr_sched
-        {
+        if !(want_addr_sink || want_exit_sink || want_cond_pure || want_post_inc || want_gpr_sched) {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -168,6 +165,9 @@ impl FunctionPass for SinkColdDefsPass {
                         break;
                     }
                     any_changed = true;
+                }
+                if has_cold_block {
+                    any_changed |= cold_args::sink(func, module, opt_cfg, loops);
                 }
             }
 

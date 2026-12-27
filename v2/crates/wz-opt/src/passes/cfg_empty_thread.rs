@@ -414,7 +414,7 @@ pub(crate) fn thread_empty_jump_targets(
     // Identify all single-instruction `Jump(dst)` blocks (excluding entry block 0).
     let mut direct_jump: Vec<Option<BlockId>> = vec![None; n];
     direct_jump[first_bi] = Some(first_dst);
-    for bi in (first_bi + 1)..n {
+    for (bi, target) in direct_jump.iter_mut().enumerate().skip(first_bi + 1) {
         let blk = &func.blocks[bi];
         if blk.first_inst.is_valid() && blk.first_inst == blk.last_inst {
             let inst = &func.insts[blk.first_inst.index()];
@@ -423,7 +423,7 @@ pub(crate) fn thread_empty_jump_targets(
             {
                 let dst = BlockId::new(raw_dst);
                 if dst.index() < n && dst.index() != bi {
-                    direct_jump[bi] = Some(dst);
+                    *target = Some(dst);
                 }
             }
         }

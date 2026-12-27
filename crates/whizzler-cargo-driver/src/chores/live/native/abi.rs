@@ -1,9 +1,11 @@
 //! Shared by the two temporary builds. All Rust objects stay with their
-//! allocating image. Only byte spans, opaque handles and C functions cross.
+//! allocating image. The counter binder borrows only the storage of
+//! process-lifetime atomic words, never a Rust object or its ownership.
 
 use std::ffi::c_void;
 
 pub type Start = unsafe extern "C" fn(*const u8, usize) -> Task;
+pub type Bind = unsafe extern "C" fn(*const *mut usize, usize) -> bool;
 
 #[repr(C)]
 pub struct Task {
@@ -45,7 +47,9 @@ macro_rules! numbers {
         }
     })+ };
 }
-numbers!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+numbers!(
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
+);
 impl Value for bool {
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(*self));

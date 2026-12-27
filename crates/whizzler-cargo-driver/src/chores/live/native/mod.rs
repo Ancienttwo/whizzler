@@ -4,6 +4,7 @@
 mod bridge;
 mod build;
 mod recipe;
+mod restart;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -12,20 +13,20 @@ mod tree;
 use super::{Ctx, Matches, RunCode, watch};
 use crate::toolfacts::cargo_layout::{LAYOUT_PROBE_SPAN, cargo_metadata};
 use build::Build;
+use restart::Restarts;
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read},
     os::unix::{
         fs::DirBuilderExt,
         net::{UnixListener, UnixStream},
-        process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Child,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
-use tree::{Files, snapshot};
+use tree::{Files, Workspace};
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -39,6 +40,7 @@ struct Options {
     pkg: Option<String>,
     bin: Option<String>,
     offline: bool,
+    features: Vec<String>,
 }
 fn options(m: &Matches) -> io::Result<Options> {
     let mut opts = Options::default();
@@ -47,16 +49,17 @@ fn options(m: &Matches) -> io::Result<Options> {
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg.as_ref(), None), |(f, v)| (f, Some(v.to_string())));
+        if flag == "--offline" && inline.is_none() {
+            opts.offline = true;
+            continue;
+        }
         let dst = match flag {
-            "--bin" => &mut opts.bin,
-            "-p" | "--package" => &mut opts.pkg,
-            "--offline" if inline.is_none() => {
-                opts.offline = true;
-                continue;
-            }
+            "--bin" => Some(&mut opts.bin),
+            "-p" | "--package" => Some(&mut opts.pkg),
+            "--features" | "-F" => None,
             _ => {
                 return Err(io::Error::other(format!(
-                    "unsupported native option {arg}. Use --bin, -p, --offline or -- before app arguments"
+                    "unsupported native option {arg}. Use --bin, -p, --features, --offline or -- before app arguments"
                 )));
             }
         };
@@ -64,14 +67,21 @@ fn options(m: &Matches) -> io::Result<Options> {
             .or_else(|| args.next().map(|v| v.into_owned()))
             .filter(|v| !v.is_empty() && !v.starts_with('-'))
             .ok_or_else(|| io::Error::other(format!("expected a name after {flag}")))?;
-        if dst.replace(value).is_some() {
-            return Err(io::Error::other("select only one native app"));
+        if let Some(dst) = dst {
+            if dst.replace(value).is_some() {
+                return Err(io::Error::other("select only one native app"));
+            }
+        } else {
+            opts.features.push(value);
         }
     }
     Ok(opts)
 }
 
 pub(super) fn run(ctx: &Ctx, m: &Matches, debounce: Duration) -> RunCode {
+    if let Some(ticket) = m.text("--restart") {
+        return restart::approve(ctx, ticket);
+    }
     if !cfg!(any(target_os = "linux", target_os = "macos"))
         || std::env::var_os("CARGO_BUILD_TARGET").is_some()
     {
@@ -109,42 +119,54 @@ fn launch(ctx: &Ctx, m: &Matches, opts: Options, debounce: Duration) -> io::Resu
     )
     .canonicalize()?;
     let cwd = ctx.cwd.canonicalize()?;
-    let relative = cwd.strip_prefix(&workspace).map_err(io::Error::other)?;
-    let dir = Path::new("/tmp").join(format!("wz-native-{}", crate::session::mint_token_hex()));
+    let relative = cwd
+        .strip_prefix(&workspace)
+        .map_err(io::Error::other)?
+        .to_owned();
+    // Keep large private Cargo builds on the selected temporary volume. Leave
+    // space for the Unix socket address and never watch our own staging tree.
+    let name = format!("wz-native-{}", crate::session::mint_token_hex());
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .ok()
+        .filter(|dir| !dir.starts_with(&workspace))
+        .map(|dir| dir.join(&name))
+        .filter(|dir| dir.join("a/control").as_os_str().len() < 104)
+        .unwrap_or_else(|| Path::new("/tmp").join(name));
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let scratch = Scratch(dir.canonicalize()?);
     let temp = &scratch.0;
-    let listener = UnixListener::bind(temp.join("control"))?;
+    let active = temp.join("a");
+    fs::create_dir(&active)?;
+    let listener = UnixListener::bind(active.join("control"))?;
     listener.set_nonblocking(true)?;
-    let base = snapshot(&workspace)?;
+    let inputs = Workspace::new(
+        &workspace,
+        meta["target_directory"].as_str().map(Path::new),
+        &meta,
+    )?;
+    let base = inputs.snapshot()?;
     ctx.voice
         .status("Preparing", "temporary native development build");
-    let (build, exe) = Build::prepare(
-        ctx,
-        temp,
-        &base,
-        relative,
-        opts.pkg.as_deref(),
-        opts.bin.as_deref(),
-        opts.offline,
-    )?;
+    let prepared = Build::prepare(ctx, &active, &base, &relative, &opts, stop);
     if watch::ctrl_c_seen(stop) {
         return Ok(RunCode::OK);
     }
-    let mut app = Command::new(exe)
-        .current_dir(&ctx.cwd)
-        .args(&m.after_dashes)
-        .process_group(0)
-        .spawn()?;
+    let (build, exe) = prepared?;
+    let mut app = restart::spawn(ctx, &exe, &m.after_dashes)?;
     let session = Session {
         ctx,
         stop,
         debounce,
         workspace,
+        inputs,
         base,
         build,
     };
-    let result = session.follow(listener, &mut app);
+    let result = std::thread::scope(|scope| {
+        let mut restarts = Restarts::new(scope, ctx, &relative, &opts, temp, &m.after_dashes)?;
+        session.follow(listener, &mut app, &mut restarts)
+    });
     match result {
         Ok(Some(exit)) => Ok(exit),
         Ok(None) => {
@@ -152,6 +174,13 @@ fn launch(ctx: &Ctx, m: &Matches, opts: Options, debounce: Duration) -> io::Resu
             Ok(RunCode::OK)
         }
         Err(e) => {
+            if let Some(status) = app.try_wait()? {
+                return Ok(RunCode::from_child_exit(status));
+            }
+            if watch::ctrl_c_seen(stop) {
+                watch::end_group(app);
+                return Ok(RunCode::OK);
+            }
             // Do not discard user state even when the live control path fails.
             ctx.voice.warn(
                 &format!("native channel failed ({e}), app still running"),
@@ -176,6 +205,7 @@ struct Session<'a> {
     stop: &'a AtomicBool,
     debounce: Duration,
     workspace: PathBuf,
+    inputs: Workspace,
     base: Files,
     build: Build,
 }
@@ -187,33 +217,7 @@ fn read_byte(stream: &mut UnixStream) -> io::Result<u8> {
 }
 
 impl Session<'_> {
-    fn follow(&self, listener: UnixListener, app: &mut Child) -> io::Result<Option<RunCode>> {
-        let pid = app.id();
-        let mut channel = loop {
-            if watch::ctrl_c_seen(self.stop) {
-                return Ok(None);
-            }
-            if let Some(status) = app.try_wait()? {
-                return Ok(Some(RunCode::from_child_exit(status)));
-            }
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-                    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-                    let mut hello = String::new();
-                    BufReader::new((&mut stream).take(128)).read_line(&mut hello)?;
-                    if hello == format!("{} {pid}\n", self.build.key) {
-                        break stream;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        drop(listener);
+    fn attached(&self, pid: u32) {
         self.ctx.voice.status(
             "Attached",
             &format!(
@@ -222,6 +226,17 @@ impl Session<'_> {
                 self.workspace.display()
             ),
         );
+    }
+    fn follow(
+        mut self,
+        listener: UnixListener,
+        app: &mut Child,
+        restarts: &mut Restarts<'_>,
+    ) -> io::Result<Option<RunCode>> {
+        let mut pid = app.id();
+        let mut channel = self.build.attach(listener, app, self.stop)?;
+        channel.release()?;
+        self.attached(pid);
         let mut seen = self.base.clone();
         let mut changed = None;
         let mut revision = 0;
@@ -229,9 +244,10 @@ impl Session<'_> {
         let mut patched = false;
         let mut bytes = 0u64;
         let mut pause = Duration::from_millis(20);
-        let mut unreadable = false;
+        let mut scan_errors = tree::ScanErrors::default();
         let mut last_index = None;
         let mut verified = Instant::now();
+        let mut check_interval = Duration::from_secs(if self.base.len() > 4096 { 30 } else { 2 });
         loop {
             if watch::ctrl_c_seen(self.stop) {
                 return Ok(None);
@@ -240,14 +256,19 @@ impl Session<'_> {
                 return Ok(Some(RunCode::from_child_exit(status)));
             }
             std::thread::sleep(pause);
+            if channel.poll(app, self.stop)? {
+                // Start the new host's first scan on the next watch tick,
+                // just as after the first attachment or an approved restart.
+                continue;
+            }
             let scan = Instant::now();
-            let sampled = tree::index(&self.workspace).and_then(|index| {
-                if last_index.as_ref() == Some(&index)
-                    && verified.elapsed() < Duration::from_secs(2)
-                {
+            let mut resaved = false;
+            let sampled = self.inputs.index().and_then(|index| {
+                if last_index.as_ref() == Some(&index) && verified.elapsed() < check_interval {
                     return Ok(None);
                 }
-                let files = index.read(&self.workspace)?;
+                resaved = last_index.as_ref().is_some_and(|old| old != &index);
+                let files = index.read()?;
                 verified = Instant::now();
                 last_index = Some(index);
                 Ok(Some(files))
@@ -256,21 +277,51 @@ impl Session<'_> {
                 (scan.elapsed() * 8).clamp(Duration::from_millis(20), Duration::from_millis(300));
             match sampled {
                 Ok(now) => {
-                    unreadable = false;
+                    scan_errors = tree::ScanErrors::default();
                     if let Some(now) = now
-                        && now != seen
+                        && (now != seen || (resaved && restarts.pending()))
                     {
+                        restarts.discard();
                         seen = now;
                         changed = Some(Instant::now());
                     }
                 }
                 Err(e) => {
-                    if !unreadable {
-                        self.reject(e);
-                        unreadable = true
+                    if restarts.pending() {
+                        changed = Some(Instant::now());
                     }
+                    restarts.discard();
+                    // Revoke approvals and force a full scan even when a
+                    // racing save gets one tick to settle before we warn.
                     last_index = None;
+                    if scan_errors.should_report(&e) {
+                        self.reject(e);
+                    }
                     continue;
+                }
+            }
+            match restarts.poll(&self, app, &seen, revision) {
+                Ok(Some(next)) => {
+                    (self.build, channel) = next.install(app)?;
+                    self.base = seen.clone();
+                    pid = app.id();
+                    self.attached(pid);
+                    patched = false;
+                    loaded = 0;
+                    bytes = 0;
+                    last_index = None;
+                    check_interval =
+                        Duration::from_secs(if self.base.len() > 4096 { 30 } else { 2 });
+                    continue;
+                }
+                Ok(None) => (),
+                Err(e) => {
+                    restarts.discard();
+                    last_index = None;
+                    self.ctx.voice.warn(
+                        &format!("no restart for native revision {revision} ({e})"),
+                        None,
+                    );
                 }
             }
             let Some(start) = changed.filter(|t| t.elapsed() >= self.debounce) else {
@@ -295,7 +346,10 @@ impl Session<'_> {
             let candidate = match result {
                 Ok(x) => x,
                 Err(e) => {
-                    self.reject(e);
+                    self.reject(&e);
+                    if e.kind() != io::ErrorKind::InvalidData {
+                        restarts.prepare(&self, revision);
+                    }
                     continue;
                 }
             };
@@ -309,6 +363,7 @@ impl Session<'_> {
             if size != 0 {
                 if loaded >= 128 || bytes + size > 512 * 1024 * 1024 {
                     self.reject("native image limit reached. Restart to release retained code");
+                    restarts.prepare(&self, revision);
                     continue;
                 }
                 // Even a rejected batch can have loaded libraries and
@@ -316,19 +371,28 @@ impl Session<'_> {
                 loaded += 1;
                 bytes += size;
             }
-            writeln!(channel, "{}", candidate.message)?;
-            match read_byte(&mut channel)? {
+            match channel.stage(&candidate.message, app, self.stop)? {
                 b'!' => {
                     self.reject("could not load every native entry");
+                    restarts.prepare(&self, revision);
                     continue;
                 }
                 b'?' => (),
                 _ => return Err(io::Error::other("unexpected response from host")),
             }
             let commit = !watch::ctrl_c_seen(self.stop) && self.current(&seen);
-            channel.write_all(if commit { b"+\n" } else { b"-\n" })?;
-            if read_byte(&mut channel)? != b'.' {
-                return Err(io::Error::other("no activation acknowledgement"));
+            match channel.finish(commit)? {
+                b'.' => (),
+                code @ (b'B' | b'L') if commit => {
+                    self.reject(if code == b'B' {
+                        "native state is busy, could not apply the edit"
+                    } else {
+                        "native state conversion would lose data"
+                    });
+                    restarts.prepare(&self, revision);
+                    continue;
+                }
+                _ => return Err(io::Error::other("no activation acknowledgement")),
             }
             if commit {
                 patched = size != 0;
@@ -346,11 +410,11 @@ impl Session<'_> {
         }
     }
     fn current(&self, seen: &Files) -> bool {
-        snapshot(&self.workspace).as_ref().ok() == Some(seen)
+        self.inputs.snapshot().as_ref().ok() == Some(seen)
     }
     fn reject(&self, why: impl std::fmt::Display) {
         self.ctx
             .voice
-            .warn(&format!("{why}, kept the previous version"), None)
+            .warn(&format!("kept the previous version ({why})"), None)
     }
 }

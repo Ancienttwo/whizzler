@@ -1,19 +1,29 @@
 //! Private development dependency shared by all instrumented workspace crates.
 mod abi;
+mod loader;
+pub mod migration;
 mod scope;
 mod session;
 
 pub use abi::Value;
 use abi::{Output, Start, Task, WakeToken};
-pub use scope::{enter, scoped};
+pub use scope::{deferred, enter, event, job, scoped};
 use std::collections::BTreeMap;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::c_void;
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll, Waker};
+
+// Only referenced in an unreachable branch of a generated async block to
+// preserve the return-type inference context provided by the original fn.
+#[doc(hidden)]
+pub fn return_type<T>() -> T {
+    unreachable!()
+}
 
 type Generation = BTreeMap<usize, Start>;
 static ACTIVE: OnceLock<RwLock<Arc<Generation>>> = OnceLock::new();
@@ -24,83 +34,127 @@ fn latest() -> Arc<Generation> {
     slot().read().unwrap().clone()
 }
 
-#[cfg_attr(target_os = "linux", link(name = "dl"))]
-extern "C" {
-    fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
-    fn dlsym(image: *mut c_void, name: *const c_char) -> *mut c_void;
-    fn dlerror() -> *const c_char;
-}
-
-fn loader_error() {
-    // Inspect this thread's most recent loader failure before another call.
-    let error = unsafe { dlerror() };
-    if !error.is_null() {
-        let detail = unsafe { CStr::from_ptr(error) }.to_string_lossy();
-        eprintln!("native library failed to load ({detail})");
-    }
-}
-
 // The driver only links trusted local code into private, uniquely named images.
-// Handles deliberately survive until process exit. Even rejected images may
-// have registered destructors. The driver bounds both bytes and generations.
-fn load(spec: &str) -> Option<Generation> {
-    let (version, groups) = spec.split_once(' ')?;
-    let version = version.parse::<usize>().ok()?;
+// Prepare the entire table off to the side. Neither symbol lookup nor static
+// binding needs the publication lock or can change the previous generation.
+fn load(spec: &str, counters: &[*mut usize]) -> Option<Generation> {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let (version, groups) = loader::request(spec, session::SLOTS)?;
+    if version <= SEEN.fetch_max(version, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let mut entries = Generation::new();
-    for (index, group) in groups.split_whitespace().enumerate() {
-        let file = format!(
+    let mut bindings = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        let image = loader::Image::open(format!(
             "{}/v{version}_{index}.{}",
             session::DIR,
             std::env::consts::DLL_EXTENSION
-        );
-        let path = CString::new(file).ok()?;
-        // NOW | LOCAL, plus FIRST on Darwin so dependencies cannot satisfy a lookup.
-        let flags = if cfg!(target_os = "macos") { 0x106 } else { 2 };
-        let image = unsafe { dlopen(path.as_ptr(), flags) };
-        if image.is_null() {
-            loader_error();
-            return None;
+        ))?;
+        if !counters.is_empty() {
+            let ptr = image.symbol(format!("wz_{}_bind", session::KEY))?;
+            // SAFETY: the session-specific export has the generated Bind ABI.
+            bindings.push(unsafe { std::mem::transmute::<*mut c_void, abi::Bind>(ptr) });
         }
-        for word in group.split(',') {
-            let id = word.parse::<usize>().ok()?;
-            let name = CString::new(format!("wz_{}_{id}", session::KEY)).ok()?;
-            let ptr = unsafe { dlsym(image, name.as_ptr()) };
-            if ptr.is_null() {
-                loader_error();
-                return None;
-            }
+        for &id in group {
+            let ptr = image.symbol(format!("wz_{}_{id}", session::KEY))?;
             // SAFETY: only generated exports have this private session name.
             // Every one uses the identical Start declaration in abi.rs.
             let start = unsafe { std::mem::transmute::<*mut c_void, Start>(ptr) };
-            if entries.insert(id, start).is_some() {
-                return None;
-            }
+            entries.insert(id, start);
+        }
+    }
+    for bind in bindings {
+        // SAFETY: the listener holds the array and each word belongs to a static
+        // AtomicUsize in this process. Binding never executes user code.
+        if !unsafe { bind(counters.as_ptr(), counters.len()) } {
+            eprintln!("native library rejected the counter bindings");
+            return None;
         }
     }
     Some(entries)
 }
 
 pub fn start() {
-    let mut channel =
-        UnixStream::connect(format!("{}/control", session::DIR)).expect("native reload socket");
-    writeln!(channel, "{} {}", session::KEY, std::process::id()).unwrap();
+    start_with_counters(|_| {});
+}
+
+// Keep the concrete type until Rust has inferred T. A parameter of type
+// &AtomicUsize would accept a user-defined type via a Deref coercion.
+pub struct Statics(Vec<Option<&'static dyn std::any::Any>>);
+
+impl Statics {
+    pub fn add<T: 'static>(&mut self, id: usize, value: &'static T) {
+        assert!(
+            self.0[id].replace(value).is_none(),
+            "duplicate native static {id}"
+        );
+    }
+}
+
+pub fn start_with_counters(collect: fn(&mut Statics)) {
+    let mut slots = Statics(vec![None; session::STATICS]);
+    collect(&mut slots);
+    let mut mask = Vec::with_capacity(session::STATICS);
+    let counters: Vec<_> = slots
+        .0
+        .into_iter()
+        .filter_map(|slot| {
+            let counter = slot
+                .expect("missing native static")
+                .downcast_ref::<AtomicUsize>();
+            mask.push(u8::from(counter.is_some()));
+            counter
+        })
+        .collect();
+    let mut hello = format!("{} {}\n", session::KEY, std::process::id()).into_bytes();
+    hello.extend_from_slice(&mask);
+    let channel = match connect(&hello) {
+        Ok(channel) => channel,
+        Err(error) => {
+            // Only the already released, still-unpatched original may run
+            // after a startup timeout. Never bypass a replacement's grant.
+            if std::fs::read(format!("{}/expired", session::DIR))
+                .is_ok_and(|original| original == hello)
+            {
+                eprintln!("native reload unavailable after startup timeout");
+                return;
+            }
+            eprintln!("native attachment failed ({error})");
+            std::process::exit(1);
+        }
+    };
     std::thread::Builder::new()
         .name("whizzler-native".into())
         .spawn(move || {
-            if let Err(e) = listen(channel) {
+            let words: Vec<_> = counters.iter().map(|c| c.as_ptr()).collect();
+            if let Err(e) = listen(channel, &words) {
                 eprintln!("native reload disconnected ({e})");
             }
         })
         .expect("native reload listener");
 }
-fn listen(channel: UnixStream) -> io::Result<()> {
+fn connect(hello: &[u8]) -> io::Result<UnixStream> {
+    let mut channel = UnixStream::connect(format!("{}/control", session::DIR))?;
+    channel.write_all(hello)?;
+    // Stay out of main and stdin until the driver has checked the approved
+    // inputs and, for a replacement, retired the previous application.
+    let mut allow = [0];
+    std::io::Read::read_exact(&mut channel, &mut allow)?;
+    if allow != [b'+'] {
+        return Err(io::Error::other("native launch declined"));
+    }
+    Ok(channel)
+}
+fn listen(channel: UnixStream, counters: &[*mut usize]) -> io::Result<()> {
     let mut input = BufReader::new(channel);
+    let mut publication = migration::Publication::default();
     loop {
         let mut message = String::new();
         if input.read_line(&mut message)? == 0 {
             return Ok(());
         }
-        let Some(table) = load(&message) else {
+        let Some(staged) = migration::stage(&message, |spec| load(spec, counters)) else {
             input.get_mut().write_all(b"!")?;
             continue;
         };
@@ -112,7 +166,10 @@ fn listen(channel: UnixStream) -> io::Result<()> {
             return Ok(());
         }
         if commit == "+\n" {
-            *slot().write().unwrap() = Arc::new(table);
+            if let Err(reason) = publication.publish(staged) {
+                input.get_mut().write_all(&[reason])?;
+                continue;
+            }
         }
         input.get_mut().write_all(b".")?;
     }
@@ -133,16 +190,17 @@ unsafe extern "C" fn receive(target: *mut c_void, data: *const u8, len: usize) {
     unsafe { *target.cast::<Vec<u8>>() = std::slice::from_raw_parts(data, len).to_vec() }
 }
 
-pub struct Entry(Start);
+pub struct Entry(Start, Arc<Generation>);
 
 pub fn lookup(id: usize) -> Option<Entry> {
-    scope::current().get(&id).copied().map(Entry)
+    let table = scope::current();
+    Some(Entry(*table.get(&id)?, table))
 }
 
 impl Entry {
     fn begin(self, bytes: Vec<u8>) -> Pending {
         // The generated Start shim copies all input before returning.
-        Pending(unsafe { (self.0)(bytes.as_ptr(), bytes.len()) })
+        Pending(unsafe { (self.0)(bytes.as_ptr(), bytes.len()) }, self.1)
     }
     pub fn call<T: Value>(self, bytes: Vec<u8>) -> T {
         let mut task = self.begin(bytes);
@@ -163,13 +221,14 @@ fn decode<T: Value>(result: Vec<u8>) -> T {
     output
 }
 
-struct Pending(Task);
+struct Pending(Task, Arc<Generation>);
 // SAFETY: guest::start requires a Send future. It owns everything it borrows,
 // is pinned in the creating image, and can only be polled through &mut.
 unsafe impl Send for Pending {}
 impl Future for Pending {
     type Output = Vec<u8>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<u8>> {
+        let _guard = scope::pin(self.1.clone());
         let token = WakeToken {
             data: Box::into_raw(Box::new(cx.waker().clone())).cast(),
             wake,
@@ -190,6 +249,7 @@ impl Future for Pending {
 }
 impl Drop for Pending {
     fn drop(&mut self) {
+        let _guard = scope::pin(self.1.clone());
         unsafe { (self.0.free)(self.0.data) }
     }
 }

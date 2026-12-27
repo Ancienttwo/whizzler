@@ -1035,3 +1035,113 @@ fn hoisted_vconsts_sibling_loops_and_intrablock_dedup() {
         "vec-clobbering asm must invalidate intra-block VConst cache"
     );
 }
+
+#[test]
+fn shared_landing_pad_preserves_phi_order_without_a_frame_slot() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let cc = CallingConv::Aapcs64;
+
+    // Keep both ABI inputs and a regular phi live across the same two edges.
+    let mut m = Module::new(target);
+    let pers = m.declare_extern_func(
+        "rust_eh_personality",
+        Signature::new(vec![], vec![TypeId::I32], cc),
+    );
+    let step_fn = m.declare_extern_func(
+        "step_may_throw",
+        Signature::new(vec![TypeId::I64], vec![TypeId::I64], cc),
+    );
+    let mut meta = FunctionMeta::new(target.features);
+    meta.personality = Some(pers);
+    let fid = m.define_function(
+        "shared_lpad_phis",
+        Signature::new(vec![TypeId::I64], vec![TypeId::I64], cc),
+        Some(meta),
+    );
+    {
+        let f = m.defined_func_mut(fid).unwrap();
+        let [b0, b1, b2, lpad] = [
+            f.create_block(),
+            f.create_block(),
+            f.create_block(),
+            f.create_block(),
+        ];
+        let p0 = f.params[0];
+        let mut fb = FunctionBuilder::new(f);
+        fb.switch_to_block(b0);
+        let c1 = fb.const_int(TypeId::I64, 10);
+        let (_, r1) = fb.invoke(step_fn, &[p0], TypeId::I64, b1, lpad, None, None);
+        let r1 = r1.unwrap();
+
+        fb.switch_to_block(b1);
+        let c2 = fb.const_int(TypeId::I64, 20);
+        let (_, r2) = fb.invoke(step_fn, &[r1], TypeId::I64, b2, lpad, None, None);
+        let r2 = r2.unwrap();
+
+        fb.switch_to_block(b2);
+        fb.ret(&[r2]);
+
+        fb.switch_to_block(lpad);
+        let (_, state_phi) = fb.phi(TypeId::I64, &[(b0, c1), (b1, c2)]);
+        let (_, lp) = fb.landingpad(
+            TypeId::pair(TypeId::PTR, TypeId::I32).unwrap(),
+            pers,
+            true,
+            vec![EhClause::CatchAll],
+        );
+        let exn = fb.extract_result(lp, 0);
+        let sel = fb.extract_result(lp, 1);
+        let exn_i = fb.cast(Opcode::PtrToInt, exn, TypeId::I64);
+        let sel_i = fb.cast(Opcode::ZExt, sel, TypeId::I64);
+        let t = fb.add(state_phi, exn_i);
+        let out = fb.add(t, sel_i);
+        fb.ret(&[out]);
+    }
+
+    for opt_level in [OptLevel::Default, OptLevel::None] {
+        let (lowered, _, _) = compile_and_lower_with_opt(&m, opt_level);
+        assert!(
+            lowered.frame_objs.is_empty(),
+            "{opt_level:?}: shared landing pad must not allocate lp_objs frame slot"
+        );
+        assert!(
+            !lowered.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Mem {
+                    base: crate::vcode::MBase::Frame(_),
+                    ..
+                }
+            )),
+            "{opt_level:?}: shared landing pad must not emit frame stores/reloads"
+        );
+        assert_eq!(lowered.landing_pads.len(), 2);
+        let pad_mb = lowered.vcode.blocks[lowered.landing_pads[0].0 as usize].succs[0].0 as usize;
+        let pad_blk = &lowered.vcode.blocks[pad_mb];
+        assert_eq!(
+            pad_blk.phis.len(),
+            3,
+            "{opt_level:?}: expected [ordinary_phi, lp_exn, lp_sel] on pad"
+        );
+        for (pred_idx, &pred_b) in pad_blk.preds.iter().enumerate() {
+            let split_blk = &lowered.vcode.blocks[pred_b.0 as usize];
+            let first = split_blk.start as usize;
+            assert!(matches!(lowered.vcode.insts[first].kind, MKind::FixedDefs));
+            let ops = lowered.vcode.inst_ops(first);
+            assert_eq!(ops.len(), 2);
+            let Operand::Def(exn_v, Constraint::Fixed(px0)) = ops[0] else {
+                panic!("{opt_level:?}: expected Fixed(x0) def, got {:?}", ops[0]);
+            };
+            let Operand::Def(sel_v, Constraint::Fixed(px1)) = ops[1] else {
+                panic!("{opt_level:?}: expected Fixed(x1) def, got {:?}", ops[1]);
+            };
+            assert_eq!(px0, crate::regs::px(0));
+            assert_eq!(px1, crate::regs::px(1));
+            let ins = &pad_blk.phi_inputs[pred_idx];
+            assert_eq!(ins.len(), 3);
+            assert_ne!(ins[0], exn_v);
+            assert_ne!(ins[0], sel_v);
+            assert_eq!(ins[1], exn_v);
+            assert_eq!(ins[2], sel_v);
+        }
+    }
+}

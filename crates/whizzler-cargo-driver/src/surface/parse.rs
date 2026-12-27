@@ -443,6 +443,18 @@ fn check_combinations(found: &Matches) -> Result<(), Said> {
         ["live"] if found.has("--hot-fn") && !(found.has("--hot-file") || found.has("--hot-crate")) => {
             return Err(lines::live_hot_function_needs_source());
         }
+        ["live"]
+            if found.has("--restart")
+                && (!found.has("--native")
+                    || found.flags.len() != 2
+                    || !found.forwarded.is_empty()
+                    || !found.after_dashes.is_empty()) =>
+        {
+            return Err(Said {
+                text: "restart approval requires just --native and one --restart ticket".into(),
+                hint: Some("use the command printed by the running native session".into()),
+            });
+        }
         _ => {}
     }
     Ok(())
@@ -679,6 +691,27 @@ mod tests {
         assert_eq!(m.after_dashes, ["--hot"]);
         for flag in ["--hot", "--hot-file=x.rs", "--hot-crate=x", "--hot-fn=x", "--no-restart", "--native=yes"] {
             assert!(parse(&["live", "--native", flag]).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn native_restart_approval_is_separate_from_launch_and_app_arguments() {
+        assert_eq!(
+            utility(&["live", "--native", "--restart=abc"]).text("--restart"),
+            Some("abc")
+        );
+        let launch = utility(&["live", "--native", "--", "--restart", "xyz"]);
+        assert!(!launch.has("--restart"));
+        assert_eq!(launch.after_dashes, ["--restart", "xyz"]);
+        for args in [
+            &["live", "--restart=abc"][..],
+            &["live", "--native", "--restart"],
+            &["live", "--native", "--restart=abc", "--restart=xyz"],
+            &["live", "--native", "--restart=abc", "--bin=x"],
+            &["live", "--native", "--restart=abc", "--", "xyz"],
+            &["live", "--hot", "--restart=abc"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
         }
     }
 

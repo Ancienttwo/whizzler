@@ -13,32 +13,93 @@ use wz_ir::{
 
 #[path = "fp_loops/best_key.rs"]
 mod best_key;
+#[path = "fp_loops/bounded_step.rs"]
+mod bounded_step;
+#[path = "fp_loops/carry_slot.rs"]
+mod carry_slot;
 #[path = "fp_loops/copy.rs"]
 mod copy;
+#[path = "fp_loops/descent.rs"]
+mod descent;
+#[cfg(test)]
+#[path = "fp_loops/dispatch_tests.rs"]
+mod dispatch_tests;
 #[path = "fp_loops/distance.rs"]
 mod distance;
+#[path = "fp_loops/dyadic.rs"]
+mod dyadic;
+#[path = "fp_loops/edges.rs"]
+mod edges;
 #[path = "fp_loops/escape.rs"]
 mod escape;
 #[path = "fp_loops/excluded.rs"]
 mod excluded;
 #[path = "fp_loops/fields.rs"]
 mod fields;
+#[path = "fp_loops/filtered.rs"]
+mod filtered;
+#[path = "fp_loops/fraction.rs"]
+mod fraction;
+#[path = "fp_loops/guards.rs"]
+mod guards;
 #[path = "fp_loops/latch_iv.rs"]
 mod latch_iv;
+#[path = "fp_loops/limit.rs"]
+mod limit;
+#[path = "fp_loops/masked_sum.rs"]
+mod masked_sum;
+#[path = "fp_loops/neighbors.rs"]
+mod neighbors;
 #[path = "fp_loops/nested.rs"]
 mod nested;
+#[path = "fp_loops/offset_rem.rs"]
+mod offset_rem;
+#[path = "fp_loops/ordered.rs"]
+mod ordered;
 #[path = "fp_loops/pairs.rs"]
 mod pairs;
+#[path = "fp_loops/pending.rs"]
+mod pending;
+#[path = "fp_loops/predicate.rs"]
+mod predicate;
+#[path = "fp_loops/probe.rs"]
+mod probe;
+#[path = "fp_loops/quotient.rs"]
+mod quotient;
 #[path = "fp_loops/recurrence.rs"]
 mod recurrence;
 #[path = "fp_loops/remat.rs"]
 mod remat;
+#[path = "fp_loops/residue.rs"]
+mod residue;
 #[path = "fp_loops/root_guard.rs"]
 mod root_guard;
+#[path = "fp_loops/row_bits.rs"]
+mod row_bits;
+#[path = "fp_loops/row_products.rs"]
+mod row_products;
+#[path = "fp_loops/scale.rs"]
+mod scale;
+#[path = "fp_loops/scaled.rs"]
+mod scaled;
+#[path = "fp_loops/series.rs"]
+mod series;
+#[path = "fp_loops/sparse_store.rs"]
+mod sparse_store;
+#[path = "fp_loops/srem_dispatch.rs"]
+mod srem_dispatch;
+#[path = "fp_loops/store_count.rs"]
+mod store_count;
 #[path = "fp_loops/streams.rs"]
 mod streams;
 #[path = "fp_loops/strict_vec.rs"]
 mod strict_vec;
+#[path = "fp_loops/strided_extrema.rs"]
+mod strided_extrema;
+#[path = "fp_loops/transitions.rs"]
+mod transitions;
+#[path = "fp_loops/windows.rs"]
+mod windows;
 #[path = "fp_loops/wrapped_rows.rs"]
 mod wrapped_rows;
 
@@ -67,12 +128,250 @@ impl FunctionPass for FpLoops {
         }
         // Let the vectorizers see the original induction variables first.
         // Recompute the graph only when a preceding rewrite changed it.
-        let preserved = Self::run_core(f, module, cfg, analyses)?;
+        let mut preserved = Self::run_core(f, module, cfg, analyses)?;
+        if scale::remove_unit_scales(f) {
+            preserved = PreservedAnalyses::NONE;
+        }
+        if fraction::run(f) {
+            preserved = PreservedAnalyses::NONE;
+        }
         if preserved != PreservedAnalyses::ALL {
             f.recompute_cfg();
             analyses.invalidate(preserved);
         }
-        if latch_iv::run(f, module, analyses) {
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::FCmp)
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if tier == crate::Tier::Hot
+                    && lp.children.is_empty()
+                    && allow_loop_expansion(cfg.level, tier, 64, 256)
+                    && transitions::run(f, graph, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    preserved = PreservedAnalyses::NONE;
+                    break;
+                }
+            }
+        }
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::FMul)
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if lp.blocks.len() == 4
+                    && lp.children.len() == 1
+                    && tier == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, tier, 48, 144)
+                    && row_products::run(f, graph, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    preserved = PreservedAnalyses::NONE;
+                    break;
+                }
+            }
+        }
+        // Splitting a multiply chain must not prevent another hot loop
+        // in the same function from receiving its vector or search pass.
+        if f.insts.iter().any(|i| i.op == Opcode::FMul) {
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in loops.loops.iter().rev() {
+                let tier = tiers.tier(lp.header);
+                if lp.blocks.len() <= 2
+                    && lp.children.is_empty()
+                    && tier == crate::Tier::Hot
+                    && !f.blocks[lp.header.index()].cold
+                    && lp
+                        .blocks
+                        .iter()
+                        .all(|bb| !f.blocks[bb.index()].region.is_valid())
+                    && allow_loop_expansion(cfg.level, tier, 64, 128)
+                    && scale::transform(f, lp)
+                {
+                    preserved = PreservedAnalyses::NONE;
+                    f.recompute_cfg();
+                    analyses.invalidate(preserved);
+                    break;
+                }
+            }
+        }
+        if f.insts.iter().any(|i| i.op == Opcode::Store) {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            let mut forwarded = false;
+            for lp in &loops.loops {
+                if lp.children.is_empty() && tiers.tier(lp.header) == crate::Tier::Hot {
+                    forwarded |= neighbors::run(f, graph, lp).is_some();
+                    forwarded |= neighbors::cursors(f, graph, lp).is_some();
+                }
+            }
+            for lp in &loops.loops {
+                if lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && lp
+                        .blocks
+                        .iter()
+                        .all(|bb| !f.blocks[bb.index()].region.is_valid())
+                    && carry_slot::forward(f, graph, lp).is_some()
+                {
+                    forwarded = true;
+                }
+            }
+            for lp in loops.loops.iter().filter(|lp| lp.children.is_empty()) {
+                if tiers.tier(lp.header) == crate::Tier::Hot
+                    && lp
+                        .blocks
+                        .iter()
+                        .any(|&b| guards::select_store(f, graph, b).is_some())
+                {
+                    forwarded = true;
+                }
+            }
+            if forwarded {
+                f.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+                preserved = PreservedAnalyses::NONE;
+            }
+        }
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::FDiv)
+        {
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                if dyadic::run(f, lp, tiers).is_some() {
+                    preserved = PreservedAnalyses::NONE;
+                }
+            }
+        }
+        let sunk = latch_iv::run(f, module, analyses);
+        if f.insts
+            .iter()
+            .any(|i| matches!(i.op, Opcode::Neg | Opcode::Sub))
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            let mut uses = None;
+            let mut moved = false;
+            for lp in loops
+                .loops
+                .iter()
+                .filter(|lp| lp.children.is_empty() && tiers.tier(lp.header) == crate::Tier::Hot)
+            {
+                if lp.blocks.len() == 2
+                    && let Some(parent) = lp.parent
+                {
+                    moved |=
+                        limit::backward_slice(f, graph, lp, &loops.loops[parent.index()]).is_some();
+                }
+                moved |= bounded_step::hoist(f, graph, lp, &mut uses).is_some();
+            }
+            if moved {
+                f.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+                preserved = PreservedAnalyses::NONE;
+            }
+        }
+        if f.insts.iter().any(|i| i.op == Opcode::Select) {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if lp.blocks.len() == 1
+                    && tier == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, tier, 48, 128)
+                    && strided_extrema::run(f, graph, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+        }
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::Load)
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if lp.blocks.len() == 4
+                    && lp.children.is_empty()
+                    && tier == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, tier, 128, 256)
+                    && masked_sum::run(f, graph, lp).is_some()
+                    || lp.blocks.len() == 1
+                        && tier == crate::Tier::Hot
+                        && allow_loop_expansion(cfg.level, tier, 48, 144)
+                        && quotient::run(f, graph, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+        }
+        if f.insts.iter().any(|i| i.op == Opcode::Branch) {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            let mut uses = None;
+            for lp in &loops.loops {
+                if !lp.children.is_empty()
+                    || !(3..=24).contains(&lp.blocks.len())
+                    || tiers.tier(lp.header) != crate::Tier::Hot
+                {
+                    continue;
+                }
+                if (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && probe::run(f, graph, lp).is_some())
+                    || descent::run(f, graph, lp).is_some()
+                    || limit::run(f, graph, lp, &mut uses).is_some()
+                    || guards::interval(f, graph, lp.header, &mut uses).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+        }
+        if f.insts.iter().any(|i| i.op == Opcode::Shl) {
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            let mut uses = None;
+            let mut scales = FxHashMap::default();
+            for lp in &loops.loops {
+                if lp.children.is_empty()
+                    && (3..=24).contains(&lp.blocks.len())
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && let Some((old, new)) = scaled::run(f, lp, &mut uses)
+                {
+                    scales.insert(old, new);
+                }
+            }
+            if !scales.is_empty() {
+                batch_replace_uses(f, &scales);
+                preserved = PreservedAnalyses::NONE;
+            }
+        }
+        if f.insts.iter().any(|i| i.op == Opcode::FDiv) {
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            let mut changed = false;
+            for lp in &loops.loops {
+                if lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 32, 96)
+                {
+                    changed |= scale::divide(f, lp);
+                }
+            }
+            if changed {
+                f.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+                return Ok(PreservedAnalyses::NONE);
+            }
+        }
+        if crate::passes::small_unroll::late_unroll(f, module, analyses) {
+            return Ok(PreservedAnalyses::NONE);
+        }
+        if sunk {
             return Ok(preserved.intersect(
                 PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
@@ -103,9 +402,81 @@ impl FpLoops {
             && f.insts.len() >= 40
             && f.insts.iter().any(|i| i.op == Opcode::LShr)
             && f.insts.iter().any(|i| i.op == Opcode::Store);
+        let remainders = f.insts.iter().any(|i| i.op == Opcode::SRem);
         let mut changed = remat::run(f, module, analyses);
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts
+                .iter()
+                .filter(|i| i.op == Opcode::Store)
+                .nth(1)
+                .is_some()
+            && f.insts
+                .iter()
+                .any(|i| matches!(i.op, Opcode::Or | Opcode::Xor | Opcode::And))
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if lp.blocks.len() == 4
+                    && lp.children.is_empty()
+                    && tier == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, tier, 64, 144)
+                    && row_bits::cache(f, graph, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+            changed |= row_bits::run(
+                f,
+                graph.rpo().iter().copied().filter(|b| {
+                    loops.block_loop[b.index()].is_some() && tiers.tier(*b) == crate::Tier::Hot
+                }),
+            );
+        }
+        if remainders {
+            let (graph, _, loops) = analyses.cfg_dom_loops(f);
+            changed |= residue::run(f, graph, loops);
+            changed |= offset_rem::run(f, analyses.cfg(f).rpo());
+            changed |= srem_dispatch::run(f, analyses);
+            let (graph, _, _, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            changed |= guards::dispatch(f, graph, tiers);
+            changed |= offset_rem::indices(f, graph);
+        }
+        if f.blocks.len() >= 7
+            && f.insts
+                .iter()
+                .filter(|i| i.op == Opcode::ICmp)
+                .nth(3)
+                .is_some()
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                if lp.children.is_empty()
+                    && (5..=28).contains(&lp.blocks.len())
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && predicate::transform(f, graph, lp)
+                {
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+        }
         if products && f.insts.iter().any(|i| i.op == Opcode::FNeg) {
             changed |= strict_vec::fold_fcmp_abs(f, analyses.cfg(f).rpo());
+        }
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::Store)
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                if lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 32, 96)
+                    && sparse_store::run(f, graph, lp).is_some()
+                {
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
         }
         if !(changed || products || keys || copies || grids) {
             return Ok(PreservedAnalyses::ALL);
@@ -134,6 +505,21 @@ impl FpLoops {
                 f.recompute_cfg();
                 analyses.invalidate(PreservedAnalyses::NONE);
                 changed = true;
+            }
+        }
+        if products
+            && cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts
+                .iter()
+                .filter(|i| i.op == Opcode::FCmp)
+                .nth(3)
+                .is_some()
+        {
+            let (_, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                if tiers.tier(lp.header) == crate::Tier::Hot {
+                    changed |= store_count::transform(f, lp, dom);
+                }
             }
         }
         let preserved = if changed {
@@ -169,6 +555,13 @@ impl FpLoops {
             if !products {
                 continue;
             }
+            if remainders
+                && (3..=4).contains(&lp.blocks.len())
+                && allow_loop_expansion(cfg.level, tier, 16, 120)
+                && pending::run(f, graph, dom, lp)
+            {
+                return Ok(PreservedAnalyses::NONE);
+            }
             if lp.blocks.len() == 3
                 && allow_loop_expansion(cfg.level, tier, 64, 320)
                 && excluded::transform(f, graph, lp)
@@ -195,7 +588,8 @@ impl FpLoops {
                 && cfg.target.target.max_simd_width().bytes() >= 16
                 && let Some(parent) = lp.parent
                 && allow_loop_expansion(cfg.level, tier, 64, 512)
-                && nested::batch_nested(f, graph, dom, lp, &loops.loops[parent.index()])
+                && (windows::run(f, graph, lp, &loops.loops[parent.index()]).is_some()
+                    || nested::batch_nested(f, graph, dom, lp, &loops.loops[parent.index()]))
             {
                 return Ok(PreservedAnalyses::NONE);
             }
@@ -230,7 +624,64 @@ impl FpLoops {
                 }
             }
         }
+        if guards::run(f, graph, tiers) {
+            changed = true;
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
+        }
+        let (graph, dom, _, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+        if edges::run(f, graph, dom, tiers) {
+            changed = true;
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
+        }
+        for _ in 0..4 {
+            let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            if !series::run(f, graph, dom, loops, tiers, cfg) {
+                break;
+            }
+            changed = true;
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
+        }
+        let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+        if products && cfg.target.target.max_simd_width().bytes() >= 16 {
+            let mut uses = None;
+            for lp in &loops.loops {
+                if lp.blocks.len() == 1
+                    && allow_loop_expansion(cfg.level, tiers.tier(lp.header), 64, 240)
+                    && ordered::transform(f, lp, tiers, &mut uses).is_some()
+                {
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+        }
+        // Search before mutating individual loops. All candidates can
+        // share a single lazy use count for the entire function.
         let mut pair_counts = None;
+        if products && cfg.target.target.max_simd_width().bytes() >= 16 {
+            for lp in loops.loops.iter().rev() {
+                if !lp.children.is_empty()
+                    || tiers.tier(lp.header) != crate::Tier::Hot
+                    || f.blocks[lp.header.index()].cold
+                    || lp
+                        .blocks
+                        .iter()
+                        .any(|b| f.blocks[b.index()].region.is_valid())
+                {
+                    continue;
+                }
+                if lp.blocks.len() == 1
+                    && allow_loop_expansion(cfg.level, tiers.tier(lp.header), 64, 512)
+                    && distance::nearest::transform(f, lp)
+                {
+                    return Ok(PreservedAnalyses::NONE);
+                }
+                if distance::nearest::straight_line(f, graph, &lp.blocks, &mut pair_counts) {
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+        }
         let mut counts = None;
         for lp in loops.loops.iter().rev() {
             if !lp.children.is_empty()
@@ -243,8 +694,19 @@ impl FpLoops {
             {
                 continue;
             }
+            if allow_loop_expansion(cfg.level, crate::Tier::Hot, 64, 112)
+                && filtered::transform(f, graph, loops, lp).is_some()
+            {
+                changed = true;
+            }
             if distance::pack(f, graph, &lp.blocks, &mut pair_counts) {
                 changed = true;
+            }
+            if lp.blocks.len() == 4
+                && allow_loop_expansion(cfg.level, crate::Tier::Hot, 64, 128)
+                && distance::scan::transform(f, graph, lp)
+            {
+                return Ok(PreservedAnalyses::NONE);
             }
             if lp.blocks.len() == 4 && root_guard::sink(f, graph, lp, &mut counts).is_some() {
                 changed = true;
@@ -254,9 +716,15 @@ impl FpLoops {
             }
         }
 
+        if streams::sweep::run(f, graph, loops, tiers, cfg) {
+            return Ok(PreservedAnalyses::NONE);
+        }
+        let fused = streams::fuse::transform(f, graph, loops, tiers, cfg);
+        changed |= fused.is_some();
         for lp in loops.loops.iter().rev() {
             let tier = tiers.tier(lp.header);
             if lp.children.is_empty()
+                && !fused.is_some_and(|headers| headers.contains(&lp.header))
                 && tier == crate::Tier::Hot
                 && !lp
                     .blocks

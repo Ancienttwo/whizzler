@@ -1,6 +1,9 @@
-//! Guard contiguous unit-stride i64 copies for 64-byte NEON transfers.
+//! Guard contiguous unit-stride i64 and f64 copies for 64-byte NEON transfers.
 //! Fall back to the scalar loop for possible overlap, overflow, short
 //! counts, and the last one to seven elements. Reject volatile accesses.
+#[path = "copy/backward.rs"]
+mod backward;
+
 use super::*;
 use crate::analysis::{CfgInfo, ColdTierMap, LoopForest};
 use crate::passes::util::{const_int_of, rename_phi_pred, replace_terminator_target};
@@ -57,8 +60,14 @@ fn is_outside(f: &Function, header: BlockId, v: ValueId) -> bool {
     })
 }
 
+// Vector loads and stores only transfer bytes. The source value must
+// feed the store directly, so no conversion can alter NaNs or signed zero.
+fn copy_element(ty: Option<TypeId>) -> bool {
+    matches!(ty, Some(I | TypeId::F64))
+}
+
 /// Fast zero-allocation pre-scan: returns `true` only if `f` has a non-cold,
-/// non-EH single-block self-loop with a non-volatile `i64` load and store.
+/// non-EH single-block self-loop with a non-volatile i64 or f64 load and store.
 pub(super) fn has_candidate(f: &Function) -> bool {
     for (bi, blk) in f.blocks.iter().enumerate() {
         if blk.cold || blk.region.is_valid() || blk.last_inst.is_invalid() {
@@ -89,11 +98,11 @@ pub(super) fn has_candidate(f: &Function) -> bool {
             if inst.flags != InstFlags::NONE {
                 continue;
             }
-            if inst.op == Opcode::Load && f.value_type(inst.result) == Some(I) {
+            if inst.op == Opcode::Load && copy_element(f.value_type(inst.result)) {
                 has_load = true;
             } else if inst.op == Opcode::Store {
                 let ops = f.inst_raw_operands(inst);
-                if ops.len() >= 2 && f.value_type(ValueId::new(ops[1])) == Some(I) {
+                if ops.len() >= 2 && copy_element(f.value_type(ValueId::new(ops[1]))) {
                     has_store = true;
                 }
             }
@@ -352,7 +361,7 @@ fn analyze(
                 if inst.flags != InstFlags::NONE
                     || load_info.is_some()
                     || store_info.is_some()
-                    || f.value_type(inst.result) != Some(I)
+                    || !copy_element(f.value_type(inst.result))
                 {
                     return None;
                 }
@@ -595,6 +604,7 @@ pub(super) fn transform_all(
     cfg: &OptPipelineConfig,
 ) -> bool {
     let mut plans = Vec::new();
+    let mut shifts = Vec::new();
     let mut escaping = None;
     for lp in loops.loops.iter().rev() {
         let tier = tiers.tier(lp.header);
@@ -604,9 +614,12 @@ pub(super) fn transform_all(
             && !f.blocks[lp.header.index()].cold
             && !f.blocks[lp.header.index()].region.is_valid()
             && allow_loop_expansion(cfg.level, tier, 64, 128)
-            && let Some(plan) = analyze(f, graph, lp, &mut escaping)
         {
-            plans.push(plan);
+            if let Some(plan) = analyze(f, graph, lp, &mut escaping) {
+                plans.push(plan);
+            } else if let Some(shift) = backward::analyze(f, graph, lp.header) {
+                shifts.push(shift);
+            }
         }
     }
     let mut emitted_headers = FxHashSet::default();
@@ -620,6 +633,13 @@ pub(super) fn transform_all(
         emitted_exits.insert(plan.exit);
         emit(f, plan);
         changed = true;
+    }
+    for shift in shifts {
+        // Forward copies can add an edge to the next header.
+        if !emitted_exits.contains(&shift.head) {
+            backward::emit(f, shift);
+            changed = true;
+        }
     }
     changed
 }
@@ -666,6 +686,15 @@ mod tests {
 
     #[test]
     fn guarded_i64_copy_handles_disjoint_overlap_tails_and_rejects_hazards() {
+        exercise_guarded_copy(I);
+    }
+
+    #[test]
+    fn guarded_f64_copy_preserves_nan_payloads_zeros_and_overlapping_tails() {
+        exercise_guarded_copy(TypeId::F64);
+    }
+
+    fn exercise_guarded_copy(ty: TypeId) {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         for (volatile, extra_store, add_one) in [
             (false, false, false),
@@ -688,10 +717,22 @@ mod tests {
             for j in 0u64..96 {
                 let off = b.const_int(I, u128::from(j * 8));
                 let p = b.ptr_offset(base, off);
-                let val = b.const_int(I, u128::from(j * 65537 + 7));
+                let bits = match (ty, j % 5) {
+                    (TypeId::F64, 0) => 0x7ff8_0000_0000_0000 | j,
+                    (TypeId::F64, 1) => 0x7ff0_0000_0000_0001 | j,
+                    (TypeId::F64, 2) => (-0.0f64).to_bits(),
+                    (TypeId::F64, 3) => 0,
+                    _ => j * 65537 + 7,
+                };
+                let val = b.const_int(I, u128::from(bits));
                 b.store(p, val, 8);
                 ptrs.push(p);
             }
+            let step = if ty == I {
+                one
+            } else {
+                b.const_float_bits(ty, 1.0f64.to_bits() as u128)
+            };
             b.jump(head);
             b.switch_to_block(head);
             let (phi, iv) = b.phi(I, &[]);
@@ -701,7 +742,7 @@ mod tests {
             let s_ptr = b.ptr_offset(base, s_bytes);
             let loaded = b.load_with_flags(
                 s_ptr,
-                I,
+                ty,
                 8,
                 if volatile {
                     InstFlags::VOLATILE
@@ -712,7 +753,12 @@ mod tests {
             let d_idx = b.add(iv, dst_off);
             let d_bytes = b.binop(Opcode::Shl, InstFlags::NONE, d_idx, three);
             let d_ptr = b.ptr_offset(base, d_bytes);
-            let stored = if add_one { b.add(loaded, one) } else { loaded };
+            let stored = if add_one {
+                let op = if ty == I { Opcode::Add } else { Opcode::FAdd };
+                b.binop(op, InstFlags::NONE, loaded, step)
+            } else {
+                loaded
+            };
             b.store(d_ptr, stored, 8);
             if extra_store {
                 b.store(d_ptr, loaded, 8);

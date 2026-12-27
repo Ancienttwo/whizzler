@@ -114,3 +114,58 @@ fn extern_nounwind_suppresses_lsda_gap_for_cross_partition_call() {
     .expect("compile with extern_nounwind");
     assert_eq!(invoking_sites(&with), 1);
 }
+
+#[test]
+fn diverging_invoke_keeps_its_landing_pad_and_explicit_traps() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(vec![], vec![], CallingConv::C);
+    let pers = m.declare_extern_func("rust_eh_personality", sig.clone());
+    let callee = m.declare_extern_func("may_throw", sig.clone());
+    let pair = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+    for explicit in [false, true] {
+        let mut meta = FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let name = if explicit { "trap" } else { "diverge" };
+        let fid = m.define_function(name, sig.clone(), Some(meta));
+        let mut fb = FunctionBuilder::new(m.defined_func_mut(fid).unwrap());
+        let entry = fb.create_block();
+        let normal = fb.create_block();
+        let cleanup = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.invoke(callee, &[], TypeId::VOID, normal, cleanup, None, None);
+        fb.switch_to_block(normal);
+        if explicit {
+            fb.trap(wz_ir::TrapCode::Abort);
+        } else {
+            fb.unreachable();
+        }
+        fb.switch_to_block(cleanup);
+        fb.landingpad(pair, pers, true, Vec::new());
+        fb.ret(&[]);
+    }
+    let syms: Vec<_> = (0..m.func_index.len() as u32).map(SymRef).collect();
+    let ctx = ModuleCtx {
+        func_syms: &syms,
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: syms.len() as u32,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        force_dwarf_unwind: false,
+        patchable_min_prefix: 0,
+        outline_size_opt: false,
+    };
+    let compiled = compile_module_with_opt(&m, &ctx, OptLevel::Aggressive).unwrap();
+    assert_eq!(compiled.functions.len(), 2);
+    for (i, f) in compiled.functions.iter().enumerate() {
+        let UnwindRecord::MachoCompact { lsda: Some(lsda), .. } = &f.unwind else {
+            panic!("missing unwind information");
+        };
+        let site = lsda.call_sites.iter().find(|s| s.landing_pad != 0).unwrap();
+        assert!((site.landing_pad as usize) < f.bytes.len());
+        let has_trap = f.bytes.as_chunks::<4>().0.contains(&0xd420_0020u32.to_le_bytes());
+        assert_eq!(has_trap, i == 1, "only explicit traps need a brk before the landing pad");
+    }
+}

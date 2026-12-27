@@ -343,11 +343,8 @@ pub(crate) struct Lower<'a> {
     cur: MBlock,
     /// Pending block-head actions (keyed by machine block).
     entry_actions: FxHashMap<MBlock, Vec<EntryAction>>,
-    /// Landing pads entered directly (single unwind edge): IR block -> (exn, sel).
-    lp_direct: FxHashMap<u32, (VReg, VReg)>,
-    /// Landing pads entered through split edges: IR block -> 16-byte frame object
-    /// receiving (exn, sel) from every edge.
-    lp_objs: FxHashMap<u32, u32>,
+    /// IR landing pad -> exception and selector registers, merged by phis for split edges.
+    lp_regs: FxHashMap<u32, (VReg, VReg)>,
     landing_pads: Vec<(MBlock, BlockId)>,
     itanium_personality: Option<SymRef>,
     itanium_landing_pads: Vec<(BlockId, ItaniumLpDesc)>,
@@ -400,8 +397,7 @@ pub struct LowerScratch {
     fconst_hoist: fconst_hoist::FConstHoistState,
     frame_objs: Vec<FrameObj>,
     entry_actions: FxHashMap<MBlock, Vec<EntryAction>>,
-    lp_direct: FxHashMap<u32, (VReg, VReg)>,
-    lp_objs: FxHashMap<u32, u32>,
+    lp_regs: FxHashMap<u32, (VReg, VReg)>,
     landing_pads: Vec<(MBlock, BlockId)>,
     itanium_landing_pads: Vec<(BlockId, ItaniumLpDesc)>,
     multi_results: FxHashMap<ValueId, Vec<VReg>>,
@@ -558,10 +554,8 @@ pub fn lower_function_with_opt_and_scratch(
     fconst_hoist.clear();
     let mut entry_actions = std::mem::take(&mut scratch.entry_actions);
     entry_actions.clear();
-    let mut lp_direct = std::mem::take(&mut scratch.lp_direct);
-    lp_direct.clear();
-    let mut lp_objs = std::mem::take(&mut scratch.lp_objs);
-    lp_objs.clear();
+    let mut lp_regs = std::mem::take(&mut scratch.lp_regs);
+    lp_regs.clear();
     let mut multi_results = std::mem::take(&mut scratch.multi_results);
     multi_results.clear();
 
@@ -602,8 +596,7 @@ pub fn lower_function_with_opt_and_scratch(
         ret_regs,
         cur: 0,
         entry_actions,
-        lp_direct,
-        lp_objs,
+        lp_regs,
         landing_pads,
         itanium_personality: None,
         itanium_landing_pads,
@@ -640,8 +633,7 @@ pub fn lower_function_with_opt_and_scratch(
     scratch.hoisted_vconsts = l.hoisted_vconsts;
     scratch.fconst_hoist = l.fconst_hoist;
     scratch.entry_actions = l.entry_actions;
-    scratch.lp_direct = l.lp_direct;
-    scratch.lp_objs = l.lp_objs;
+    scratch.lp_regs = l.lp_regs;
     scratch.multi_results = l.multi_results;
     if let Err(err) = lower_res {
         scratch.vc = l.vc;
@@ -1042,24 +1034,16 @@ impl<'a> Lower<'a> {
                             self.fused[sh_v.index()] = true;
                         }
                     }
-                    Opcode::VecSelect => {
-                        if res.is_valid() && self.uses[res.index()] == 0 {
-                            continue;
-                        }
-                        if let Some((_, fvs)) = self.match_vec_abs(bb, inst) {
-                            for fv in fvs.into_iter().flatten() {
-                                self.fused[fv.index()] = true;
-                            }
-                        } else if let Some((_, _, _, fvs)) = self.match_vec_select_abd(bb, inst) {
-                            for fv in fvs.into_iter().flatten() {
-                                self.fused[fv.index()] = true;
-                            }
-                        } else if let Some((mask, _, _, _)) = self.match_vec_minmax(bb, inst)
-                            && self.uses[mask.index()] == 1
-                            && self.in_block(mask, bb)
+                    Opcode::FAdd if res.is_valid() && self.ty(res) == TypeId::V128_F64 => {
+                        if self.uses[res.index()] != 0
+                            && let Some((_, _, a, b)) = self.pairwise_add_inputs(bb, inst)
                         {
-                            self.fused[mask.index()] = true;
+                            self.fused[a.index()] = true;
+                            self.fused[b.index()] = true;
                         }
+                    }
+                    Opcode::VecSelect if !res.is_valid() || self.uses[res.index()] != 0 => {
+                        self.plan_vec_select(bb, inst);
                     }
                     _ => {}
                 }
@@ -2709,16 +2693,17 @@ impl<'a> Lower<'a> {
             match self.cfg.blocks[mb].ir {
                 None => {
                     // Edge-split block: jump to its single successor.
-                    self.run_entry_actions()?;
+                    let exception = self.run_entry_actions()?;
                     self.materialize_hoisted_for_block(mb as MBlock);
                     let target = self.cfg.blocks[mb].succs[0];
-                    self.emit_jump(target)?;
+                    self.emit_jump(target, exception)?;
                 }
                 Some(bb) => {
                     if mb == 0 {
                         self.lower_entry()?;
                     }
-                    self.run_entry_actions()?;
+                    let exception = self.run_entry_actions()?;
+                    debug_assert!(exception.is_none());
                     self.materialize_hoisted_for_block(mb as MBlock);
                     self.lower_block(bb)?;
                 }
@@ -3190,7 +3175,11 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------- terminators
 
-    fn emit_jump(&mut self, target: MBlock) -> Result<(), CodegenError> {
+    fn emit_jump(
+        &mut self,
+        target: MBlock,
+        exception: Option<[VReg; 2]>,
+    ) -> Result<(), CodegenError> {
         // Phi inputs along this edge.
         let tb = target as usize;
         if self.cfg.blocks[tb].preds.len() > 1 {
@@ -3224,7 +3213,21 @@ impl<'a> Lower<'a> {
                 // allocator sees independent values only when needed.
                 inputs.extend(regs);
             }
+            // Split unwind edges define x0/x1 independently. Append the implicit
+            // arguments after the ordinary IR phis, letting the allocator coalesce
+            // the transfers instead of reserving a frame slot for every shared pad.
+            if let Some(pair) = exception {
+                self.lp_regs.entry(target_ir.raw()).or_insert_with(|| {
+                    let exn = self.vc.new_vreg(RegClass::Gpr64);
+                    let sel = self.vc.new_vreg(RegClass::Gpr64);
+                    self.vc.blocks[tb].phis.extend([exn, sel]);
+                    (exn, sel)
+                });
+                inputs.extend(pair);
+            }
             self.vc.blocks[tb].phi_inputs[pred_index] = inputs;
+        } else {
+            debug_assert!(exception.is_none());
         }
         self.emit(MKind::Jump { target }, OpList::default());
         Ok(())
@@ -3248,7 +3251,7 @@ impl<'a> Lower<'a> {
 
     fn lower_edge_jump(&mut self, to: BlockId) -> Result<(), CodegenError> {
         let t = self.edge(to);
-        self.emit_jump(t)
+        self.emit_jump(t, None)
     }
 
     /// Matches a branch-only single-bit test on an `ICmp` instruction:
@@ -3904,17 +3907,15 @@ impl<'a> Lower<'a> {
                 return;
             }
             self.landing_pads.push((mb, pad));
-            if self.cfg.blocks[mb as usize].ir != Some(pad) {
-                let _ = self.lp_obj(pad);
-            }
         }
         self.entry_actions.entry(mb).or_default().push(a);
     }
 
-    fn run_entry_actions(&mut self) -> Result<(), CodegenError> {
+    fn run_entry_actions(&mut self) -> Result<Option<[VReg; 2]>, CodegenError> {
         let Some(actions) = self.entry_actions.remove(&self.cur) else {
-            return Ok(());
+            return Ok(None);
         };
+        let mut exception = None;
         for a in actions {
             match a {
                 EntryAction::CallResults { rets, ret_tys, ret_exts, result } => {
@@ -3942,30 +3943,15 @@ impl<'a> Lower<'a> {
                     o.raw(def_fixed(sel, crate::regs::px(1)));
                     self.emit(MKind::FixedDefs, o);
                     if self.cfg.blocks[self.cur as usize].ir == Some(pad) {
-                        self.lp_direct.insert(pad.raw(), (exn, sel));
+                        self.lp_regs.insert(pad.raw(), (exn, sel));
                     } else {
-                        let obj = self.lp_obj(pad);
-                        let addr = mem::Addr {
-                            base: crate::vcode::MBase::Frame(obj),
-                            reg: None,
-                            off: 0,
-                        };
-                        self.mem(false, crate::vcode::MemOp::Int(crate::enc::LdStOp::StrX), exn, &addr, 0);
-                        self.mem(false, crate::vcode::MemOp::Int(crate::enc::LdStOp::StrX), sel, &addr, 8);
+                        debug_assert!(exception.is_none());
+                        exception = Some([exn, sel]);
                     }
                 }
             }
         }
-        Ok(())
-    }
-
-    fn lp_obj(&mut self, pad: BlockId) -> u32 {
-        if let Some(&o) = self.lp_objs.get(&pad.raw()) {
-            return o;
-        }
-        let o = self.new_frame_obj(16, 8);
-        self.lp_objs.insert(pad.raw(), o);
-        o
+        Ok(exception)
     }
 
     /// `LandingPad`: the `(ptr, i32)` pair delivered by the personality routine.
@@ -4051,20 +4037,7 @@ impl<'a> Lower<'a> {
             },
         ));
 
-        let (exn, sel) = if let Some(&(e, s)) = self.lp_direct.get(&pad.raw()) {
-            (e, s)
-        } else if let Some(&obj) = self.lp_objs.get(&pad.raw()) {
-            let e = self.new_g();
-            let s = self.new_g();
-            self.load_frame(e, obj, crate::enc::LdStOp::LdrX);
-            let addr = mem::Addr {
-                base: crate::vcode::MBase::Frame(obj),
-                reg: None,
-                off: 0,
-            };
-            self.mem(true, crate::vcode::MemOp::Int(crate::enc::LdStOp::LdrW), s, &addr, 8);
-            (e, s)
-        } else {
+        let Some(&(exn, sel)) = self.lp_regs.get(&pad.raw()) else {
             return Err(CodegenError::new(format!(
                 "wz-arm64: landing pad {pad:?} is not the unwind destination of any invoke"
             )));
@@ -4203,7 +4176,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Returns the live AArch64 condition code if `cond` was produced by an earlier scalar
-    /// `ICmp` in this basic block and every instruction emitted since then preserves NZCV.
+    /// `ICmp` or `FCmp` here and all instructions since then preserve NZCV.
     fn live_flags_cond(&self, cond: ValueId) -> Option<Cond> {
         let (cval, cc, start_len) = self.live_flags_state?;
         if cval != cond || start_len > self.vc.insts.len() {

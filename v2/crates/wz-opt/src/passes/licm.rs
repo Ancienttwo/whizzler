@@ -18,8 +18,8 @@ use crate::analysis::{
     ptr_base_slot, ptr_is_heap_alloc,
 };
 use crate::passes::util::{
-    batch_replace_uses, const_int_of, first_non_phi_inst, inst_value_uses,
-    insert_const_int_before, rename_phi_pred, replace_terminator_target, unlink_inst_clean,
+    batch_replace_uses, const_int_of, first_non_phi_inst, insert_const_int_before, inst_value_uses,
+    rename_phi_pred, replace_terminator_target, split_block_before, unlink_inst_clean,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -1802,67 +1802,6 @@ fn insert_load_after_phis(
     };
     func.values[vid.index()].def = actual.raw();
     (actual, vid)
-}
-
-/// Splits `orig_bb` right before `split_iid`, moving `split_iid..=last` into a fresh
-/// `cont_bb` and updating all phi predecessor labels in `cont_bb`'s successors.
-fn split_block_before(func: &mut Function, orig_bb: BlockId, split_iid: InstId) -> BlockId {
-    let cont_bb = func.create_block();
-    func.blocks[cont_bb.index()].cold = func.blocks[orig_bb.index()].cold;
-    func.blocks[cont_bb.index()].region = func.blocks[orig_bb.index()].region;
-
-    let prev_iid = func.inst_links[split_iid.index()].prev;
-    let orig_last = func.blocks[orig_bb.index()].last_inst;
-
-    if prev_iid.is_valid() {
-        func.inst_links[prev_iid.index()].next = InstId::INVALID;
-        func.blocks[orig_bb.index()].last_inst = prev_iid;
-    } else {
-        func.blocks[orig_bb.index()].first_inst = InstId::INVALID;
-        func.blocks[orig_bb.index()].last_inst = InstId::INVALID;
-    }
-
-    func.inst_links[split_iid.index()].prev = InstId::INVALID;
-    func.blocks[cont_bb.index()].first_inst = split_iid;
-    func.blocks[cont_bb.index()].last_inst = orig_last;
-    let mut cur = split_iid;
-    while cur.is_valid() {
-        func.inst_links[cur.index()].block = cont_bb;
-        cur = func.inst_links[cur.index()].next;
-    }
-
-    // Rename `orig_bb` -> `cont_bb` in phis of all successors of `cont_bb`.
-    let mut succs: Vec<BlockId> = Vec::new();
-    if orig_last.is_valid() {
-        let term = func.insts[orig_last.index()];
-        let ops = func.inst_raw_operands(&term);
-        match term.op {
-            Opcode::Jump if !ops.is_empty() => succs.push(BlockId::new(ops[0])),
-            Opcode::Branch if ops.len() >= 3 => {
-                succs.push(BlockId::new(ops[1]));
-                succs.push(BlockId::new(ops[2]));
-            }
-            Opcode::Invoke if ops.len() >= 2 => {
-                succs.push(BlockId::new(ops[0]));
-                succs.push(BlockId::new(ops[1]));
-            }
-            Opcode::Switch if ops.len() >= 2 => {
-                succs.push(BlockId::new(ops[1]));
-                if let Some(sw) = func.aux_switches.get(term.aux as usize) {
-                    for &(_, b) in &sw.cases {
-                        succs.push(b);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    succs.sort_by_key(|b| b.raw());
-    succs.dedup();
-    for succ in succs {
-        rename_phi_pred(func, succ, orig_bb, cont_bb);
-    }
-    cont_bb
 }
 
 fn insert_store_after_phis(

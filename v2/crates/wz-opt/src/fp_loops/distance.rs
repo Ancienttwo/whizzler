@@ -5,6 +5,13 @@ use super::*;
 use crate::analysis::CfgInfo;
 use crate::passes::util::{batch_unlink_insts_clean, const_int_of, value_use_counts};
 
+#[path = "distance/nearest.rs"]
+pub(super) mod nearest;
+#[path = "distance/scan.rs"]
+pub(super) mod scan;
+#[path = "distance/update.rs"]
+mod update;
+
 const V: TypeId = TypeId::V128_F64;
 
 fn binary(f: &Function, i: Inst, op: Opcode) -> Option<(ValueId, ValueId)> {
@@ -44,7 +51,7 @@ fn addresses(f: &Function, lo: ValueId, hi: ValueId) -> Option<ValueId> {
     Some(first)
 }
 
-fn clean_path(f: &Function, cfg: &CfgInfo, site: InstId, loads: [ValueId; 4]) -> bool {
+fn clean_path(f: &Function, cfg: &CfgInfo, site: InstId, loads: &[ValueId]) -> bool {
     let mut id = site;
     let mut found = 0u8;
     for _ in 0..48 {
@@ -71,7 +78,7 @@ fn clean_path(f: &Function, cfg: &CfgInfo, site: InstId, loads: [ValueId; 4]) ->
                         found |= 1 << lane;
                     }
                 }
-                if found == 0b1111 {
+                if found == (1 << loads.len()) - 1 {
                     return true;
                 }
             }
@@ -95,6 +102,7 @@ fn clean_path(f: &Function, cfg: &CfgInfo, site: InstId, loads: [ValueId; 4]) ->
 struct Pair {
     site: InstId,
     bases: [ValueId; 2],
+    first_load: InstId,
     dead: [ValueId; 8],
 }
 fn recognize(f: &Function, cfg: &CfgInfo, site: InstId) -> Option<Pair> {
@@ -114,12 +122,23 @@ fn recognize(f: &Function, cfg: &CfgInfo, site: InstId) -> Option<Pair> {
     let (s, a, b) = term(x)?;
     let (t, c, d) = term(y)?;
     let bases = [addresses(f, a, c)?, addresses(f, b, d)?];
-    if !clean_path(f, cfg, site, [a, b, c, d]) {
-        return None;
-    }
+    // The reference pair may have been hoisted out of the scan by
+    // LICM. Widen two consecutive reads at the original site so the
+    // reference remains invariant, even if a later store aliases it.
+    let first = InstId::new(f.value_meta(a)?.def);
+    let second = InstId::new(f.value_meta(c)?.def);
+    let first_load =
+        if f.inst_links[first.index()].next == second && clean_path(f, cfg, site, &[b, d]) {
+            first
+        } else if clean_path(f, cfg, site, &[a, b, c, d]) {
+            site
+        } else {
+            return None;
+        };
     Some(Pair {
         site,
         bases,
+        first_load,
         dead: [x, y, s, t, a, b, c, d],
     })
 }
@@ -140,7 +159,9 @@ pub(super) fn pack(
                     .zip([1, 1, 2, 2, 1, 1, 1, 1])
                     .all(|(v, n)| uses.get(v.index()) == Some(&n))
                 {
-                    plans.push(p);
+                    plans.push((p, None));
+                } else if let Some(u) = update::analyze(f, cfg, &p, uses) {
+                    plans.push((p, Some(u)));
                 }
             }
         }
@@ -149,10 +170,9 @@ pub(super) fn pack(
         return false;
     }
     let mut remove = Vec::new();
-    for p in plans {
-        let [a, b] = p
-            .bases
-            .map(|ptr| before(f, p.site, Opcode::Load, V, &[ptr.raw(), 8], 0));
+    for (p, update) in plans {
+        let a = before(f, p.first_load, Opcode::Load, V, &[p.bases[0].raw(), 8], 0);
+        let b = before(f, p.site, Opcode::Load, V, &[p.bases[1].raw(), 8], 0);
         let delta = before(f, p.site, Opcode::FSub, V, &[a.raw(), b.raw()], 0);
         let sq = before(f, p.site, Opcode::FMul, V, &[delta.raw(), delta.raw()], 0);
         let (ops_start, ops_len) = f.push_operands(&[sq.raw()]);
@@ -161,6 +181,9 @@ pub(super) fn pack(
         i.ops_start = ops_start;
         i.ops_len = ops_len;
         i.aux = 0;
+        if let Some(u) = update {
+            u.emit(f, [a, b], delta, &mut remove);
+        }
         remove.extend(p.dead.map(|v| InstId::new(f.values[v.index()].def)));
     }
     batch_unlink_insts_clean(f, &remove);

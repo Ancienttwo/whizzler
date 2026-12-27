@@ -129,6 +129,9 @@ enum FuncStmt {
         rd: Gpr,
         target: BranchTarget,
     },
+    TestBit { rt: Gpr, bit: u8, nonzero: bool, target: BranchTarget },
+    Literal(u32, BranchTarget),
+    Page(Gpr, String),
     Step(AsmStep),
     Align(u32),
 }
@@ -871,63 +874,8 @@ fn linker_name_for_ir(name: &str, obj_fmt: ObjectFormat) -> String {
     }
 }
 
-fn parse_inst_stmt(stmt: &str) -> Result<FuncStmt, CodegenError> {
-    let mut split = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
-    let mnemonic = split.next().unwrap_or("").to_ascii_lowercase();
-    let rest = split.next().unwrap_or("").trim();
-    let ops = if rest.is_empty() {
-        Vec::new()
-    } else {
-        split_asm_operands(rest)
-    };
-
-    if mnemonic == "b" && ops.len() == 1 {
-        return Ok(FuncStmt::Branch {
-            cond: None,
-            target: parse_branch_target(ops[0])?,
-        });
-    }
-    if mnemonic == "bl" && ops.len() == 1 {
-        return Ok(FuncStmt::Bl {
-            target: parse_branch_target(ops[0])?,
-        });
-    }
-    if ops.len() == 1
-        && let Some(cond_s) = mnemonic.strip_prefix("b.").or_else(|| {
-            (mnemonic.len() == 3 && mnemonic.starts_with('b')).then_some(&mnemonic[1..])
-        })
-        && let Some(cond) = parse_cond_code(cond_s)
-    {
-        return Ok(FuncStmt::Branch {
-            cond: Some(cond),
-            target: parse_branch_target(ops[0])?,
-        });
-    }
-    if matches!(mnemonic.as_str(), "cbz" | "cbnz") && ops.len() == 2 {
-        let (rt, size) = parse_fixed_gpr(ops[0])?;
-        return Ok(FuncStmt::Cbz {
-            size,
-            nonzero: mnemonic == "cbnz",
-            rt,
-            target: parse_branch_target(ops[1])?,
-        });
-    }
-    if mnemonic == "adr" && ops.len() == 2 {
-        let (rd, size) = parse_fixed_gpr(ops[0])?;
-        if size != Size::X {
-            return Err(CodegenError::unsupported(
-                "global_asm `adr` requires 64-bit destination register",
-            ));
-        }
-        return Ok(FuncStmt::Adr {
-            rd,
-            target: parse_branch_target(ops[1])?,
-        });
-    }
-
-    let step = parse_fixed_asm_statement(stmt)?;
-    Ok(FuncStmt::Step(step))
-}
+mod instruction;
+use instruction::parse_inst_stmt;
 
 fn fixed_gpr(r: AsmGpr) -> Result<Gpr, CodegenError> {
     match r {
@@ -1428,10 +1376,10 @@ fn emit_fixed_step(a: &mut Assembler, step: &AsmStep) -> Result<(), CodegenError
             mode,
             offset,
         }),
-        AsmStep::SysCache { base_word, rt } => {
-            let rt = fixed_gpr(rt)?;
-            let rt_bits = if rt.is_zr() { 31u32 } else { rt.hw() };
-            a.emit(A64Inst::RawWord(base_word | rt_bits));
+        AsmStep::SysCache { base_word, rt } => a.emit(A64Inst::RawWord(base_word | fixed_gpr(rt)?.hw())),
+        AsmStep::RawGpr { base_word, rn, rd } => {
+            let rd = rd.map(fixed_gpr).transpose()?.map_or(0, |g| g.hw());
+            a.emit(A64Inst::RawWord(base_word | (fixed_gpr(rn)?.hw() << 5) | rd));
         }
         AsmStep::LoadExclusive {
             acquire,
@@ -1522,7 +1470,7 @@ fn emit_fixed_step(a: &mut Assembler, step: &AsmStep) -> Result<(), CodegenError
         AsmStep::Ret(rn) => a.emit(A64Inst::Ret { rn: fixed_gpr(rn)? }),
         AsmStep::Br(rn) => a.emit(A64Inst::Br { rn: fixed_gpr(rn)? }),
         AsmStep::Blr(rn) => a.emit(A64Inst::Blr { rn: fixed_gpr(rn)? }),
-        AsmStep::Label(_)
+        AsmStep::Label(_) | AsmStep::BranchSym(_)
         | AsmStep::Branch { .. }
         | AsmStep::Bl { .. }
         | AsmStep::Cbz { .. }
@@ -2373,6 +2321,9 @@ pub fn assemble_global_asm_full(
                     | FuncStmt::Bl { .. }
                     | FuncStmt::Cbz { .. }
                     | FuncStmt::Adr { .. }
+                    | FuncStmt::TestBit { .. }
+                    | FuncStmt::Page(..)
+                    | FuncStmt::Literal(..)
             )
         }) {
             return Err(CodegenError::unsupported(&format!(
@@ -2511,18 +2462,33 @@ pub fn assemble_global_asm_full(
                         a.cbz(*size, *rt, lbl);
                     }
                 }
-                FuncStmt::Adr { rd, target } => {
+                FuncStmt::Page(rd, name) => {
+                    if local_defs.contains_key(name) {
+                        return Err(CodegenError::unsupported("adrp requires a relocatable symbol"));
+                    }
+                    let sym = resolve_symbol(name, &mut all_syms, next_sym, &mut extra_externs);
+                    a.adrp_sym(*rd, sym, 0);
+                }
+                FuncStmt::Adr { target, .. }
+                | FuncStmt::Literal(_, target)
+                | FuncStmt::TestBit { target, .. } => {
                     let lbl = match target {
                         BranchTarget::Numeric { num, forward } => {
                             find_numeric(*num, *forward, idx)?
                         }
                         BranchTarget::Symbol(name) => *local_defs.get(name).ok_or_else(|| {
                             CodegenError::unsupported(&format!(
-                                "global_asm `adr` to non-local symbol `{name}`"
+                                "global_asm PC-relative reference to non-local symbol `{name}`"
                             ))
                         })?,
                     };
-                    a.adr(*rd, lbl);
+                    match st {
+                        FuncStmt::Adr { rd, .. } => a.adr(*rd, lbl),
+                        FuncStmt::Literal(word, _) => a.literal_label(*word, lbl),
+                        FuncStmt::TestBit { rt, bit, nonzero: true, .. } => a.tbnz(*rt, *bit, lbl),
+                        FuncStmt::TestBit { rt, bit, .. } => a.tbz(*rt, *bit, lbl),
+                        _ => unreachable!(),
+                    }
                 }
                 FuncStmt::Step(step) => {
                     emit_fixed_step(&mut a, step)?;

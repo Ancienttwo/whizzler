@@ -268,14 +268,10 @@ impl TargetCostModel {
                         },
                         Opcode::Select | Opcode::VecSelect => {
                             // Never emit SSE2 i8/i32 min/max (lacks pminsb/pmaxsb/pminsd/pmaxsd).
-                            if !f.sse41
-                                && !f.supports_avx2()
-                                && matches!(lane, LaneType::I8 | LaneType::I32)
-                                && cmp_pred.is_some_and(|p| !matches!(p, ICmpPred::Eq | ICmpPred::Ne))
-                            {
-                                return false;
-                            }
-                            true
+                            f.sse41
+                                || f.supports_avx2()
+                                || !matches!(lane, LaneType::I8 | LaneType::I32)
+                                || cmp_pred.is_none_or(|p| matches!(p, ICmpPred::Eq | ICmpPred::Ne))
                         }
                         _ => false,
                     }

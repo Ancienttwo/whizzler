@@ -8,8 +8,11 @@
 //! first exit value while the other lane finishes, or count active steps.
 use super::strict_vec::{fp_op_arity, is_strict_f64_vec_op};
 use super::*;
+#[path = "recurrence/exits.rs"]
+mod exits;
 use crate::analysis::{CfgInfo, DomTree};
 use crate::passes::util::{batch_unlink_insts_clean, const_int_of, insert_const_int_before};
+use exits::{ExitPaths, Exits};
 use wz_ir::FCmpPred;
 
 const F: TypeId = TypeId::F64;
@@ -24,11 +27,11 @@ enum RecExit {
     State(usize),
 }
 struct RecPlan {
-    b: [BlockId; 7],
-    v: [ValueId; 3],
+    b: [BlockId; 5],
+    v: [ValueId; 2],
     k_ty: TypeId,
     k_pred: u16,
-    exit: RecExit,
+    exits: Exits,
     outer_ops: Vec<InstId>,
     states: Vec<(ValueId, ValueId, ValueId)>,
     pre: Vec<RecOp>,
@@ -226,23 +229,32 @@ fn analyze_rec(
     {
         return None;
     }
-    let (again, lt, exh) = rec_br(f, latch)?;
-    if lt != init || !out_lp(exh) || g.preds(exh) != [latch] || jmp_dst(exh) != Some(join) {
-        return None;
-    }
-    let &[jp0, jp1] = g.preds(join) else {
-        return None;
-    };
-    let early = if jp0 == exh {
-        jp1
-    } else if jp1 == exh {
-        jp0
+    // CFG cleanup can fold empty exit blocks into the join. Recognize
+    // both edge layouts, and keep the original SSA intact until the
+    // entire proof has succeeded.
+    let top = ins(last(latch)).op == Op::Jump;
+    let (again, guard_start, exhaust) = if top {
+        if ops(ins(last(latch))) != [init.raw()] {
+            return None;
+        }
+        let (cond, first, exit) = rec_br(f, init)?;
+        if exit != join || !in_lp.contains(&first) || first == latch || g.preds(first) != [init] {
+            return None;
+        }
+        (cond, first, init)
     } else {
-        return None;
+        let (cond, dest, exit) = rec_br(f, latch)?;
+        if dest != init {
+            return None;
+        }
+        if exit == join {
+            (cond, init, latch)
+        } else if out_lp(exit) && g.preds(exit) == [latch] && jmp_dst(exit) == Some(join) {
+            (cond, init, exit)
+        } else {
+            return None;
+        }
     };
-    if early == exh || !out_lp(early) || jmp_dst(early) != Some(join) {
-        return None;
-    }
     let add1 = |x: ValueId, bits: u8| {
         let i = def(f, x)?;
         if i.op != Op::Add || i.flags != InstFlags::NONE {
@@ -270,7 +282,16 @@ fn analyze_rec(
     let &[kn_r, lim_r] = ops(cmp_k) else {
         return None;
     };
-    let (k_next, limit, k_ty) = (v(kn_r), v(lim_r), ty(v(kn_r))?);
+    let (tested, limit, k_ty) = (v(kn_r), v(lim_r), ty(v(kn_r))?);
+    let k_next = if top {
+        let counter = def(f, tested)?;
+        if counter.op != Op::Phi {
+            return None;
+        }
+        incoming(f, counter, latch)?
+    } else {
+        tested
+    };
     let kb = match k_ty {
         TypeId::I32 => 32u8,
         TypeId::I64 => 64u8,
@@ -297,7 +318,8 @@ fn analyze_rec(
         return None;
     }
     let k_phi = add1(k_next, kb)?;
-    if !in_lp.contains(&f.inst_links[f.values[k_next.index()].def as usize].block)
+    if (top && k_phi != tested)
+        || !in_lp.contains(&f.inst_links[f.values[k_next.index()].def as usize].block)
         || !in_lp.contains(&f.inst_links[f.values[again.index()].def as usize].block)
     {
         return None;
@@ -411,18 +433,34 @@ fn analyze_rec(
     if !seen_k || !(1..=6).contains(&states.len()) {
         return None;
     }
+    let mut paths = Vec::new();
     let (mut tramps, mut pre, mut guards, mut post) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut p1, mut next_g, mut p2, mut nops) = (true, init, 0usize, 0usize);
+    let (mut p1, mut next_g, mut p2, mut nops) = (true, guard_start, 0usize, 0usize);
     for &bb in &lp.blocks {
         let term = last(bb);
+        if top && bb == init {
+            // The bound is a positive constant. It is safe to move this
+            // comparison to the latch only with no other header work.
+            for id in f.block_insts(bb) {
+                let i = ins(id);
+                if i.op != Op::Phi && id != term && i.result != again {
+                    return None;
+                }
+                dead.push(id);
+                if i.result.is_valid() {
+                    defs.insert(i.result);
+                }
+            }
+            continue;
+        }
         if !term.is_valid() || (p1 && (bb != next_g || (bb != init && g.preds(bb).len() != 1))) {
             return None;
         }
         let mut reach_e = |mut cur: BlockId| {
             let mut hops = Vec::new();
             for _ in 0..4 {
-                if cur == early {
+                if cur == join {
                     for h in hops {
                         if !tramps.contains(&h) {
                             tramps.push(h);
@@ -430,7 +468,10 @@ fn analyze_rec(
                     }
                     return true;
                 }
-                let Some(nxt) = (out_lp(cur) && cur != exh).then(|| jmp_dst(cur)).flatten() else {
+                let Some(nxt) = (out_lp(cur) && cur != exhaust)
+                    .then(|| exits::forward(f, cur, k_ty))
+                    .flatten()
+                else {
                     return false;
                 };
                 hops.push(cur);
@@ -531,6 +572,8 @@ fn analyze_rec(
             if !mk.contains(&c) {
                 return None;
             }
+            let (_, yes, no) = rec_br(f, bb)?;
+            paths.push((bb, if st { no } else { yes }));
             guards.push((c, st));
             next_g = nxt;
         } else if bb != latch
@@ -561,48 +604,101 @@ fn analyze_rec(
     }
     // Include the cloned outer arithmetic even when unrelated to an
     // inner use. Both lanes of every splat must have concrete inputs.
-    if !super::nested::concrete_inputs(f, lp, outer, &[init], &outer_ops) {
+    if !super::nested::concrete_inputs(f, lp, outer, &[guard_start], &outer_ops) {
         return None;
     }
-    let eset: FxHashSet<BlockId> = in_lp.iter().chain(&tramps).copied().collect();
+    // Every edge into the join must be a proven guard exit or the
+    // exhausted counter, possibly via an empty chain. An unrelated edge
+    // would require a separate phi input in the replacement.
+    if !in_lp.contains(&exhaust) {
+        tramps.push(exhaust);
+    }
+    let internal = |b: &BlockId| in_lp.contains(b) || tramps.contains(b);
     if tramps
         .iter()
-        .chain(std::iter::once(&early))
-        .any(|&b| !g.preds(b).iter().all(|p| eset.contains(p)))
+        .chain([&join])
+        .any(|&b| !g.preds(b).iter().all(internal))
     {
         return None;
     }
-    let mut jphis = f.block_insts(join).take_while(|&id| ins(id).op == Op::Phi);
-    let ep_id = jphis.next()?;
-    if jphis.next().is_some() {
-        return None;
+    let mut result = None;
+    let mut handled = FxHashSet::default();
+    for &b in &tramps {
+        for id in f.block_insts(b) {
+            if ins(id).op == Op::Phi {
+                defs.insert(ins(id).result);
+                handled.insert(id);
+            }
+        }
     }
-    let ep = ins(ep_id);
-    let (ev, xv) = (incoming(f, ep, early)?, incoming(f, ep, exh)?);
-    let exit = if ev == k_phi && xv == k_next {
-        RecExit::Count(k_ty)
+    let exits = if top {
+        // A top-tested recurrence exposes a header value directly.
+        if ins(f.blocks[join.index()].first_inst).op == Op::Phi {
+            return None;
+        }
+        None
     } else {
-        let idx = states.iter().position(|&(p, _, e)| ev == p && xv == e)?;
-        RecExit::State(idx)
+        let outs = Exits::analyze(
+            f,
+            ExitPaths {
+                join,
+                exhaust,
+                guards: &paths,
+                states: &states,
+                k: k_phi,
+                k_next,
+                k_ty,
+            },
+        )?;
+        for &(v, _) in &outs.values {
+            let id = InstId::new(f.value_meta(v)?.def);
+            handled.insert(id);
+            dead.push(id);
+        }
+        Some(outs)
     };
     for bi in 0..f.blocks.len() {
         let bb = BlockId::from_usize(bi);
         if !in_lp.contains(&bb) {
             for id in f.block_insts(bb) {
-                if id != ep_id {
-                    let mut esc = false;
-                    for_each_inst_value_use(f, &ins(id), |x| esc |= defs.contains(&x));
-                    if esc {
-                        return None;
+                if handled.contains(&id) {
+                    continue;
+                }
+                let mut invalid = false;
+                for_each_inst_value_use(f, &ins(id), |x| {
+                    if !defs.contains(&x) {
+                        return;
                     }
+                    if !top || bb != join {
+                        invalid = true;
+                    } else if let Some((v, _)) = &result {
+                        invalid |= x != *v;
+                    } else if x == k_phi {
+                        result = Some((x, RecExit::Count(k_ty)));
+                    } else if let Some(idx) = states.iter().position(|s| x == s.0) {
+                        result = Some((x, RecExit::State(idx)));
+                    } else {
+                        invalid = true;
+                    }
+                });
+                if invalid {
+                    return None;
                 }
             }
         }
     }
+    let exits = if let Some(x) = exits {
+        x
+    } else {
+        Exits {
+            values: vec![result?],
+            counted_after: guards.len(),
+        }
+    };
     for &tb in &tramps {
         dead.extend(f.block_insts(tb));
     }
-    dead.extend([last(exh), ot, ep_id]);
+    dead.push(ot);
     let dead_blks = lp
         .blocks
         .iter()
@@ -611,11 +707,11 @@ fn analyze_rec(
         .chain(tramps)
         .collect();
     Some(RecPlan {
-        b: [entry, outer, init, latch, exh, early, join],
-        v: [iv, limit, ep.result],
+        b: [entry, outer, init, latch, join],
+        v: [iv, limit],
         k_ty,
         k_pred: cmp_k.aux,
-        exit,
+        exits,
         outer_ops,
         states,
         pre,
@@ -637,21 +733,28 @@ pub(super) fn batch_recurrence(
     let Some(p) = analyze_rec(f, g, dom, lp, parent) else {
         return false;
     };
-    let ([entry, outer, init, body, finish, skip, join], [iv, limit, exit_res]) = (p.b, p.v);
-    let (cty, sty) = match p.exit {
-        RecExit::Count(_) => (MASK, I),
-        RecExit::State(_) => (V, F),
-    };
-    let zc = before(
-        f,
-        f.blocks[entry.index()].last_inst,
-        Op::ConstZero,
-        cty,
-        &[],
-        0,
-    );
-    let cache = phi1(f, first_non_phi_inst(f, outer).unwrap(), cty, entry, zc);
-    let (hdr, bbs) = (f.create_block(), [init, body, finish, skip]);
+    let ([entry, outer, init, body, join], [iv, limit]) = (p.b, p.v);
+    let mut caches = Vec::new();
+    for (_, kind) in &p.exits.values {
+        let (cty, _) = kind.types();
+        let zc = before(
+            f,
+            f.blocks[entry.index()].last_inst,
+            Op::ConstZero,
+            cty,
+            &[],
+            0,
+        );
+        caches.push(phi1(
+            f,
+            first_non_phi_inst(f, outer).unwrap(),
+            cty,
+            entry,
+            zc,
+        ));
+    }
+    let (hdr, finish) = (f.create_block(), f.create_block());
+    let bbs = [init, body, finish];
     let touched: FxHashSet<_> = bbs
         .into_iter()
         .chain([outer])
@@ -665,7 +768,7 @@ pub(super) fn batch_recurrence(
     for &db in &p.dead_blks {
         rec_term(f, db, Op::Unreachable, &[]);
     }
-    let obr = rec_term(f, outer, Op::Branch, &[0, init.raw(), skip.raw()]);
+    let obr = rec_term(f, outer, Op::Branch, &[0, init.raw(), join.raw()]);
     let (z64, one64) = (
         insert_const_int_before(f, obr, I, 0),
         insert_const_int_before(f, obr, I, 1),
@@ -752,30 +855,29 @@ pub(super) fn batch_recurrence(
         })
         .collect();
     let act = phi1(f, hbr, MASK, init, init_act);
-    let cnt = matches!(p.exit, RecExit::Count(_)).then(|| {
-        let z = before(f, ijmp, Op::ConstZero, MASK, &[], 0);
-        phi1(f, hbr, MASK, init, z)
-    });
+    let cnt = p
+        .exits
+        .values
+        .iter()
+        .any(|(_, e)| matches!(e, RecExit::Count(_)))
+        .then(|| {
+            let z = before(f, ijmp, Op::ConstZero, MASK, &[], 0);
+            phi1(f, hbr, MASK, init, z)
+        });
     for &op in &p.pre {
         let r = emit_rec(f, hbr, op, &vals, &mut splat);
         vals.insert(op.0, r);
     }
-    let (mut live, mut exited) = (act, None);
-    for &(c, st) in &p.guards {
-        let m = vals[&c];
-        if st {
-            live = u2(f, hbr, Op::And, MASK, live, m);
-        } else {
-            exited = Some(match exited {
-                None => m,
-                Some(pr) => u2(f, hbr, Op::Or, MASK, pr, m),
-            });
-        }
-    }
-    if let Some(ex) = exited {
-        let st = u1(f, hbr, Op::Not, MASK, ex);
-        live = u2(f, hbr, Op::And, MASK, live, st);
-    }
+    let n = p.exits.counted_after;
+    let counted = mask(f, hbr, act, &p.guards[..n], &vals);
+    let live = mask(f, hbr, counted, &p.guards[n..], &vals);
+    // A lane can count on the same step that terminates the vector loop.
+    // That last increment must dominate the direct header-to-finish edge.
+    let counted_early = if n < p.guards.len() {
+        Some(u2(f, hbr, Op::Sub, MASK, cnt.unwrap(), counted))
+    } else {
+        None
+    };
     let (lo, hi) = (
         before(f, hbr, Op::VecExtractLane, I, &[live.raw()], 0),
         before(f, hbr, Op::VecExtractLane, I, &[live.raw()], 1),
@@ -795,33 +897,35 @@ pub(super) fn batch_recurrence(
         let r = emit_rec(f, bbr, op, &vals, &mut splat);
         vals.insert(op.0, r);
     }
-    let (mut hres, mut bres) = if let Some(c) = cnt {
-        let nc = u2(f, bbr, Op::Sub, MASK, c, live);
+    let counts = cnt.map(|c| {
+        let nc = counted_early.unwrap_or_else(|| u2(f, bbr, Op::Sub, MASK, c, live));
         add_edge(f, c, body, nc);
-        (c, nc)
-    } else {
-        (ValueId::INVALID, ValueId::INVALID)
-    };
+        (counted_early.unwrap_or(c), nc)
+    });
+    let mut next = Vec::new();
     for (s, &(_, _, en)) in p.states.iter().enumerate() {
         let (cs, rn) = (
             sphis[s],
             vals.get(&en).copied().unwrap_or_else(|| splat(f, en)),
         );
-        let nxt = if matches!(p.exit, RecExit::State(ri) if ri == s) {
-            let fr = before(
+        let nxt = if p
+            .exits
+            .values
+            .iter()
+            .any(|(_, e)| matches!(e,RecExit::State(ri) if *ri==s))
+        {
+            before(
                 f,
                 bbr,
                 Op::VecSelect,
                 V,
                 &[live.raw(), rn.raw(), cs.raw()],
                 0,
-            );
-            hres = cs;
-            bres = fr;
-            fr
+            )
         } else {
             rn
         };
+        next.push(nxt);
         add_edge(f, cs, body, nxt);
     }
     let kn = u2(f, bbr, Op::Add, p.k_ty, k, ok);
@@ -835,40 +939,79 @@ pub(super) fn batch_recurrence(
         p.k_pred,
     );
     set_br(f, bbr, more);
-    let fres = before(
-        f,
-        fjmp,
-        Op::Phi,
-        cty,
-        &[hdr.raw(), hres.raw(), body.raw(), bres.raw()],
-        0,
-    );
     let jat = first_non_phi_inst(f, join).unwrap();
-    let word = before(
-        f,
-        jat,
-        Op::Phi,
-        cty,
-        &[finish.raw(), fres.raw(), skip.raw(), cache.raw()],
-        0,
-    );
-    add_edge(f, cache, join, word);
-    let (e0, e1) = (
-        before(f, jat, Op::VecExtractLane, sty, &[word.raw()], 0),
-        before(f, jat, Op::VecExtractLane, sty, &[word.raw()], 1),
-    );
-    let mut out = before(
-        f,
-        jat,
-        Op::Select,
-        sty,
-        &[refill.raw(), e0.raw(), e1.raw()],
-        0,
-    );
-    if matches!(p.exit, RecExit::Count(TypeId::I32)) {
-        out = u1(f, jat, Op::Trunc, TypeId::I32, out);
+    let mut words = Vec::new();
+    for ((_, e), cache) in p.exits.values.iter().zip(caches) {
+        let (cty, _) = e.types();
+        let (hres, bres) = match e {
+            RecExit::Count(_) => counts.unwrap(),
+            RecExit::State(i) => (sphis[*i], next[*i]),
+        };
+        let fres = before(
+            f,
+            fjmp,
+            Op::Phi,
+            cty,
+            &[hdr.raw(), hres.raw(), body.raw(), bres.raw()],
+            0,
+        );
+        let word = before(
+            f,
+            jat,
+            Op::Phi,
+            cty,
+            &[finish.raw(), fres.raw(), outer.raw(), cache.raw()],
+            0,
+        );
+        add_edge(f, cache, join, word);
+        words.push(word);
     }
-    batch_replace_uses(f, &[(exit_res, out)].into_iter().collect());
+    let mut replacements = FxHashMap::default();
+    for ((res, e), word) in p.exits.values.iter().zip(words) {
+        let (_, sty) = e.types();
+        let e0 = before(f, jat, Op::VecExtractLane, sty, &[word.raw()], 0);
+        let e1 = before(f, jat, Op::VecExtractLane, sty, &[word.raw()], 1);
+        let mut out = before(
+            f,
+            jat,
+            Op::Select,
+            sty,
+            &[refill.raw(), e0.raw(), e1.raw()],
+            0,
+        );
+        if matches!(e, RecExit::Count(TypeId::I32)) {
+            out = u1(f, jat, Op::Trunc, TypeId::I32, out)
+        }
+        replacements.insert(*res, out);
+    }
+    batch_replace_uses(f, &replacements);
     f.recompute_cfg();
     true
+}
+
+fn mask(
+    f: &mut Function,
+    hbr: InstId,
+    act: ValueId,
+    guards: &[(ValueId, bool)],
+    vals: &FxHashMap<ValueId, ValueId>,
+) -> ValueId {
+    use Opcode as Op;
+    let (mut live, mut exited) = (act, None);
+    for &(c, st) in guards {
+        let m = vals[&c];
+        if st {
+            live = u2(f, hbr, Op::And, MASK, live, m)
+        } else {
+            exited = Some(match exited {
+                None => m,
+                Some(pr) => u2(f, hbr, Op::Or, MASK, pr, m),
+            })
+        }
+    }
+    if let Some(ex) = exited {
+        let st = u1(f, hbr, Op::Not, MASK, ex);
+        live = u2(f, hbr, Op::And, MASK, live, st);
+    }
+    live
 }

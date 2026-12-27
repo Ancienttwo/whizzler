@@ -28,8 +28,15 @@ use crate::vcode::{
 
 use super::Lower;
 
+#[cfg(test)]
+#[path = "asm_branch_tests.rs"]
+mod asm_branch_tests;
 #[path = "asm_dataproc.rs"]
 mod asm_dataproc;
+#[path = "asm_forms/mod.rs"]
+pub(crate) mod forms;
+#[path = "asm_vector_ops.rs"]
+mod asm_vector_ops;
 
 #[derive(Clone, Copy, Debug)]
 enum ParsedConstraint {
@@ -64,7 +71,8 @@ pub(super) enum ArgSlot {
     Gpr { op_idx: u16, default_size: Size },
     Vec { op_idx: u16, default_mod: VecMod },
     Const(i128),
-    Sym,
+    Function(crate::enc::SymRef),
+    Data,
 }
 
 impl Lower<'_> {
@@ -330,25 +338,12 @@ impl Lower<'_> {
                 AsmOperandKind::Const(val) => {
                     arg_slots.push(ArgSlot::Const(*val));
                 }
-                AsmOperandKind::Sym(gref) => {
-                    match *gref {
-                        GlobalRef::Func(fid) => {
-                            if fid.index() >= self.mi.func_syms.len() {
-                                return Err(CodegenError::new(
-                                    "wz-arm64: inline asm references invalid FuncId".into(),
-                                ));
-                            }
-                        }
-                        GlobalRef::Data(did) => {
-                            if did.index() >= self.mi.data_syms.len() {
-                                return Err(CodegenError::new(
-                                    "wz-arm64: inline asm references invalid DataId".into(),
-                                ));
-                            }
-                        }
-                    }
-                    arg_slots.push(ArgSlot::Sym);
-                }
+                AsmOperandKind::Sym(gref) => arg_slots.push(match *gref {
+                    GlobalRef::Func(id) => ArgSlot::Function(*self.mi.func_syms.get(id.index())
+                        .ok_or_else(|| CodegenError::new("wz-arm64: inline asm references invalid FuncId".into()))?),
+                    GlobalRef::Data(id) if id.index() < self.mi.data_syms.len() => ArgSlot::Data,
+                    GlobalRef::Data(_) => return Err(CodegenError::new("wz-arm64: inline asm references invalid DataId".into())),
+                }),
             }
         }
 
@@ -895,19 +890,23 @@ fn split_operands(s: &str) -> Vec<&str> {
 
 fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenError> {
     parse_statement_base(stmt, slots)
-        .and_then(|ps| {
-            if let ParsedStmt::Step(ref step) = ps {
-                validate_asm_step(step, stmt)?;
-            }
-            Ok(ps)
-        })
         .or_else(|e| {
             let mut s = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
             let mn = s.next().unwrap_or("").to_ascii_lowercase();
             let rest = s.next().unwrap_or("").trim();
             let ops = if rest.is_empty() { Vec::new() } else { split_operands(rest) };
-            super::asm_neon_ext::try_parse_ext(&mn, &ops, slots)
-                .map_or(Err(e), |r| r.map(ParsedStmt::Step))
+            let e = match super::asm_neon_ext::try_parse_ext(&mn, &ops, slots) {
+                Some(Ok(step)) => return Ok(ParsedStmt::Step(step)),
+                Some(Err(err)) => err,
+                None => e,
+            };
+            forms::step(&mn, &ops).map(ParsedStmt::Step).ok_or(e)
+        })
+        .and_then(|ps| {
+            if let ParsedStmt::Step(ref step) = ps {
+                validate_asm_step(step, stmt)?;
+            }
+            Ok(ps)
         })
 }
 
@@ -922,6 +921,12 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
     };
 
     if mnemonic == "b" && ops.len() == 1 {
+        if let Some((idx, None)) = parse_placeholder(ops[0]) {
+            let Some(&ArgSlot::Function(sym)) = slots.get(idx) else {
+                return Err(CodegenError::unsupported("inline asm branch requires a function symbol"));
+            };
+            return Ok(ParsedStmt::Step(AsmStep::BranchSym(sym)));
+        }
         let (label_num, forward) = parse_numeric_label_ref(ops[0])?;
         return Ok(ParsedStmt::Branch {
             cond: None,
@@ -1151,7 +1156,7 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             if sz != Size::X {
                 return Err(CodegenError::unsupported("inline asm `mrs` requires 64-bit register"));
             }
-            let reg = parse_sysreg(ops[1])?;
+            let reg = forms::sysreg(ops[1], false)?;
             Ok(AsmStep::Mrs { rt, reg })
         }
         "msr" if ops.len() == 2 => {
@@ -1168,7 +1173,7 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                     imm: imm as u8,
                 })));
             }
-            let reg = parse_sysreg(ops[0])?;
+            let reg = forms::sysreg(ops[0], true)?;
             let (rt, sz) = parse_gpr_operand(ops[1], slots)?;
             if sz != Size::X {
                 return Err(CodegenError::unsupported("inline asm `msr` requires 64-bit register"));
@@ -1181,6 +1186,13 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             }
             let (rd, sz) = parse_gpr_operand(ops[0], slots)?;
             let src = parse_rhs(ops[1], sz, slots)?;
+            // An immediate move to ZR must be a single MOVZ/MOVN instruction.
+            if matches!(rd, AsmGpr::Fixed(r) if r.is_zr())
+                && matches!(src, AsmRhs::Imm(_))
+                && let Some(step) = forms::step(&mnemonic, &ops)
+            {
+                return Ok(ParsedStmt::Step(step));
+            }
             Ok(AsmStep::Mov { size: sz, rd, src })
         }
         "sqdmulh" | "sqrdmulh" if ops.len() == 3 => {
@@ -1614,13 +1626,9 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             };
             Ok(AsmStep::UnOp { op, size: sz, rd, rn })
         }
-        "crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch" | "crc32cw"
-        | "crc32cx" | "madd" | "msub" | "mul" | "mneg" | "smaddl" | "smsubl" | "umaddl"
-        | "umsubl" | "smull" | "umull" | "smnegl" | "umnegl" | "smulh" | "umulh"
-            if asm_dataproc::matches_dataproc(&mnemonic, &ops) =>
-        {
-            asm_dataproc::parse_dataproc(&mnemonic, &ops, slots)
-        }
+        _ if asm_dataproc::matches_dataproc(&mnemonic, &ops) => asm_dataproc::parse_dataproc(&mnemonic, &ops, slots),
+        "movi" | "ins" | "fcmgt" | "bsl" | "zip1" | "zip2" | "ubfx" => asm_vector_ops::parse(&mnemonic, &ops, slots),
+        "ldr" | "str" if ops.len() == 3 => asm_vector_ops::parse(&mnemonic, &ops, slots),
         "add" | "adds" | "sub" | "subs" if ops.len() == 3 => {
             let (rd, sz) = parse_gpr_operand(ops[0], slots)?;
             let (rn, sz2) = parse_gpr_operand(ops[1], slots)?;
@@ -1633,6 +1641,14 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                         "inline asm `{mnemonic}` immediate `{v}` out of 12-bit range"
                     )));
                 }
+            }
+            // A stack pointer selects the extended-register encoding even
+            // when the source omitted the default UXTW/UXTX modifier.
+            if matches!(rhs, AsmRhs::Reg(_))
+                && [rd, rn].iter().any(|r| matches!(r, AsmGpr::Fixed(g) if g.is_sp()))
+                && let Some(step) = forms::step(&mnemonic, &ops)
+            {
+                return Ok(ParsedStmt::Step(step));
             }
             let op = match mnemonic.as_str() {
                 "add" => AddSubOp::Add,
@@ -1729,6 +1745,12 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                     )));
                 }
             }
+            if matches!(rn, AsmGpr::Fixed(r) if r.is_sp())
+                && matches!(rhs, AsmRhs::Reg(_))
+                && let Some(step) = forms::step(&mnemonic, &ops)
+            {
+                return Ok(ParsedStmt::Step(step));
+            }
             Ok(AsmStep::Cmp {
                 is_cmn: mnemonic == "cmn",
                 size: sz,
@@ -1781,12 +1803,12 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                 ("ldr", Size::W) => LdStOp::LdrW,
                 ("str", Size::X) => LdStOp::StrX,
                 ("str", Size::W) => LdStOp::StrW,
-                ("ldrb", _) => LdStOp::Ldrb,
-                ("strb", _) => LdStOp::Strb,
-                ("ldrh", _) => LdStOp::Ldrh,
-                ("strh", _) => LdStOp::Strh,
-                ("ldrsw", _) => LdStOp::Ldrsw,
-                _ => unreachable!(),
+                ("ldrb", Size::W) => LdStOp::Ldrb,
+                ("strb", Size::W) => LdStOp::Strb,
+                ("ldrh", Size::W) => LdStOp::Ldrh,
+                ("strh", Size::W) => LdStOp::Strh,
+                ("ldrsw", Size::X) => LdStOp::Ldrsw,
+                _ => return Err(CodegenError::unsupported("incorrect load/store register width")),
             };
             let (rn, off) = parse_ldst_mem_operand(ops[1], slots, op.log2())?;
             Ok(AsmStep::LdSt {
@@ -2807,7 +2829,7 @@ fn parse_barrier_opt(tok: &str) -> Result<BarrierOpt, CodegenError> {
 }
 
 fn parse_generic_sysreg(low: &str) -> Option<SysReg> {
-    // Format: `s<op0>_<op1>_c<crn>_c<crm>_<op2>` (`op0 in 2..=3`, `op1/op2 in 0..=7`, `crn/crm in 0..=15`).
+    // Format: `s<op0>_<op1>_c<crn>_c<crm>_<op2>` (`op0 in 0..=3`, `op1/op2 in 0..=7`, `crn/crm in 0..=15`).
     let rest = low.strip_prefix('s')?;
     let mut parts = rest.split('_');
     let op0: u8 = parts.next()?.parse().ok()?;
@@ -2818,7 +2840,7 @@ fn parse_generic_sysreg(low: &str) -> Option<SysReg> {
     if parts.next().is_some() {
         return None;
     }
-    if !(2..=3).contains(&op0) || op1 > 7 || crn > 15 || crm > 15 || op2 > 7 {
+    if op0 > 3 || op1 > 7 || crn > 15 || crm > 15 || op2 > 7 {
         return None;
     }
     Some(SysReg::Raw {
@@ -2828,47 +2850,6 @@ fn parse_generic_sysreg(low: &str) -> Option<SysReg> {
         crm,
         op2,
     })
-}
-
-fn parse_sysreg(tok: &str) -> Result<SysReg, CodegenError> {
-    let low = tok.trim().to_ascii_lowercase();
-    match low.as_str() {
-        "cntvct_el0" => Ok(SysReg::CntvctEl0),
-        "cntfrq_el0" => Ok(SysReg::CntfrqEl0),
-        "tpidr_el0" => Ok(SysReg::TpidrEl0),
-        "tpidrro_el0" => Ok(SysReg::TpidrroEl0),
-        "nzcv" => Ok(SysReg::Nzcv),
-        "dit" => Ok(SysReg::Dit),
-        "fpcr" => Ok(SysReg::Fpcr),
-        "fpsr" => Ok(SysReg::Fpsr),
-        "rndr" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 2, crm: 4, op2: 0 }),
-        "rndrrs" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 2, crm: 4, op2: 1 }),
-        "id_aa64pfr0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 4, op2: 0 }),
-        "id_aa64pfr1_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 4, op2: 1 }),
-        "id_aa64zfr0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 4, op2: 4 }),
-        "id_aa64isar0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 6, op2: 0 }),
-        "id_aa64isar1_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 6, op2: 1 }),
-        "id_aa64isar2_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 6, op2: 2 }),
-        "id_aa64mmfr0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 7, op2: 0 }),
-        "id_aa64mmfr1_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 7, op2: 1 }),
-        "id_aa64mmfr2_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 7, op2: 2 }),
-        "midr_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 0, op2: 0 }),
-        "ctr_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 0, crm: 0, op2: 1 }),
-        "dczid_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 0, crm: 0, op2: 7 }),
-        "cntpct_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 14, crm: 0, op2: 1 }),
-        "pmccntr_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 9, crm: 13, op2: 0 }),
-        "currentel" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 4, crm: 2, op2: 2 }),
-        "daif" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 4, crm: 2, op2: 1 }),
-        other => {
-            if let Some(reg) = parse_generic_sysreg(other) {
-                Ok(reg)
-            } else {
-                Err(CodegenError::unsupported(&format!(
-                    "inline asm system register `{other}`"
-                )))
-            }
-        }
-    }
 }
 
 /// Parses `{N}`, `{N:mod}`, `${N}`, or `${N:mod}`.
@@ -2883,7 +2864,7 @@ fn parse_placeholder(tok: &str) -> Option<(usize, Option<&str>)> {
     }
 }
 
-fn parse_gpr_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmGpr, Size), CodegenError> {
+pub(super) fn parse_gpr_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmGpr, Size), CodegenError> {
     let t = tok.trim();
     if let Some((idx, modifier)) = parse_placeholder(t) {
         let Some(&slot) = slots.get(idx) else {
@@ -3869,14 +3850,13 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
                 offset,
             })
         }
+        AsmStep::RawGpr { .. } => Ok(()), // Operand widths and immediates checked when encoding the base word.
         AsmStep::SysCache { base_word, rt } => {
             let rt = dummy_g(rt);
             if rt.is_sp() {
-                return Err(CodegenError::unsupported(
-                    "inline asm cache op cannot use SP",
-                ));
+                return Err(CodegenError::unsupported("inline asm cache op cannot use SP"));
             }
-            check(&A64Inst::RawWord(base_word | if rt.is_zr() { 31 } else { rt.hw() }))
+            check(&A64Inst::RawWord(base_word | rt.hw()))
         }
         AsmStep::LoadExclusive {
             acquire,
@@ -3987,6 +3967,7 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
             rn: dummy_g(rn),
         }),
         AsmStep::Label(_) => Ok(()),
+        AsmStep::BranchSym(_) => check(&A64Inst::B { offset: 0 }),
         AsmStep::Branch { cond, .. } => match cond {
             Some(cond) => check(&A64Inst::BCond { cond, offset: 0 }),
             None => check(&A64Inst::B { offset: 0 }),
@@ -5949,8 +5930,10 @@ mod tests {
             );
         }
 
-        // Scalar Advanced SIMD encodings (`s`/`d`).
+        // Scalar Advanced SIMD encodings (`h`/`s`/`d`).
         for (op, sz, want) in [
+            (FpUnaryOp::Frecpe, FpSize::H, 0x5EF9_D820),
+            (FpUnaryOp::Frsqrte, FpSize::H, 0x7EF9_D820),
             (FpUnaryOp::Frecpe, FpSize::S, 0x5EA1_D820),
             (FpUnaryOp::Frecpe, FpSize::D, 0x5EE1_D820),
             (FpUnaryOp::Frsqrte, FpSize::S, 0x7EA1_D820),
@@ -5987,55 +5970,17 @@ mod tests {
                 "scalar {op:?}.{sz:?} encoding mismatch"
             );
         }
-        assert_eq!(
-            encode(&A64Inst::FpBinary {
-                op: FpBinOp::Frecps,
-                size: FpSize::S,
-                rd: v0,
-                rn: v1,
-                rm: v2,
-            }),
-            0x5E22_FC20
-        );
-        assert_eq!(
-            encode(&A64Inst::FpBinary {
-                op: FpBinOp::Frecps,
-                size: FpSize::D,
-                rd: v0,
-                rn: v1,
-                rm: v2,
-            }),
-            0x5E62_FC20
-        );
-        assert_eq!(
-            encode(&A64Inst::FpBinary {
-                op: FpBinOp::Frsqrts,
-                size: FpSize::S,
-                rd: v0,
-                rn: v1,
-                rm: v2,
-            }),
-            0x5EA2_FC20
-        );
-        assert_eq!(
-            encode(&A64Inst::FpBinary {
-                op: FpBinOp::Frsqrts,
-                size: FpSize::D,
-                rd: v0,
-                rn: v1,
-                rm: v2,
-            }),
-            0x5EE2_FC20
-        );
-        assert!(
-            try_encode(&A64Inst::FpUnary {
-                op: FpUnaryOp::Frecpe,
-                size: FpSize::H,
-                rd: v0,
-                rn: v1,
-            })
-            .is_err()
-        );
+        for (op, size, want) in [
+            (FpBinOp::Frecps, FpSize::H, 0x5E42_3C20),
+            (FpBinOp::Frecps, FpSize::S, 0x5E22_FC20),
+            (FpBinOp::Frecps, FpSize::D, 0x5E62_FC20),
+            (FpBinOp::Frsqrts, FpSize::H, 0x5EC2_3C20),
+            (FpBinOp::Frsqrts, FpSize::S, 0x5EA2_FC20),
+            (FpBinOp::Frsqrts, FpSize::D, 0x5EE2_FC20),
+        ] {
+            let inst = A64Inst::FpBinary { op, size, rd: v0, rn: v1, rm: v2 };
+            assert_eq!(try_encode(&inst).unwrap(), want, "scalar {op:?}.{size:?}");
+        }
 
         // End-to-end compile through inline_asm parser + regalloc + emitter for .2s, .4s, .2d & scalar.
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();

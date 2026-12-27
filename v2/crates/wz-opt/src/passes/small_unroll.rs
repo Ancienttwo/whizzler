@@ -23,9 +23,10 @@ use crate::pipeline::{
     cfg_has_rpo_back_edge,
 };
 
-// Only expand a longer inner loop if it exposes division or remainder
-// of the counter by a constant to immediate folding.
 mod break_index;
+mod dispatch;
+pub(crate) use dispatch::late_unroll;
+mod reverse_product;
 #[path = "short_insertion.rs"]
 mod short_insertion;
 const NORMAL_TRIP: usize = 8;
@@ -143,7 +144,15 @@ impl FunctionPass for SmallConstLoopUnrollPass {
                 // Outer-before-inner order so `0..5` unrolls first, turning `(i+1)..5` into
                 // constant-init inner loops on subsequent iterations.
                 for lp in &loops.loops {
-                    if let Some(p) = analyze_small_const_loop(func, cfg, dom, lp, cold_tiers) {
+                    if let Some(p) = analyze_small_const_loop(
+                        func,
+                        cfg,
+                        dom,
+                        lp,
+                        cold_tiers,
+                        cfg_opt.target.target.arch,
+                        false,
+                    ) {
                         found = Some(p);
                         break;
                     }
@@ -543,6 +552,8 @@ fn analyze_small_const_loop(
     dom: &DomTree,
     lp: &LoopInfo,
     cold_tiers: &ColdTierMap,
+    arch: wz_target::Arch,
+    late: bool,
 ) -> Option<SmallUnrollPlan> {
     let hdr = lp.header;
     if hdr.index() == 0
@@ -753,6 +764,7 @@ fn analyze_small_const_loop(
     };
 
     // Match `tested_val` to a header IV PHI (TopTested: `iv_phi`, BottomTested: `back_v` or `iv_phi`).
+    let max_trip = if late { 32 } else { MAX_TRIP };
     let mut matched_iv = None;
     for (idx, &(_, phi_val, init_v, back_v)) in hdr_phis.iter().enumerate() {
         let Some(ty) = func.value_type(phi_val) else {
@@ -786,7 +798,7 @@ fn analyze_small_const_loop(
             UnrollShape::TopTested { .. } => {
                 let mut cur = init_c & mask;
                 let mut t = None;
-                for k in 0..=MAX_TRIP {
+                for k in 0..=max_trip {
                     let cmp = eval_icmp(norm_pred, cur, end_c, w);
                     let cont = if cont_on_true { cmp } else { !cmp };
                     if !cont {
@@ -801,7 +813,7 @@ fn analyze_small_const_loop(
                 let tests_next = tested_val == back_v;
                 let mut cur = init_c & mask;
                 let mut t = None;
-                for k in 1..=MAX_TRIP {
+                for k in 1..=max_trip {
                     let next = cur.wrapping_add(step_u) & mask;
                     let cmp_arg = if tests_next { next } else { cur };
                     let cmp = eval_icmp(norm_pred, cmp_arg, end_c, w);
@@ -829,7 +841,27 @@ fn analyze_small_const_loop(
         return None;
     }
     let iv = hdr_phis[iv_idx].1;
+    // A tiny dispatch using the counter as both a shift and a branch
+    // selector becomes constant even if it encloses one other loop.
+    let shifted_dispatch = trip <= 3
+        && lp.children.len() == 1
+        && total_insts * trip <= 384
+        && lp.blocks.iter().any(|&bb| {
+            func.block_insts(bb).any(|id| {
+                let i = &func.insts[id.index()];
+                i.op == Opcode::ICmp
+                    && matches!(ICmpPred::from_u16(i.aux), Some(ICmpPred::Eq | ICmpPred::Ne))
+                    && func.inst_raw_operands(i).contains(&iv.raw())
+            })
+        })
+        && lp.blocks.iter().any(|&bb| {
+            func.block_insts(bb).any(|id| {
+                let i = &func.insts[id.index()];
+                i.op == Opcode::Shl && func.inst_raw_operands(i)[0] == iv.raw()
+            })
+        });
     if lp.blocks.len() > MAX_LOOP_BLOCKS
+        && !shifted_dispatch
         && (trip > 4
             || !lp.children.is_empty()
             || !lp.blocks.iter().any(|&bb| {
@@ -877,7 +909,14 @@ fn analyze_small_const_loop(
         {
             return None;
         }
-    } else if trip > NORMAL_TRIP {
+    } else if trip > NORMAL_TRIP
+        && !late
+        && !(lp.children.is_empty()
+            && cold_tiers.tier(hdr) == Tier::Hot
+            && total_insts * trip <= 288
+            && arch == wz_target::Arch::AArch64
+            && reverse_product::matches(func, lp, iv))
+    {
         let iv = hdr_phis[iv_idx].1;
         if total_insts.saturating_mul(trip) > MAX_DIV_EXPANSION
             || !lp.children.is_empty()
@@ -909,7 +948,7 @@ fn analyze_small_const_loop(
         if matches!(shape, UnrollShape::BottomTested) || cfg.preds(exit_bb).contains(&pre) {
             return None;
         }
-    } else if total_insts.saturating_mul(trip) > MAX_EXPANDED_INSTS {
+    } else if total_insts.saturating_mul(trip) > if late { 864 } else { MAX_EXPANDED_INSTS } {
         return None;
     }
 
@@ -1791,5 +1830,98 @@ fn unrolled_break_stores_only_for_the_first_match() {
         .unwrap();
         let f = after.defined_func(id).unwrap();
         assert!(f.insts.iter().filter(|i| i.op == Opcode::Store).count() >= 4);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn specialize_small_shifted_dispatch_keeps_skips_and_inner_updates() {
+    use crate::fuzz::diff_check_pass;
+    use wz_ir::{CallingConv, InterpConfig, InterpValue, ModuleBuilder};
+    use wz_target::TargetSpec;
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut m = ModuleBuilder::new(target);
+    let t = TypeId::I64;
+    let id = m.declare_function("shifted_dispatch", vec![t, t], vec![t], CallingConv::Rust);
+    let mut b = m.build_function(id);
+    let (skip, n) = (b.param(0), b.param(1));
+    let [entry, header, choose, setup, inner, update, latch, done] =
+        std::array::from_fn(|_| b.create_block());
+    // A long forwarding path makes this loop wider than the normal budget.
+    let chain: [_; 12] = std::array::from_fn(|_| b.create_block());
+    b.switch_to_block(entry);
+    let [z, o, three] = [0, 1, 3].map(|x| b.const_int(t, x));
+    b.jump(header);
+    b.switch_to_block(header);
+    let (ii, i) = b.phi(t, &[(entry, z)]);
+    let (ss, sum) = b.phi(t, &[(entry, z)]);
+    let more = b.icmp(ICmpPred::Slt, i, three);
+    b.branch(more, choose, done);
+    b.switch_to_block(choose);
+    let next = b.add(i, o);
+    let selected = b.icmp(ICmpPred::Ne, i, skip);
+    b.branch(selected, setup, latch);
+    b.switch_to_block(setup);
+    let offset = b.binop(Opcode::Shl, InstFlags::NONE, i, three);
+    b.jump(chain[0]);
+    for (idx, block) in chain.into_iter().enumerate() {
+        b.switch_to_block(block);
+        b.jump(chain.get(idx + 1).copied().unwrap_or(inner));
+    }
+    b.switch_to_block(inner);
+    let (jj, j) = b.phi(t, &[(chain[11], z)]);
+    let (vv, v) = b.phi(t, &[(chain[11], sum)]);
+    let less = b.icmp(ICmpPred::Slt, j, n);
+    b.branch(less, update, latch);
+    b.switch_to_block(update);
+    let next_j = b.add(j, o);
+    let step = b.add(offset, next_j);
+    let new_sum = b.add(v, step);
+    b.add_phi_incoming(jj, update, next_j);
+    b.add_phi_incoming(vv, update, new_sum);
+    b.jump(inner);
+    b.switch_to_block(latch);
+    let out = b.phi(t, &[(choose, sum), (inner, v)]).1;
+    b.add_phi_incoming(ii, latch, next);
+    b.add_phi_incoming(ss, latch, out);
+    b.jump(header);
+    b.switch_to_block(done);
+    b.ret(&[sum]);
+    b.finish();
+    let module = m.finish();
+    wz_ir::verify_module(&module).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    let args = |skip, n| [InterpValue::i64(skip), InterpValue::i64(n)];
+    let after = diff_check_pass(
+        &module,
+        &SmallConstLoopUnrollPass,
+        id,
+        &args(1, 2),
+        cfg,
+        InterpConfig::default(),
+    )
+    .unwrap();
+    wz_ir::verify_module(&after).unwrap();
+    let f = after.defined_func(id).unwrap();
+    // The old loop remains unreachable until CFG simplification.
+    let cfg = CfgInfo::compute(f);
+    let shifts = cfg
+        .rpo()
+        .iter()
+        .flat_map(|&b| f.block_insts(b))
+        .filter(|id| f.insts[id.index()].op == Opcode::Shl)
+        .count();
+    assert_eq!(shifts, 3);
+    for skip in -1..4 {
+        for n in [-1, 0, 1, 7] {
+            crate::fuzz::diff_check_module(
+                &module,
+                &after,
+                id,
+                &args(skip, n),
+                InterpConfig::default(),
+            )
+            .unwrap();
+        }
     }
 }

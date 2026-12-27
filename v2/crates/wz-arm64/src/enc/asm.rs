@@ -22,6 +22,8 @@
 use std::fmt;
 
 use crate::FxHashMap;
+mod pc_relative;
+use pc_relative::PcRelative;
 use super::encode::{encode, try_encode};
 use super::inst::{A64Inst, AddSubOp, AddrMode, LdStOp, LitOp, RegExtend};
 use super::regs::{Cond, FpMemSize, Gpr, Size, VArr, VReg};
@@ -199,7 +201,7 @@ enum Item {
     PinnedWord(u32),
     Bind(Label),
     Branch { kind: BranchKind, target: Label },
-    Adr { rd: Gpr, target: Label },
+    PcRel { dst: PcRelative, target: Label },
     PoolLoad { dst: PoolDst, entry: u32 },
     Reloc { word: u32, kind: RelocKind, sym: SymRef, addend: i64 },
     Abs64 { sym: SymRef, addend: i64 },
@@ -303,6 +305,8 @@ impl AsmScratch {
         self.item_offs = core::mem::take(&mut out.item_offs);
     }
 }
+
+mod rotate;
 
 /// Per-function AArch64 assembler.
 #[derive(Clone, Debug, Default)]
@@ -498,12 +502,6 @@ impl Assembler {
     /// `tbnz rt, #bit, label`.
     pub fn tbnz(&mut self, rt: Gpr, bit: u8, target: Label) {
         self.branch(BranchKind::Tbz { nonzero: true, rt, bit }, target);
-    }
-
-    /// `adr rd, label` (`±1 MiB`, not relaxed).
-    pub fn adr(&mut self, rd: Gpr, target: Label) {
-        self.push(Item::Adr { rd, target }, 4);
-        self.check_pool_hard();
     }
 
     /// Loads a constant from the function's literal pool:
@@ -851,7 +849,7 @@ impl Assembler {
             off += match item {
                 Item::Word(_)
                 | Item::PinnedWord(_)
-                | Item::Adr { .. }
+                | Item::PcRel { .. }
                 | Item::PoolLoad { .. }
                 | Item::Reloc { .. } => 4,
                 Item::Branch { .. } => {
@@ -911,7 +909,7 @@ impl Assembler {
                 if self.bound[l.0 as usize] { Ok(()) } else { Err(AsmError::UnboundLabel(*l)) }
             };
             match item {
-                Item::Branch { target, .. } | Item::Adr { target, .. } => check(target)?,
+                Item::Branch { target, .. } | Item::PcRel { target, .. } => check(target)?,
                 Item::JumpTable { base, targets } => {
                     check(base)?;
                     for t in targets {
@@ -1010,19 +1008,11 @@ impl Assembler {
                         })?;
                     put(&mut code, word);
                 }
-                Item::Adr { rd, target } => {
+                Item::PcRel { dst, target } => {
                     let t_off = label_offs[target.0 as usize].unwrap();
                     pc_rel_targets.push(t_off);
                     let disp = i64::from(t_off) - i64::from(off);
-                    let word = try_encode(&A64Inst::Adr {
-                        rd: *rd,
-                        offset: disp as i32,
-                    })
-                    .map_err(|_| AsmError::OutOfRange {
-                        what: "adr",
-                        offset: off,
-                        displacement: disp,
-                    })?;
+                    let word = dst.encode(disp, off)?;
                     put(&mut code, word);
                 }
                 Item::PoolLoad { dst, entry } => {
@@ -2236,22 +2226,10 @@ impl Assembler {
         noreturn_syms: Option<&std::collections::HashSet<u32, S>>,
     ) {
         let n = self.items.len();
-        if n < 2 {
-            return;
-        }
-        let has_branch = self.items.iter().any(|it| {
-            matches!(
-                it,
-                Item::Branch {
-                    kind: BranchKind::B
-                        | BranchKind::BCond(_)
-                        | BranchKind::Cbz { .. }
-                        | BranchKind::Tbz { .. },
-                    ..
-                }
-            )
-        });
-        if !has_branch {
+        if n < 2 || !self.items.iter().any(|it| matches!(it, Item::Branch {
+            kind: BranchKind::B | BranchKind::BCond(_) | BranchKind::Cbz { .. } | BranchKind::Tbz { .. },
+            ..
+        })) {
             return;
         }
         let lbl_idx = build_label_target_idx(&self.items, self.labels as usize);
@@ -2326,7 +2304,7 @@ impl Assembler {
                         kind: RelocKind::Call26 | RelocKind::Branch26,
                         ..
                     } => return true,
-                    Item::Reloc { .. } | Item::PoolLoad { .. } | Item::Adr { .. } => {}
+                    Item::Reloc { .. } | Item::PoolLoad { .. } | Item::PcRel { .. } => {}
                     _ => return false,
                 }
                 j += 1;
@@ -2337,7 +2315,7 @@ impl Assembler {
             Item::PinnedWord(_)
             | Item::Reloc { .. }
             | Item::PoolLoad { .. }
-            | Item::Adr { .. }
+            | Item::PcRel { .. }
             | Item::Branch {
                 kind: BranchKind::Bl,
                 ..
@@ -2490,6 +2468,9 @@ impl Assembler {
             }
         }
         if !changed || !drop_flags.iter().any(|&d| d) {
+            if allow_b_to_ret {
+                rotate::run(self);
+            }
             return;
         }
         let has_anchors = !self.debug_anchors.is_empty();
@@ -2519,6 +2500,9 @@ impl Assembler {
             self.debug_anchors = remapped;
         }
         self.items = new_items;
+        if allow_b_to_ret {
+            rotate::run(self);
+        }
     }
 
     /// Post-regalloc miscellaneous code-size and latency peepholes:
@@ -5053,7 +5037,7 @@ fn flags_dead_at(items: &[Item], start: usize, max_steps: usize) -> bool {
                 kind: RelocKind::Call26 | RelocKind::Branch26,
                 ..
             } => return true,
-            Item::Reloc { .. } | Item::PoolLoad { .. } | Item::Adr { .. } => {}
+            Item::Reloc { .. } | Item::PoolLoad { .. } | Item::PcRel { .. } => {}
             _ => return false,
         }
         i += 1;
@@ -5160,7 +5144,7 @@ fn build_label_ref_counts(items: &[Item], num_labels: usize) -> Vec<u32> {
     let mut refs = vec![0u32; num_labels];
     for item in items {
         match item {
-            Item::Branch { target, .. } | Item::Adr { target, .. } => {
+            Item::Branch { target, .. } | Item::PcRel { target, .. } => {
                 if let Some(slot) = refs.get_mut(target.0 as usize) {
                     *slot = slot.saturating_add(1);
                 }
@@ -5587,7 +5571,7 @@ fn item_byte_len(off: usize, item: &Item, entries: &[PoolEntry]) -> usize {
         Item::Word(_)
         | Item::PinnedWord(_)
         | Item::Branch { .. }
-        | Item::Adr { .. }
+        | Item::PcRel { .. }
         | Item::PoolLoad { .. }
         | Item::Reloc { .. } => 4,
         Item::Bind(_) => 0,

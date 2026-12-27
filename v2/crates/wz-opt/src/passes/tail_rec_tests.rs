@@ -806,3 +806,53 @@ fn mark_tail_calls_fast_skips_mismatched_return_sig() {
         .unwrap();
     assert_eq!(preserved, PreservedAnalyses::ALL);
 }
+
+#[test]
+fn self_tail_call_through_shared_void_return_only_skips_empty_edges() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    for effect in [false, true] {
+        let mut mb = ModuleBuilder::new(target);
+        let id = mb.declare_function("walk", vec![TypeId::I64], vec![], CallingConv::Rust);
+        let mut b = mb.build_function(id);
+        let [entry, body, edge, exit] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let depth = b.param(0);
+        let one = b.const_int(TypeId::I64, 1);
+        let base = b.icmp(ICmpPred::Sle, depth, one);
+        b.branch(base, exit, body);
+        b.switch_to_block(body);
+        let next = b.sub(depth, one);
+        b.call(id, &[next], TypeId::VOID, None, None);
+        b.call(id, &[next], TypeId::VOID, None, None);
+        b.jump(edge);
+        b.switch_to_block(edge);
+        if effect {
+            let slot = b.create_slot(8, 8);
+            let ptr = b.addr_of_slot(slot);
+            b.store(ptr, depth, 8);
+        }
+        b.jump(exit);
+        b.switch_to_block(exit);
+        b.ret(&[]);
+        b.finish();
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        for n in [0, 1, 2, 5] {
+            let after = diff_check_pass(
+                &m,
+                &TailRecPass,
+                id,
+                &[InterpValue::i64(n)],
+                OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(id).unwrap();
+            let calls = (0..f.blocks.len())
+                .flat_map(|i| f.block_insts(BlockId::from_usize(i)))
+                .filter(|i| matches!(f.insts[i.index()].op, Opcode::Call | Opcode::TailCall))
+                .count();
+            assert_eq!(calls, if effect { 2 } else { 1 });
+        }
+    }
+}

@@ -201,8 +201,10 @@ pub(in crate::passes::range_inclusive) fn run(
     let mut r = Ranges {
         f,
         dom,
+        guarded: FxHashMap::default(),
         counters: FxHashMap::default(),
         cache: FxHashMap::default(),
+        complements: FxHashMap::default(),
     };
     r.counters.insert(iv, (range, body, false));
     let mut checks = vec![];

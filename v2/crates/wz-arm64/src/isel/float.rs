@@ -296,6 +296,12 @@ impl Lower<'_> {
 
     pub(crate) fn lower_fbinop(&mut self, op: Opcode, a: ValueId, b: ValueId, res: ValueId) -> Result<(), CodegenError> {
         if self.ty(a).is_vec() {
+            if op == Opcode::FAdd
+                && self.ty(a) == TypeId::V128_F64
+                && self.lower_pairwise_add(res)?
+            {
+                return Ok(());
+            }
             return self.lower_vec_fbinop(op, a, b, res);
         }
         let orig_size = fp_size(self.ty(a))?;
@@ -629,6 +635,13 @@ impl Lower<'_> {
                 rn: o.uv(ra),
                 rm: Some(o.uv(rb)),
             });
+        }
+        // CSET preserves the compare flags. Other consumers of the same
+        // predicate may reuse them until an instruction overwrites NZCV.
+        if !self.is_o0
+            && let Some(cc) = fcmp_single_cond(eff_pred)
+        {
+            self.live_flags_state = Some((res, cc, self.vc.insts.len()));
         }
         // After fcmp: unordered => NZCV = 0011.
         let two = |l: &mut Self, c1: Cond, c2: Cond| {

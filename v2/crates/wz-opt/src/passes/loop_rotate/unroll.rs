@@ -9,6 +9,7 @@ use wz_ir::{FunctionBuilder, ICmpPred, TypeId};
 
 mod bounded_extremum;
 mod forward_store;
+mod masked_scan;
 
 fn def(f: &Function, v: ValueId) -> Option<(InstId, Inst)> {
     let meta = f.value_meta(v)?;
@@ -54,7 +55,7 @@ pub(super) fn counter_loop(
     lp: &LoopInfo,
 ) -> Option<()> {
     if lp.blocks.len() == 5 {
-        return bounded_extremum::shorten(f, cfg, lp);
+        return bounded_extremum::shorten(f, cfg, lp).or_else(|| masked_scan::run(f, cfg, dom, lp));
     }
     if lp.blocks.len() == 2 && forward_store::run(f, cfg, lp).is_some() {
         return Some(());
@@ -264,7 +265,15 @@ fn copy_op(b: &mut FunctionBuilder<'_>, map: &mut Values, src: Inst) {
         }
         Opcode::Load => b.load(a, b.func().value_type(src.result).unwrap(), ops[1]),
         Opcode::PtrOffset => b.ptr_offset(a, rhs),
-        Opcode::ICmp => b.icmp(ICmpPred::Ult, a, rhs),
+        Opcode::ICmp => b.icmp(
+            ICmpPred::from_u16(src.aux).expect("validated predicate"),
+            a,
+            rhs,
+        ),
+        Opcode::Select => {
+            let other = mapped(map, ValueId::new(ops[2]));
+            b.select(a, rhs, other)
+        }
         _ => b.binop(src.op, src.flags, a, rhs),
     };
     map.insert(src.result, val);

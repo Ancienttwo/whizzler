@@ -190,7 +190,7 @@ fn find_candidate(
     None
 }
 
-fn move_inst_before(f: &mut Function, id: InstId, before: InstId) {
+pub(super) fn move_inst_before(f: &mut Function, id: InstId, before: InstId) {
     f.unlink_inst(id);
     let (bb, prev) = (
         f.inst_links[before.index()].block,

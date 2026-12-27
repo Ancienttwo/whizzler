@@ -18,9 +18,9 @@ use crate::lto::parallel_emit::{
     write_native_object_cached,
 };
 use crate::lto::rlib_scan::{
-    PendingWzirMember, ScannedLazyArchive, add_standard_runtime_roots,
+    BodySelection, PendingWzirMember, ScannedLazyArchive, add_standard_runtime_roots,
     collect_pure_exe_public_exports, format_temp_artifact_path, is_rust_mangled_symbol,
-    scan_rlib_archive_lazy, select_reachable_rlib_members, write_native_only_rlib_archive,
+    scan_rlib_archive_lazy, select_rlib_definitions, write_native_only_rlib_archive,
 };
 use crate::lto::{
     LtoInputModule, ThinImportBudget, WzThinData, compute_cross_partition_refs,
@@ -28,7 +28,7 @@ use crate::lto::{
     has_mixed_speed_and_size_modules, hide_non_exported_exe_symbols,
     mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
     merge_lto_modules,
-    partition_modules_balanced_disambiguated, select_reachable_modules_with_dedup,
+    partition_modules_balanced_disambiguated,
 };
 use crate::module::CoreModule as WzModule;
 use crate::pre_lto::{
@@ -63,6 +63,15 @@ pub struct CoreLtoResult {
 pub fn materialize_cross_crate_lto_core(
     tm: &CoreTargetMachine,
     req: &CoreLtoRequest,
+) -> Result<CoreLtoResult, String> {
+    // At -O0 the early structural deduplicator needs every candidate body.
+    materialize_with_selection(tm, req, tm.opt_level != OptLevel::None)
+}
+
+fn materialize_with_selection(
+    tm: &CoreTargetMachine,
+    req: &CoreLtoRequest,
+    select_bodies: bool,
 ) -> Result<CoreLtoResult, String> {
     let lto_mode_opt = req.lto_mode;
     let mut temp_archives: Vec<PathBuf> = Vec::new();
@@ -307,12 +316,17 @@ pub fn materialize_cross_crate_lto_core(
     //     for members reachable from local/external/used/link-section/global-asm roots.
     //     Any legacy member lacking `ReachSummary` is decoded first so its outgoing edges
     //     still participate soundly in reachability before pruning summarized members.
+    let t_rlib = std::time::Instant::now();
     let rlib_total = pending_rlib_members.len();
+    let mut skipped_bodies = Vec::new();
+    let mut bodies_skipped = 0usize;
     let mut rlib_pruned = 0usize;
     if !pending_rlib_members.is_empty() {
+        type Job = (usize, String, PendingWzirMember, BodySelection);
+        type Decoded = (LtoInputModule, Vec<bool>);
         let decode_member =
-            |crate_name: String, pm: PendingWzirMember| -> Result<LtoInputModule, String> {
-                let (ir, mut meta) = decode_wzlt_bundle_full(&pm.bytes).map_err(|e| {
+            |crate_name: String, pm: PendingWzirMember, selection: BodySelection| -> Result<Decoded, String> {
+                let (ir, mut meta, skipped) = selection.decode(&pm).map_err(|e| {
                     format!(
                         "failed to decode WZLT in `{crate_name}` member `{}`: {e}",
                         pm.member_name
@@ -321,29 +335,29 @@ pub fn materialize_cross_crate_lto_core(
                 if meta.module_name.is_empty() {
                     meta.module_name = format!("{crate_name}.{}", pm.member_name);
                 }
-                Ok(LtoInputModule {
+                Ok((LtoInputModule {
                     crate_name,
                     is_local: false,
                     ir,
                     meta,
-                })
+                }, skipped))
             };
         let decode_indexed_parallel =
-            |jobs: Vec<(usize, String, PendingWzirMember)>| -> Result<Vec<(usize, LtoInputModule)>, String> {
+            |jobs: Vec<Job>| -> Result<Vec<(usize, Decoded)>, String> {
                 if jobs.is_empty() {
                     return Ok(Vec::new());
                 }
                 if jobs.len() <= 2 {
                     return jobs
                         .into_iter()
-                        .map(|(i, cn, pm)| decode_member(cn, pm).map(|im| (i, im)))
+                        .map(|(i, cn, pm, plan)| decode_member(cn, pm, plan).map(|im| (i, im)))
                         .collect();
                 }
                 let workers = num_cpus.min(jobs.len()).clamp(1, 16);
                 let first_err: Mutex<Option<String>> = Mutex::new(None);
-                let queue: Mutex<VecDeque<(usize, String, PendingWzirMember)>> =
+                let queue: Mutex<VecDeque<Job>> =
                     Mutex::new(jobs.into_iter().collect());
-                let done: Mutex<Vec<(usize, LtoInputModule)>> = Mutex::new(Vec::new());
+                let done: Mutex<Vec<(usize, Decoded)>> = Mutex::new(Vec::new());
                 std::thread::scope(|scope| {
                     for _ in 0..workers {
                         scope.spawn(|| loop {
@@ -354,10 +368,10 @@ pub fn materialize_cross_crate_lto_core(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .pop_front();
-                            let Some((orig_i, cn, pm)) = next else {
+                            let Some((orig_i, cn, pm, plan)) = next else {
                                 break;
                             };
-                            match decode_member(cn, pm) {
+                            match decode_member(cn, pm, plan) {
                                 Ok(im) => {
                                     done.lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -380,15 +394,15 @@ pub fn materialize_cross_crate_lto_core(
                 Ok(done.into_inner().unwrap_or_else(|e| e.into_inner()))
             };
 
-        let mut decoded_slots: Vec<Option<LtoInputModule>> =
+        let mut decoded_slots: Vec<Option<Decoded>> =
             (0..rlib_total).map(|_| None).collect();
-        let mut legacy_jobs: Vec<(usize, String, PendingWzirMember)> = Vec::new();
+        let mut legacy_jobs: Vec<Job> = Vec::new();
         let mut summarized_jobs: Vec<(usize, String, PendingWzirMember)> = Vec::new();
         for (idx, (cn, pm)) in pending_rlib_members.into_iter().enumerate() {
             if pm.summary.is_some() {
                 summarized_jobs.push((idx, cn, pm));
             } else {
-                legacy_jobs.push((idx, cn, pm));
+                legacy_jobs.push((idx, cn, pm, BodySelection::default()));
             }
         }
 
@@ -396,9 +410,9 @@ pub fn materialize_cross_crate_lto_core(
             .iter()
             .map(|im| WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta))
             .collect();
-        for (orig_i, im) in decode_indexed_parallel(legacy_jobs)? {
+        for (orig_i, (im, skipped)) in decode_indexed_parallel(legacy_jobs)? {
             seed_summaries.push(WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta));
-            decoded_slots[orig_i] = Some(im);
+            decoded_slots[orig_i] = Some((im, skipped));
         }
 
         if !summarized_jobs.is_empty() {
@@ -406,18 +420,21 @@ pub fn materialize_cross_crate_lto_core(
                 .iter()
                 .map(|(_, _, pm)| pm.summary.as_ref().expect("filtered to summarized"))
                 .collect();
-            let live_mask = select_reachable_rlib_members(
+            let (live_mask, mut plans) = select_rlib_definitions(
                 &seed_summaries,
                 &pending_summaries,
                 &external_roots,
+                select_bodies,
             );
             drop(pending_summaries);
-            let live_jobs: Vec<(usize, String, PendingWzirMember)> = summarized_jobs
+            let live_jobs: Vec<Job> = summarized_jobs
                 .into_iter()
                 .zip(live_mask)
-                .filter_map(|(job, is_live)| {
+                .enumerate()
+                .filter_map(|(i, ((idx, cn, pm), is_live))| {
                     if is_live {
-                        Some(job)
+                        let plan = plans.get_mut(i).map(std::mem::take).unwrap_or_default();
+                        Some((idx, cn, pm, plan))
                     } else {
                         rlib_pruned += 1;
                         None
@@ -431,7 +448,14 @@ pub fn materialize_cross_crate_lto_core(
 
         // Append in original deterministic archive/member order so tie-breaking matches
         // eager archive decoding identically.
-        for im in decoded_slots.into_iter().flatten() {
+        if select_bodies {
+            skipped_bodies.resize_with(lto_inputs.len(), Vec::new);
+        }
+        for (im, skipped) in decoded_slots.into_iter().flatten() {
+            if select_bodies {
+                bodies_skipped += skipped.iter().filter(|&&skip| skip).count();
+                skipped_bodies.push(skipped);
+            }
             lto_inputs.push(im);
         }
     }
@@ -446,6 +470,7 @@ pub fn materialize_cross_crate_lto_core(
             let _ = writeln!(f, "{msg}");
         }
     };
+    let rlib_ms = t_rlib.elapsed().as_millis();
     let t_reach = std::time::Instant::now();
     let input_mods = lto_inputs.len();
     let input_funcs: usize = lto_inputs.iter().map(|m| m.ir.functions.len()).sum();
@@ -454,9 +479,17 @@ pub fn materialize_cross_crate_lto_core(
     // At `-O0`, deduplicate identical generics immediately (no pre-LTO inlining).
     // At `-O1..O3`, keep local copies until after `optimize_pre_lto` so per-CGU inlining
     // and cross-partition co-location stay intact before post-pre-opt dedup runs.
-    let mut reachable =
-        select_reachable_modules_with_dedup(lto_inputs, &external_roots, tm.opt_level == OptLevel::None);
+    let Some(mut reachable) = super::merge::select_with_body_check(
+        lto_inputs, &external_roots, tm.opt_level == OptLevel::None, &skipped_bodies,
+    ) else {
+        // The precise IR graph found a dependency missing from a summary. Inputs
+        // are already dropped. Re-read once without skipping any function bodies.
+        log_lto(format!("[wz-lto] krate={krate} retry=full_body_decode"));
+        return materialize_with_selection(tm, req, false);
+    };
+    drop(skipped_bodies);
     let mut total_live_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
+    let reachable_funcs = total_live_funcs;
     let reach_ms = t_reach.elapsed().as_millis();
     // Lazy `.rlib`s and deferred local CGUs skip pre-LTO canonicalization so unreachable
     // upstream functions incur zero optimizer work. Run lean pre-LTO canonicalization in
@@ -562,7 +595,7 @@ pub fn materialize_cross_crate_lto_core(
     }
     let t_emit = std::time::Instant::now();
     log_lto(format!(
-        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms}",
+        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms} rlib_ms={rlib_ms} bodies_skipped={bodies_skipped} reachable_funcs={reachable_funcs}",
         reachable.len(),
         external_roots.len(),
     ));
