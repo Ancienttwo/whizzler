@@ -924,6 +924,69 @@ fn store_then_reload(src: &[u32], dst: &mut [u32], out: &mut [u32]) {
             }
         "##, &["0", "2"]);
     } // if linux
+    // GitHub issue #1 + broader OperandValue/BackendRepr intrinsic parity:
+    // `ptr::read_volatile` (criterion 0.5 `black_box`), `std::hint::select_unpredictable`,
+    // and `std::hint::black_box` passed directly to `#[inline(never)]` callees across
+    // `ScalarPair` (`&[f32]`, `&str`, `&dyn Trait`, `(bool, u8)`, `(u8, i128)`, `Option<&[f32]>`),
+    // `Scalar` (`bool`, `i128`), `Memory` (`[u64; 4]`), and ZST (`()`).
+    runner.check_case("volatile_load_and_intrinsic_operand_variants", r#"
+        trait Eval { fn score(&self) -> i64; }
+        struct PairItem(i64);
+        impl Eval for PairItem { fn score(&self) -> i64 { self.0 * 3 + 1 } }
+
+        fn crit_black_box<T>(dummy: T) -> T {
+            unsafe {
+                let ret = std::ptr::read_volatile(&dummy);
+                std::mem::forget(dummy);
+                ret
+            }
+        }
+
+        #[inline(never)] fn sum_f32(xs: &[f32]) -> f32 { xs.iter().sum() }
+        #[inline(never)] fn str_len_sum(s: &str) -> usize { s.len() + s.as_bytes()[0] as usize }
+        #[inline(never)] fn eval_dyn(d: &dyn Eval) -> i64 { d.score() }
+        #[inline(never)] fn take_bool(b: bool) -> u8 { if b { 11 } else { 22 } }
+        #[inline(never)] fn take_bool_pair(p: (bool, u8)) -> u16 { (if p.0 { 100 } else { 0 }) + p.1 as u16 }
+        #[inline(never)] fn take_wide_pair(p: (u8, i128)) -> i128 { p.1 + p.0 as i128 }
+        #[inline(never)] fn take_opt_slice(o: Option<&[f32]>) -> f32 { o.map_or(-1.0, |s| s.iter().sum()) }
+        #[inline(never)] fn take_mem(a: [u64; 4]) -> u64 { a[0] ^ a[1].wrapping_add(a[2]) ^ a[3] }
+        #[inline(never)] fn take_zst(_: ()) -> u32 { 7 }
+
+        fn main() {
+            let v = vec![1.0f32; 8];
+            let v2 = vec![2.5f32; 4];
+            let s1 = String::from("whizzler");
+            let s2 = String::from("criterion");
+            let item = PairItem(14);
+            let dyn_ref: &dyn Eval = &item;
+            let opt_some: Option<&[f32]> = Some(&v[..]);
+            let opt_none: Option<&[f32]> = None;
+
+            let a = sum_f32(crit_black_box(&v[..]));
+            let b = str_len_sum(crit_black_box(s1.as_str()));
+            let c = eval_dyn(crit_black_box(dyn_ref));
+            let d = take_bool(crit_black_box(true)) + take_bool(crit_black_box(false));
+            let e = take_bool_pair(crit_black_box((true, 7))) + take_bool_pair(crit_black_box((false, 9)));
+            let f = take_wide_pair(crit_black_box((5u8, 0x0123_4567_89ab_cdef_0123_4567_89ab_i128)));
+            let g = take_opt_slice(crit_black_box(opt_some)) + take_opt_slice(crit_black_box(opt_none));
+            let h = take_mem(crit_black_box([10, 20, 30, 40]));
+            let z = take_zst(crit_black_box(()));
+
+            let cond_t = std::hint::black_box(true);
+            let cond_f = std::hint::black_box(false);
+            let sel_slice = sum_f32(std::hint::select_unpredictable(cond_t, &v[..], &v2[..]))
+                + sum_f32(std::hint::select_unpredictable(cond_f, &v[..], &v2[..]));
+            let sel_str = str_len_sum(std::hint::select_unpredictable(cond_f, s1.as_str(), s2.as_str()));
+            let mut mem_x = std::hint::black_box([1u64, 2, 3, 4]);
+            let mem_y = std::hint::black_box([5u64, 6, 7, 8]);
+            mem_x = std::hint::select_unpredictable(cond_t, mem_x, mem_y);
+            let sel_mem = take_mem(mem_x) + take_mem(std::hint::select_unpredictable(cond_f, mem_x, mem_y));
+            let bb_slice = sum_f32(std::hint::black_box(&v2[..]));
+            let bb_mem = take_mem(std::hint::black_box([9, 8, 7, 6]));
+
+            println!("{a} {b} {c} {d} {e} {f} {g} {h} {z} {sel_slice} {sel_str} {sel_mem} {bb_slice} {bb_mem}");
+        }
+    "#, &["0", "1", "2", "3", "s"]);
 } // llvm_regression_parity
 /// Deterministic 64-bit xorshift* generator for fuzz program synthesis.
 struct FuzzRng {

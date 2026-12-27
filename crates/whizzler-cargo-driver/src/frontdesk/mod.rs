@@ -1754,8 +1754,23 @@ impl BuildErrand<'_> {
             };
             note_retry(&mut ledger, &cause);
             let attempt = ledger.attempts;
+            if matches!(cause, RetryCause::Eager(_) | RetryCause::Fallback { eager: true, .. }) {
+                plan.env.set(names::LAZY_LIBS, "0");
+                if auto_dev_lazy {
+                    plan.env.remove(names::DEV_LAZY);
+                }
+                if let (Some(note), Some(top)) = (&wholelib_note, &tree_top)
+                    && whizzler_depot::mint_owner_dirs(note.parent().unwrap_or(Path::new("."))).is_ok()
+                {
+                    let _ = whizzler_depot::swap_in_owner_file(note, wholelib_note_text(top).as_bytes());
+                }
+                refresh_setup(&mut plan, &policy);
+                if let Some(c) = cast.as_mut() {
+                    c.suppress();
+                }
+            }
             match &cause {
-                RetryCause::Fallback(crates) => {
+                RetryCause::Fallback { crates, .. } => {
                     for (krate, reason) in failed_crates(&records) {
                         if crates.contains(&krate) && voice.once(&format!("crashed:{krate}")) {
                             voice.say_warn(&lines::fallback_crashed(&krate, &reason));
@@ -1765,19 +1780,6 @@ impl BuildErrand<'_> {
                     voice.say_note(&lines::retry_fallback(attempt, RETRY_LIMIT_COUNT, crates.len()));
                 }
                 RetryCause::Eager(krate) => {
-                    plan.env.set(names::LAZY_LIBS, "0");
-                    if auto_dev_lazy {
-                        plan.env.remove(names::DEV_LAZY);
-                    }
-                    if let (Some(note), Some(top)) = (&wholelib_note, &tree_top)
-                        && whizzler_depot::mint_owner_dirs(note.parent().unwrap_or(Path::new("."))).is_ok()
-                    {
-                        let _ = whizzler_depot::swap_in_owner_file(note, wholelib_note_text(top).as_bytes());
-                    }
-                    refresh_setup(&mut plan, &policy);
-                    if let Some(c) = cast.as_mut() {
-                        c.suppress();
-                    }
                     voice.say_note(&lines::retry_eager(attempt, RETRY_LIMIT_COUNT, krate));
                 }
                 RetryCause::Delta => {

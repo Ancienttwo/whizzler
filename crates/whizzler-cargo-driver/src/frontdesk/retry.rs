@@ -3,13 +3,17 @@
 use crate::session::JournalRecord;
 
 /// Cargo runs after the first one, at most.
-pub const RETRY_LIMIT_COUNT: u32 = 4;
+/// High enough for multi-target workspaces where fallback vetoes accumulate across waves,
+/// while strictly bounded because each `Fallback` retry requires at least one newly failed crate.
+pub const RETRY_LIMIT_COUNT: u32 = 16;
 
 /// What the next attempt changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetryCause {
     /// LLVM-only markers were written for these crates: the rerun compiles them with LLVM.
-    Fallback(Vec<String>),
+    /// When `eager` is set, the rerun also forces `WHIZZLER_LAZY_LIBS=0` in the same attempt
+    /// so LLVM links cleanly against whole `.rlib`s without hitting deferred-stub link errors first.
+    Fallback { crates: Vec<String>, eager: bool },
     /// An LLVM link needs whole libraries: `WHIZZLER_LAZY_LIBS=0`.
     Eager(String),
     /// A delta patch was abandoned: `WHIZZLER_DELTA=refresh`.
@@ -41,6 +45,14 @@ pub fn failed_crates(records: &[JournalRecord]) -> Vec<(String, String)> {
     out
 }
 
+fn eager_record(records: &[JournalRecord]) -> Option<String> {
+    records.iter().find_map(|r| match r {
+        JournalRecord::Eager { krate } => Some(krate.clone()),
+        JournalRecord::Repair => Some("a deferred library".to_string()),
+        _ => None,
+    })
+}
+
 /// Decides the next attempt after a failed Cargo run; `None` means report the failure.
 /// Strict mode never retries a backend failure (the wrappers refused instead).
 pub fn next_retry(records: &[JournalRecord], delta_dropped: bool, ledger: &RetryLedger, strict: bool) -> Option<RetryCause> {
@@ -62,17 +74,15 @@ pub fn next_retry(records: &[JournalRecord], delta_dropped: bool, ledger: &Retry
             return None;
         }
         let fresh: Vec<String> = failed.into_iter().map(|(k, _)| k).filter(|k| !ledger.fallen_back.contains(k)).collect();
-        return (!fresh.is_empty()).then_some(RetryCause::Fallback(fresh));
-    }
-    if !ledger.eager {
-        let eager = records.iter().find_map(|r| match r {
-            JournalRecord::Eager { krate } => Some(krate.clone()),
-            JournalRecord::Repair => Some("a deferred library".to_string()),
-            _ => None,
-        });
-        if let Some(krate) = eager {
-            return Some(RetryCause::Eager(krate));
+        if !fresh.is_empty() {
+            let eager = !ledger.eager && eager_record(records).is_some();
+            return Some(RetryCause::Fallback { crates: fresh, eager });
         }
+    }
+    if !ledger.eager
+        && let Some(krate) = eager_record(records)
+    {
+        return Some(RetryCause::Eager(krate));
     }
     if delta_dropped && !ledger.delta_refreshed {
         return Some(RetryCause::Delta);
@@ -84,7 +94,12 @@ pub fn next_retry(records: &[JournalRecord], delta_dropped: bool, ledger: &Retry
 pub fn note_retry(ledger: &mut RetryLedger, cause: &RetryCause) {
     ledger.attempts += 1;
     match cause {
-        RetryCause::Fallback(crates) => ledger.fallen_back.extend(crates.iter().cloned()),
+        RetryCause::Fallback { crates, eager } => {
+            ledger.fallen_back.extend(crates.iter().cloned());
+            if *eager {
+                ledger.eager = true;
+            }
+        }
         RetryCause::Eager(_) => ledger.eager = true,
         RetryCause::Delta => ledger.delta_refreshed = true,
         RetryCause::HostMacro(_) => ledger.macros_off = true,
@@ -104,7 +119,7 @@ mod tests {
         let mut ledger = RetryLedger::default();
         let records = vec![fail("a"), fail("a"), fail("b")];
         let cause = next_retry(&records, false, &ledger, false).unwrap();
-        assert_eq!(cause, RetryCause::Fallback(vec!["a".into(), "b".into()]));
+        assert_eq!(cause, RetryCause::Fallback { crates: vec!["a".into(), "b".into()], eager: false });
         note_retry(&mut ledger, &cause);
         assert_eq!(next_retry(&records, false, &ledger, false), None, "the same crates are not retried twice");
 
@@ -121,8 +136,40 @@ mod tests {
         let host = vec![JournalRecord::HostMacro { what: "fallback".into(), krate: "m".into() }];
         assert_eq!(next_retry(&host, false, &ledger, false), Some(RetryCause::HostMacro("m".into())));
         note_retry(&mut ledger, &RetryCause::HostMacro("m".into()));
+
+        for i in ledger.attempts..RETRY_LIMIT_COUNT {
+            let k = format!("wave_{i}");
+            let cause = next_retry(&[fail(&k)], false, &ledger, false).unwrap();
+            assert_eq!(cause, RetryCause::Fallback { crates: vec![k], eager: false });
+            note_retry(&mut ledger, &cause);
+        }
         assert_eq!(ledger.attempts, RETRY_LIMIT_COUNT);
         assert_eq!(next_retry(&[fail("z")], true, &ledger, false), None, "bounded");
+    }
+
+    #[test]
+    fn fallback_carries_eager_in_same_retry_and_never_starves_eager() {
+        let mut ledger = RetryLedger::default();
+        let records = vec![fail("bench1"), JournalRecord::Eager { krate: "bench1".into() }];
+        let cause = next_retry(&records, false, &ledger, false).unwrap();
+        assert_eq!(cause, RetryCause::Fallback { crates: vec!["bench1".into()], eager: true });
+        note_retry(&mut ledger, &cause);
+        assert!(ledger.eager, "combined fallback+eager marks eager as already applied");
+
+        // Subsequent fallback wave does not re-trigger eager.
+        let wave2 = vec![fail("bench2"), JournalRecord::Eager { krate: "bench2".into() }];
+        assert_eq!(
+            next_retry(&wave2, false, &ledger, false),
+            Some(RetryCause::Fallback { crates: vec!["bench2".into()], eager: false })
+        );
+
+        // If all failing crates were already fallen back, still fall through to Eager.
+        let mut ledger2 = RetryLedger::default();
+        note_retry(&mut ledger2, &RetryCause::Fallback { crates: vec!["bench1".into()], eager: false });
+        assert_eq!(
+            next_retry(&records, false, &ledger2, false),
+            Some(RetryCause::Eager("bench1".into()))
+        );
     }
 
     #[test]

@@ -646,7 +646,11 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         seat.pass_to_child(&mut child_env);
     }
     let started = SystemTime::now();
-    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, key.is_some() || job.plugin_unit, active_units);
+    // Always capture stderr for linking units when lazy `.rlib`s may be active so LLVM fallback
+    // link failures against `__wz_deferred_` stubs trigger eager recovery even when uncached.
+    let capture_diag =
+        key.is_some() || job.plugin_unit || (job.line.links_artifact() && !job.handoff.lazy_libs_off);
+    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, capture_diag, active_units);
     drop(seat);
     drop(active_guard);
     say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), if pooled { " (pool)" } else { "" }));
@@ -853,6 +857,11 @@ fn report_failure(job: &UnitJob<'_>, outcome: &CompileVerdict, veto_file: Option
         veto::write_veto(file, &job.krate, reason);
     }
     journal(&JournalEntry::Fail { krate: &job.krate, reason });
+    // A linking artifact falling back to LLVM cannot link against lazy Whizzler `.rlib`s
+    // carrying `__wz_deferred_` stubs; request eager rebuilds on the same retry.
+    if job.line.links_artifact() && !job.handoff.lazy_libs_off && has_lazy_rlib_dependency(job) {
+        journal(&JournalEntry::Eager { krate: &job.krate });
+    }
 }
 
 fn failed_link_references_lazy_rlib(job: &UnitJob<'_>, stderr: &[u8]) -> bool {
@@ -869,21 +878,89 @@ fn failed_link_references_lazy_rlib(job: &UnitJob<'_>, stderr: &[u8]) -> bool {
         "LNK1120",
         "undefined reference",
         "Undefined symbols",
+        "symbol(s) not found",
     ]
     .iter()
     .any(|marker| text.contains(marker));
     if !is_link_failure {
         return false;
     }
-    job.line.externs.iter().any(|(_, path_opt)| {
-        let Some(path) = path_opt else { return false };
+    has_lazy_rlib_dependency(job)
+}
+
+/// Returns `true` if any direct `--extern` `.rlib` or transitive `.rlib` in a build `-L`
+/// dependency search directory contains a Whizzler deferred-codegen stub symbol.
+fn has_lazy_rlib_dependency(job: &UnitJob<'_>) -> bool {
+    let prefix = wz_runtime::DEFERRED_SYMBOL_PREFIX.as_bytes();
+    let mut seen = std::collections::HashSet::new();
+    for (_, path_opt) in &job.line.externs {
+        let Some(path) = path_opt else { continue };
         let abs = job.cwd.join(path);
-        if abs.extension().is_none_or(|e| !e.eq_ignore_ascii_case("rlib")) {
+        if !is_rlib_path(&abs) || !seen.insert(abs.clone()) {
+            continue;
+        }
+        if file_contains_bytes(&abs, prefix) {
+            return true;
+        }
+    }
+    for (kind, dir) in &job.line.search {
+        if !matches!(kind.as_str(), "dependency" | "crate" | "all") {
+            continue;
+        }
+        let abs_dir = job.cwd.join(dir);
+        if is_sysroot_rustlib_dir(&abs_dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&abs_dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_rlib_path(&path) || !seen.insert(path.clone()) {
+                continue;
+            }
+            if file_contains_bytes(&path, prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_rlib_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
+}
+
+fn is_sysroot_rustlib_dir(dir: &Path) -> bool {
+    let comps: Vec<&std::ffi::OsStr> = dir.components().map(|c| c.as_os_str()).collect();
+    comps.len() >= 3
+        && comps[comps.len() - 1] == "lib"
+        && comps[comps.len() - 3] == "rustlib"
+}
+
+fn file_contains_bytes(path: &Path, needle: &[u8]) -> bool {
+    use std::io::Read;
+    if needle.is_empty() {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let overlap = needle.len() - 1;
+    let mut buf = vec![0u8; 64 * 1024 + overlap];
+    let mut carry = 0usize;
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..]) else { return false };
+        if n == 0 {
             return false;
         }
-        std::fs::read(&abs)
-            .is_ok_and(|bytes| bytes.windows(prefix.len()).any(|w| w == prefix))
-    })
+        let total = carry + n;
+        if buf[..total].windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if total > overlap {
+            buf.copy_within(total - overlap..total, 0);
+            carry = overlap;
+        } else {
+            carry = total;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1080,5 +1157,80 @@ mod tests {
         let meta_line = parse("--crate-name probe --crate-type lib --emit=metadata --out-dir /t/out /t/out/probe.rs");
         let place = UnitPlace { target: unit_target(&h, &meta_line), host_side: host_side(&h, &meta_line) };
         assert_eq!(pick_backend(&h, &meta_line, &place), Err(crate::rustcwrap::backend_choice::LlvmWhy::NoLink));
+    }
+
+    #[test]
+    fn lazy_rlib_detection_covers_direct_transitive_chunk_boundary_and_skips_sysroot() {
+        let dir = crate::chores::burrow::scratch_den("lazy-rlib-scan");
+        let deps_dir = dir.join("deps");
+        let sysroot_dir = dir.join("lib").join("rustlib").join("aarch64-apple-darwin").join("lib");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+
+        let eager_rlib = deps_dir.join("libeager.rlib");
+        std::fs::write(&eager_rlib, b"normal native object bytes").unwrap();
+
+        // Write a transitive `.rlib` whose `__wz_deferred_` marker straddles the 64 KiB read chunk boundary.
+        let transitive_lazy = deps_dir.join("libtransitive.rlib");
+        let mut payload = vec![b'x'; 64 * 1024 - 4];
+        payload.extend_from_slice(wz_runtime::DEFERRED_SYMBOL_PREFIX.as_bytes());
+        payload.extend_from_slice(b"dep_b_cgu0");
+        std::fs::write(&transitive_lazy, &payload).unwrap();
+
+        // A fake lazy marker under `<sysroot>/lib/rustlib/<triple>/lib` must be ignored.
+        std::fs::write(sysroot_dir.join("libstd.rlib"), wz_runtime::DEFERRED_SYMBOL_PREFIX.as_bytes()).unwrap();
+
+        let env = ConductorEnv::seeded_with([("__WHIZZLER_GEN_ENGINE".into(), "whizzler-v2:ab".into())]);
+        let handoff = read_handoff(&env).unwrap();
+        fn make_job<'a>(handoff: &'a Handoff, env: &'a ConductorEnv, dir: &Path, line: &'a RustcLine) -> UnitJob<'a> {
+            UnitJob {
+                handoff,
+                line,
+                programs: &[],
+                cwd: dir.to_path_buf(),
+                base_env: env,
+                dress: UnitDress::default(),
+                relocation: UnitRelocation::default(),
+                krate: "app".into(),
+                engine: "llvm".into(),
+                rustc_id: "r1".into(),
+                target: "aarch64-apple-darwin".into(),
+                plugin_unit: false,
+            }
+        }
+
+        let only_sysroot = read_rustc_line(vec![
+            "--crate-name".into(), "app".into(), "src/main.rs".into(),
+            "--crate-type".into(), "bin".into(),
+            "--extern".into(), format!("eager={}", eager_rlib.display()),
+            "-L".into(), format!("dependency={}", sysroot_dir.display()),
+        ])
+        .unwrap();
+        assert!(
+            !has_lazy_rlib_dependency(&make_job(&handoff, &env, &dir, &only_sysroot)),
+            "sysroot rustlib dirs must be skipped"
+        );
+
+        let transitive_line = read_rustc_line(vec![
+            "--crate-name".into(), "app".into(), "src/main.rs".into(),
+            "--crate-type".into(), "bin".into(),
+            "--extern".into(), format!("eager={}", eager_rlib.display()),
+            "-L".into(), format!("dependency={}", deps_dir.display()),
+        ])
+        .unwrap();
+        let job = make_job(&handoff, &env, &dir, &transitive_line);
+        assert!(
+            has_lazy_rlib_dependency(&job),
+            "must detect transitive lazy rlib in -L dependency dir across 64 KiB chunk boundary"
+        );
+        assert!(
+            failed_link_references_lazy_rlib(&job, b"Undefined symbols for architecture arm64:\n  \"__RNvfoo\"\nld: symbol(s) not found"),
+            "LLVM link error against transitive lazy rlib must trigger eager detection"
+        );
+        assert!(
+            !failed_link_references_lazy_rlib(&job, b"error[E0308]: mismatched types"),
+            "non-link compiler errors must not trigger eager detection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

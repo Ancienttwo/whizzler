@@ -1672,3 +1672,87 @@ pub extern "C" fn drop_around_nounwind_calls(x: u64) -> u64 {
         verify_module(&module).expect("module with Drop + nounwind FFI must verify cleanly");
     }
 }
+
+#[test]
+fn volatile_load_scalar_pair_bool_and_memory_verify_at_o2_and_o3() {
+    let src = r#"
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
+
+fn black_box<T>(dummy: T) -> T {
+    unsafe {
+        let ret = core::ptr::read_volatile(&dummy);
+        core::mem::forget(dummy);
+        ret
+    }
+}
+
+#[inline(never)]
+fn sum_slice(xs: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    let mut i = 0;
+    while i < xs.len() {
+        acc += xs[i];
+        i += 1;
+    }
+    acc
+}
+
+#[inline(never)]
+fn pair_score(p: (bool, u8)) -> u32 {
+    if p.0 { p.1 as u32 + 100 } else { p.1 as u32 }
+}
+
+#[inline(never)]
+fn mem_sum(arr: [u64; 4]) -> u64 {
+    arr[0].wrapping_add(arr[1]).wrapping_add(arr[2]).wrapping_add(arr[3])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_volatile_slice(ptr: *const f32, len: usize) -> f32 {
+    let s = unsafe { core::slice::from_raw_parts(ptr, len) };
+    sum_slice(black_box(s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_volatile_bool(p: *const bool) -> bool {
+    unsafe { core::intrinsics::volatile_load(p) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_unaligned_volatile_pair(p: *const (bool, u8)) -> u32 {
+    let v = unsafe { core::intrinsics::unaligned_volatile_load(p) };
+    pair_score(v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_volatile_memory(p: *const [u64; 4]) -> u64 {
+    let v = unsafe { core::ptr::read_volatile(p) };
+    mem_sum(v)
+}
+"#;
+    for (tag, opt) in [
+        ("volatile_pair_o0", "opt-level=0"),
+        ("volatile_pair_o2", "opt-level=2"),
+        ("volatile_pair_o3", "opt-level=3"),
+    ] {
+        let module = compile_rust_to_verified_ir(tag, src, &["-C", opt]);
+        verify_module(&module).expect("volatile_load module must verify cleanly");
+        let bool_fn = module
+            .functions
+            .iter()
+            .find(|f| f.name == "test_volatile_bool")
+            .expect("test_volatile_bool present");
+        let has_i8_volatile_load = bool_fn.insts.iter().any(|i| {
+            i.op == Opcode::Load
+                && i.flags.contains(InstFlags::VOLATILE)
+                && i.result.is_valid()
+                && bool_fn.values[i.result.index()].ty == TypeId::I8
+        });
+        assert!(
+            has_i8_volatile_load,
+            "test_volatile_bool ({opt}) must load bool as volatile I8 (memory type), not I1:\n{}",
+            print_module(&module)
+        );
+    }
+}
