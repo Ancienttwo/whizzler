@@ -906,6 +906,11 @@ mod tests {
         std::fs::write(dep_fp.join("invoked.timestamp"), b"").unwrap();
         std::fs::write(dep_fp.join("dep-lib-serde"), b"dummy: /cargo-home/registry/src/serde-1.0/src/lib.rs\n").unwrap();
 
+        // Check the scrub decision even on filesystems without directory clones.
+        let dirty = [b"src/main.rs".to_vec()];
+        assert!(super::fingerprint_should_scrub(&ws_fp, &[], &dirty));
+        assert!(!super::fingerprint_should_scrub(&dep_fp, &[], &dirty));
+
         assert!(matches!(s.depot.record_cast(&clean_plan, &listing), CastRecording::Recorded { artifacts: 1 }));
 
         // Wipe the shelf to simulate a fresh/cold dirty worktree at the same HEAD whose
@@ -938,18 +943,15 @@ mod tests {
             !dirty_plan.shelf().join(".fingerprint/demo-1111").exists(),
             "workspace crate fingerprint must be scrubbed so Cargo always recompiles dirty files"
         );
-        assert!(
-            dirty_plan.shelf().join(".fingerprint/serde-2222").is_dir(),
-            "third-party registry crate fingerprint should remain intact for fast reuse"
-        );
-        let dep_ts_mtime = std::fs::metadata(dirty_plan.shelf().join(".fingerprint/serde-2222/invoked.timestamp"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert!(
-            dep_ts_mtime < actual_dirty_mtime,
-            "retained fingerprint timestamp must also be strictly older than dirty file mtime"
-        );
+        // Only the macOS clonefile path restores Cargo's fingerprint directory.
+        let restored_dep = dirty_plan.shelf().join(".fingerprint/serde-2222");
+        if cfg!(target_os = "macos") && !clones_switched_off() {
+            assert!(restored_dep.is_dir(), "registry fingerprint should remain intact for fast reuse");
+            let dep_ts_mtime = std::fs::metadata(restored_dep.join("invoked.timestamp")).unwrap().modified().unwrap();
+            assert!(dep_ts_mtime < actual_dirty_mtime, "retained fingerprint must predate the edit");
+        } else {
+            assert!(!restored_dep.exists(), "artifact-only restore must leave fingerprint creation to Cargo");
+        }
         assert!(!dirty_plan.shelf().join(NOOP_SEAL_LEAF).exists(), "dirty seed never writes a clean no-op seal");
         assert!(!dirty_plan.shelf().join(HEAD_MARK_LEAF).exists(), "dirty seed never writes a clean head mark");
         assert!(matches!(s.depot.record_cast(&dirty_plan, &listing), CastRecording::NotRecorded(_)));

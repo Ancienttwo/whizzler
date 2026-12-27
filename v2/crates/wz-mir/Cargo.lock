@@ -320,6 +320,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "wz-arm64"
+version = "2.0.0"
+dependencies = [
+ "rustc-hash",
+ "wz-ir",
+ "wz-obj",
+ "wz-patcher",
+ "wz-regalloc",
+ "wz-target",
+]
+
+[[package]]
+name = "wz-core"
+version = "2.0.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "rustc-hash",
+ "serde_json",
+ "wz-arm64",
+ "wz-ir",
+ "wz-obj",
+ "wz-opt",
+ "wz-patcher",
+ "wz-runtime",
+ "wz-target",
+ "wz-wasm",
+ "wz-x86_64",
+]
+
+[[package]]
 name = "wz-ir"
 version = "2.0.0"
 dependencies = [
@@ -336,6 +367,7 @@ dependencies = [
  "libmimalloc-sys",
  "rustc-hash",
  "serde_json",
+ "wz-core",
  "wz-ir",
  "wz-obj",
  "wz-opt",
@@ -376,6 +408,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wz-regalloc"
+version = "2.0.0"
+dependencies = [
+ "wz-target",
+]
+
+[[package]]
 name = "wz-runtime"
 version = "2.0.0"
 dependencies = [
@@ -387,6 +426,26 @@ dependencies = [
 [[package]]
 name = "wz-target"
 version = "2.0.0"
+
+[[package]]
+name = "wz-wasm"
+version = "2.0.0"
+dependencies = [
+ "rustc-hash",
+ "wz-ir",
+ "wz-target",
+]
+
+[[package]]
+name = "wz-x86_64"
+version = "2.0.0"
+dependencies = [
+ "rustc-hash",
+ "wz-ir",
+ "wz-obj",
+ "wz-regalloc",
+ "wz-target",
+]
 
 [[package]]
 name = "zmij"

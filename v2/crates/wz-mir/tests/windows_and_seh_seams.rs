@@ -28,9 +28,10 @@ use wz_obj::{
 use wz_runtime::ContentCache;
 use wz_target::{Abi, Arch, OptLevel, Os, TargetSpec};
 
-use rustc_codegen_whizzler_v2::driver::{
-    EmitOptions, MachineFunctionCode, MachineModuleCode, ModuleOptimizer, ObjectSymbolMap,
-    build_object_module_with_options, compiler_build_id,
+use rustc_codegen_whizzler_v2::driver::{ModuleOptimizer, compiler_build_id};
+use whizzler_core::emit::{
+    EmitOptions, MachineFunctionCode, MachineModuleCode, ObjectSymbolMap,
+    build_object_module_with_options,
 };
 
 fn win64_target() -> TargetSpec {

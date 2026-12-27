@@ -152,6 +152,12 @@ fn digest_file_memoized_in(path: &Path, memo_dir: Option<&Path>, min_disk_bytes:
     if stamp.ino == 0 {
         return digest_file(path);
     }
+    // NTFS can give two writes in one clock tick identical write and change
+    // times. Do not read or publish a digest until that tick has elapsed.
+    #[cfg(windows)]
+    if !digest_stamp_settled(stamp) {
+        return digest_file(path);
+    }
     if let Some(hit) = process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).get(&stamp).copied() {
         return Ok((hit, stamp.len));
     }
@@ -187,6 +193,13 @@ fn digest_file_memoized_in(path: &Path, memo_dir: Option<&Path>, min_disk_bytes:
         }
     }
     Ok((sha, len))
+}
+
+#[cfg(windows)]
+fn digest_stamp_settled(stamp: DigestStamp) -> bool {
+    let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else { return false };
+    let latest = stamp.mtime_ns.max(stamp.ctime_ns);
+    latest > 0 && now.as_nanos() as i128 - latest > 20_000_000
 }
 
 /// Candidates checked per lookup before giving up.
@@ -1494,6 +1507,17 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn digest_file_memoized_persists_in_session_dir_and_invalidates_on_change() {
+        // Only settled stamps can be cached. Keep the immediate, same-size
+        // overwrite in tree_and_archive_digests as the independent race test.
+        #[cfg(windows)]
+        let settle = |path: &Path| {
+            let stamp = InodeStamp::at(path).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !digest_stamp_settled(stamp) {
+                assert!(std::time::Instant::now() < deadline, "stamp never settled: {stamp:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         let base = crate::chores::burrow::scratch_den("digest-memo");
         let memo_dir = base.join("memos/sha256");
         std::fs::create_dir_all(&memo_dir).unwrap();
@@ -1512,6 +1536,8 @@ mod tests {
 
         let big = base.join("libhuge.a");
         std::fs::write(&big, vec![b'H'; SESSION_DIGEST_MEMO_MIN_BYTES as usize]).unwrap();
+        #[cfg(windows)]
+        settle(&big);
         let (big_sha, big_len) =
             digest_file_memoized_in(&big, Some(&memo_dir), SESSION_DIGEST_MEMO_MIN_BYTES).unwrap();
         assert_eq!(big_len, SESSION_DIGEST_MEMO_MIN_BYTES);
@@ -1526,6 +1552,8 @@ mod tests {
         let file = base.join("libbig.a");
         let v1 = vec![b'A'; 1024];
         std::fs::write(&file, &v1).unwrap();
+        #[cfg(windows)]
+        settle(&file);
 
         let (sha1, len1) = digest_file_memoized_in(&file, Some(&memo_dir), 0).unwrap();
         assert_eq!(len1, 1024);
@@ -1561,6 +1589,8 @@ mod tests {
         // Process-only memo skips on-disk `.sha` writes even for large freshly produced outputs.
         let fresh_out = base.join("fresh-lib.rlib");
         std::fs::write(&fresh_out, vec![b'F'; SESSION_DIGEST_MEMO_MIN_BYTES as usize]).unwrap();
+        #[cfg(windows)]
+        settle(&fresh_out);
         let fresh_stamp = InodeStamp::at(&fresh_out).unwrap();
         let (fresh_sha, fresh_len) = digest_file_process_memoized(&fresh_out).unwrap();
         assert_eq!(fresh_len, SESSION_DIGEST_MEMO_MIN_BYTES);

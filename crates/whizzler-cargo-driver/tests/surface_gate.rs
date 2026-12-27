@@ -1353,8 +1353,7 @@ fn surface_background_recording_restores_a_cold_dev_tree() {
         eprintln!("skipping background recording: git is not available");
         return;
     }
-    // Default (background) recording; dev profile, so the recorded build is a cold one
-    // with Cargo incremental dropped, and the listing must see that same environment.
+    // The background listing must match the cold dev build with incremental disabled.
     let args = ["build", "--codegen", "llvm"];
     assert_exit(&s.build_in(&proj, &args, &[]), 0);
     assert!(git(&proj, &["add", "-A"]).unwrap().status.success());
@@ -1368,7 +1367,8 @@ fn surface_background_recording_restores_a_cold_dev_tree() {
         assert!(std::time::Instant::now() < deadline, "the background recorder never recorded");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    std::fs::remove_dir_all(proj.join("target")).unwrap();
+    // Move the tree atomically. The recorder can still be writing its final seal.
+    std::fs::rename(proj.join("target"), s.root.join("recorded-target")).unwrap();
     let restored = s.build_in(&proj, &args, &[]);
     assert_exit(&restored, 0);
     assert!(stderr(&restored).contains("whole tree restored from the whizzler depot"), "{}", stderr(&restored));
@@ -1808,7 +1808,7 @@ fn surface_fast_edit_never_patches_over_code_it_did_not_recompile() {
     if cfg!(windows) {
         build.push("--landing-pads");
     }
-    let feed = |v: &'static str| kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1"), ("WZ_GATE_FEED", v)]);
+    let feed = |v: &'static str| kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1"), ("WHIZZLER_HOTEDIT_SYNC", "1"), ("WZ_GATE_FEED", v)]);
     assert_exit(&s.build_in(&proj, &build, &feed("a")), 0);
 
     // A second checkout of the same sources: gatelib comes from the depot.
@@ -1963,7 +1963,7 @@ pub fn pm_len(_t: TokenStream) -> TokenStream {
         if cfg!(windows) {
             build.push("--landing-pads");
         }
-        let fast = kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1")]);
+        let fast = kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1"), ("WHIZZLER_HOTEDIT_SYNC", "1")]);
         let pooled = kit.envs(&[("WHIZZLER_HOTEDIT_OFF", "1")]);
         assert_exit(&s.build_in(&proj, &build, &fast), 0);
         assert_exit(&s.build_in(&proj, &build, &fast), 0);
