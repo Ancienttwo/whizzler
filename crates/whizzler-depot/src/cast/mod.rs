@@ -678,7 +678,7 @@ impl Depot {
         shelf: &Path,
         found: Option<&FoundCast>,
     ) -> Result<(Cleanliness, Option<i128>, Vec<String>), String> {
-        let mut index_saw_dirty = false;
+        #[cfg_attr(not(unix), allow(unused_mut))] let mut index_saw_dirty = false;
         #[cfg(unix)]
         if let Some(found) = found {
             let outcome = index::check_index_cached(&self.base(), place, yard, &found.record.tree, self.verify_reads());
@@ -3168,7 +3168,7 @@ pub(crate) mod fixture {
             (OsString::from("MY_VAR"), OsString::from("1")),
         ];
         Scene {
-            depot: Depot::at(&root),
+            depot: Depot::at(&root).with_options(crate::DepotOptions { verify_reads: Some(false), ..crate::DepotOptions::default() }),
             facts: FakeFacts { top: repo.clone(), moves: false },
             words: vec![OsString::from("build")],
             scratch,

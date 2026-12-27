@@ -1363,12 +1363,10 @@ fn surface_background_recording_restores_a_cold_dev_tree() {
     let expected = app_output(&proj, "debug");
     let casts = s.home().join("depot").join("ed1").join("casts");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while count_files(&casts) == 0 {
-        assert!(std::time::Instant::now() < deadline, "the background recorder never recorded");
+    while count_files(&casts) == 0 || std::fs::rename(proj.join("target"), s.root.join("recorded-target")).is_err() {
+        assert!(std::time::Instant::now() < deadline, "the background recorder never recorded or released target");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    // Move the tree atomically. The recorder can still be writing its final seal.
-    std::fs::rename(proj.join("target"), s.root.join("recorded-target")).unwrap();
     let restored = s.build_in(&proj, &args, &[]);
     assert_exit(&restored, 0);
     assert!(stderr(&restored).contains("whole tree restored from the whizzler depot"), "{}", stderr(&restored));
