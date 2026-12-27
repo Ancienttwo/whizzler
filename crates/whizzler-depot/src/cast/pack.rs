@@ -373,15 +373,14 @@ mod tests {
         }
         let _ = std::fs::remove_file(&pack_path);
         std::fs::write(&pack_path, &tampered_pack).unwrap();
-        let _verify = crate::testkit::EnvGuard::set("WHIZZLER_STORE_VERIFY", Some("1"));
-        let err = match s.depot.restore_companion(&cast_key, &plan) {
+        let verifying = s.depot.clone().with_options(crate::DepotOptions { verify_reads: Some(true), ..crate::DepotOptions::default() });
+        let err = match verifying.restore_companion(&cast_key, &plan) {
             Ok(_) => panic!("corrupt pack must fail closed under verify_reads"),
             Err(err) => err,
         };
         assert!(err.contains("sha256 mismatch") || err.contains("corrupt"), "{err}");
         let _ = std::fs::remove_file(&pack_path);
         std::fs::write(&pack_path, &valid_pack).unwrap();
-        drop(_verify);
 
         // If < 2 small blobs are readable on disk, `pack_small_companion_blobs` must keep ALL
         // original blobs untouched (never silently dropping already-read blobs).

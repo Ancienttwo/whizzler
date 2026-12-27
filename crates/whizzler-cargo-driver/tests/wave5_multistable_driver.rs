@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
 use whizzler_conductor::chores::kit::{core_status, plugin_slots};
 use whizzler_conductor::chores::upgrade::resign_and_refresh_core;
 use whizzler_conductor::envplan::child::ConductorEnv;
@@ -27,15 +28,18 @@ use whizzler_conductor::toolchain::adapter_fetch::{
 };
 use whizzler_conductor::toolchain::{EngineVerdict, ToolchainPick, engine_id_of, judge_engine};
 use whizzler_conductor::toolfacts::host_triple;
+#[cfg(unix)]
+use whizzler_conductor::toolfacts::plugin_file::core_manifest_path;
 use whizzler_conductor::toolfacts::plugin_file::{
     AdapterManifest, CoreManifest, EngineOrigin, adapter_manifest_beside, adapters_manifest_path,
-    core_lib_name, core_lib_path, core_manifest_path, read_adapter_manifest, read_core_manifest,
+    core_lib_name, core_lib_path, read_adapter_manifest, read_core_manifest,
     seek_plugin_for_sysroot, seek_whizzlerd_for_slot, slot_whizzlerd_path, v2_dylib_leaf,
     write_adapter_manifest, write_core_manifest, write_vv_marker,
 };
 use whizzler_conductor::toolfacts::run::exe_leaf;
 use whizzler_conductor::voice::Voice;
 
+#[cfg(unix)]
 const BIN: &str = env!("CARGO_BIN_EXE_whizzler");
 static SEQ: AtomicU64 = AtomicU64::new(0);
 

@@ -306,6 +306,7 @@ struct BudgetEnv {
     cpu_llvm: Option<String>,
     slot_dir: Option<PathBuf>,
     slot_count: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     makeflags: Option<String>,
     available_parallelism: Option<usize>,
 }

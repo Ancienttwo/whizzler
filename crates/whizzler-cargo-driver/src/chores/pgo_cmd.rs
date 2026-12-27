@@ -67,7 +67,7 @@ fn make_temp_dir(tag: &str) -> Result<PathBuf, std::io::Error> {
     for attempt in 0..64u64 {
         let nonce = crate::session::epoch_micros().wrapping_add(attempt);
         let dir = base.join(format!("wz-pgo-{tag}-{pid}-{nonce}"));
-        let mut builder = std::fs::DirBuilder::new();
+        #[cfg_attr(not(unix), allow(unused_mut))] let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

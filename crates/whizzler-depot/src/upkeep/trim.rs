@@ -108,6 +108,7 @@ impl Depot {
         if plan.everything {
             job.everything_extras();
         }
+        job.sync_pgo_index();
         job.finish_counts();
         Ok(Survey::Found(job.report))
     }
@@ -974,9 +975,6 @@ impl TrimJob<'_> {
             }
         }
         let main = self.instances[0].clone();
-        if !self.removed_pgo_digests.is_empty() && !self.plan.dry_run {
-            main.prune_pgo_index_digests(&self.removed_pgo_digests);
-        }
         self.prune_empty_shards(&main, AREA_PGO);
         if let Some(fusion) = area_dir(&main, &[AREA_FUSION]) {
             for (path, meta) in self.files_below(&fusion) {
@@ -1088,6 +1086,17 @@ impl TrimJob<'_> {
                 }
             }
         }
+    }
+
+    fn sync_pgo_index(&self) {
+        if self.removed_pgo_digests.is_empty() || self.plan.dry_run {
+            return;
+        }
+        let main = &self.instances[0];
+        if self.gone.contains(&main.pgo_dir().join(PGO_INDEX_LEAF)) {
+            return;
+        }
+        main.prune_pgo_index_digests(&self.removed_pgo_digests);
     }
 
     // ----- report -----------------------------------------------------------------------------------

@@ -445,6 +445,7 @@ fn is_valid_macos_sdk_dir(path: &Path) -> bool {
         && (path.join("SDKSettings.json").is_file() || path.join("SDKSettings.plist").is_file())
 }
 
+#[cfg(target_os = "macos")]
 fn is_valid_apple_version(ver: &str) -> bool {
     let mut parts = ver.split('.');
     let mut count = 0usize;
