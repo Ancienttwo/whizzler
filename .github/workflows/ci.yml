@@ -3,7 +3,25 @@ name: Cross-Platform CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'bench/paired200/**'
+      - 'bench/mandelbrot/**'
+      - 'bench/report/**'
+      - 'demos/**'
+      - '.gitignore'
+      - '.github/workflows/docs-and-bench.yml'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'bench/paired200/**'
+      - 'bench/mandelbrot/**'
+      - 'bench/report/**'
+      - 'demos/**'
+      - '.gitignore'
+      - '.github/workflows/docs-and-bench.yml'
   workflow_dispatch:
 
 concurrency:
