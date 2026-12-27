@@ -1,8 +1,8 @@
 //! Cost-model function inliner with bottom-up SCC traversal and `cold_tier`
 //! `-O3` auto-tiering (`06-wz-opt.md` §3.9).
-
 mod resolve;
 mod reuse;
+pub(crate) mod tree;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};

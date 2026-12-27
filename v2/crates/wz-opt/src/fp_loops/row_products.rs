@@ -8,6 +8,10 @@ use super::{array_index_8 as array, binary_args as args};
 pub(super) mod columns;
 #[path = "row_products/sliding.rs"]
 pub(super) mod sliding;
+#[path = "row_products/tile.rs"]
+pub(super) mod tile;
+#[path = "row_products/uniform.rs"]
+pub(super) mod uniform;
 use crate::analysis::CfgInfo;
 use crate::passes::util::{const_int_of, replace_terminator_target};
 use wz_ir::FunctionBuilder;

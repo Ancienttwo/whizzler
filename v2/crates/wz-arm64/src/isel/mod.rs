@@ -886,9 +886,7 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        if let Some((sqrt_v, _, _)) = self.match_fast_fdiv_sqrt(bb, inst) {
-                            self.fused[sqrt_v.index()] = true;
-                        }
+                        self.fuse_div_source(bb, inst);
                     }
                     Opcode::Neg => {
                         if res.is_valid() && self.uses[res.index()] == 0 {

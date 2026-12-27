@@ -1129,9 +1129,10 @@ pub enum A64Inst {
         rd: Gpr,
         rn: VReg,
     },
-    /// `scvtf/ucvtf hd|sd|dd, wn|xn`.
+    /// `scvtf/ucvtf hd|sd|dd, wn|xn[, #fbits]`. Zero selects integer input.
     IntToFp {
         signed: bool,
+        fbits: u8,
         int_size: Size,
         size: FpSize,
         rd: VReg,

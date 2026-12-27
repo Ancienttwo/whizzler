@@ -50,6 +50,8 @@ mod edges;
 mod escape;
 #[path = "fp_loops/excluded.rs"]
 mod excluded;
+#[path = "fp_loops/extrema_chain.rs"]
+mod extrema_chain;
 #[path = "fp_loops/fields.rs"]
 mod fields;
 #[path = "fp_loops/filtered.rs"]
@@ -100,12 +102,16 @@ mod row_products;
 mod scale;
 #[path = "fp_loops/scaled.rs"]
 mod scaled;
+#[path = "fp_loops/scan.rs"]
+mod scan;
 #[path = "fp_loops/series.rs"]
 mod series;
 #[path = "fp_loops/sparse_store.rs"]
 mod sparse_store;
 #[path = "fp_loops/srem_dispatch.rs"]
 mod srem_dispatch;
+#[path = "fp_loops/stencil.rs"]
+mod stencil;
 #[path = "fp_loops/store_count.rs"]
 mod store_count;
 #[path = "fp_loops/stream_extrema.rs"]
@@ -191,6 +197,7 @@ impl FunctionPass for FpLoops {
                                 || row_products::sliding::run(f, graph, lp).is_some()
                         }
                         (5, 2) => row_products::columns::run(f, graph, lp).is_some(),
+                        (7, 1) => row_products::uniform::run(f, graph, lp).is_some(),
                         _ => false,
                     }
                 {
@@ -383,6 +390,25 @@ impl FunctionPass for FpLoops {
             }
         }
         if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::Store)
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if lp.children.is_empty()
+                    && (5..=19).contains(&lp.blocks.len())
+                    && tier == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, tier, 100, 256)
+                    && stencil::run(f, graph, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    preserved = PreservedAnalyses::NONE;
+                    break;
+                }
+            }
+        }
+        if cfg.target.target.max_simd_width().bytes() >= 16
             && f.insts.iter().any(|i| i.op == Opcode::Load)
         {
             let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
@@ -409,6 +435,14 @@ impl FunctionPass for FpLoops {
             let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             let mut uses = None;
             for lp in &loops.loops {
+                if lp.blocks.len() == 1
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && scan::rolling_sum(f, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    return Ok(PreservedAnalyses::NONE);
+                }
                 if !lp.children.is_empty()
                     || !(3..=24).contains(&lp.blocks.len())
                     || tiers.tier(lp.header) != crate::Tier::Hot
@@ -416,13 +450,15 @@ impl FunctionPass for FpLoops {
                     continue;
                 }
                 if conditions::opposite_signs(f, graph, lp).is_some()
+                    || scan::forward(f, graph, lp).is_some()
                     || (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
                         && (arg_extrema::neighbors(f, graph, lp).is_some()
                             || bit_iters::run(f, graph, lp).is_some()
                             || compact::run(f, graph, lp).is_some()
+                            || scan::reuse_hit(f, graph, lp).is_some()
                             || probe::run(f, graph, lp).is_some()
                             || probe::filter::run(f, graph, lp).is_some()
-                            || probe::skip_range(f, graph, lp).is_some()))
+                            || probe::skip_range(f, graph, lp, None).is_some()))
                     || descent::run(f, graph, lp).is_some()
                     || limit::run(f, graph, lp, &mut uses).is_some()
                     || guards::checked_end(f, graph, lp, &mut uses).is_some()
@@ -506,7 +542,36 @@ impl FpLoops {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if f.aux_calls
+            .iter()
+            .any(|c| c.target == wz_ir::CallTarget::Direct(f.id))
+        {
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            if let [lp] = loops.loops.as_slice()
+                && tiers.tier(lp.header) == crate::Tier::Hot
+                && crate::passes::inline::tree::expand(f, lp).is_some()
+            {
+                f.recompute_cfg();
+                return Ok(PreservedAnalyses::NONE);
+            }
+        }
         let products = f.insts.iter().any(|i| i.op == Opcode::FMul);
+        // Recognize a nest before the inner loop acquires its own vector path.
+        if products && cfg.target.target.max_simd_width().bytes() >= 16 {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if lp.blocks.len() == 3
+                    && lp.children.len() == 1
+                    && tier == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, tier, 96, 192)
+                    && row_products::tile::run(f, graph, lp).is_some()
+                {
+                    f.recompute_cfg();
+                    return Ok(PreservedAnalyses::NONE);
+                }
+            }
+        }
         let keys = f.blocks.len() >= 19
             && f.insts
                 .iter()
@@ -598,6 +663,22 @@ impl FpLoops {
         if cfg.target.target.max_simd_width().bytes() >= 16
             && f.insts.iter().any(|i| i.op == Opcode::Store)
         {
+            if let Some(m) = module {
+                let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+                for lp in &loops.loops {
+                    if lp.children.is_empty()
+                        && (5..=24).contains(&lp.blocks.len())
+                        && tiers.tier(lp.header) == crate::Tier::Hot
+                        && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                        && probe::skip_range(f, graph, lp, Some(m)).is_some()
+                    {
+                        f.recompute_cfg();
+                        analyses.invalidate(PreservedAnalyses::NONE);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
             let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             for lp in &loops.loops {
                 if lp.children.is_empty()

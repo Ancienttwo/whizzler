@@ -276,6 +276,44 @@ impl Lower<'_> {
         d
     }
 
+    pub(super) fn fuse_div_source(&mut self, bb: BlockId, inst: &Inst) {
+        if let Some((sqrt_v, _, _)) = self.match_fast_fdiv_sqrt(bb, inst) {
+            self.fused[sqrt_v.index()] = true;
+        } else if let &[x, k] = self.f.inst_raw_operands(inst) {
+            let (v, c) = (ValueId::new(x), ValueId::new(k));
+            if self.scaled_integer(bb, v, c).is_some() {
+                self.fused[v.index()] = true;
+            }
+        }
+    }
+
+    // A positive binary scale commutes with rounding. For integer widths
+    // up to 64, the converted nonzero values and their scaled results are
+    // normal and finite in both f32 and f64, even with 64 fractional bits.
+    fn scaled_integer(&self, bb: BlockId, v: ValueId, k: ValueId) -> Option<(bool, ValueId, u8)> {
+        if self.uses[v.index()] != 1 || !self.in_block(v, bb) {
+            return None;
+        }
+        let cast = self.def_inst(v)?;
+        if !matches!(cast.op, Opcode::SIToFP | Opcode::UIToFP) {
+            return None;
+        }
+        let src = ValueId::new(*self.f.inst_raw_operands(cast).first()?);
+        let width = int_bits(self.ty(src))?;
+        if !matches!(width, 32 | 64) {
+            return None;
+        }
+        let (size, bits) = self.ir_const_float_bits(k)?;
+        let (shift, bias) = match size {
+            FpSize::D => (52, 1023),
+            FpSize::S => (23, 127),
+            FpSize::H => return None,
+        };
+        let frac = (bits >> shift).checked_sub(bias)?;
+        (frac > 0 && frac <= u64::from(width) && bits == (bias + frac) << shift)
+            .then_some((cast.op == Opcode::SIToFP, src, frac as u8))
+    }
+
     fn fp_bin(
         &mut self,
         op: FpBinOp,
@@ -341,6 +379,9 @@ impl Lower<'_> {
             }
         }
         if op == Opcode::FDiv && matches!(orig_size, FpSize::S | FpSize::D) {
+            if self.is_fused(a) && let Some((signed, src, frac)) = self.scaled_integer(self.cur_ir(), a, b) {
+                return self.emit_int_conversion(signed, src, res, frac);
+            }
             // 1. Exact IEEE-754 power-of-2 division `a / (±2^k) -> a * (±2^-k)` (strict-safe).
             if let Some((_, b_bits)) = self.ir_const_float_bits(b)
                 && let Some(inv_bits) = exact_reciprocal(orig_size, b_bits)
@@ -693,6 +734,10 @@ impl Lower<'_> {
         if self.ty(a).is_vec() || self.ty(res).is_vec() {
             return self.lower_vec_int_to_fp(signed, a, res);
         }
+        self.emit_int_conversion(signed, a, res, 0)
+    }
+
+    fn emit_int_conversion(&mut self, signed: bool, a: ValueId, res: ValueId, fbits: u8) -> Result<(), CodegenError> {
         let orig_size = fp_size(self.ty(res))?;
         let sty = self.ty(a);
         let bits = int_bits(sty).ok_or_else(|| CodegenError::unsupported(&format!("int-to-float from {sty}")))?;
@@ -728,6 +773,7 @@ impl Lower<'_> {
         let d = self.new_f();
         self.real(|o| A64Inst::IntToFp {
             signed,
+            fbits,
             int_size: isz,
             size,
             rd: o.dv(d),
@@ -902,6 +948,11 @@ mod tests {
     }
 
     fn lower_sitofp(src: TypeId, dst: TypeId) -> Lowered {
+        lower_scaled_cast(Opcode::SIToFP, src, dst, None, false)
+    }
+
+    fn lower_scaled_cast(op: Opcode, src: TypeId, dst: TypeId, divisor: Option<f64>, reuse: bool) -> Lowered {
+        use wz_ir::InstFlags;
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let mut m = Module::new(target);
         let sig = Signature::new(vec![src], vec![dst], CallingConv::Aapcs64);
@@ -912,7 +963,14 @@ mod tests {
             let x = f.params[0];
             let mut fb = FunctionBuilder::new(f);
             fb.switch_to_block(bb);
-            let out = fb.cast(Opcode::SIToFP, x, dst);
+            let cast = fb.cast(op, x, dst);
+            let out = if let Some(divisor) = divisor {
+                let k = if dst == TypeId::F64 { fb.const_f64(divisor) } else { fb.const_f32(divisor as f32) };
+                let div = fb.binop(Opcode::FDiv, InstFlags::NONE, cast, k);
+                if reuse { fb.binop(Opcode::FAdd, InstFlags::NONE, div, cast) } else { div }
+            } else {
+                cast
+            };
             fb.ret(&[out]);
         }
         verify_module(&m).expect("test IR must verify");
@@ -931,6 +989,33 @@ mod tests {
         };
         let mi = ModuleInfo::new(&m, &ctx);
         lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("lower")
+    }
+
+    #[test]
+    fn fixed_point_conversion_requires_exact_scale_and_single_use() {
+        use Opcode::{SIToFP, UIToFP};
+        for (op, src, dst, divisor, reuse, expected) in [
+            (SIToFP, TypeId::I64, TypeId::F64, 8., false, 3),
+            (UIToFP, TypeId::I64, TypeId::F32, 2f64.powi(64), false, 64),
+            (SIToFP, TypeId::I32, TypeId::F32, 2f64.powi(32), false, 32),
+            (UIToFP, TypeId::I32, TypeId::F64, 2f64.powi(33), false, 0),
+            (SIToFP, TypeId::I64, TypeId::F64, 2f64.powi(65), false, 0),
+            (SIToFP, TypeId::I16, TypeId::F32, 16., false, 0),
+            (SIToFP, TypeId::I64, TypeId::F64, -8., false, 0),
+            (SIToFP, TypeId::I64, TypeId::F64, 3., false, 0),
+            (SIToFP, TypeId::I64, TypeId::F64, 0.5, false, 0),
+            (SIToFP, TypeId::I64, TypeId::F64, 8., true, 0),
+        ] {
+            let code = lower_scaled_cast(op, src, dst, Some(divisor), reuse);
+            let scales: Vec<_> = code.vcode.insts.iter().filter_map(|i| match i.kind {
+                MKind::Real(A64Inst::IntToFp { signed, fbits, .. }) => Some((signed, fbits)),
+                _ => None,
+            }).collect();
+            assert_eq!(scales, [(op == SIToFP, expected)], "{src} -> {dst} / {divisor}");
+            if expected != 0 {
+                assert!(!code.vcode.insts.iter().any(|i| matches!(i.kind, MKind::Real(A64Inst::FpBinary { .. }))));
+            }
+        }
     }
 
     fn has_sbfm(l: &Lowered) -> bool {

@@ -1410,11 +1410,24 @@ fn compile_one(
         }
     };
     let relocs = emitted.asm.obj_relocs_for(format);
+    // Keep large speed-optimized functions on a four-instruction boundary.
+    // At most three instructions of padding amortize over 128 or more.
+    // Leave explicit entry sequences and size-sensitive code alone.
+    let align = if opt_level == OptLevel::Aggressive
+        && !f.meta.cold
+        && !lowered.is_naked
+        && ctx.patchable_min_prefix == 0
+        && emitted.code_end >= 512
+    {
+        16
+    } else {
+        4
+    };
     let cf = CompiledFunction {
         func: f.id,
         bytes: emitted.asm.code,
         relocs,
-        align: emitted.asm.align.max(4),
+        align: emitted.asm.align.max(align),
         unwind,
         inst_offsets: emitted.inst_offsets,
     };

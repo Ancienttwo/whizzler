@@ -10,6 +10,9 @@ fn fold(f: &mut Function, id: InstId, counts: &mut Option<Vec<u32>>) -> Option<(
     if op.flags != InstFlags::NONE {
         return None;
     }
+    if op.op == Select && f.value_type(op.result)? == TypeId::I64 {
+        return super::extrema_chain::fold(f, id);
+    }
     let raw = f.inst_raw_operands(&op);
     let (new, aux, words) = match op.op {
         And | Or if f.value_type(op.result)? == TypeId::I1 => {
@@ -76,6 +79,14 @@ pub(super) fn run(f: &mut Function, blocks: &[BlockId]) -> bool {
         if f.blocks[bb.index()].cold || f.blocks[bb.index()].region.is_valid() {
             continue;
         }
+        let term = f.blocks[bb.index()].last_inst;
+        if term.is_valid()
+            && let Some(old) = masked_in_bounds(f, term)
+        {
+            let yes = crate::passes::util::insert_const_int_before(f, term, TypeId::I1, 1);
+            crate::passes::util::replace_use_in_inst(f, term, old, yes);
+            changed = true;
+        }
         let mut id = f.blocks[bb.index()].first_inst;
         while id.is_valid() {
             if matches!(
@@ -137,7 +148,7 @@ pub(super) fn opposite_signs(
     let cond = |bb: BlockId| {
         ValueId::new(f.inst_raw_operands(&f.insts[f.blocks[bb.index()].last_inst.index()])[0])
     };
-    let (neg, positive, gt, negative) = (cond(h), cond(l), cond(r), cond(t));
+    let (positive, gt, negative) = (cond(l), cond(r), cond(t));
     if f.inst_links[f.value_meta(gt)?.def as usize].block != r
         || [positive, negative]
             .iter()
@@ -147,17 +158,24 @@ pub(super) fn opposite_signs(
         return None;
     }
     let term = f.blocks[h.index()].last_inst;
-    let right = before(
+    // For positive y, test x < 0. For negative y, !x < -1 is
+    // equivalent to x > 0, even at MIN. With y == 0 no signed
+    // value can be less than MIN. Only the xor and compare vary.
+    let end = f.blocks[pre.index()].last_inst;
+    let i = TypeId::I64;
+    let min = crate::passes::util::insert_const_int_before(f, end, i, 1 << 63);
+    let mask = before(f, end, SExt, i, &[negative.raw()], 0);
+    let active = before(f, end, Or, TypeId::I1, &[positive.raw(), negative.raw()], 0);
+    let cutoff = before(f, end, Select, i, &[active.raw(), mask.raw(), min.raw()], 0);
+    let flipped = before(f, term, Xor, i, &[x.raw(), mask.raw()], 0);
+    let take = before(
         f,
         term,
         ICmp,
         TypeId::I1,
-        &[x.raw(), zero.raw()],
-        ICmpPred::Sgt as u16,
+        &[flipped.raw(), cutoff.raw()],
+        ICmpPred::Slt as u16,
     );
-    let a = before(f, term, And, TypeId::I1, &[neg.raw(), positive.raw()], 0);
-    let b = before(f, term, And, TypeId::I1, &[right.raw(), negative.raw()], 0);
-    let take = before(f, term, Or, TypeId::I1, &[a.raw(), b.raw()], 0);
     let args = f.push_operands(&[take.raw(), hit.raw(), miss.raw()]);
     (
         f.insts[term.index()].ops_start,
@@ -166,4 +184,50 @@ pub(super) fn opposite_signs(
     f.recompute_cfg();
     crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(f);
     Some(())
+}
+
+// Handle scaled table lookups exposed by the late signed remainder
+// transform. A bound is valid only if each arithmetic step fits in u64.
+fn upper_bound(f: &Function, v: ValueId, depth: u8) -> Option<u64> {
+    use Opcode::*;
+    if let Some((k, 64)) = const_int_of(f, v) {
+        return Some(k as u64);
+    }
+    let depth = depth.checked_sub(1)?;
+    let op = def(f, v)?.op;
+    if !matches!(op, And | Mul | Add | Shl) {
+        return None;
+    }
+    let (x, y) = binary_args(f, v, op)?;
+    let bound = |v| upper_bound(f, v, depth);
+    match op {
+        And => [x, y]
+            .into_iter()
+            .filter_map(|v| match const_int_of(f, v) {
+                Some((k, 64)) => Some(k as u64),
+                _ => None,
+            })
+            .min(),
+        Add => bound(x)?.checked_add(bound(y)?),
+        Mul => bound(x)?.checked_mul(bound(y)?),
+        Shl => bound(x)?.checked_mul(1u64.checked_shl(bound(y)?.try_into().ok()?)?),
+        _ => None,
+    }
+}
+
+fn masked_in_bounds(f: &Function, id: InstId) -> Option<ValueId> {
+    let br = f.insts[id.index()];
+    if br.op != Opcode::Branch {
+        return None;
+    }
+    let &[c, _, _] = f.inst_raw_operands(&br) else {
+        return None;
+    };
+    let cond = ValueId::new(c);
+    let (index, len) = binary_args(f, cond, Opcode::ICmp)?;
+    let (limit, 64) = const_int_of(f, len)? else {
+        return None;
+    };
+    (def(f, cond)?.aux == ICmpPred::Ult as u16 && (upper_bound(f, index, 3)? as u128) < limit)
+        .then_some(cond)
 }

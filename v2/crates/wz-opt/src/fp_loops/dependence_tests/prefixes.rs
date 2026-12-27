@@ -685,3 +685,506 @@ fn checked_scan_distinguishes_negative_indices_from_normal_end() {
         );
     }
 }
+
+#[test]
+fn guarded_neighbors_preserve_signed_remainders_borders_and_overlap() {
+    for (src, dst, divisor, period, vector) in [
+        (0, 83, 4, 11, true),
+        (83, 0, 64, 12, true),
+        (0, 1, 8, 11, true),
+        (1, 0, 8, 11, true),
+        (0, 0, 2, 11, true),
+        (0, 83, 3, 11, false),
+        (0, 83, 4, 5, false),
+    ] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("neighbors", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [pre, h, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let base = integers(&mut b, 167);
+        let [source, dest] = [src, dst].map(|offset| {
+            let bytes = b.const_int(I, offset * 8);
+            b.ptr_offset(base, bytes)
+        });
+        let [zero, one, three, n, m, w, upper, last] =
+            [0, 1, 3, 83, divisor, period, 83 - period, period - 1].map(|k| b.const_int(I, k));
+        let offset = b.const_int(I, (period + 1) * 8);
+        let corner = b.ptr_offset(dest, offset);
+        b.store(corner, b.param(0), 8);
+        b.jump(h);
+        b.switch_to_block(h);
+        let (idx, i) = b.phi(I, &[(pre, zero)]);
+        let p = at(&mut b, dest, i, three);
+        let x = b.load(p, I, 8);
+        let mut sum = b.binop(SRem, STRICT, x, m);
+        let col = b.binop(SRem, STRICT, i, w);
+        let mut bb = h;
+        for (x, pred, bound, op, delta) in [
+            (i, ICmpPred::Sge, w, Sub, w),
+            (i, ICmpPred::Slt, upper, Add, w),
+            (col, ICmpPred::Sgt, zero, Sub, one),
+            (col, ICmpPred::Slt, last, Add, one),
+        ] {
+            let arm = b.create_block();
+            let join = b.create_block();
+            let take = b.icmp(pred, x, bound);
+            b.branch(take, arm, join);
+            b.switch_to_block(arm);
+            let j = b.binop(op, STRICT, i, delta);
+            let addr = at(&mut b, source, j, three);
+            let y = b.load(addr, I, 8);
+            let plus = b.add(sum, y);
+            b.jump(join);
+            b.switch_to_block(join);
+            sum = b.phi(I, &[(bb, sum), (arm, plus)]).1;
+            bb = join;
+        }
+        b.store(p, sum, 8);
+        let next = b.add(i, one);
+        b.add_phi_incoming(idx, bb, next);
+        let more = b.icmp(ICmpPred::Slt, next, n);
+        b.branch(more, h, out);
+        b.switch_to_block(out);
+        let result = digest(&mut b, dest, 83);
+        b.ret(&[result]);
+        b.finish();
+        check(
+            mb,
+            fid,
+            &[i64::MIN, -5, 0, i64::MAX],
+            vector.then_some(TypeId::V128_I64),
+        );
+    }
+}
+
+#[test]
+fn scaled_rows_preserve_order_live_outs_and_possible_aliases() {
+    for (rows, cols, alias) in [(16, 16, 0), (19, 8, 0), (17, 16, 1), (20, 8, 2)] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("scaled_rows", vec![], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [pre, h, inner, back, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let matrix = buffer(&mut b, rows * cols);
+        let weights = buffer(&mut b, rows + 8);
+        let base = match alias {
+            0 => buffer(&mut b, cols + 8),
+            1 => matrix,
+            _ => weights,
+        };
+        let zero = b.const_int(I, 0);
+        let one = b.const_int(I, 1);
+        let shift = b.const_int(I, 3);
+        let len = b.const_int(I, cols.into());
+        let end = b.const_int(I, rows.into());
+        let dst = b.ptr_offset(base, zero);
+        b.jump(h);
+        b.switch_to_block(h);
+        let (kp, k) = b.phi(I, &[(pre, zero)]);
+        let idx = b.add(k, one);
+        let addr = at(&mut b, weights, idx, shift);
+        let index = b.mul(k, len);
+        b.jump(inner);
+        b.switch_to_block(inner);
+        let (jp, j) = b.phi(I, &[(h, zero)]);
+        let w = b.load(addr, F, 8);
+        let cell = b.add(j, index);
+        let q = at(&mut b, matrix, cell, shift);
+        let x = b.load(q, F, 8);
+        let prod = b.binop(FMul, STRICT, w, x);
+        let col = b.add(j, one);
+        let p = at(&mut b, dst, col, shift);
+        let acc = b.load(p, F, 8);
+        let sum = b.binop(FAdd, STRICT, acc, prod);
+        b.store(p, sum, 8);
+        let next = b.add(j, one);
+        b.add_phi_incoming(jp, inner, next);
+        let more = b.icmp(ICmpPred::Slt, next, len);
+        b.branch(more, inner, back);
+        b.switch_to_block(back);
+        let step = b.add(k, one);
+        b.add_phi_incoming(kp, back, step);
+        let again = b.icmp(ICmpPred::Slt, step, end);
+        b.branch(again, h, out);
+        b.switch_to_block(out);
+        let hash = digest(&mut b, dst, cols + 1);
+        let last = b.cast(Bitcast, sum, I);
+        let result = b.add(hash, last);
+        b.ret(&[result]);
+        b.finish();
+        check(mb, fid, &[], Some(TypeId::V128_F64));
+    }
+}
+
+#[test]
+fn shared_weight_keeps_row_order_and_scalar_tail() {
+    let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+    let fid = mb.declare_function("weights", vec![], vec![I], CallingConv::Rust);
+    let mut b = mb.build_function(fid);
+    let [pre, h, inner, test, short, alt, back, tail, out] =
+        std::array::from_fn(|_| b.create_block());
+    b.switch_to_block(pre);
+    let base = buffer(&mut b, 19);
+    let z = b.const_int(I, 0);
+    let one = b.const_int(I, 1);
+    let shift = b.const_int(I, 3);
+    let end = b.const_int(I, 19);
+    let len = b.const_int(I, 37);
+    let last = b.const_int(I, 36);
+    let init = b.const_f64(-0.);
+    let edge = b.const_f64(0.75);
+    let even = b.const_f64(0.37);
+    let odd = b.const_f64(-1.4);
+    b.jump(h);
+    b.switch_to_block(h);
+    let (rp, r) = b.phi(I, &[(pre, z)]);
+    let (hp, hash) = b.phi(I, &[(pre, one)]);
+    let next = b.add(r, one);
+    let ptr = at(&mut b, base, r, shift);
+    let input = b.load(ptr, F, 8);
+    b.jump(inner);
+    b.switch_to_block(inner);
+    let (cp, c) = b.phi(I, &[(h, z)]);
+    let (ap, acc) = b.phi(F, &[(h, init)]);
+    let col = b.add(c, one);
+    let x = b.cast(SIToFP, c, F);
+    let start = b.icmp(ICmpPred::Eq, c, z);
+    b.branch(start, short, test);
+    b.switch_to_block(test);
+    let final_col = b.icmp(ICmpPred::Eq, c, last);
+    b.branch(final_col, short, alt);
+    b.switch_to_block(short);
+    b.jump(back);
+    b.switch_to_block(alt);
+    let bit = b.binop(And, STRICT, c, one);
+    let use_odd = b.icmp(ICmpPred::Eq, bit, one);
+    let w = b.select(use_odd, odd, even);
+    b.jump(back);
+    b.switch_to_block(back);
+    let weight = b.phi(F, &[(short, edge), (alt, w)]).1;
+    let offset = b.binop(FSub, STRICT, x, input);
+    let piece = b.binop(FMul, STRICT, offset, weight);
+    let sum = b.binop(FAdd, STRICT, acc, piece);
+    b.add_phi_incoming(cp, back, col);
+    b.add_phi_incoming(ap, back, sum);
+    let more = b.icmp(ICmpPred::Slt, col, len);
+    b.branch(more, inner, tail);
+    b.switch_to_block(tail);
+    let bits = b.cast(Bitcast, sum, I);
+    let mixed = b.mul(hash, len);
+    let new = b.add(mixed, bits);
+    b.add_phi_incoming(rp, tail, next);
+    b.add_phi_incoming(hp, tail, new);
+    let again = b.icmp(ICmpPred::Slt, next, end);
+    b.branch(again, h, out);
+    b.switch_to_block(out);
+    b.ret(&[new]);
+    b.finish();
+    check(mb, fid, &[], Some(TypeId::V128_F64));
+}
+
+#[test]
+fn wrapping_minimum_and_forced_maximum_preserve_extremes() {
+    for forced in [false, true] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("carry_extremes", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [pre, h, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let p = integers(&mut b, 5);
+        let z = b.const_int(I, 0);
+        let one = b.const_int(I, 1);
+        let shift = b.const_int(I, 3);
+        let end = b.const_int(I, 5);
+        let max = b.const_int(I, i64::MAX as u128);
+        b.store(p, max, 8);
+        let seed = b.load(p, I, 8);
+        b.jump(h);
+        b.switch_to_block(h);
+        let (ip, i) = b.phi(I, &[(pre, z)]);
+        let (cp, carry) = b.phi(I, &[(pre, seed)]);
+        let (dp, diag) = b.phi(I, &[(pre, seed)]);
+        let ptr = at(&mut b, p, i, shift);
+        let a = b.load(ptr, I, 8);
+        let pred = if forced { ICmpPred::Sgt } else { ICmpPred::Slt };
+        let cmp = b.icmp(pred, a, carry);
+        let local = b.select(cmp, a, carry);
+        let x = b.param(0);
+        let value = if forced {
+            let y = b.add(diag, one);
+            let set = b.icmp(ICmpPred::Eq, x, i);
+            b.select(set, y, local)
+        } else {
+            let inc = b.add(local, one);
+            let less = b.icmp(pred, x, inc);
+            b.select(less, x, inc)
+        };
+        b.store(ptr, value, 8);
+        let next = b.add(i, one);
+        b.add_phi_incoming(ip, h, next);
+        b.add_phi_incoming(cp, h, value);
+        b.add_phi_incoming(dp, h, a);
+        let more = b.icmp(ICmpPred::Slt, next, end);
+        b.branch(more, h, out);
+        b.switch_to_block(out);
+        let hash = digest(&mut b, p, 5);
+        b.ret(&[hash]);
+        b.finish();
+        let after = check(mb, fid, &[i64::MIN, -1, 0, 1, 2, 3, 4, i64::MAX], None);
+        assert!(
+            after
+                .defined_func(fid)
+                .unwrap()
+                .insts
+                .iter()
+                .filter(|i| i.op == Select)
+                .count()
+                >= 4
+        );
+    }
+}
+
+#[test]
+fn rolling_sum_keeps_scalar_live_outs() {
+    for len in [65, 72, 75] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("sum", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [pre, h, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let base = integers(&mut b, len);
+        let first = b.const_int(I, 1);
+        let end = b.const_int(I, len as u128);
+        let shift = b.const_int(I, 3);
+        b.jump(h);
+        b.switch_to_block(h);
+        let (ip, i) = b.phi(I, &[(pre, first)]);
+        let (ap, acc) = b.phi(I, &[(pre, b.param(0))]);
+        let ptr = at(&mut b, base, i, shift);
+        let x = b.load(ptr, I, 8);
+        let sum = b.add(x, acc);
+        b.store(ptr, sum, 8);
+        let next = b.add(i, first);
+        b.add_phi_incoming(ip, h, next);
+        b.add_phi_incoming(ap, h, sum);
+        let more = b.icmp(ICmpPred::Slt, next, end);
+        b.branch(more, h, out);
+        b.switch_to_block(out);
+        let hash = digest(&mut b, base, len);
+        let result = b.add(hash, acc);
+        b.ret(&[result]);
+        b.finish();
+        let after = check(mb, fid, &[0, -1, i64::MAX], None);
+        assert!(after.defined_func(fid).unwrap().blocks.len() > 3);
+    }
+}
+
+#[test]
+fn checked_scan_keeps_empty_hits_errors_and_intervening_stores() {
+    for write in [false, true] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("checked", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [
+            pre,
+            h,
+            bounds,
+            probe,
+            back,
+            hit,
+            exit,
+            join,
+            empty,
+            recheck,
+            read,
+            bad,
+            fail,
+        ] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let base = integers(&mut b, 13);
+        let z = b.const_int(I, 0);
+        let one = b.const_int(I, 1);
+        let shift = b.const_int(I, 3);
+        let end = b.const_int(I, 10);
+        let size = b.const_int(I, 13);
+        for k in [1, 2, 9, 10] {
+            let off = b.const_int(I, k * 8);
+            let p = b.ptr_offset(base, off);
+            b.store(p, z, 8);
+        }
+        b.jump(h);
+        b.switch_to_block(h);
+        let (ip, i) = b.phi(I, &[(pre, b.param(0))]);
+        let more = b.icmp(ICmpPred::Slt, i, end);
+        b.branch(more, bounds, exit);
+        b.switch_to_block(bounds);
+        let idx = b.add(one, i);
+        let ok = b.icmp(ICmpPred::Ult, idx, size);
+        b.branch(ok, probe, bad);
+        b.switch_to_block(probe);
+        let ptr = at(&mut b, base, idx, shift);
+        let val = b.load(ptr, I, 8);
+        if write {
+            b.store(ptr, one, 8);
+        }
+        let miss = b.icmp(ICmpPred::Eq, val, z);
+        b.branch(miss, back, hit);
+        b.switch_to_block(back);
+        let next = b.add(i, one);
+        b.add_phi_incoming(ip, back, next);
+        b.jump(h);
+        for bb in [hit, exit] {
+            b.switch_to_block(bb);
+            b.jump(join);
+        }
+        b.switch_to_block(join);
+        let finished = b.icmp(ICmpPred::Eq, i, end);
+        b.branch(finished, empty, recheck);
+        b.switch_to_block(recheck);
+        let other = b.add(one, i);
+        let ok = b.icmp(ICmpPred::Ult, other, size);
+        b.branch(ok, read, fail);
+        b.switch_to_block(read);
+        let ptr = at(&mut b, base, other, shift);
+        let result = b.load(ptr, I, 8);
+        let mixed = b.add(result, i);
+        b.store(ptr, mixed, 8);
+        b.ret(&[mixed]);
+        for (bb, v) in [(empty, z), (bad, idx), (fail, other)] {
+            b.switch_to_block(bb);
+            b.ret(&[v]);
+        }
+        b.finish();
+        let after = check(mb, fid, &[0, 2, 8, 10, 11, 13, -2, i64::MAX], None);
+        assert_eq!(
+            after.defined_func(fid).unwrap().blocks.len(),
+            13 + usize::from(!write)
+        );
+    }
+}
+
+#[test]
+fn recursive_child_inlining_keeps_early_returns_and_no_inline() {
+    for disabled in [true, false] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("branching", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        b.func_mut().meta.linkage = wz_ir::Linkage::Internal;
+        b.func_mut().meta.no_inline = disabled;
+        let [pre, h, leaf, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let n = b.param(0);
+        let one = b.const_int(I, 1);
+        let three = b.const_int(I, 3);
+        let done = b.icmp(ICmpPred::Slt, n, three);
+        b.branch(done, leaf, h);
+        b.switch_to_block(leaf);
+        b.ret(&[n]);
+        b.switch_to_block(h);
+        let (ip, i) = b.phi(I, &[(pre, n)]);
+        let (ap, a) = b.phi(I, &[(pre, one)]);
+        let arg = b.sub(i, one);
+        let child = b.call(fid, &[arg], I, None, None).unwrap();
+        let value = b.add(child, a);
+        let next = b.sub(i, three);
+        b.add_phi_incoming(ip, h, next);
+        b.add_phi_incoming(ap, h, value);
+        let more = b.icmp(ICmpPred::Sge, next, three);
+        b.branch(more, h, out);
+        b.switch_to_block(out);
+        b.ret(&[value]);
+        b.finish();
+        let after = check(mb, fid, &[0, -2, 3, 4, 6, 11], None);
+        assert_eq!(after.defined_func(fid).unwrap().blocks.len() > 4, !disabled);
+    }
+}
+
+#[test]
+fn conditional_store_forwarding_handles_coincident_arrays() {
+    for alias in [true, false] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("fields", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [pre, h, take, skip, join, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let table = integers(&mut b, 16);
+        let second = if alias { table } else { integers(&mut b, 16) };
+        let zero = b.const_int(I, 0);
+        let one = b.const_int(I, 1);
+        let shift = b.const_int(I, 3);
+        let end = b.const_int(I, 16);
+        b.jump(h);
+        b.switch_to_block(h);
+        let (ip, i) = b.phi(I, &[(pre, zero)]);
+        let (hp, hash) = b.phi(I, &[(pre, zero)]);
+        let off = b.binop(Shl, STRICT, i, shift);
+        let p = b.ptr_offset(table, off);
+        let value = b.load(p, I, 8);
+        let replace = b.icmp(ICmpPred::Slt, value, b.param(0));
+        b.branch(replace, take, skip);
+        b.switch_to_block(take);
+        b.store(p, b.param(0), 8);
+        let q = b.ptr_offset(second, off);
+        b.store(q, i, 8);
+        b.jump(join);
+        b.switch_to_block(skip);
+        b.jump(join);
+        b.switch_to_block(join);
+        let reload = b.load(p, I, 8);
+        let sum = b.add(hash, reload);
+        let next = b.add(i, one);
+        b.add_phi_incoming(ip, join, next);
+        b.add_phi_incoming(hp, join, sum);
+        let more = b.icmp(ICmpPred::Slt, next, end);
+        b.branch(more, h, out);
+        b.switch_to_block(out);
+        b.ret(&[sum]);
+        b.finish();
+        let after = check(mb, fid, &[0, i64::MIN, i64::MAX], None);
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(def(f, reload).unwrap().op, Phi);
+    }
+}
+
+#[test]
+fn sign_crossings_exclude_zero_and_keep_signed_extremes() {
+    for y in [0_i64, i64::MIN, i64::MAX] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("cross", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [pre, h, l, r, t, hit, miss, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let v = b.const_int(I, y as u64 as u128);
+        let zero = b.const_int(I, 0);
+        let one = b.const_int(I, 1);
+        let pos = b.icmp(ICmpPred::Sgt, v, zero);
+        let neg = b.icmp(ICmpPred::Slt, v, zero);
+        b.jump(h);
+        b.switch_to_block(h);
+        let (ip, i) = b.phi(I, &[(pre, zero)]);
+        let x = b.add(b.param(0), i);
+        let lt = b.icmp(ICmpPred::Slt, x, zero);
+        b.branch(lt, l, r);
+        b.switch_to_block(l);
+        b.branch(pos, hit, r);
+        b.switch_to_block(r);
+        let gt = b.icmp(ICmpPred::Sgt, x, zero);
+        b.branch(gt, t, miss);
+        b.switch_to_block(t);
+        b.branch(neg, hit, miss);
+        b.switch_to_block(hit);
+        b.ret(&[one]);
+        b.switch_to_block(miss);
+        let next = b.add(i, one);
+        b.add_phi_incoming(ip, miss, next);
+        let again = b.icmp(ICmpPred::Slt, next, one);
+        b.branch(again, h, out);
+        b.switch_to_block(out);
+        b.ret(&[zero]);
+        b.finish();
+        let after = check(mb, fid, &[0, -1, 1, i64::MIN, i64::MAX], None);
+        let f = after.defined_func(fid).unwrap();
+        assert!(f.block_insts(h).any(|id| f.insts[id.index()].op == Xor));
+    }
+}

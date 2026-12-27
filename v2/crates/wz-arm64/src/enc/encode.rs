@@ -1276,13 +1276,16 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
             };
             fp_int(int_size.sf(), size.ftype(), rmode, opcode, rn.hw(), c.zr(rd))
         }
-        IntToFp {
-            signed,
-            int_size,
-            size,
-            rd,
-            rn,
-        } => fp_int(int_size.sf(), size.ftype(), 0b00, if signed { 0b010 } else { 0b011 }, c.zr(rn), rd.hw()),
+        IntToFp { signed, fbits, int_size, size, rd, rn } => {
+            let opcode = if signed { 0b010 } else { 0b011 };
+            let word = fp_int(int_size.sf(), size.ftype(), 0, opcode, c.zr(rn), rd.hw());
+            if fbits == 0 {
+                word
+            } else {
+                c.req(fbits <= if int_size == Size::W { 32 } else { 64 }, "invalid integer conversion scale");
+                (word & !(1 << 21)) | (u32::from(64u8.saturating_sub(fbits)) << 10)
+            }
+        }
 
         // ---------------------------------------------------------- NEON
         VecBinary { op, arr, rd, rn, rm } => enc_vec_binary(c, op, arr, rd, rn, rm),

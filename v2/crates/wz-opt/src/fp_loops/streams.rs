@@ -1,6 +1,6 @@
 //! Vectorize the middle of a checked, unit-stride f64 loop. The first
 //! scalar iteration supplies real addresses and establishes every guard.
-//! Re-enter the original header for the final one to four iterations, so
+//! Re-enter the original header for the final one to eight iterations, so
 //! every exit (including unwind) keeps its original scalar definitions.
 use super::*;
 use crate::analysis::CfgInfo;
@@ -408,6 +408,7 @@ fn emit(f: &mut Function, p: StreamPlan) {
     let one = insert_const_int_before(f, guard, I, 1);
     let eight = insert_const_int_before(f, guard, I, 8);
     let mut fixed = None;
+    let mut group_loads = false;
     let (mut ok, count, next_scalar, span) = if let Some((first, 64)) = const_int_of(f, p.first)
         && let Some((end, 64)) = const_int_of(f, p.end)
         && first + 15 < end
@@ -421,7 +422,9 @@ fn emit(f: &mut Function, p: StreamPlan) {
             fixed = Some(cells as usize / 2);
             cells & !1
         } else {
-            cells & !3
+            // Limit register pressure and setup costs to compact, long streams.
+            group_loads = cells >= 512 && p.ops.len() <= 12 && p.reads.len() <= 5;
+            if group_loads { cells & !7 } else { cells & !3 }
         };
         (
             cmp(f, ICmpPred::Eq, p.iv, p.first),
@@ -506,8 +509,12 @@ fn emit(f: &mut Function, p: StreamPlan) {
     }
     f.branch_weights.push((vector, 16, 1));
     let initial = before(f, again, Opcode::Phi, I, &[check.raw(), eight.raw()], 0);
-    let stride = insert_const_int_before(f, guard, I, 32);
-    body(f, &p, guard, again, initial, 2, &FxHashMap::default());
+    let stride = insert_const_int_before(f, guard, I, if group_loads { 64 } else { 32 });
+    if group_loads {
+        grouped(f, &p, guard, again, initial);
+    } else {
+        body(f, &p, guard, again, initial, 2, &FxHashMap::default());
+    }
     let step = before(f, again, Opcode::Add, I, &[initial.raw(), stride.raw()], 0);
     add_edge(f, initial, vector, step);
     let cont = before(
@@ -520,6 +527,100 @@ fn emit(f: &mut Function, p: StreamPlan) {
     );
     set_cond(f, again, cont);
     add_edge(f, p.iv, vector, next_scalar);
+}
+
+// Each stream has already passed the overlap and bounds guards. Emit
+// four independent vectors per operation, so the backend can pair loads
+// and stores. The loop-carried sum still visits every lane in scalar order.
+fn grouped(f: &mut Function, p: &StreamPlan, guard: InstId, again: InstId, initial: ValueId) {
+    let start = p.fold.as_ref().map(|acc| {
+        let check = f.inst_links[guard.index()].block;
+        before(
+            f,
+            again,
+            Opcode::Phi,
+            F,
+            &[check.raw(), acc.update.raw()],
+            0,
+        )
+    });
+    let mut values = FxHashMap::<u32, [ValueId; 4]>::default();
+    let mut addresses = FxHashMap::<u32, [ValueId; 4]>::default();
+    let mut stream = |f: &mut Function, k| {
+        *addresses.entry(k).or_insert_with(|| {
+            let base = before(
+                f,
+                again,
+                Opcode::PtrOffset,
+                TypeId::PTR,
+                &[k, initial.raw()],
+                0,
+            );
+            std::array::from_fn(|j| {
+                if j == 0 {
+                    return base;
+                }
+                let off = insert_const_int_before(f, guard, I, j as u128 * 16);
+                before(
+                    f,
+                    again,
+                    Opcode::PtrOffset,
+                    TypeId::PTR,
+                    &[base.raw(), off.raw()],
+                    0,
+                )
+            })
+        })
+    };
+    for op in &p.ops {
+        let &[a, b] = f.inst_raw_operands(op) else {
+            unreachable!()
+        };
+        let out = if op.op == Opcode::Load {
+            stream(f, a).map(|ptr| before(f, again, Opcode::Load, V, &[ptr.raw(), 8], 0))
+        } else {
+            let [left, right] = [a, b].map(|input| {
+                *values
+                    .entry(input)
+                    .or_insert_with(|| [before(f, guard, Opcode::VecSplat, V, &[input], 0); 4])
+            });
+            std::array::from_fn(|j| before(f, again, op.op, V, &[left[j].raw(), right[j].raw()], 0))
+        };
+        values.insert(op.result.raw(), out);
+    }
+    for (addr, val) in std::iter::once((p.dst, p.result)).chain(p.second) {
+        for (ptr, v) in stream(f, addr.raw()).into_iter().zip(values[&val.raw()]) {
+            let (ops_start, ops_len) = f.push_operands(&[ptr.raw(), v.raw(), 8]);
+            f.insert_inst_before(
+                again,
+                Inst {
+                    op: Opcode::Store,
+                    flags: InstFlags::NONE,
+                    aux: 0,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                },
+            );
+        }
+    }
+    if let (Some(acc), Some(start)) = (&p.fold, start) {
+        let mut sum = start;
+        for v in values[&acc.term.raw()] {
+            for lane in 0..2 {
+                let t = before(f, again, Opcode::VecExtractLane, F, &[v.raw()], lane);
+                let args = if acc.accumulator_first {
+                    [sum, t]
+                } else {
+                    [t, sum]
+                };
+                sum = before(f, again, Opcode::FAdd, F, &args.map(ValueId::raw), 0);
+            }
+        }
+        let vector = f.inst_links[again.index()].block;
+        add_edge(f, start, vector, sum);
+        add_edge(f, acc.phi, vector, sum);
+    }
 }
 
 fn body(
