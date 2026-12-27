@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use wz_runtime::conductor::sha256::Sha256;
 
-use super::codec::{artifact_rel_is_safe, SeenInput, SeenPrint};
+use super::codec::{artifact_rel_is_safe, SeenInput, SeenPrint, BUILD_DIR, DEPS_DIR, OUT_DIR};
 use crate::fsguard::{has_exec_bit, has_quiesced, lexical_normalise, open_unfollowed, read_capped, InodeStamp};
 use crate::hexkey::{digest_file, digest_reader, HexKey};
 
@@ -24,8 +24,6 @@ const INCREMENTAL_DIR: &str = "incremental";
 const FINGERPRINT_DIR: &str = ".fingerprint";
 const DELTA_DIR: &str = ".whizzler-delta";
 const SPLICE_DIR: &str = ".wz-splice";
-const BUILD_DIR: &str = "build";
-const OUT_DIR: &str = "out";
 const BUILD_OUTPUT_LEAF: &str = "output";
 const RUN_DIR: &str = "run";
 const RUN_STDOUT_LEAF: &str = "stdout";
@@ -390,7 +388,7 @@ pub(crate) fn gather_seen_with_seeds(
 ) -> Result<(Vec<SeenInput>, Vec<StatSeed>), SeenStop> {
     let mut read_any = false;
     let mut deps = BTreeSet::<String>::new();
-    for rel in artifact_rels {
+    'artifact: for rel in artifact_rels {
         if !artifact_rel_is_safe(rel) {
             return Err(SeenStop::Refused(format!("{rel} is not a safe artifact path")));
         }
@@ -434,7 +432,12 @@ pub(crate) fn gather_seen_with_seeds(
                 .map_err(|e| SeenStop::Refused(format!("{}: {e}", path.display())))?;
             deps.extend(dep_info_paths(&String::from_utf8_lossy(&text)));
             read_any = true;
-            break;
+            continue 'artifact;
+        }
+        // An old deps/ entry must not supply the only dep-info for a new
+        // metadata output. Otherwise its include_str! inputs go unwatched.
+        if leaf.ends_with(".rmeta") {
+            return Err(SeenStop::Refused(format!("no dep-info for {rel}")));
         }
     }
     if !read_any {
@@ -568,6 +571,19 @@ fn scan_env_file(
 /// `*.dSYM` bundles, and nested subdirectories under `build/.../out/`. `CARGO_*` and
 /// `__WHIZZLER_*` names are left out.
 pub(crate) fn gather_env_names(shelf: &Path) -> Result<BTreeSet<String>, String> {
+    scan_env_names(shelf, None)
+}
+
+/// Collect check metadata during the existing walk of real profile directories.
+/// Both layouts can coexist when a workspace changes Cargo versions.
+pub(super) fn gather_check_outputs_and_env(shelf: &Path) -> Result<(Vec<String>, BTreeSet<String>), String> {
+    let mut outputs = Vec::new();
+    let names = scan_env_names(shelf, Some(&mut outputs))?;
+    outputs.sort_unstable();
+    Ok((outputs, names))
+}
+
+fn scan_env_names(shelf: &Path, mut check_outputs: Option<&mut Vec<String>>) -> Result<BTreeSet<String>, String> {
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
     // `(dir, top, build_depth, in_build_out)`
     let mut stack = vec![(shelf.to_path_buf(), true, 0u8, false)];
@@ -607,6 +623,19 @@ pub(crate) fn gather_env_names(shelf: &Path) -> Result<BTreeSet<String>, String>
                 continue;
             }
             let path = entry.path();
+            if let Some(outputs) = check_outputs.as_deref_mut()
+                && path.extension().is_some_and(|ext| ext == "rmeta")
+            {
+                let rel = path.strip_prefix(shelf).map_err(|e| e.to_string())?;
+                if rel.starts_with(DEPS_DIR) || rel.starts_with(BUILD_DIR) {
+                    let rel = rel.to_str().ok_or_else(|| format!("non-UTF-8 output: {}", path.display()))?.to_owned();
+                    #[cfg(windows)]
+                    let rel = rel.replace('\\', "/");
+                    if artifact_rel_is_safe(&rel) {
+                        outputs.push(rel);
+                    }
+                }
+            }
             let is_dep_info = path.extension().is_some_and(|e| e == DEP_INFO_EXT);
             // `output` (classic layout) or `run/stdout` (newer build-directory layout).
             let is_output = name == BUILD_OUTPUT_LEAF || (name == RUN_STDOUT_LEAF && dir.file_name().is_some_and(|d| d == RUN_DIR));

@@ -948,3 +948,210 @@ pub(super) fn slp_block(
     batch_unlink_insts_clean(f, &dead);
     true
 }
+
+// Factor a comparison and its select out of a diamond that chooses the
+// sign of a value. Keep an explicit select for the sign, so -0 and NaN
+// payloads are preserved even if the chosen value escapes as raw bits.
+pub(super) fn factor_sign(
+    f: &mut Function,
+    g: &crate::analysis::CfgInfo,
+    bb: BlockId,
+) -> Option<()> {
+    use Opcode::*;
+    let end = f.blocks[bb.index()].last_inst;
+    let br = f.insts[end.index()];
+    let &[c, t, e] = f.inst_raw_operands(&br) else {
+        return None;
+    };
+    let (t, e) = (BlockId::new(t), BlockId::new(e));
+    if br.op != Branch
+        || t == e
+        || f.blocks[bb.index()].region.is_valid()
+        || [t, e].into_iter().any(|a| {
+            a == bb
+                || a.index() == 0
+                || g.preds(a) != [bb]
+                || f.blocks[a.index()].region.is_valid()
+                || f.blocks[a.index()].cold
+        })
+    {
+        return None;
+    }
+    let arm = |a| {
+        f.block_insts(a)
+            .take(5)
+            .map(|id| f.insts[id.index()])
+            .collect::<Vec<_>>()
+    };
+    let (yes, no) = (arm(t), arm(e));
+    let (neg, cmp, sel, jmp, other, alt, j, flip) = match (&yes[..], &no[..]) {
+        ([n, x, y, z], [a, b, d]) => (n, x, y, z, a, b, d, false),
+        ([a, b, d], [n, x, y, z]) => (n, x, y, z, a, b, d, true),
+        _ => return None,
+    };
+    if [neg.op, cmp.op, sel.op, jmp.op, other.op, alt.op, j.op]
+        != [FNeg, FCmp, Select, Jump, FCmp, Select, Jump]
+        || yes.iter().chain(&no).any(|i| i.flags != InstFlags::NONE)
+        || cmp.aux != other.aux
+        || f.inst_raw_operands(jmp) != f.inst_raw_operands(j)
+    {
+        return None;
+    }
+    let join = BlockId::new(f.inst_raw_operands(jmp)[0]);
+    if join == bb || g.preds(join).len() != 2 || f.blocks[join.index()].region.is_valid() {
+        return None;
+    }
+    let &[x] = f.inst_raw_operands(neg) else {
+        return None;
+    };
+    let &[v, limit] = f.inst_raw_operands(cmp) else {
+        return None;
+    };
+    let &[cond, a, b] = f.inst_raw_operands(sel) else {
+        return None;
+    };
+    if v != neg.result.raw()
+        || cond != cmp.result.raw()
+        || f.inst_raw_operands(other) != [x, limit]
+        || f.inst_raw_operands(alt) != [other.result.raw(), a, b]
+        || f.value_type(neg.result)? != F
+        || f.value_type(sel.result)? != F
+    {
+        return None;
+    }
+    let mut phis = Vec::new();
+    for id in f.block_insts(join) {
+        let phi = f.insts[id.index()];
+        if phi.op != Phi {
+            break;
+        }
+        let mut pair = [incoming(f, phi, t)?, incoming(f, phi, e)?];
+        if flip {
+            pair.reverse();
+        }
+        if phi.ops_len != 4 || phi.flags != InstFlags::NONE || phis.len() >= 2 {
+            return None;
+        }
+        let is_input = pair == [neg.result, ValueId::new(x)];
+        if !is_input && pair != [sel.result, alt.result] {
+            return None;
+        }
+        phis.push((id, is_input));
+    }
+    if phis.is_empty() {
+        return None;
+    }
+    let n = before(f, end, FNeg, F, &[x], 0);
+    let args = if flip {
+        [c, x, n.raw()]
+    } else {
+        [c, n.raw(), x]
+    };
+    let signed = before(f, end, Select, F, &args, 0);
+    let test = before(f, end, FCmp, TypeId::I1, &[signed.raw(), limit], cmp.aux);
+    let rate = before(f, end, Select, F, &[test.raw(), a, b], 0);
+    // Leave the CFG intact until cleanup removes the now redundant arms.
+    for (id, input) in phis {
+        let r = if input { signed } else { rate };
+        let ops = f.push_operands(&[t.raw(), r.raw(), e.raw(), r.raw()]);
+        let phi = &mut f.insts[id.index()];
+        (phi.ops_start, phi.ops_len) = ops;
+    }
+    Some(())
+}
+
+// Keep the previous sample as a vector when each extracted lane is
+// carried into the next iteration to compute a squared difference.
+// Only pack the independent subtractions and products. Scalar additions
+// still consume the results in exactly the original order.
+pub(super) fn squared_deltas(
+    f: &mut Function,
+    lp: &LoopInfo,
+    counts: &mut Option<Vec<u32>>,
+) -> Option<()> {
+    use Opcode::*;
+    let h = lp.header;
+    let pre = lp.preheader?;
+    let start = f.blocks[pre.index()].last_inst;
+    if lp.blocks.len() != 1
+        || lp.latches.as_slice() != [h]
+        || f.insts[start.index()].op != Jump
+        || [pre, h]
+            .iter()
+            .any(|bb| f.blocks[bb.index()].region.is_valid())
+    {
+        return None;
+    }
+    let mut lanes = [None, None];
+    let mut sample = None;
+    for id in f.block_insts(h) {
+        let sq = f.insts[id.index()];
+        if sq.op != FMul || sq.flags != InstFlags::NONE || f.value_type(sq.result)? != F {
+            continue;
+        }
+        let &[x, y] = f.inst_raw_operands(&sq) else {
+            return None;
+        };
+        if x != y {
+            continue;
+        }
+        let diff = ValueId::new(x);
+        let Some((cur, prev)) = binary_args(f, diff, FSub) else {
+            continue;
+        };
+        let Some(ex) = def(f, cur) else { continue };
+        let Some(phi) = def(f, prev) else { continue };
+        if ex.op != VecExtractLane
+            || ex.flags != InstFlags::NONE
+            || ex.aux > 1
+            || phi.op != Phi
+            || phi.ops_len != 4
+            || phi.flags != InstFlags::NONE
+            || incoming(f, phi, h) != Some(cur)
+            || [diff, cur, prev]
+                .iter()
+                .any(|v| f.inst_links[f.values[v.index()].def as usize].block != h)
+        {
+            continue;
+        }
+        let &[source] = f.inst_raw_operands(&ex) else {
+            return None;
+        };
+        let vec = ValueId::new(source);
+        if f.value_type(vec)? != V || sample.is_some_and(|old| old != vec) {
+            continue;
+        }
+        let uses = counts.get_or_insert_with(|| value_use_counts(f));
+        if uses[diff.index()] != 2 || uses[cur.index()] != 2 || uses[prev.index()] != 1 {
+            continue;
+        }
+        sample = Some(vec);
+        lanes[ex.aux as usize] = Some((id, incoming(f, phi, pre)?));
+        if lanes.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    let [(first, x), (second, y)] = [lanes[0]?, lanes[1]?];
+    let pos = f.block_insts(h).find(|id| *id == first || *id == second)?;
+    let vec = sample?;
+    let lo = before(f, start, VecSplat, V, &[x.raw()], 0);
+    let init = before(f, start, VecInsertLane, V, &[lo.raw(), y.raw()], 1);
+    let prev = before(
+        f,
+        f.blocks[h.index()].first_inst,
+        Phi,
+        V,
+        &[pre.raw(), init.raw(), h.raw(), vec.raw()],
+        0,
+    );
+    let delta = before(f, pos, FSub, V, &[vec.raw(), prev.raw()], 0);
+    let square = before(f, pos, FMul, V, &[delta.raw(), delta.raw()], 0);
+    for (lane, id) in [first, second].into_iter().enumerate() {
+        let args = f.push_operands(&[square.raw()]);
+        let i = &mut f.insts[id.index()];
+        i.op = VecExtractLane;
+        i.aux = lane as u16;
+        (i.ops_start, i.ops_len) = args;
+    }
+    Some(())
+}

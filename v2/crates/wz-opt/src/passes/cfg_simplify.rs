@@ -1,7 +1,7 @@
 //! CFG simplification, unreachable block pruning, trivial phi cleanup,
 //! tiny pure diamond-to-`Select` conversion, and safe correlated jump threading
 //! (`06-wz-opt.md` §3.6).
-
+mod guarded_fp;
 mod single_trip;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -2940,7 +2940,7 @@ fn convert_tiny_diamonds_to_select(
             .block_insts(m_bb)
             .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
             .collect();
-        if m_phis.len() > 2 {
+        if m_phis.len() > 2 || guarded_fp::keep(func, cond, &m_phis, &t_body, &f_body) {
             continue;
         }
         let phis_selectable = m_phis.iter().all(|&pid| {

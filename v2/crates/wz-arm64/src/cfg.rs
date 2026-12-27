@@ -9,8 +9,8 @@ use wz_target::OptLevel;
 use crate::{CodegenError, FxHashMap};
 
 // In a nested traversal, prefer the off-diagonal path when the inner
-// induction variable is compared to an outer phi. Require an actual
-// unit step, so two arbitrary loop-carried values do not get this bias.
+// induction variable is compared to an outer phi. Require one outer
+// element per step, including strides folded into the IV by strength reduction.
 fn counter_edge_weights(f: &Function, bb: BlockId, cond: u32) -> Option<(u32, u32)> {
     use wz_ir::{ConstData, ICmpPred, ValueFlags, ValueId};
     let definition = |v| {
@@ -55,13 +55,12 @@ fn counter_edge_weights(f: &Function, bb: BlockId, cond: u32) -> Option<(u32, u3
     };
     let (a, x, ax) = scaled(lhs)?;
     let (b, y, by) = scaled(rhs)?;
-    if ax != by {
-        return None;
-    }
     if x == y || (x != bb && y != bb) || a.op != Opcode::Phi || b.op != Opcode::Phi {
         return None;
     }
-    let iv = if x == bb { a } else { b };
+    let (iv, inner, outer) = if x == bb { (a, ax, by) } else { (b, by, ax) };
+    // A remaining left shift scales the increment as well as the index.
+    let step = 1u128 << outer.checked_sub(inner)?;
     let mut inc = false;
     let mut init = false;
     if f.inst_raw_operands(&iv).len() != 4 {
@@ -73,9 +72,10 @@ fn counter_edge_weights(f: &Function, bb: BlockId, cond: u32) -> Option<(u32, u3
             Opcode::ConstInt | Opcode::ConstZero => init = true,
             Opcode::Add => {
                 let &[i, k] = f.inst_raw_operands(&op) else { return None };
-                let (one, _) = definition(ValueId::new(k))?;
-                inc = i == iv.result.raw() && one.op == Opcode::ConstInt
-                    && matches!(f.aux_consts.get(one.ops_start as usize), Some(ConstData::Int(1)));
+                let (delta, _) = definition(ValueId::new(k))?;
+                inc = i == iv.result.raw()
+                    && delta.op == Opcode::ConstInt
+                    && matches!(f.aux_consts.get(delta.ops_start as usize), Some(ConstData::Int(n)) if *n == step);
             }
             _ => return None,
         }
@@ -1138,58 +1138,72 @@ mod tests {
     #[test]
     fn nested_counter_layout_respects_explicit_weights() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        for (explicit, scaled) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut mb = ModuleBuilder::new(target);
-            let fid = mb.declare_function("nested", vec![], vec![TypeId::I64], CallingConv::C);
-            let mut fb = mb.build_function(fid);
-            let [entry, outer, inner, work, skip, latch, advance, exit] =
-                std::array::from_fn(|_| fb.create_block());
-            fb.switch_to_block(entry);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let one = fb.const_int(TypeId::I64, 1);
-            let end = fb.const_int(TypeId::I64, 32);
-            fb.jump(outer);
-            fb.switch_to_block(outer);
-            let (oi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
-            fb.jump(inner);
-            fb.switch_to_block(inner);
-            let (ii, j) = fb.phi(TypeId::I64, &[(outer, zero)]);
-            let next = fb.add(j, one);
-            let (lhs, rhs) = if scaled {
-                let shift = fb.const_int(TypeId::I64, 3);
-                (
-                    fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, i, shift),
-                    fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, j, shift),
-                )
-            } else {
-                (i, j)
-            };
-            let eq = fb.icmp(ICmpPred::Eq, lhs, rhs);
-            fb.branch(eq, skip, work);
-            fb.switch_to_block(work);
-            fb.jump(latch);
-            fb.switch_to_block(skip);
-            fb.jump(latch);
-            fb.switch_to_block(latch);
-            let more = fb.icmp(ICmpPred::Ult, next, end);
-            fb.branch(more, inner, advance);
-            fb.add_phi_incoming(ii, latch, next);
-            fb.switch_to_block(advance);
-            let inc = fb.add(i, one);
-            let rows = fb.icmp(ICmpPred::Ult, inc, end);
-            fb.branch(rows, outer, exit);
-            fb.add_phi_incoming(oi, advance, inc);
-            fb.switch_to_block(exit);
-            fb.ret(&[inc]);
-            fb.finish();
-            let mut module = mb.finish();
-            let f = module.defined_func_mut(fid).unwrap();
-            if explicit {
-                f.branch_weights.push((inner, 16, 1));
+        for (scaled, stride) in [(false, 1), (true, 1), (true, 8), (true, 4)] {
+            for explicit in [true, false] {
+                let mut mb = ModuleBuilder::new(target);
+                let fid = mb.declare_function("nested", vec![], vec![TypeId::I64], CallingConv::C);
+                let mut fb = mb.build_function(fid);
+                let [entry, outer, inner, work, skip, latch, advance, exit] =
+                    std::array::from_fn(|_| fb.create_block());
+                fb.switch_to_block(entry);
+                let zero = fb.const_int(TypeId::I64, 0);
+                let one = fb.const_int(TypeId::I64, 1);
+                let end = fb.const_int(TypeId::I64, 32);
+                fb.jump(outer);
+                fb.switch_to_block(outer);
+                let (oi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+                fb.jump(inner);
+                fb.switch_to_block(inner);
+                let (ii, j) = fb.phi(TypeId::I64, &[(outer, zero)]);
+                let step = fb.const_int(TypeId::I64, stride);
+                let next = fb.add(j, step);
+                let (lhs, rhs) = if scaled {
+                    let shift = fb.const_int(TypeId::I64, 3);
+                    (
+                        fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, i, shift),
+                        if stride == 1 {
+                            fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, j, shift)
+                        } else {
+                            j
+                        },
+                    )
+                } else {
+                    (i, j)
+                };
+                let eq = fb.icmp(ICmpPred::Eq, lhs, rhs);
+                fb.branch(eq, skip, work);
+                fb.switch_to_block(work);
+                fb.jump(latch);
+                fb.switch_to_block(skip);
+                fb.jump(latch);
+                fb.switch_to_block(latch);
+                let more = fb.icmp(ICmpPred::Ult, next, end);
+                fb.branch(more, inner, advance);
+                fb.add_phi_incoming(ii, latch, next);
+                fb.switch_to_block(advance);
+                let inc = fb.add(i, one);
+                let rows = fb.icmp(ICmpPred::Ult, inc, end);
+                fb.branch(rows, outer, exit);
+                fb.add_phi_incoming(oi, advance, inc);
+                fb.switch_to_block(exit);
+                fb.ret(&[inc]);
+                fb.finish();
+                let mut module = mb.finish();
+                let f = module.defined_func_mut(fid).unwrap();
+                assert_eq!(
+                    counter_edge_weights(f, inner, eq.raw()).is_some(),
+                    stride != 4
+                );
+                if stride == 4 {
+                    continue;
+                }
+                if explicit {
+                    f.branch_weights.push((inner, 16, 1));
+                }
+                let cfg = build_with_opt(f, OptLevel::Aggressive).unwrap();
+                let pos = |bb: BlockId| cfg.ir_to_m[bb.index()].unwrap();
+                assert_eq!(pos(work) < pos(skip), !explicit);
             }
-            let cfg = build_with_opt(f, OptLevel::Aggressive).unwrap();
-            let pos = |bb: BlockId| cfg.ir_to_m[bb.index()].unwrap();
-            assert_eq!(pos(work) < pos(skip), !explicit);
         }
     }
 

@@ -1274,7 +1274,18 @@ fn choose_chunks(plan: &NestedPlan) -> usize {
     }
     used.insert(plan.output);
     used.retain(|v| hdr_live.contains(v));
-    if plan.reduction.is_none()
+    let divided = plan.reduction.is_some()
+        && plan.limit_j_const.is_some_and(|n| n >= 64 && n % 8 == 0)
+        && plan.inner_ops.iter().any(|op| {
+            matches!(
+                op,
+                InnerOp::Vec(VecOp::Fp {
+                    op: Opcode::FDiv,
+                    ..
+                })
+            )
+        });
+    if (plan.reduction.is_none() || divided)
         && plan.limit_j_const.is_none_or(|c| c >= 8)
         && plan.varying_phis.len() <= 2
         && used.len() <= 1

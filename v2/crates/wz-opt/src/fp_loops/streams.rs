@@ -320,6 +320,21 @@ fn set_cond(f: &mut Function, id: InstId, c: ValueId) {
     f.operand_pool[f.insts[id.index()].ops_start as usize] = c.raw();
 }
 
+fn position(f: &Function, ptr: ValueId) -> Option<(ValueId, ValueId, i64)> {
+    let (base, idx, 3) = fields::parts(f, def(f, ptr)?)? else {
+        return None;
+    };
+    let (center, shift) = [Opcode::Add, Opcode::Sub]
+        .into_iter()
+        .find_map(|op| {
+            let (a, b) = binary(f, idx, op)?;
+            let k = i32::try_from(const_int_of(f, b)?.0).ok()? as i64;
+            Some((a, if op == Opcode::Add { k } else { -k }))
+        })
+        .unwrap_or((idx, 0));
+    Some((base, center, shift))
+}
+
 // All accesses have stride eight. Merge halo streams with a common
 // base and index into a conservative byte envelope for the alias checks.
 // Relative offsets are computed modulo 2^64, just like the scalar IR.
@@ -328,21 +343,10 @@ fn read_ranges(f: &Function, reads: &[(ValueId, bool)]) -> Vec<(ValueId, bool, u
     let mut ranges = Vec::new();
     let mut groups = Vec::<(ValueId, ValueId, i64, i64, ValueId)>::new();
     for &(ptr, varying) in reads {
-        let Some((base, idx, 3)) = def(f, ptr)
-            .and_then(|i| fields::parts(f, i))
-            .filter(|_| varying)
-        else {
+        let Some((base, center, shift)) = position(f, ptr).filter(|_| varying) else {
             ranges.push((ptr, varying, 0));
             continue;
         };
-        let (center, shift) = [Opcode::Add, Opcode::Sub]
-            .into_iter()
-            .find_map(|op| {
-                let (a, b) = binary(f, idx, op)?;
-                let k = i32::try_from(const_int_of(f, b)?.0).ok()? as i64;
-                Some((a, if op == Opcode::Add { k } else { -k }))
-            })
-            .unwrap_or((idx, 0));
         if let Some(g) = groups.iter_mut().find(|g| g.0 == base && g.1 == center) {
             if shift < g.2 {
                 g.2 = shift;
@@ -369,7 +373,6 @@ fn emit(f: &mut Function, p: StreamPlan) {
     let guard = branch(f, check, vector, p.header);
     let again = branch(f, vector, vector, p.header);
     replace_terminator_target(f, p.latch, p.header, prefix);
-    f.branch_weights.push((vector, 16, 1));
     let first = before(
         f,
         first_trip,
@@ -404,11 +407,22 @@ fn emit(f: &mut Function, p: StreamPlan) {
         |f: &mut Function, a: ValueId| before(f, guard, Opcode::PtrToInt, I, &[a.raw()], 0);
     let one = insert_const_int_before(f, guard, I, 1);
     let eight = insert_const_int_before(f, guard, I, 8);
+    let mut fixed = None;
     let (mut ok, count, next_scalar, span) = if let Some((first, 64)) = const_int_of(f, p.first)
         && let Some((end, 64)) = const_int_of(f, p.end)
         && first + 15 < end
     {
-        let n = (end - first - 2) & !3;
+        let cells = end - first - 2;
+        let n = if p.fold.is_none()
+            && p.second.is_none()
+            && (32..=96).contains(&cells)
+            && (cells as usize / 2) * (p.ops.len() + 1) <= 288
+        {
+            fixed = Some(cells as usize / 2);
+            cells & !1
+        } else {
+            cells & !3
+        };
         (
             cmp(f, ICmpPred::Eq, p.iv, p.first),
             insert_const_int_before(f, guard, I, n),
@@ -482,6 +496,15 @@ fn emit(f: &mut Function, p: StreamPlan) {
         reads.push((output, true, 0));
     }
     set_cond(f, guard, ok);
+    if let Some(chunks) = fixed {
+        let ops = f.push_operands(&[p.header.raw()]);
+        let term = &mut f.insts[again.index()];
+        (term.op, term.ops_start, term.ops_len) = (Opcode::Jump, ops.0, ops.1);
+        body(f, &p, guard, again, eight, chunks, &FxHashMap::default());
+        add_edge(f, p.iv, vector, next_scalar);
+        return;
+    }
+    f.branch_weights.push((vector, 16, 1));
     let initial = before(f, again, Opcode::Phi, I, &[check.raw(), eight.raw()], 0);
     let stride = insert_const_int_before(f, guard, I, 32);
     body(f, &p, guard, again, initial, 2, &FxHashMap::default());
@@ -522,8 +545,38 @@ fn body(
     });
     let initial_sum = sum;
     let mut offset = initial;
+    let mut bases = FxHashMap::default();
+    // Two lanes apart means the previous chunk already loaded this
+    // pair. Only reuse guarded read streams, never an output that the
+    // preceding chunk could have modified.
+    let mut reuse = FxHashMap::default();
+    if chunks > 4 && remap.is_empty() && p.second.is_none() {
+        let positions: Vec<_> = p
+            .ops
+            .iter()
+            .filter(|i| i.op == Opcode::Load)
+            .filter_map(|i| {
+                let a = ValueId::new(f.inst_raw_operands(i)[0]);
+                if !p.reads.contains(&(a, true)) {
+                    return None;
+                }
+                Some((a.raw(), position(f, a)?, i.result.raw()))
+            })
+            .collect();
+        for &(a, (base, center, off), _) in &positions {
+            if let Some(&(_, _, r)) = positions
+                .iter()
+                .find(|(_, p, _)| *p == (base, center, off + 2))
+            {
+                reuse.insert(a, r);
+            }
+        }
+    }
+    let mut previous = FxHashMap::default();
     for chunk in 0..chunks {
-        if chunk != 0 {
+        if chunks > 4 {
+            offset = insert_const_int_before(f, guard, I, 16 * chunk as u128);
+        } else if chunk != 0 {
             let step = insert_const_int_before(f, guard, I, 16);
             offset = before(f, again, Opcode::Add, I, &[offset.raw(), step.raw()], 0);
         }
@@ -531,6 +584,29 @@ fn body(
         let mut pointers = FxHashMap::default();
         let mut pointer = |f: &mut Function, addr| {
             *pointers.entry(addr).or_insert_with(|| {
+                if chunks > 4 {
+                    let base = *bases.entry(addr).or_insert_with(|| {
+                        before(
+                            f,
+                            again,
+                            Opcode::PtrOffset,
+                            TypeId::PTR,
+                            &[remap.get(&addr).map_or(addr, |v| v.raw()), initial.raw()],
+                            0,
+                        )
+                    });
+                    if chunk == 0 {
+                        return base;
+                    }
+                    return before(
+                        f,
+                        again,
+                        Opcode::PtrOffset,
+                        TypeId::PTR,
+                        &[base.raw(), offset.raw()],
+                        0,
+                    );
+                }
                 before(
                     f,
                     again,
@@ -548,8 +624,12 @@ fn body(
             };
             let (a, b) = (*a, *b);
             let v = if op.op == Opcode::Load {
-                let ptr = pointer(f, a);
-                before(f, again, Opcode::Load, V, &[ptr.raw(), 8], 0)
+                if let Some(&loaded) = reuse.get(&a).and_then(|prev| previous.get(prev)) {
+                    loaded
+                } else {
+                    let ptr = pointer(f, a);
+                    before(f, again, Opcode::Load, V, &[ptr.raw(), 8], 0)
+                }
             } else {
                 let args = [a, b].map(|w| {
                     lanes
@@ -593,6 +673,9 @@ fn body(
                     ops_len,
                 },
             );
+        }
+        if !reuse.is_empty() {
+            previous = lanes;
         }
     }
     if let (Some(acc), Some(start), Some(end)) = (&p.fold, initial_sum, sum) {

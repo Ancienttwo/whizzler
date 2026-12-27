@@ -11,6 +11,9 @@ use wz_ir::FunctionBuilder;
 const I: TypeId = TypeId::I64;
 const WIDTH: u128 = 4;
 
+#[path = "probe/filter.rs"]
+pub(super) mod filter;
+
 pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     use Opcode::*;
     let h = lp.header;
@@ -151,12 +154,14 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     b.switch_to_block(probe);
     let bits = b.const_int(I, 3);
     let scale = b.const_int(I, scale_bits);
+    // Factor the common byte address so the other probes can use
+    // immediate load offsets. All shifts and adds wrap modulo 2^64.
+    let index = b.binop(Shl, InstFlags::NONE, i, scale);
+    let offset = b.binop(Shl, InstFlags::NONE, index, bits);
+    let start = b.ptr_offset(base, offset);
     let tests = [0, 1, 2, 3].map(|j| {
-        let off = b.const_int(I, j);
-        let k = b.add(i, off);
-        let index = b.binop(Shl, InstFlags::NONE, k, scale);
-        let offset = b.binop(Shl, InstFlags::NONE, index, bits);
-        let addr = b.ptr_offset(base, offset);
+        let off = b.const_int(I, j << (scale_bits + 3));
+        let addr = b.ptr_offset(start, off);
         let x = b.load(addr, I, 8);
         let d = b.sub(x, origin);
         let dist = b.mul(d, d);
@@ -178,6 +183,188 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     f.branch_weights.retain(|&(bb, _, _)| bb != back);
     Some(())
 }
+
+// Short-circuit a run of misses in a conditional range update. A hit
+// may write the next cell or take an exception. Give each probe a real
+// control edge, so even a faulting or uninitialized later element is
+// never read early. Replay the first hit and the final trip in full.
+pub(super) fn skip_range(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
+    use Opcode::*;
+    const GROUP: usize = 12;
+    let h = lp.header;
+    let pre = lp.preheader?;
+    let &[back] = lp.latches.as_slice() else {
+        return None;
+    };
+    if lp.blocks.len() < 5
+        || g.preds(h).len() != 2
+        || h.index() == 0
+        || f.insts[f.blocks[pre.index()].last_inst.index()].op != Jump
+        || f.blocks[pre.index()].region.is_valid()
+        || lp
+            .blocks
+            .iter()
+            .any(|b| f.blocks[b.index()].region.is_valid())
+    {
+        return None;
+    }
+    let (next, end, again, out) = branch(f, back, ICmpPred::Slt)?;
+    let (iv, unit) = args(f, next, Add)?;
+    let (n, 64) = const_int_of(f, end)? else {
+        return None;
+    };
+    if !(64..=1 << 30).contains(&n)
+        || again != h
+        || lp.blocks.contains(&out)
+        || const_int_of(f, unit)? != (1, 64)
+    {
+        return None;
+    }
+    let (value, low, upper, miss) = branch(f, h, ICmpPred::Sgt)?;
+    if !lp.blocks.contains(&upper)
+        || g.preds(upper) != [h]
+        || f.block_insts(upper).count() != 2
+        || f.insts[f.blocks[upper.index()].first_inst.index()].op != ICmp
+    {
+        return None;
+    }
+    let (same, high, hit, large) = branch(f, upper, ICmpPred::Sle)?;
+    if same != value || !lp.blocks.contains(&hit) {
+        return None;
+    }
+    for (bb, from) in [(miss, h), (large, upper)] {
+        if !lp.blocks.contains(&bb)
+            || g.preds(bb) != [from]
+            || g.succs(bb) != [back]
+            || f.blocks[bb.index()].first_inst != f.blocks[bb.index()].last_inst
+            || f.insts[f.blocks[bb.index()].last_inst.index()].op != Jump
+        {
+            return None;
+        }
+    }
+    let (lo, 64) = const_int_of(f, low)? else {
+        return None;
+    };
+    let (hi, 64) = const_int_of(f, high)? else {
+        return None;
+    };
+    if (lo as i64) >= (hi as i64) {
+        return None;
+    }
+    let first = (lo as u64).wrapping_add(1) as u128;
+    let len = (hi as u64).wrapping_sub(lo as u64) as u128;
+    let load = def(f, value)?;
+    let &[ptr, 8] = f.inst_raw_operands(&load) else {
+        return None;
+    };
+    if load.op != Load
+        || load.aux != 0
+        || f.value_type(value)? != I
+        || f.inst_links[f.value_meta(value)?.def as usize].block != h
+    {
+        return None;
+    }
+    let (base, index) = array_index_8(f, ValueId::new(ptr))?;
+    let m = f.value_meta(base)?;
+    if index != iv
+        || (!m.flags.contains(ValueFlags::IS_PARAM)
+            && lp.blocks.contains(&f.inst_links[m.def as usize].block))
+    {
+        return None;
+    }
+    let mut carry = Vec::new();
+    for bb in [h, back] {
+        for id in f.block_insts(bb) {
+            let i = f.insts[id.index()];
+            if i.flags != InstFlags::NONE {
+                return None;
+            }
+            match i.op {
+                Phi if bb == h => {
+                    if f.value_type(i.result)? != I || i.ops_len != 4 || carry.len() >= 4 {
+                        return None;
+                    }
+                    let init = incoming(f, i, pre)?;
+                    let update = incoming(f, i, back)?;
+                    if i.result == iv {
+                        if update != next || const_int_of(f, init)? != (0, 64) {
+                            return None;
+                        }
+                    } else {
+                        let join = def(f, update)?;
+                        if join.op != Phi
+                            || f.inst_links[f.value_meta(update)?.def as usize].block != back
+                            || incoming(f, join, miss)? != i.result
+                            || incoming(f, join, large)? != i.result
+                        {
+                            return None;
+                        }
+                    }
+                    carry.push((id, i.result, init, update));
+                }
+                Load if i.result == value => (),
+                Phi | Shl | PtrOffset | Add | Sub | ICmp | Branch | ConstInt | ConstZero => (),
+                _ => return None,
+            }
+        }
+    }
+    let driver = carry.iter().position(|&(_, v, _, _)| v == iv)?;
+    let check = f.create_block();
+    let probes: [_; GROUP] = std::array::from_fn(|_| f.create_block());
+    let resume: [_; GROUP] = std::array::from_fn(|_| f.create_block());
+    replace_terminator_target(f, pre, h, check);
+    replace_terminator_target(f, back, h, check);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(check);
+    let rolling: Vec<_> = carry
+        .iter()
+        .map(|&(_, _, x, y)| b.phi(I, &[(pre, x), (back, y)]))
+        .collect();
+    let i = rolling[driver].1;
+    let limit = b.const_int(I, n - GROUP as u128);
+    let enough = b.icmp(ICmpPred::Ult, i, limit);
+    let three = b.const_int(I, 3);
+    let off = b.binop(Shl, InstFlags::NONE, i, three);
+    let addr = b.ptr_offset(base, off);
+    let lo = b.const_int(I, first);
+    let width = b.const_int(I, len);
+    let size = b.const_int(I, GROUP as u128);
+    let step = b.add(i, size);
+    b.branch(enough, probes[0], h);
+    let mut indices = Vec::with_capacity(GROUP);
+    for (k, bb) in probes.into_iter().enumerate() {
+        b.switch_to_block(bb);
+        let offset = b.const_int(I, k as u128 * 8);
+        let p = b.ptr_offset(addr, offset);
+        let cell = b.load(p, I, 8);
+        let d = b.sub(cell, lo);
+        let take = b.icmp(ICmpPred::Ult, d, width);
+        b.branch(take, resume[k], probes.get(k + 1).copied().unwrap_or(check));
+        b.set_branch_weight(bb, 1, 16);
+        b.switch_to_block(resume[k]);
+        let k_value = b.const_int(I, k as u128);
+        indices.push(b.add(i, k_value));
+        b.jump(h);
+    }
+    for (k, &(id, value)) in rolling.iter().enumerate() {
+        b.add_phi_incoming(
+            id,
+            probes[GROUP - 1],
+            if k == driver { step } else { value },
+        );
+    }
+    for (k, ((id, ..), (_, value))) in carry.into_iter().zip(rolling).enumerate() {
+        let mut words = vec![check.raw(), value.raw()];
+        for (bb, &idx) in resume.iter().zip(&indices) {
+            words.extend([bb.raw(), if k == driver { idx.raw() } else { value.raw() }]);
+        }
+        let ops = f.push_operands(&words);
+        (f.insts[id.index()].ops_start, f.insts[id.index()].ops_len) = ops;
+    }
+    f.branch_weights.retain(|&(bb, _, _)| bb != back);
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

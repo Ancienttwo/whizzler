@@ -1,7 +1,8 @@
 //! Skip groups of nonnegative i64 values in a conditional update.
 //! Every element is unconditionally read by the original loop. Use a
 //! sign mask for constant stores, otherwise replay affected groups.
-//! Both paths retain the exact addresses and order of all writes.
+//! On a private, writable allocation we can also store a whole vector
+//! without changing the contents of the lanes skipped by the scalar loop.
 use super::*;
 use crate::analysis::CfgInfo;
 use crate::passes::util::{const_int_of, replace_terminator_target};
@@ -38,7 +39,15 @@ pub(super) fn branch(
     Some((a, b, BlockId::new(y), BlockId::new(n)))
 }
 
-pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
+#[path = "sparse_store/initialized.rs"]
+mod initialized;
+
+pub(super) fn run(
+    f: &mut Function,
+    module: Option<&Module>,
+    g: &CfgInfo,
+    lp: &LoopInfo,
+) -> Option<()> {
     use Opcode::*;
     let head = lp.header;
     let &[latch] = lp.latches.as_slice() else {
@@ -153,6 +162,43 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
         && f.aux_shuffles.len() + 7 <= u16::MAX as usize
         && let Some((constant, 64)) = const_int_of(f, replacement)
     {
+        if module
+            .and_then(|m| initialized::available(f, g, m, head, base, n))
+            .is_some()
+        {
+            let [enter, scan, resume] = std::array::from_fn(|_| f.create_block());
+            replace_terminator_target(f, pre, head, enter);
+            let mut b = FunctionBuilder::new(f);
+            b.switch_to_block(enter);
+            let step = b.const_int(I, 16);
+            let full = b.const_int(I, n - 16);
+            let three = b.const_int(I, 3);
+            let value = b.const_int(I, constant);
+            let replacement = b.vec_splat(value, V);
+            let zero = b.vec_splat(init, V);
+            b.jump(scan);
+            b.switch_to_block(scan);
+            let (counter, i) = b.phi(I, &[(enter, init)]);
+            let off = b.binop(Shl, InstFlags::NONE, i, three);
+            let start = b.ptr_offset(base, off);
+            for k in 0..8 {
+                let offset = b.const_int(I, 16 * k);
+                let addr = b.ptr_offset(start, offset);
+                let orig = b.load(addr, V, 8);
+                let negative = b.icmp(ICmpPred::Slt, orig, zero);
+                let updated = b.vec_select(negative, replacement, orig, false);
+                b.store(addr, updated, 8);
+            }
+            let index = b.add(i, step);
+            b.add_phi_incoming(counter, scan, index);
+            let more = b.icmp(ICmpPred::Ult, index, full);
+            b.branch(more, scan, resume);
+            b.switch_to_block(resume);
+            b.jump(head);
+            let ops = f.push_operands(&[resume.raw(), full.raw(), latch.raw(), next.raw()]);
+            (f.insts[id.index()].ops_start, f.insts[id.index()].ops_len) = ops;
+            return Some(());
+        }
         // Extract the sign bit from each 64-bit lane, retaining address
         // order. Only negative elements receive stores. The final
         // group stays scalar to supply every existing live-out without

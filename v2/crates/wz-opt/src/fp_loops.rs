@@ -11,14 +11,30 @@ use wz_ir::{
     ValueId,
 };
 
+#[path = "fp_loops/aligned_groups.rs"]
+mod aligned_groups;
+#[path = "fp_loops/arg_extrema.rs"]
+mod arg_extrema;
 #[path = "fp_loops/best_key.rs"]
 mod best_key;
+#[path = "fp_loops/bit_iters.rs"]
+mod bit_iters;
 #[path = "fp_loops/bounded_step.rs"]
 mod bounded_step;
+#[path = "fp_loops/bulk.rs"]
+mod bulk;
+#[path = "fp_loops/carry_array.rs"]
+mod carry_array;
 #[path = "fp_loops/carry_slot.rs"]
 mod carry_slot;
+#[path = "fp_loops/compact.rs"]
+mod compact;
+#[path = "fp_loops/conditions.rs"]
+mod conditions;
 #[path = "fp_loops/copy.rs"]
 mod copy;
+#[path = "fp_loops/cyclic.rs"]
+mod cyclic;
 #[path = "fp_loops/descent.rs"]
 mod descent;
 #[cfg(test)]
@@ -46,6 +62,8 @@ mod guards;
 mod latch_iv;
 #[path = "fp_loops/limit.rs"]
 mod limit;
+#[path = "fp_loops/masked_fold.rs"]
+mod masked_fold;
 #[path = "fp_loops/masked_sum.rs"]
 mod masked_sum;
 #[path = "fp_loops/neighbors.rs"]
@@ -90,6 +108,8 @@ mod sparse_store;
 mod srem_dispatch;
 #[path = "fp_loops/store_count.rs"]
 mod store_count;
+#[path = "fp_loops/stream_extrema.rs"]
+mod stream_extrema;
 #[path = "fp_loops/streams.rs"]
 mod streams;
 #[path = "fp_loops/strict_vec.rs"]
@@ -163,11 +183,16 @@ impl FunctionPass for FpLoops {
             let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             for lp in &loops.loops {
                 let tier = tiers.tier(lp.header);
-                if lp.blocks.len() == 4
-                    && lp.children.len() == 1
-                    && tier == crate::Tier::Hot
+                if tier == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, tier, 48, 144)
-                    && row_products::run(f, graph, lp).is_some()
+                    && match (lp.blocks.len(), lp.children.len()) {
+                        (4, 1) => {
+                            row_products::run(f, graph, lp).is_some()
+                                || row_products::sliding::run(f, graph, lp).is_some()
+                        }
+                        (5, 2) => row_products::columns::run(f, graph, lp).is_some(),
+                        _ => false,
+                    }
                 {
                     f.recompute_cfg();
                     analyses.invalidate(PreservedAnalyses::NONE);
@@ -198,6 +223,26 @@ impl FunctionPass for FpLoops {
                     analyses.invalidate(preserved);
                     break;
                 }
+            }
+        }
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::Store)
+        {
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            let mut changed = false;
+            for lp in &loops.loops {
+                let tier = tiers.tier(lp.header);
+                if tier == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, tier, 48, 128)
+                    && bulk::run(f, graph, lp).is_some()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                f.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+                preserved = PreservedAnalyses::NONE;
             }
         }
         if f.insts.iter().any(|i| i.op == Opcode::Store) {
@@ -231,6 +276,7 @@ impl FunctionPass for FpLoops {
                     forwarded = true;
                 }
             }
+            forwarded |= carry_array::run(f, loops, tiers, cfg);
             if forwarded {
                 f.recompute_cfg();
                 analyses.invalidate(PreservedAnalyses::NONE);
@@ -246,6 +292,34 @@ impl FunctionPass for FpLoops {
                     preserved = PreservedAnalyses::NONE;
                 }
             }
+        }
+        if cfg.target.target.max_simd_width().bytes() >= 16
+            && f.insts.iter().any(|i| i.op == Opcode::VecExtractLane)
+        {
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            let mut counts = None;
+            for lp in &loops.loops {
+                if tiers.tier(lp.header) == crate::Tier::Hot
+                    && strict_vec::squared_deltas(f, lp, &mut counts).is_some()
+                {
+                    preserved = PreservedAnalyses::NONE;
+                }
+            }
+        }
+        if f.insts.iter().any(|i| i.op == Opcode::Xor) {
+            let mut counts = None;
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                if lp.blocks.len() == 1
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && masked_fold::run(f, lp.header, &mut counts)
+                {
+                    preserved = PreservedAnalyses::NONE;
+                }
+            }
+        }
+        if conditions::run(f, analyses.cfg(f).rpo()) {
+            preserved = PreservedAnalyses::NONE;
         }
         let sunk = latch_iv::run(f, module, analyses);
         if f.insts
@@ -278,6 +352,25 @@ impl FunctionPass for FpLoops {
             let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             for lp in &loops.loops {
                 let tier = tiers.tier(lp.header);
+                if lp.blocks.len() == 2
+                    && tier == crate::Tier::Hot
+                    && arg_extrema::run(f, graph, lp).is_some()
+                {
+                    preserved = PreservedAnalyses::NONE;
+                }
+                if tier == crate::Tier::Hot
+                    && cfg.target.target.max_simd_width().bytes() >= 16
+                    && allow_loop_expansion(cfg.level, tier, 80, 160)
+                    && match lp.blocks.len() {
+                        1 | 3 => stream_extrema::update(f, graph, lp).is_some(),
+                        2 => stream_extrema::opposing(f, graph, lp).is_some(),
+                        _ => false,
+                    }
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
                 if lp.blocks.len() == 1
                     && tier == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, tier, 48, 128)
@@ -303,7 +396,8 @@ impl FunctionPass for FpLoops {
                     || lp.blocks.len() == 1
                         && tier == crate::Tier::Hot
                         && allow_loop_expansion(cfg.level, tier, 48, 144)
-                        && quotient::run(f, graph, lp).is_some()
+                        && (quotient::run(f, graph, lp).is_some()
+                            || cyclic::run(f, graph, lp).is_some())
                 {
                     f.recompute_cfg();
                     analyses.invalidate(PreservedAnalyses::NONE);
@@ -321,10 +415,17 @@ impl FunctionPass for FpLoops {
                 {
                     continue;
                 }
-                if (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
-                    && probe::run(f, graph, lp).is_some())
+                if conditions::opposite_signs(f, graph, lp).is_some()
+                    || (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                        && (arg_extrema::neighbors(f, graph, lp).is_some()
+                            || bit_iters::run(f, graph, lp).is_some()
+                            || compact::run(f, graph, lp).is_some()
+                            || probe::run(f, graph, lp).is_some()
+                            || probe::filter::run(f, graph, lp).is_some()
+                            || probe::skip_range(f, graph, lp).is_some()))
                     || descent::run(f, graph, lp).is_some()
                     || limit::run(f, graph, lp, &mut uses).is_some()
+                    || guards::checked_end(f, graph, lp, &mut uses).is_some()
                     || guards::interval(f, graph, lp.header, &mut uses).is_some()
                 {
                     f.recompute_cfg();
@@ -366,6 +467,21 @@ impl FunctionPass for FpLoops {
                 f.recompute_cfg();
                 analyses.invalidate(PreservedAnalyses::NONE);
                 return Ok(PreservedAnalyses::NONE);
+            }
+        }
+        if f.insts
+            .iter()
+            .any(|i| matches!(i.op, Opcode::SRem | Opcode::URem))
+        {
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                if lp.blocks.len() == 1
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 96, 256)
+                    && aligned_groups::run(f, lp).is_some()
+                {
+                    return Ok(PreservedAnalyses::NONE);
+                }
             }
         }
         if crate::passes::small_unroll::late_unroll(f, module, analyses) {
@@ -438,6 +554,12 @@ impl FpLoops {
             let (graph, _, loops) = analyses.cfg_dom_loops(f);
             changed |= residue::run(f, graph, loops);
             changed |= offset_rem::run(f, analyses.cfg(f).rpo());
+            let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for lp in &loops.loops {
+                if lp.children.is_empty() && tiers.tier(lp.header) == crate::Tier::Hot {
+                    changed |= offset_rem::counted(f, lp).unwrap_or(false);
+                }
+            }
             changed |= srem_dispatch::run(f, analyses);
             let (graph, _, _, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             changed |= guards::dispatch(f, graph, tiers);
@@ -462,7 +584,16 @@ impl FpLoops {
             }
         }
         if products && f.insts.iter().any(|i| i.op == Opcode::FNeg) {
-            changed |= strict_vec::fold_fcmp_abs(f, analyses.cfg(f).rpo());
+            let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            for &bb in graph.rpo() {
+                if loops.loop_of(bb).is_some()
+                    && tiers.tier(bb) == crate::Tier::Hot
+                    && f.insts[f.blocks[bb.index()].last_inst.index()].op == Opcode::Branch
+                {
+                    changed |= strict_vec::factor_sign(f, graph, bb).is_some();
+                }
+            }
+            changed |= strict_vec::fold_fcmp_abs(f, graph.rpo());
         }
         if cfg.target.target.max_simd_width().bytes() >= 16
             && f.insts.iter().any(|i| i.op == Opcode::Store)
@@ -472,7 +603,7 @@ impl FpLoops {
                 if lp.children.is_empty()
                     && tiers.tier(lp.header) == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, crate::Tier::Hot, 32, 96)
-                    && sparse_store::run(f, graph, lp).is_some()
+                    && sparse_store::run(f, module, graph, lp).is_some()
                 {
                     return Ok(PreservedAnalyses::NONE);
                 }
@@ -752,6 +883,24 @@ fn def(f: &Function, v: ValueId) -> Option<Inst> {
     f.insts.get(m.def as usize).copied()
 }
 
+fn binary_args(f: &Function, v: ValueId, op: Opcode) -> Option<(ValueId, ValueId)> {
+    let i = def(f, v)?;
+    if i.op != op || i.flags != InstFlags::NONE {
+        return None;
+    }
+    let &[a, b] = f.inst_raw_operands(&i) else {
+        return None;
+    };
+    Some((ValueId::new(a), ValueId::new(b)))
+}
+
+fn array_index_8(f: &Function, ptr: ValueId) -> Option<(ValueId, ValueId)> {
+    let (base, bytes) = binary_args(f, ptr, Opcode::PtrOffset)?;
+    let (idx, scale) = binary_args(f, bytes, Opcode::Shl)?;
+    (crate::passes::util::const_int_of(f, scale)? == (3, 64) && f.value_type(idx)? == TypeId::I64)
+        .then_some((base, idx))
+}
+
 fn before(
     f: &mut Function,
     pos: InstId,
@@ -850,3 +999,7 @@ fn invert_pred(pred: ICmpPred) -> ICmpPred {
 #[cfg(test)]
 #[path = "fp_loops/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "fp_loops/dependence_tests.rs"]
+mod dependence_tests;

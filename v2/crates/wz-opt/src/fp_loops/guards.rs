@@ -552,6 +552,78 @@ fn signed_dispatch_keeps_negative_remainders_and_arithmetic_in_order() {
     }
 }
 
+// Put the unsigned check first in an indexed scan. For a positive signed
+// bound, x <u n implies x <s n. Only the unsigned failure needs to tell
+// a normal end (x >= n) from the original bounds error (x < 0).
+pub(super) fn checked_end(
+    f: &mut Function,
+    g: &CfgInfo,
+    lp: &LoopInfo,
+    uses: &mut Option<Vec<u32>>,
+) -> Option<()> {
+    use super::sparse_store::branch;
+    use crate::passes::util::value_use_counts;
+    let head = lp.header;
+    let (x, limit, guard, end) = branch(f, head, ICmpPred::Slt)?;
+    let (n, 64) = const_int_of(f, limit)? else {
+        return None;
+    };
+    if (n as i64) <= 0 || guard == head || g.preds(guard) != [head] {
+        return None;
+    }
+    let (y, size, body, error) = branch(f, guard, ICmpPred::Ult)?;
+    if (x, limit) != (y, size)
+        || !lp.blocks.contains(&body)
+        || lp.blocks.contains(&end)
+        || lp.blocks.contains(&error)
+        || end == error
+        || body == head
+        || !f.blocks[error.index()].cold
+        || [head, guard, body, end, error]
+            .iter()
+            .any(|b| b.index() == 0 || f.blocks[b.index()].region.is_valid())
+        || [body, end].iter().any(|b| {
+            f.block_insts(*b)
+                .next()
+                .is_none_or(|i| f.insts[i.index()].op == Opcode::Phi)
+        })
+    {
+        return None;
+    }
+    // The hot edge bypasses the entire guard. Neither comparison may
+    // have any other use, and no side effect can move past the check.
+    let top = f.blocks[head.index()].last_inst;
+    let inner = f.blocks[guard.index()].last_inst;
+    let first = f.inst_links[top.index()].prev;
+    let second = f.inst_links[inner.index()].prev;
+    if !first.is_valid() || !second.is_valid() || second != f.blocks[guard.index()].first_inst {
+        return None;
+    }
+    let counts = uses.get_or_insert_with(|| value_use_counts(f));
+    for (test, term) in [(first, top), (second, inner)] {
+        let cond = f.insts[test.index()].result;
+        if !cond.is_valid()
+            || cond.raw() != f.inst_raw_operands(&f.insts[term.index()])[0]
+            || counts.get(cond.index()) != Some(&1)
+        {
+            return None;
+        }
+    }
+    for (test, term, pred, yes, no) in [
+        (first, top, ICmpPred::Ult, body, guard),
+        (second, inner, ICmpPred::Slt, error, end),
+    ] {
+        let cond = f.insts[test.index()].result;
+        f.insts[test.index()].aux = pred as u16;
+        let ops = f.push_operands(&[cond.raw(), yes.raw(), no.raw()]);
+        let br = &mut f.insts[term.index()];
+        (br.ops_start, br.ops_len) = ops;
+    }
+    f.branch_weights
+        .retain(|&(bb, _, _)| bb != head && bb != guard);
+    Some(())
+}
+
 // Two signed tests with equivalent skip edges can share one unsigned
 // range test. Keep all other uses of either comparison unchanged.
 pub(super) fn interval(

@@ -909,3 +909,62 @@ fn extracting_the_low_float_lane_needs_no_simd_copy() {
         "{words:x?}"
     );
 }
+
+#[test]
+fn paired_saturated_casts_keep_both_conversions_and_lane_order() {
+    use crate::enc::VecUnOp;
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let v = TypeId::V128_F64;
+    for signed in [true, false] {
+        let (to_int, to_fp, fp_op, int_op) = if signed {
+            (
+                Opcode::FPToSISat,
+                Opcode::SIToFP,
+                VecUnOp::Fcvtzs,
+                VecUnOp::Scvtf,
+            )
+        } else {
+            (
+                Opcode::FPToUISat,
+                Opcode::UIToFP,
+                VecUnOp::Fcvtzu,
+                VecUnOp::Ucvtf,
+            )
+        };
+        for ordered in [true, false] {
+            let mut m = Module::new(target);
+            let id = m.define_function(
+                "cast_pair",
+                Signature::new(vec![v], vec![v], CallingConv::Aapcs64),
+                Some(FunctionMeta::new(target.features)),
+            );
+            let f = m.defined_func_mut(id).unwrap();
+            let bb = f.create_block();
+            let arg = f.params[0];
+            let mut b = FunctionBuilder::new(f);
+            b.switch_to_block(bb);
+            let [lo, hi] = [0, 1].map(|lane| {
+                let d = b.vec_extract_lane(arg, lane);
+                let i = b.cast(to_int, d, TypeId::I64);
+                b.cast(to_fp, i, TypeId::F64)
+            });
+            let (a, c) = if ordered { (lo, hi) } else { (hi, lo) };
+            let dup = b.vec_splat(a, v);
+            let out = b.vec_insert_lane(dup, 1, c);
+            b.ret(&[out]);
+            let words = compile_words(&m);
+            for op in [fp_op, int_op] {
+                let want = encode(&A64Inst::vec_un(
+                    op,
+                    VArr::D2,
+                    PhysVReg::new(0),
+                    PhysVReg::new(0),
+                ));
+                assert_eq!(
+                    words.iter().filter(|&&x| x & !1023 == want).count(),
+                    usize::from(ordered)
+                );
+            }
+        }
+    }
+}

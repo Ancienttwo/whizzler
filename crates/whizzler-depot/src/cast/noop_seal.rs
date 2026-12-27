@@ -13,10 +13,10 @@ use crate::fsguard::{
 use crate::hexkey::HexKey;
 use crate::layout::Depot;
 
-use super::codec::{artifact_rel_is_safe, CastRecord, SeenInput, SeenPrint, DEPS_DIR};
+use super::codec::{artifact_rel_is_safe, CastRecord, SeenInput, SeenPrint};
 use super::gitdir::tracked_paths;
 use super::inputs::{
-    env_inputs, frozen_prefixes, gather_env_names, gather_seen_with_seeds, print_of, seen_path,
+    env_inputs, frozen_prefixes, gather_check_outputs_and_env, gather_seen_with_seeds, print_of, seen_path,
     SeenScope,
 };
 use super::{
@@ -663,7 +663,7 @@ impl Depot {
     }
 
     /// Writes a full verified no-op seal after a clean `cargo check` / `c` by collecting all
-    /// produced `.rmeta` artifacts under `<shelf>/deps/`, every `dep-info` seen input
+    /// produced `.rmeta` artifacts in `deps/` and `build/<pkg>/<hash>/out/`, every dep-info input
     /// (`File`/`Dir`/`Missing`/`Link`), and every build-script env var. Fails closed (never
     /// seals) if no `.rmeta` outputs exist or if any input/env check fails.
     pub fn seal_check_noop(&self, plan: &CastPlan) -> bool {
@@ -673,25 +673,12 @@ impl Depot {
         if plan.verify_clean_head_tree().is_err() {
             return false;
         }
-        let deps_dir = plan.shelf.join(DEPS_DIR);
-        let Ok(entries) = std::fs::read_dir(&deps_dir) else {
+        let Ok((output_rels, env_names)) = gather_check_outputs_and_env(&plan.shelf) else {
+            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
             return false;
         };
-        let mut output_rels = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if !ft.is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if name.ends_with(".rmeta") {
-                output_rels.push(format!("{DEPS_DIR}/{name}"));
-            }
-        }
-        output_rels.sort();
         if output_rels.is_empty() {
+            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
             return false;
         }
         let lookup = |name: &str| env_of(&plan.cargo_env, name);
@@ -709,10 +696,6 @@ impl Depot {
             done: None,
         };
         let Ok((seen, _seeds)) = gather_seen_with_seeds(&plan.shelf, &output_rels, &scope, SystemTime::now()) else {
-            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
-            return false;
-        };
-        let Ok(env_names) = gather_env_names(&plan.shelf) else {
             let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
             return false;
         };
@@ -748,6 +731,47 @@ mod tests {
     use super::super::fixture::git;
     use super::super::fixture::scene;
     use super::super::*;
+
+    #[test]
+    fn check_seal_tracks_both_cargo_layouts_and_their_dep_info() {
+        let s = scene("check-mixed-layouts");
+        let words = [OsString::from("check")];
+        let plan = s.depot.plan_cast(&CastRequest {
+            subcommand: "check",
+            cargo_words: &words,
+            ..s.request(&s.env)
+        }).unwrap();
+        let shelf = plan.shelf();
+        let dep_info = format!("libdemo-abcd.rmeta: {}\n", s.outside.display());
+        crate::testkit::sow_files(shelf, &[
+            ("build/demo/abcd/out/libdemo-abcd.rmeta", b"new"),
+            ("build/demo/abcd/out/demo-abcd.d", dep_info.as_bytes()),
+            ("build/demo/abcd/out/generated/extra.rmeta", b"nested"),
+            ("build/other/out/ignored.rmeta", b"build script"),
+            ("examples/ignored.rmeta", b"example"),
+        ]);
+        assert!(s.depot.seal_check_noop(&plan));
+        assert_eq!(verify_noop_seal(&plan), Some(1));
+
+        crate::testkit::sow_files(shelf, &[
+            ("deps/liblegacy.rmeta", b"old"),
+            ("deps/legacy.d", b"liblegacy.rmeta: src/main.rs\n"),
+        ]);
+        assert!(s.depot.seal_check_noop(&plan));
+        assert_eq!(verify_noop_seal(&plan), Some(2));
+        std::fs::write(&s.outside, b"changed").unwrap();
+        assert_eq!(verify_noop_seal(&plan), None);
+
+        assert!(s.depot.seal_check_noop(&plan));
+        std::fs::remove_file(shelf.join("build/demo/abcd/out/libdemo-abcd.rmeta")).unwrap();
+        assert_eq!(verify_noop_seal(&plan), None);
+
+        // An unrelated, readable legacy .d file cannot vouch for a new output.
+        std::fs::write(shelf.join("build/demo/abcd/out/libdemo-abcd.rmeta"), b"new").unwrap();
+        std::fs::remove_file(shelf.join("build/demo/abcd/out/demo-abcd.d")).unwrap();
+        assert!(!s.depot.seal_check_noop(&plan));
+        assert!(!shelf.join(NOOP_SEAL_LEAF).exists());
+    }
 
     #[test]
     fn cast_noop_seal_catches_same_size_mtime_edits_and_supports_check() {

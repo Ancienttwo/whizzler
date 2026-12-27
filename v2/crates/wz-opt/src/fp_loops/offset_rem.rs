@@ -6,7 +6,11 @@ use crate::passes::util::{const_int_of, insert_const_int_before};
 
 const I: TypeId = TypeId::I64;
 
-fn shifted(f: &Function, op: Inst) -> Option<(ValueId, ValueId, u128)> {
+fn shifted(
+    f: &Function,
+    op: Inst,
+    bounded: Option<(ValueId, u128)>,
+) -> Option<(ValueId, ValueId, u128)> {
     use Opcode::*;
     let &[x, d] = f.inst_raw_operands(&op) else {
         return None;
@@ -25,6 +29,13 @@ fn shifted(f: &Function, op: Inst) -> Option<(ValueId, ValueId, u128)> {
     let mut k = 0u64;
     // Fold a short chain of wrapping adds/subtracts modulo 2^64.
     for _ in 0..=3 {
+        if let Some((iv, limit)) = bounded
+            && value == iv
+            && limit <= m
+            && k as u128 <= m
+        {
+            return Some((value, divisor, k as u128));
+        }
         let i = def(f, value)?;
         if i.flags != InstFlags::NONE {
             return None;
@@ -33,7 +44,7 @@ fn shifted(f: &Function, op: Inst) -> Option<(ValueId, ValueId, u128)> {
             return None;
         };
         let (a, b) = (ValueId::new(a), ValueId::new(b));
-        if i.op == SRem {
+        if i.op == SRem && bounded.is_none() {
             return (const_int_of(f, b)? == (m, 64) && k as u128 <= m)
                 .then_some((value, divisor, k as u128));
         }
@@ -64,34 +75,87 @@ pub(super) fn run(f: &mut Function, blocks: &[BlockId]) -> bool {
         for id in f.block_insts(bb) {
             let op = f.insts[id.index()];
             if op.op == Opcode::SRem
-                && let Some(args) = shifted(f, op)
+                && let Some(args) = shifted(f, op, None)
             {
                 plans.push((id, args));
             }
         }
     }
-    // Compare r with m-k in parallel with the two candidate sums.
     for &(id, (r, m, k)) in &plans {
-        let threshold = const_int_of(f, m).unwrap().0 - k;
-        let t = insert_const_int_before(f, id, I, threshold);
-        let offset = insert_const_int_before(f, id, I, k);
-        let small = before(
-            f,
-            id,
-            Opcode::ICmp,
-            TypeId::I1,
-            &[r.raw(), t.raw()],
-            ICmpPred::Slt as u16,
-        );
-        let a = before(f, id, Opcode::Add, I, &[r.raw(), offset.raw()], 0);
-        let b = before(f, id, Opcode::Sub, I, &[r.raw(), t.raw()], 0);
-        let ops = f.push_operands(&[small.raw(), a.raw(), b.raw()]);
-        let inst = &mut f.insts[id.index()];
-        inst.op = Opcode::Select;
-        inst.aux = 0;
-        (inst.ops_start, inst.ops_len) = ops;
+        wrap(f, id, r, m, k);
     }
     !plans.is_empty()
+}
+
+fn wrap(f: &mut Function, id: InstId, r: ValueId, m: ValueId, k: u128) {
+    // Compare r with m-k in parallel with the two candidate sums.
+
+    let threshold = const_int_of(f, m).unwrap().0 - k;
+    let t = insert_const_int_before(f, id, I, threshold);
+    let offset = insert_const_int_before(f, id, I, k);
+    let small = before(
+        f,
+        id,
+        Opcode::ICmp,
+        TypeId::I1,
+        &[r.raw(), t.raw()],
+        ICmpPred::Slt as u16,
+    );
+    let a = before(f, id, Opcode::Add, I, &[r.raw(), offset.raw()], 0);
+    let b = before(f, id, Opcode::Sub, I, &[r.raw(), t.raw()], 0);
+    let ops = f.push_operands(&[small.raw(), a.raw(), b.raw()]);
+    let inst = &mut f.insts[id.index()];
+    inst.op = Opcode::Select;
+    inst.aux = 0;
+    (inst.ops_start, inst.ops_len) = ops;
+}
+
+// A zero-based counted IV is already reduced modulo its trip count.
+// This also works for conditional neighbor reads in multi-block loops.
+pub(super) fn counted(f: &mut Function, lp: &LoopInfo) -> Option<bool> {
+    use Opcode::*;
+    let &[back] = lp.latches.as_slice() else {
+        return None;
+    };
+    let pre = lp.preheader?;
+    let h = lp.header;
+    let (next, limit, again, out) = super::sparse_store::branch(f, back, ICmpPred::Slt)?;
+    let (iv, step) = binary_args(f, next, Add)?;
+    let (n, 64) = const_int_of(f, limit)? else {
+        return None;
+    };
+    let phi = def(f, iv)?;
+    if again != h
+        || lp.blocks.contains(&out)
+        || !(2..=i64::MAX as u128).contains(&n)
+        || phi.op != Phi
+        || phi.ops_len != 4
+        || phi.flags != InstFlags::NONE
+        || f.inst_links[f.value_meta(iv)?.def as usize].block != h
+        || const_int_of(f, step)? != (1, 64)
+        || incoming(f, phi, back)? != next
+        || const_int_of(f, incoming(f, phi, pre)?)? != (0, 64)
+    {
+        return None;
+    }
+    let mut plans = Vec::new();
+    for &bb in &lp.blocks {
+        if f.blocks[bb.index()].cold || f.blocks[bb.index()].region.is_valid() {
+            continue;
+        }
+        for id in f.block_insts(bb) {
+            let op = f.insts[id.index()];
+            if op.op == SRem
+                && let Some((r, m, k)) = shifted(f, op, Some((iv, n)))
+            {
+                plans.push((id, r, m, k));
+            }
+        }
+    }
+    for &(id, r, m, k) in &plans {
+        wrap(f, id, r, m, k);
+    }
+    Some(!plans.is_empty())
 }
 
 // For a power-of-two divisor, a signed remainder is out of bounds
@@ -145,7 +209,7 @@ pub(super) fn indices(f: &mut Function, g: &crate::analysis::CfgInfo) -> bool {
         }
         let uses = counts.get_or_insert_with(|| value_use_counts(f));
         let mut seen = 1u32;
-        let sites = [yes, no].map(|b| {
+        let mut sites = [yes, no].map(|b| {
             f.block_insts(b)
                 .filter(|id| {
                     let old = seen;
@@ -154,6 +218,38 @@ pub(super) fn indices(f: &mut Function, g: &crate::analysis::CfgInfo) -> bool {
                 })
                 .collect::<Vec<_>>()
         });
+        // An index can also be the payload of a later scatter. Follow
+        // only single-entry success edges, stopping before a merge.
+        let mut cursor = yes;
+        for _ in 0..6 {
+            if uses.get(r.index()) == Some(&seen) {
+                break;
+            }
+            let mut edges = g
+                .succs(cursor)
+                .iter()
+                .copied()
+                .filter(|id| !f.blocks[id.index()].cold);
+            let Some(next) = edges.next() else {
+                break;
+            };
+            if edges.next().is_some()
+                || next == bb
+                || next.index() == 0
+                || g.preds(next) != [cursor]
+                || f.blocks[next.index()].region.is_valid()
+            {
+                break;
+            }
+            cursor = next;
+            for id in f.block_insts(cursor) {
+                let old = seen;
+                for_each_inst_value_use(f, &f.insts[id.index()], |v| seen += u32::from(v == r));
+                if old != seen {
+                    sites[0].push(id);
+                }
+            }
+        }
         if sites[0].is_empty() || uses.get(r.index()) != Some(&seen) {
             continue;
         }

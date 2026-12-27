@@ -23,8 +23,10 @@ use crate::pipeline::{
     cfg_has_rpo_back_edge,
 };
 
+mod bit_scan;
 mod break_index;
 mod dispatch;
+mod side_values;
 pub(crate) use dispatch::late_unroll;
 mod reverse_product;
 #[path = "short_insertion.rs"]
@@ -75,6 +77,7 @@ struct SmallUnrollPlan {
     /// Whether `exit_bb` is a dedicated exit (`preds(exit_bb) == [exit_src]`).
     dedicated_exit: bool,
     break_index: Option<break_index::Merge>,
+    side_values: side_values::Exits,
 }
 
 impl FunctionPass for SmallConstLoopUnrollPass {
@@ -915,7 +918,7 @@ fn analyze_small_const_loop(
             && cold_tiers.tier(hdr) == Tier::Hot
             && total_insts * trip <= 288
             && arch == wz_target::Arch::AArch64
-            && reverse_product::matches(func, lp, iv))
+            && (reverse_product::matches(func, lp, iv) || bit_scan::matches(func, lp, iv)))
     {
         let iv = hdr_phis[iv_idx].1;
         if total_insts.saturating_mul(trip) > MAX_DIV_EXPANSION
@@ -965,6 +968,16 @@ fn analyze_small_const_loop(
             .blocks
             .iter()
             .any(|b| func.blocks[b.index()].region.is_valid());
+    let share = arch == wz_target::Arch::AArch64
+        && lp.blocks.len() > MAX_LOOP_BLOCKS
+        && lp.children.is_empty()
+        && (2..=4).contains(&trip)
+        && matches!(shape, UnrollShape::BottomTested)
+        && !lp
+            .blocks
+            .iter()
+            .any(|b| func.blocks[b.index()].region.is_valid());
+    let mut side_values = side_values::Exits::default();
     let mut clonable_side_exits: FxHashSet<BlockId> = FxHashSet::default();
     for &bb in &lp.blocks {
         for &succ in cfg.succs(bb) {
@@ -989,6 +1002,8 @@ fn analyze_small_const_loop(
                 break_index = Some(break_index::Merge::matching(func, cfg, hdr, exit_bb, succ)?);
                 breaks.insert(succ);
                 clonable_side_exits.insert(succ);
+            } else if share && succ != exit_bb && side_values.add(func, cfg, bb, succ) {
+                continue;
             } else if is_clonable_cold_terminal_block(func, succ, &loop_set) {
                 clonable_side_exits.insert(succ);
             } else {
@@ -1070,6 +1085,7 @@ fn analyze_small_const_loop(
                     && (!dedicated_exit
                         || !dom.dominates(exit_bb, bb)
                         || (trip == 0 && !hdr_phi_vals.contains(&v)))
+                    && !side_values.record(dom, bb, iid, v)
                 {
                     bad = true;
                 }
@@ -1127,11 +1143,12 @@ fn analyze_small_const_loop(
         clonable_side_exits,
         dedicated_exit,
         break_index,
+        side_values,
     })
 }
 
 /// Clones a single non-Phi, non-terminator instruction using `vmap`.
-fn clone_inst_into(
+pub(crate) fn clone_inst_into(
     func: &mut Function,
     dst_bb: BlockId,
     src_inst: Inst,
@@ -1332,6 +1349,7 @@ fn emit_unrolled_small_loop(func: &mut Function, plan: &SmallUnrollPlan) {
     replace_terminator_target(func, plan.pre, plan.hdr, iter0_entry);
     remove_phi_incoming(func, plan.hdr, plan.pre);
 
+    let exits = plan.side_values.prepare(func);
     let mut cur_iv = plan.iv_init;
     let mut carry_vals: Vec<ValueId> = plan.hdr_phis.iter().map(|p| p.2).collect();
     let mut final_vmap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
@@ -1542,6 +1560,7 @@ fn emit_unrolled_small_loop(func: &mut Function, plan: &SmallUnrollPlan) {
             func.insts[new_phi_iid.index()].ops_len = ops_len;
         }
 
+        plan.side_values.extend(func, &exits, bmap, &vmap);
         // Advance carried PHI values to next iteration.
         for (pi, &(_, _, _, back_v)) in plan.hdr_phis.iter().enumerate() {
             carry_vals[pi] = vmap.get(&back_v).copied().unwrap_or(back_v);
@@ -1641,7 +1660,7 @@ fn rewrite_exit_uses(
         let insts: Vec<InstId> = func.block_insts(bb).collect();
         for iid in insts {
             let inst = func.insts[iid.index()];
-            if inst.op == Opcode::Phi && bb == plan.exit_bb {
+            if inst.op == Opcode::Phi && (bb == plan.exit_bb || plan.side_values.destination(bb)) {
                 continue;
             }
             let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();

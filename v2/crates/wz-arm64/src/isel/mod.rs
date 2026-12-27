@@ -915,10 +915,8 @@ impl<'a> Lower<'a> {
                             self.fused[ashr_v.index()] = true;
                         }
                     }
-                    Opcode::VecSplat => {
-                        if res.is_valid() && self.uses[res.index()] == 0 {
-                            continue;
-                        }
+                    Opcode::VecInsertLane => self.fuse_cast_pair(bb, inst),
+                    Opcode::VecSplat if !res.is_valid() || self.uses[res.index()] != 0 => {
                         if !ops.is_empty()
                             && let Some((load_v, _)) =
                                 self.match_vec_ld1r(bb, inst, ValueId::new(ops[0]))
@@ -3148,7 +3146,7 @@ impl<'a> Lower<'a> {
             Opcode::InlineAsm => self.lower_inline_asm(inst),
             Opcode::VecSplat => self.lower_vec_splat(v(0), res),
             Opcode::VecExtractLane => self.lower_vec_extract_lane(v(0), inst.aux, res),
-            Opcode::VecInsertLane => self.lower_vec_insert_lane(v(0), inst.aux, v(1), res),
+            Opcode::VecInsertLane => self.lower_insert_or_cast_pair(iid, inst),
             Opcode::VecShuffle => self.lower_vec_shuffle(inst, v(0), v(1), res),
             Opcode::VecSwizzle => self.lower_vec_swizzle(v(0), v(1), res),
             Opcode::VecReduceAdd

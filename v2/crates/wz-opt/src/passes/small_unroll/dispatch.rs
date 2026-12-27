@@ -10,6 +10,19 @@ pub(crate) fn late_unroll(
 ) -> bool {
     let (g, d, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
     for lp in &loops.loops {
+        if lp.parent.is_some()
+            && lp.blocks.len() > MAX_LOOP_BLOCKS
+            && lp.children.is_empty()
+            && tiers.tier(lp.header) == Tier::Hot
+            && let Some(plan) =
+                analyze_small_const_loop(f, g, d, lp, tiers, wz_target::Arch::AArch64, true)
+            && (2..=4).contains(&plan.trip)
+        {
+            emit_unrolled_small_loop(f, &plan);
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
+            return true;
+        }
         if lp.parent.is_none()
             || !lp.children.is_empty()
             || !(4..=12).contains(&lp.blocks.len())

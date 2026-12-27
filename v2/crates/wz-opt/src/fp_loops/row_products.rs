@@ -3,6 +3,11 @@
 //! the original rounding sequence. The scalar loop handles the last rows,
 //! short input slices and possible overlap with either input.
 use super::*;
+use super::{array_index_8 as array, binary_args as args};
+#[path = "row_products/columns.rs"]
+pub(super) mod columns;
+#[path = "row_products/sliding.rs"]
+pub(super) mod sliding;
 use crate::analysis::CfgInfo;
 use crate::passes::util::{const_int_of, replace_terminator_target};
 use wz_ir::FunctionBuilder;
@@ -25,23 +30,6 @@ struct Rows {
     init: ValueId,
     start: ValueId,
     zero: ValueId,
-}
-
-fn args(f: &Function, v: ValueId, op: Opcode) -> Option<(ValueId, ValueId)> {
-    let i = def(f, v)?;
-    if i.op != op || i.flags != InstFlags::NONE {
-        return None;
-    }
-    let &[a, b] = f.inst_raw_operands(&i) else {
-        return None;
-    };
-    Some((ValueId::new(a), ValueId::new(b)))
-}
-
-fn array(f: &Function, ptr: ValueId) -> Option<(ValueId, ValueId)> {
-    let (base, bytes) = args(f, ptr, Opcode::PtrOffset)?;
-    let (idx, scale) = args(f, bytes, Opcode::Shl)?;
-    (const_int_of(f, scale)? == (3, 64) && f.value_type(idx)? == I).then_some((base, idx))
 }
 
 fn load(f: &Function, v: ValueId) -> Option<(ValueId, ValueId)> {

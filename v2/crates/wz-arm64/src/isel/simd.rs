@@ -2830,12 +2830,12 @@ impl Lower<'_> {
         let fn_ = (self.use_count(neg_v) == 1 && self.in_block(neg_v, bb)).then_some(neg_v);
         Some((x, [fm, fn_]))
     }
-
 }
 
+#[path = "cast_pairs.rs"]
+mod cast_pairs;
 #[path = "simd_perm.rs"]
 mod simd_perm;
-
 #[cfg(test)]
 #[path = "simd_tests.rs"]
 mod tests;
