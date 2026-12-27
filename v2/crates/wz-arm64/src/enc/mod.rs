@@ -15,6 +15,7 @@ pub mod bitmask;
 mod encode;
 pub mod imm;
 pub mod inst;
+pub mod peephole_extra;
 pub mod regs;
 pub mod reloc;
 

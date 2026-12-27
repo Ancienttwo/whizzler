@@ -2216,10 +2216,9 @@ impl FunctionPass for InstCombinePass {
             });
         }
 
+        if pack_fold::widen_subword_range_checks(func) | pack_fold::fold_float_load_int_bitcasts(func) { any_changed = true; }
         if any_changed {
-            Ok(PreservedAnalyses::CFG_ONLY
-                .union(PreservedAnalyses::CALL_GRAPH)
-                .union(PreservedAnalyses::EFFECTS))
+            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::EFFECTS))
         } else {
             Ok(PreservedAnalyses::ALL)
         }

@@ -936,7 +936,11 @@ pub fn emit_function_with_opt_syms_and_scratch(
         );
         e.a.peephole_misc_cleanup();
         e.a.peephole_size_and_bool_cleanup();
+        e.a.peephole_extra();
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
+        if opt_level == OptLevel::Aggressive && !e.has_inline_asm {
+            e.a.align_hot_loop_headers();
+        }
     }
 
     let code_end_lbl = e.a.new_label();
@@ -2196,17 +2200,15 @@ impl Emitter<'_> {
             return false;
         }
         let want_sz = sz as u8;
-        if load {
-            if let Ok(off1) = i32::try_from(o1)
-                && self.sp_reload_cache_lookup(off1, want_sz, r1) == Some(r1)
-            {
-                return false;
-            }
-            if let Ok(off2) = i32::try_from(o2)
-                && self.sp_reload_cache_lookup(off2, want_sz, r2) == Some(r2)
-            {
-                return false;
-            }
+        if let Ok(off1) = i32::try_from(o1)
+            && self.sp_reload_cache_lookup(off1, want_sz, r1) == Some(r1)
+        {
+            return false;
+        }
+        if let Ok(off2) = i32::try_from(o2)
+            && self.sp_reload_cache_lookup(off2, want_sz, r2) == Some(r2)
+        {
+            return false;
         }
         let inst = if class == RegClass::Gpr64 {
             let mut r_lo = gpr(lo);
@@ -2345,27 +2347,23 @@ impl Emitter<'_> {
                 Edit::Spill { src, slot, class } => {
                     let off = self.spill_off(slot);
                     let sz: u8 = if class == RegClass::Gpr64 { 8 } else { 16 };
+                    if let Ok(off32) = i32::try_from(off)
+                        && self.sp_reload_cache_lookup(off32, sz, src) == Some(src)
+                    {
+                        idx += 1;
+                        continue;
+                    }
                     let op = Self::class_memop(class, false);
                     let (eff_base, mode) = self.addr(Gpr::SP, op.bytes(), off);
                     let inst = match op {
                         MemOp::Int(o) => {
                             let mut rt = gpr(src);
-                            if self.can_opt_cache()
-                                && !self.a.is_pinned()
-                                && rt.index() < 31
-                                && self.gpr_imm_cache[rt.index() as usize] == Some(0)
-                            {
+                            if self.can_opt_cache() && !self.a.is_pinned() && rt.index() < 31 && self.gpr_imm_cache[rt.index() as usize] == Some(0) {
                                 rt = Gpr::ZR;
                             }
                             A64Inst::ldst(o, rt, eff_base, mode)
                         }
-                        MemOp::Fp(size) => A64Inst::LoadStoreFp {
-                            load: false,
-                            size,
-                            rt: vreg(src),
-                            rn: eff_base,
-                            mode,
-                        },
+                        MemOp::Fp(size) => A64Inst::LoadStoreFp { load: false, size, rt: vreg(src), rn: eff_base, mode },
                     };
                     debug_assert!(!is_a64_call(&inst) && !a64_writes_x17_or_sp(&inst));
                     self.invalidate_gpr_imm_cache(&inst);
@@ -2862,6 +2860,7 @@ impl Emitter<'_> {
                     self.inline_copy_dyn(dst, src, len, *sym);
                 }
             }
+            MKind::InlineCopySmall { max_len } => { self.x17_sp_base = None; let (d, s, l, t, q0, q1) = (gpr(self.op_reg(i, 0)), gpr(self.op_reg(i, 1)), gpr(self.op_reg(i, 2)), gpr(self.op_reg(i, 3)), vreg(self.op_reg(i, 4)), vreg(self.op_reg(i, 5))); crate::emit_copy_small::emit_copy_small_body(&mut self.a, d, s, l, t, q0, q1, *max_len); }
             MKind::InlineFill { len, byte } => {
                 self.x17_sp_base = None;
                 let d = gpr(self.op_reg(i, 0));
@@ -4669,18 +4668,19 @@ fn trap_imm(kind: &MKind) -> Option<u16> {
 }
 
 /// Returns `true` when `data` is a single-step pure, `nomem`, non-unwinding,
-/// returning NEON `xtn` with no labels, safe to emit unpinned so
-/// `peephole_ushr_xtn_to_shrn` can fuse `ushr; xtn -> shrn`.
+/// returning NEON register op (`xtn`, multiply-accumulate, or immediate shift)
+/// with no labels, safe to emit unpinned for `shrn` / `VecIndexed` peepholes.
 #[inline]
 fn is_unpinned_pure_xtn(data: &InlineAsmData) -> bool {
-    data.label_count == 0
-        && data.pure_asm
-        && data.nomem
-        && !data.may_unwind
-        && !data.noreturn
+    data.label_count == 0 && data.pure_asm && data.nomem && !data.may_unwind && !data.noreturn
         && matches!(
             data.steps.as_slice(),
             [AsmStep::VecUn(VecUnOp::Xtn, VArr::B8 | VArr::H4 | VArr::S2, _, _)]
+                | [AsmStep::VecBin(
+                    VecBinOp::Mul | VecBinOp::Mla | VecBinOp::Mls | VecBinOp::Sqdmulh | VecBinOp::Sqrdmulh,
+                    VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4, _, _, _,
+                )]
+                | [AsmStep::VecShiftImm(..)]
         )
 }
 
@@ -5032,8 +5032,7 @@ fn is_post_index_barrier(kind: &MKind) -> bool {
             | MKind::JumpTable(_)
             | MKind::Trap { .. }
             | MKind::Unreachable { .. }
-            | MKind::InlineCopy { .. }
-            | MKind::InlineCopyDyn { .. }
+            | MKind::InlineCopy { .. } | MKind::InlineCopyDyn { .. } | MKind::InlineCopySmall { .. }
             | MKind::InlineFill { .. }
             | MKind::InlineFillDyn { .. }
             | MKind::Tlv { .. }
@@ -5786,95 +5785,86 @@ fn extract_inst_effects(
 }
 
 fn compute_ldp_stp_pairing(
-    vc: &VCode,
-    alloc: &AllocOutput,
-    layout: &FrameLayout,
-    pi_plan: &mut PostIndexPlan,
+    vc: &VCode, alloc: &AllocOutput, layout: &FrameLayout, pi_plan: &mut PostIndexPlan,
 ) -> Vec<Option<A64Inst>> {
-    let n = vc.insts.len();
-    let mut pair_inst = vec![None; n];
+    let mut pair_inst = vec![None; vc.insts.len()];
+    let has_narrow_store = |pair_inst: &[Option<A64Inst>], skip: &[bool], blk: &crate::vcode::VBlock, load_idx: usize, c1: PairCand, c2: PairCand| -> bool {
+        let (sz, min_off) = (c1.kind.bytes(), c1.off.min(c2.off));
+        let (pair_sz, pair_end) = (sz * 2, min_off.saturating_add(sz * 2));
+        let scan = |start: usize, hi: usize, max_steps: usize| -> (bool, usize) {
+            let mut steps = 0usize;
+            for k in (start..hi).rev() {
+                if steps >= max_steps { return (false, 0); }
+                steps += 1;
+                let Some(eff) = extract_inst_effects(vc, alloc, layout, k) else { return (false, 0); };
+                if !skip[k] && pair_inst[k].is_none()
+                    && let Some((srn, soff, ssz)) = eff.store_range
+                    && srn == c1.rn && ssz < pair_sz && soff < pair_end && soff.saturating_add(ssz) > min_off
+                { return (true, 0); }
+                if eff.writes_gpr(c1.rn) { return (false, 0); }
+            }
+            (false, max_steps - steps)
+        };
+        let (hit, rem0) = scan(blk.start as usize, load_idx, 28);
+        if hit { return true; }
+        if rem0 == 0 || blk.preds.is_empty() || blk.preds.len() > 8 { return false; }
+        blk.preds.iter().any(|&p| {
+            let pb = &vc.blocks[p.index()];
+            let (ps, mut pe) = (pb.start as usize, pb.end as usize);
+            if pe > ps && extract_inst_effects(vc, alloc, layout, pe - 1).is_none() { pe -= 1; }
+            let (h1, rem1) = scan(ps, pe, rem0.min(12));
+            if h1 { return true; }
+            rem1 > 0 && !pb.preds.is_empty() && pb.preds.len() <= 4 && pb.preds.iter().any(|&gp| {
+                let gb = &vc.blocks[gp.index()];
+                let (gs, mut ge) = (gb.start as usize, gb.end as usize);
+                if ge > gs && extract_inst_effects(vc, alloc, layout, ge - 1).is_none() { ge -= 1; }
+                scan(gs, ge, rem1.min(8)).0
+            })
+        })
+    };
     for blk in &vc.blocks {
         let end = blk.end as usize;
         for i in (blk.start as usize)..end {
-            if pair_inst[i].is_some()
-                || pi_plan.post_index[i].is_some()
-                || pi_plan.skip_inst[i]
+            if pair_inst[i].is_some() || pi_plan.post_index[i].is_some() || pi_plan.skip_inst[i]
                 || !alloc.edits_at(InstPoint::def_pt(Inst(i as u32))).is_empty()
-            {
-                continue;
-            }
-            let Some(c1) = extract_pair_cand(vc, alloc, layout, i) else {
-                continue;
-            };
-            let mut between = InstEffects::default();
-            let mut all_stores_disjoint_from_c1 = true;
-            let scan_end = end.min(i + LDP_STP_WINDOW);
-            for j in (i + 1)..scan_end {
-                if pair_inst[j].is_some()
-                    || pi_plan.post_index[j].is_some()
-                    || pi_plan.skip_inst[j]
+            { continue; }
+            let Some(c1) = extract_pair_cand(vc, alloc, layout, i) else { continue; };
+            let (mut between, mut all_stores_disjoint_from_c1) = (InstEffects::default(), true);
+            for j in (i + 1)..end.min(i + LDP_STP_WINDOW) {
+                if pair_inst[j].is_some() || pi_plan.post_index[j].is_some() || pi_plan.skip_inst[j]
                     || !alloc.edits_at(InstPoint::use_pt(Inst(j as u32))).is_empty()
-                {
-                    break;
-                }
+                { break; }
                 if let Some(c2) = extract_pair_cand(vc, alloc, layout, j)
                     && let Some(inst) = try_build_pair(c1, c2)
                 {
                     if c1.load {
-                        // Load pairing hoists `j` up to `i`: forbid intervening stores,
-                        // writes to `base`, and any WAR/WAW hazard on `rt2`.
-                        if !between.writes_mem
-                            && !between.writes_gpr(c1.rn)
-                            && !between.reads_pair_reg(c2.rt)
-                            && !between.writes_pair_reg(c2.rt)
+                        if !between.writes_mem && !between.writes_gpr(c1.rn)
+                            && !between.reads_pair_reg(c2.rt) && !between.writes_pair_reg(c2.rt)
+                            && !has_narrow_store(&pair_inst, &pi_plan.skip_inst, blk, i, c1, c2)
                         {
                             pair_inst[i] = Some(inst);
                             pi_plan.skip_inst[j] = true;
                             break;
                         }
-                    } else {
-                        // Store pairing sinks `i` down to `j`: forbid intervening loads,
-                        // non-disjoint stores, writes to `base`, and writes to `rt1`.
-                        if !between.reads_mem
-                            && all_stores_disjoint_from_c1
-                            && !between.writes_gpr(c1.rn)
-                            && !between.writes_pair_reg(c1.rt)
-                        {
-                            if j == i + 1 {
-                                pair_inst[i] = Some(inst);
-                                pi_plan.skip_inst[j] = true;
-                            } else {
-                                pair_inst[j] = Some(inst);
-                                pi_plan.skip_inst[i] = true;
-                            }
-                            break;
-                        }
+                    } else if !between.reads_mem && all_stores_disjoint_from_c1
+                        && !between.writes_gpr(c1.rn) && !between.writes_pair_reg(c1.rt)
+                    {
+                        if j == i + 1 { pair_inst[i] = Some(inst); pi_plan.skip_inst[j] = true; }
+                        else { pair_inst[j] = Some(inst); pi_plan.skip_inst[i] = true; }
+                        break;
                     }
                 }
-                if !alloc.edits_at(InstPoint::def_pt(Inst(j as u32))).is_empty() {
-                    break;
-                }
-                let Some(eff) = extract_inst_effects(vc, alloc, layout, j) else {
-                    break;
-                };
-                between.gpr_reads |= eff.gpr_reads;
-                between.gpr_writes |= eff.gpr_writes;
-                between.fp_reads |= eff.fp_reads;
-                between.fp_writes |= eff.fp_writes;
-                between.reads_mem |= eff.reads_mem;
-                between.writes_mem |= eff.writes_mem;
+                if !alloc.edits_at(InstPoint::def_pt(Inst(j as u32))).is_empty() { break; }
+                let Some(eff) = extract_inst_effects(vc, alloc, layout, j) else { break; };
+                between.gpr_reads |= eff.gpr_reads; between.gpr_writes |= eff.gpr_writes;
+                between.fp_reads |= eff.fp_reads; between.fp_writes |= eff.fp_writes;
+                between.reads_mem |= eff.reads_mem; between.writes_mem |= eff.writes_mem;
                 if eff.writes_mem && !eff.is_disjoint_store_from(c1.rn, c1.off, c1.kind.bytes()) {
                     all_stores_disjoint_from_c1 = false;
                 }
-                if between.writes_gpr(c1.rn)
-                    || (c1.load && between.writes_mem)
-                    || (!c1.load
-                        && (between.reads_mem
-                            || !all_stores_disjoint_from_c1
-                            || between.writes_pair_reg(c1.rt)))
-                {
-                    break;
-                }
+                if between.writes_gpr(c1.rn) || (c1.load && between.writes_mem)
+                    || (!c1.load && (between.reads_mem || !all_stores_disjoint_from_c1 || between.writes_pair_reg(c1.rt)))
+                { break; }
             }
         }
     }
@@ -5898,87 +5888,19 @@ fn emit_copy_dyn_32_body(
 
     let done = a.new_label();
     let slow = a.new_label();
-    let lt16 = a.new_label();
-    let lt8 = a.new_label();
-    let lt4 = a.new_label();
+    let ge8 = a.new_label();
+    let ge4 = a.new_label();
+    let ge16 = a.new_label();
 
+    // Binary split at 8B: 1..=3B falls straight through with 0 taken branches and skips `cmp #32`;
+    // 4..=7B and 8..=15B take 1 branch and skip `cmp #32`; 16..=32B and >32B check `#32` under `ge16`.
     a.cbz(Size::X, len, done);
-    a.emit(A64Inst::cmp_imm(Size::X, len, 32));
-    a.b_cond(Cond::Hi, slow);
-
-    // 16..=32 bytes: two overlapping 16B NEON loads before two 16B stores.
-    a.emit(A64Inst::cmp_imm(Size::X, len, 16));
-    a.b_cond(Cond::Lo, lt16);
-    a.emit(A64Inst::LoadStoreFp {
-        load: true,
-        size: FpMemSize::Q,
-        rt: q0,
-        rn: src,
-        mode: AddrMode::Scaled(0),
-    });
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, src, len));
-    a.emit(A64Inst::LoadStoreFp {
-        load: true,
-        size: FpMemSize::Q,
-        rt: q1,
-        rn: X16,
-        mode: AddrMode::Unscaled(-16),
-    });
-    a.emit(A64Inst::LoadStoreFp {
-        load: false,
-        size: FpMemSize::Q,
-        rt: q0,
-        rn: dst,
-        mode: AddrMode::Scaled(0),
-    });
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, dst, len));
-    a.emit(A64Inst::LoadStoreFp {
-        load: false,
-        size: FpMemSize::Q,
-        rt: q1,
-        rn: X17,
-        mode: AddrMode::Unscaled(-16),
-    });
-    if tail_branch {
-        a.emit(A64Inst::ret());
-    } else {
-        a.b(done);
-    }
-
-    // 8..=15 bytes: two overlapping 8B loads before two 8B stores.
-    a.bind(lt16);
     a.emit(A64Inst::cmp_imm(Size::X, len, 8));
-    a.b_cond(Cond::Lo, lt8);
-    a.emit(A64Inst::ldst(LdStOp::LdrX, X16, src, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
-    a.emit(A64Inst::ldst(LdStOp::LdrX, X17, X17, AddrMode::Unscaled(-8)));
-    a.emit(A64Inst::ldst(LdStOp::StrX, X16, dst, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
-    a.emit(A64Inst::ldst(LdStOp::StrX, X17, X16, AddrMode::Unscaled(-8)));
-    if tail_branch {
-        a.emit(A64Inst::ret());
-    } else {
-        a.b(done);
-    }
-
-    // 4..=7 bytes: two overlapping 4B loads before two 4B stores.
-    a.bind(lt8);
+    a.b_cond(Cond::Hs, ge8);
     a.emit(A64Inst::cmp_imm(Size::X, len, 4));
-    a.b_cond(Cond::Lo, lt4);
-    a.emit(A64Inst::ldst(LdStOp::LdrW, X16, src, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
-    a.emit(A64Inst::ldst(LdStOp::LdrW, X17, X17, AddrMode::Unscaled(-4)));
-    a.emit(A64Inst::ldst(LdStOp::StrW, X16, dst, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
-    a.emit(A64Inst::ldst(LdStOp::StrW, X17, X16, AddrMode::Unscaled(-4)));
-    if tail_branch {
-        a.emit(A64Inst::ret());
-    } else {
-        a.b(done);
-    }
+    a.b_cond(Cond::Hs, ge4);
 
     // 1..=3 bytes: branchless 3-byte overlapping copy (offsets 0, len>>1, len-1).
-    a.bind(lt4);
     a.emit(A64Inst::ldst(LdStOp::Ldrb, t3, src, AddrMode::Scaled(0)));
     a.emit(A64Inst::lsr_imm(Size::X, X16, len, 1));
     a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, X17, len, 1));
@@ -6023,6 +5945,76 @@ fn emit_copy_dyn_32_body(
             shifted: false,
         },
     ));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 4..=7 bytes: two overlapping 4B loads before two 4B stores.
+    a.bind(ge4);
+    a.emit(A64Inst::ldst(LdStOp::LdrW, X16, src, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+    a.emit(A64Inst::ldst(LdStOp::LdrW, X17, X17, AddrMode::Unscaled(-4)));
+    a.emit(A64Inst::ldst(LdStOp::StrW, X16, dst, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+    a.emit(A64Inst::ldst(LdStOp::StrW, X17, X16, AddrMode::Unscaled(-4)));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 8..=15 bytes: two overlapping 8B loads before two 8B stores.
+    a.bind(ge8);
+    a.emit(A64Inst::cmp_imm(Size::X, len, 16));
+    a.b_cond(Cond::Hs, ge16);
+    a.emit(A64Inst::ldst(LdStOp::LdrX, X16, src, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+    a.emit(A64Inst::ldst(LdStOp::LdrX, X17, X17, AddrMode::Unscaled(-8)));
+    a.emit(A64Inst::ldst(LdStOp::StrX, X16, dst, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+    a.emit(A64Inst::ldst(LdStOp::StrX, X17, X16, AddrMode::Unscaled(-8)));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 16..=32 bytes: two overlapping 16B NEON loads before two 16B stores.
+    a.bind(ge16);
+    a.emit(A64Inst::cmp_imm(Size::X, len, 32));
+    a.b_cond(Cond::Hi, slow);
+    a.emit(A64Inst::LoadStoreFp {
+        load: true,
+        size: FpMemSize::Q,
+        rt: q0,
+        rn: src,
+        mode: AddrMode::Scaled(0),
+    });
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, src, len));
+    a.emit(A64Inst::LoadStoreFp {
+        load: true,
+        size: FpMemSize::Q,
+        rt: q1,
+        rn: X16,
+        mode: AddrMode::Unscaled(-16),
+    });
+    a.emit(A64Inst::LoadStoreFp {
+        load: false,
+        size: FpMemSize::Q,
+        rt: q0,
+        rn: dst,
+        mode: AddrMode::Scaled(0),
+    });
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, dst, len));
+    a.emit(A64Inst::LoadStoreFp {
+        load: false,
+        size: FpMemSize::Q,
+        rt: q1,
+        rn: X17,
+        mode: AddrMode::Unscaled(-16),
+    });
     if tail_branch {
         a.emit(A64Inst::ret());
     } else {

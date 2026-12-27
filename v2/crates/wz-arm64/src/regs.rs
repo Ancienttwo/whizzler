@@ -103,8 +103,12 @@ pub fn env_for_os(os: Os) -> MachineEnv {
         non_preferred_callee_saved: (19..=28).map(px).collect(),
         scratch: vec![px(16)],
     };
-    let mut vec_caller: Vec<PReg> = (16..=30).map(pv).collect();
-    vec_caller.extend((0..=7).rev().map(pv));
+    // Prefer caller-saved `v4..=v7` (< 16, rarely used for call arguments) before
+    // `v16..=v30` so halfword NEON indexed-element ops (`v0..=v15` only) fuse cleanly
+    // while keeping `v0..=v3` last to avoid clobbering primary FP argument registers.
+    let mut vec_caller: Vec<PReg> = (4..=7).rev().map(pv).collect();
+    vec_caller.extend((16..=30).map(pv));
+    vec_caller.extend((0..=3).rev().map(pv));
     env.classes[RegClass::Vec128.index()] = ClassRegs {
         preferred_caller_saved: vec_caller,
         non_preferred_callee_saved: (8..=15).map(pv).collect(),

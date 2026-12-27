@@ -724,7 +724,7 @@ fn compute_escape_map_inner<const WITH_ORIGINS: bool>(
             Opcode::Call | Opcode::Invoke | Opcode::TailCall | Opcode::IndirectCall => {
                 let call_data = func.aux_calls.get(inst.aux as usize);
                 match (inst.op, call_data.map(|c| &c.target)) {
-                    (Opcode::Call, Some(CallTarget::Direct(callee))) => {
+                    (Opcode::Call | Opcode::TailCall, Some(CallTarget::Direct(callee))) => {
                         let summary = effects.and_then(|m| m.get(callee));
                         for (arg_idx, &arg_raw) in ops.iter().enumerate() {
                             let kind = if summary
@@ -933,14 +933,19 @@ pub(crate) fn ptr_base_safe_noalias_param(
     }
 }
 
-/// Computes a per-parameter safety mask indexed by `param_idx`, where `out[p] == true` iff:
-/// 1. Parameter `p` has pointer type and carries `ValueFlags::NO_ALIAS` (or `ParamKind::SRet`); and
-/// 2. Neither parameter `p` nor any pointer derived from it (`PtrOffset`, PTR `Bitcast`, PTR
-///    `Select`, PTR `Phi`) is ever stored into memory, converted to an integer / non-pointer,
-///    returned, passed to `InlineAsm`, or passed to any call whose effect summary does not
-///    prove `nocapture` on that argument.
+/// Computes a per-parameter safety mask indexed by `param_idx` over `func`.
 pub(crate) fn compute_noalias_param_safe(
     func: &Function,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> Vec<bool> {
+    let all_blocks: Vec<BlockId> = (0..func.blocks.len()).map(BlockId::from_usize).collect();
+    compute_noalias_param_safe_in_blocks(func, &all_blocks, effects)
+}
+
+/// Computes `NO_ALIAS` parameter safety scanning only `blocks` (must be pred-closed).
+pub(crate) fn compute_noalias_param_safe_in_blocks(
+    func: &Function,
+    blocks: &[BlockId],
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
 ) -> Vec<bool> {
     let num_params = func.params.len();
@@ -950,33 +955,22 @@ pub(crate) fn compute_noalias_param_safe(
     let mut safe = vec![false; num_params];
     let mut any_candidate = false;
     for (p_idx, &p_vid) in func.params.iter().enumerate() {
-        if p_vid.is_valid()
-            && func.value_type(p_vid) == Some(TypeId::PTR)
-            && param_is_noalias(func, p_idx as u32)
-        {
+        if p_vid.is_valid() && func.value_type(p_vid) == Some(TypeId::PTR) && param_is_noalias(func, p_idx as u32) {
             safe[p_idx] = true;
             any_candidate = true;
         }
     }
-    if !any_candidate {
-        return safe;
-    }
+    if !any_candidate { return safe; }
 
-    let all_blocks: Vec<BlockId> = (0..func.blocks.len()).map(BlockId::from_usize).collect();
-    let param_flow = compute_param_flow(func, &all_blocks);
-
+    let param_flow = compute_param_flow(func, blocks);
     let mark_captured = |safe: &mut [bool], v: ValueId| {
-        if !v.is_valid() || param_flow.is_empty_for(v) {
-            return;
-        }
+        if !v.is_valid() || param_flow.is_empty_for(v) { return; }
         param_flow.for_each(v, |p_idx| {
-            if p_idx < safe.len() {
-                safe[p_idx] = false;
-            }
+            if p_idx < safe.len() { safe[p_idx] = false; }
         });
     };
 
-    for &bb in &all_blocks {
+    for &bb in blocks {
         for inst_id in func.block_insts(bb) {
             let inst = func.insts[inst_id.index()];
             let ops = func.inst_raw_operands(&inst);
@@ -1041,11 +1035,12 @@ pub(crate) fn compute_noalias_param_safe(
                 Opcode::Call | Opcode::Invoke | Opcode::TailCall | Opcode::IndirectCall => {
                     let call_data = func.aux_calls.get(inst.aux as usize);
                     match (inst.op, call_data.map(|c| &c.target)) {
+                        (Opcode::TailCall, _) => {}
                         (Opcode::Call, Some(CallTarget::Direct(callee))) => {
                             let csum = effects.and_then(|m| m.get(callee));
                             for (arg_idx, &arg_raw) in ops.iter().enumerate() {
-                                if csum.and_then(|s| s.nocapture_params.get(arg_idx))
-                                    != Some(&true)
+                                if !((*callee == func.id && func.params.get(arg_idx).copied() == Some(ValueId::new(arg_raw)))
+                                    || csum.and_then(|s| s.nocapture_params.get(arg_idx)) == Some(&true))
                                 {
                                     mark_captured(&mut safe, ValueId::new(arg_raw));
                                 }
@@ -1054,8 +1049,8 @@ pub(crate) fn compute_noalias_param_safe(
                         (Opcode::Invoke, Some(CallTarget::Direct(callee))) => {
                             let csum = effects.and_then(|m| m.get(callee));
                             for (arg_idx, &arg_raw) in ops.iter().skip(2).enumerate() {
-                                if csum.and_then(|s| s.nocapture_params.get(arg_idx))
-                                    != Some(&true)
+                                if !((*callee == func.id && func.params.get(arg_idx).copied() == Some(ValueId::new(arg_raw)))
+                                    || csum.and_then(|s| s.nocapture_params.get(arg_idx)) == Some(&true))
                                 {
                                     mark_captured(&mut safe, ValueId::new(arg_raw));
                                 }
@@ -3768,7 +3763,7 @@ fn refine_func_summary_in_place(
                 Opcode::Call | Opcode::Invoke | Opcode::TailCall | Opcode::IndirectCall => {
                     let call_data = func.aux_calls.get(inst.aux as usize);
                     match (inst.op, call_data.map(|c| &c.target)) {
-                        (Opcode::Call, Some(CallTarget::Direct(callee))) => {
+                        (Opcode::Call | Opcode::TailCall, Some(CallTarget::Direct(callee))) => {
                             let csum = summaries.get(callee);
                             for (arg_idx, &arg_raw) in ops.iter().enumerate() {
                                 if csum.and_then(|s| s.nocapture_params.get(arg_idx))

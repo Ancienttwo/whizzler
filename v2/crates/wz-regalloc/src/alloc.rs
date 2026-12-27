@@ -114,6 +114,7 @@ pub(crate) struct Allocator<'a> {
     heap: BinaryHeap<(HeapKey, u32)>,
     dirty_callee: PRegSet,
     group_reg: Vec<Option<PReg>>,
+    group_spilled: Vec<bool>,
     /// Soft register affinity between non-coalesced phi/move groups: `(partner_group, weight)`.
     affinity: Vec<Vec<(u32, u64)>>,
     fast_o0: bool,
@@ -179,6 +180,7 @@ impl<'a> Allocator<'a> {
             heap: BinaryHeap::new(),
             dirty_callee: PRegSet::empty(),
             group_reg: Vec::new(),
+            group_spilled: Vec::new(),
             affinity: Vec::new(),
             fast_o0,
             num_groups: 0,
@@ -381,6 +383,7 @@ impl<'a> Allocator<'a> {
         }
         self.num_groups = self.bundles.len() as u32;
         self.group_reg = vec![None; self.bundles.len()];
+        self.group_spilled = vec![false; self.bundles.len()];
         if !self.fast_o0 {
             self.affinity = vec![Vec::new(); self.bundles.len()];
             // Record soft register affinities for non-coalesced phi edges and moves.
@@ -434,11 +437,11 @@ impl<'a> Allocator<'a> {
                 vi.occ[s..e]
                     .iter()
                     .map(|o| {
-                        let d = a.depth[a.block_of_point(o.0)].min(6);
+                        let d = a.depth[a.block_of_point(o.0)].min(5);
                         if d > 0 {
                             has_loop_occ = true;
                         }
-                        o.1.saturating_mul(3u64.pow(d))
+                        o.1.saturating_mul(10u64.pow(d))
                     })
                     .fold(0u64, u64::saturating_add),
             );
@@ -455,7 +458,10 @@ impl<'a> Allocator<'a> {
                     remat_scale = remat_scale.max(64);
                 }
                 Some(RematKind::GlobalAddr(_)) => {
-                    let g_scale = if has_loop_occ { 896 } else { 128 };
+                    let crosses = a.calls.partition_point(|&c| 2 * c < r.from);
+                    let r_crosses_call =
+                        crosses < a.calls.len() && 2 * a.calls[crosses] + 2 <= r.to;
+                    let g_scale = if has_loop_occ && !r_crosses_call { 896 } else { 128 };
                     remat_scale = remat_scale.max(g_scale);
                 }
                 None => {
@@ -530,12 +536,94 @@ impl<'a> Allocator<'a> {
         best
     }
 
+    fn is_remat_bundle(&self, id: u32) -> bool {
+        let r = &self.bundles[id as usize].ranges;
+        !r.is_empty() && r.iter().all(|x| self.a.vregs[x.vreg as usize].remat.is_some())
+    }
+
     fn crosses_call(&self, id: u32) -> bool {
         let calls = &self.a.calls;
         self.bundles[id as usize].ranges.iter().any(|r| {
             let k = calls.partition_point(|&c| 2 * c < r.from);
             k < calls.len() && 2 * calls[k] + 2 <= r.to
         })
+    }
+
+    fn max_req_depth(&self, id: u32) -> u32 {
+        let mut max_d = 0u32;
+        for r in &self.bundles[id as usize].ranges {
+            let req = &self.a.vregs[r.vreg as usize].req;
+            let s = req.partition_point(|q| q.to <= r.from);
+            for q in &req[s..] {
+                if q.from >= r.to {
+                    break;
+                }
+                let d = self.a.depth[self.a.block_of_point(q.from.max(r.from))];
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+        }
+        max_d
+    }
+
+    fn max_crossed_call_depth(&self, id: u32) -> Option<u32> {
+        let calls = &self.a.calls;
+        let mut max_d: Option<u32> = None;
+        for r in &self.bundles[id as usize].ranges {
+            let mut k = calls.partition_point(|&c| 2 * c < r.from);
+            while k < calls.len() && 2 * calls[k] + 2 <= r.to {
+                let d = self.a.depth[self.a.block_of_inst[calls[k] as usize] as usize];
+                max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
+                k += 1;
+            }
+        }
+        max_d
+    }
+
+    /// Split points isolating every call-free inner-loop (`depth >= min_hot_depth`)
+    /// region where bundle `id` has register-requiring uses.
+    fn inner_loop_call_free_split_pts(&self, id: u32, min_hot_depth: u32) -> Vec<u32> {
+        let ranges = &self.bundles[id as usize].ranges;
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let start = ranges[0].from;
+        let end = ranges[ranges.len() - 1].to;
+        let nb = self.a.block_insts.len();
+        let mut pts = Vec::new();
+        for r in ranges {
+            let req = &self.a.vregs[r.vreg as usize].req;
+            let s = req.partition_point(|q| q.to <= r.from);
+            for q in &req[s..] {
+                if q.from >= r.to {
+                    break;
+                }
+                let b = self.a.block_of_point(q.from.max(r.from));
+                if self.a.depth[b] < min_hot_depth {
+                    continue;
+                }
+                let mut lo = b;
+                while lo > 0 && self.a.depth[lo - 1] >= min_hot_depth {
+                    lo -= 1;
+                }
+                let mut hi = b;
+                while hi + 1 < nb && self.a.depth[hi + 1] >= min_hot_depth {
+                    hi += 1;
+                }
+                let lo_pt = self.a.block_start_pt(lo);
+                let hi_pt = self.a.block_end_pt(hi);
+                if start < lo_pt && lo_pt < end {
+                    pts.push(lo_pt);
+                }
+                if start < hi_pt && hi_pt < end {
+                    pts.push(hi_pt);
+                }
+            }
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        pts
     }
 
     fn candidates_into(&self, id: u32, out: &mut Vec<PReg>) {
@@ -548,6 +636,7 @@ impl<'a> Allocator<'a> {
                 out.push(p);
             }
         };
+        let crosses = self.crosses_call(id);
         if let Some(h) = b.hint {
             add(h, out);
         }
@@ -556,7 +645,9 @@ impl<'a> Allocator<'a> {
         }
         if let Some(affs) = self.affinity.get(b.group as usize) {
             for &(partner_group, _) in affs {
-                if let Some(p) = self.group_reg.get(partner_group as usize).and_then(|&x| x) {
+                if let Some(p) = self.group_reg.get(partner_group as usize).and_then(|&x| x)
+                    && (crosses || !self.info.callee_saved.contains(p))
+                {
                     add(p, out);
                 }
             }
@@ -564,7 +655,7 @@ impl<'a> Allocator<'a> {
         let callee = &self.info.callee[c];
         let dirty = callee.iter().copied().filter(|p| self.dirty_callee.contains(*p));
         let fresh = callee.iter().copied().filter(|p| !self.dirty_callee.contains(*p));
-        if self.crosses_call(id) {
+        if crosses {
             dirty.chain(fresh).chain(self.info.caller[c].iter().copied()).for_each(|p| add(p, out));
         } else {
             self.info.caller[c].iter().copied().chain(dirty).chain(fresh).for_each(|p| add(p, out));
@@ -603,8 +694,10 @@ impl<'a> Allocator<'a> {
         if self.info.callee_saved.contains(p) {
             self.dirty_callee.insert(p);
         }
-        let g = b.group as usize;
-        self.group_reg[g] = Some(p);
+        if !b.minimal {
+            let g = b.group as usize;
+            self.group_reg[g] = Some(p);
+        }
     }
 
     fn unassign(&mut self, id: u32) {
@@ -666,12 +759,14 @@ impl<'a> Allocator<'a> {
                 });
                 if !has_req {
                     let group = self.bundles[id as usize].group as usize;
-                    if let Some(p) = self.group_reg[group]
+                    if !self.group_spilled[group]
+                        && let Some(p) = self.group_reg[group]
                         && cands.contains(&p)
                         && self.is_free(id, p)
                     {
                         self.assign(id, p);
                     } else {
+                        self.group_spilled[group] = true;
                         self.bundles[id as usize].state = BState::Spilled;
                     }
                     continue;
@@ -697,16 +792,27 @@ impl<'a> Allocator<'a> {
                 continue;
             }
             // Eviction: cheapest candidate whose conflicts are all lighter than us.
+            // Call-free bundles prefer evicting a caller-saved register before disturbing any CSR.
             let weight = self.bundles[id as usize].weight;
-            let mut best: Option<(u64, PReg)> = None;
+            let id_crosses = self.crosses_call(id);
+            let mut best_caller: Option<(u64, PReg)> = None;
+            let mut best_any: Option<(u64, PReg)> = None;
             for &p in &cands {
                 if let Probe::Evictable(w) = self.probe(id, p, &mut conf)
                     && w < weight
-                    && best.is_none_or(|(bw, _)| w < bw)
                 {
-                    best = Some((w, p));
+                    if !id_crosses
+                        && !self.info.callee_saved.contains(p)
+                        && best_caller.is_none_or(|(bw, _)| w < bw)
+                    {
+                        best_caller = Some((w, p));
+                    }
+                    if best_any.is_none_or(|(bw, _)| w < bw) {
+                        best_any = Some((w, p));
+                    }
                 }
             }
+            let best = if !id_crosses { best_caller.or(best_any) } else { best_any };
             if let Some((_, p)) = best {
                 self.probe(id, p, &mut conf);
                 let victims = std::mem::take(&mut conf);
@@ -727,6 +833,93 @@ impl<'a> Allocator<'a> {
                     inst: Inst(b.ranges[0].from / 2),
                     class: b.class,
                 });
+            }
+            // Callee-saved reclamation: when a bundle crossing calls at its own hot depth
+            // cannot obtain a CSR via free/weight-eviction, reclaim a CSR from a call-free
+            // inner-loop temporary whose crossed call(s) sit strictly outside its hottest
+            // loop, immediately splitting the victim at its inner-loop boundary so its hot
+            // fragment moves to a caller-saved register instead of starving outer-loop CSRs.
+            if !self.fast_o0
+                && steps <= budget
+                && let Some(id_call_d) = self.max_crossed_call_depth(id)
+                && self.max_req_depth(id) <= id_call_d
+            {
+                let id_is_remat = self.is_remat_bundle(id);
+                let mut reclaim: Option<((usize, u32, u64), PReg)> = None;
+                for &p in &cands {
+                    if !self.info.callee_saved.contains(p) {
+                        continue;
+                    }
+                    if !matches!(self.probe(id, p, &mut conf), Probe::Evictable(_)) {
+                        continue;
+                    }
+                    let mut any_reclaimable = false;
+                    let mut max_v_cd = 0u32;
+                    let mut sum_w = 0u64;
+                    let ok = conf.iter().all(|&v| {
+                        let vb = &self.bundles[v as usize];
+                        sum_w = sum_w.saturating_add(vb.weight);
+                        if vb.weight < weight {
+                            return true;
+                        }
+                        if vb.minimal {
+                            return false;
+                        }
+                        // 100%-call-free victim with a free caller-saved slot relocates immediately
+                        // on its next pop (zero ping-pong, zero splits, zero spills).
+                        if !self.crosses_call(v) {
+                            if self.info.caller[vb.class.index()]
+                                .iter()
+                                .any(|&cp| self.is_free(v, cp))
+                            {
+                                any_reclaimable = true;
+                                return true;
+                            }
+                            return false;
+                        }
+                        if let Some(v_cd) = self.max_crossed_call_depth(v)
+                            && (v_cd < id_call_d || (!id_is_remat && self.is_remat_bundle(v) && v_cd == id_call_d))
+                            && self.max_req_depth(v) > v_cd
+                            && !self.inner_loop_call_free_split_pts(v, v_cd + 1).is_empty()
+                        {
+                            any_reclaimable = true;
+                            max_v_cd = max_v_cd.max(v_cd);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if ok && any_reclaimable {
+                        let key = (conf.len(), max_v_cd, sum_w);
+                        if reclaim.is_none_or(|(bk, _)| key < bk) {
+                            reclaim = Some((key, p));
+                        }
+                    }
+                }
+                if let Some((_, p)) = reclaim {
+                    self.probe(id, p, &mut conf);
+                    let victims = std::mem::take(&mut conf);
+                    for &v in &victims {
+                        self.unassign(v);
+                        self.stats.evictions += 1;
+                    }
+                    self.assign(id, p);
+                    for &v in &victims {
+                        if let Some(v_cd) = self.max_crossed_call_depth(v)
+                            && (v_cd < id_call_d || (!id_is_remat && self.is_remat_bundle(v) && v_cd == id_call_d))
+                            && self.max_req_depth(v) > v_cd
+                        {
+                            let pts = self.inner_loop_call_free_split_pts(v, v_cd + 1);
+                            if !pts.is_empty() {
+                                self.split_at(v, &pts);
+                                continue;
+                            }
+                        }
+                        self.push(v);
+                    }
+                    conf = victims;
+                    continue;
+                }
             }
             if !self.try_split(id, &cands) {
                 self.spill(id);
@@ -1030,6 +1223,7 @@ impl<'a> Allocator<'a> {
             let b = &self.bundles[id as usize];
             (b.class, b.group)
         };
+        self.group_spilled[group as usize] = true;
         let mut pieces: Vec<VRange> = Vec::new();
         for r in &self.bundles[id as usize].ranges {
             let req = &a.vregs[r.vreg as usize].req;
@@ -1708,5 +1902,68 @@ mod tests {
         let mut cands = Vec::new();
         al.candidates_into(0, &mut cands);
         assert_eq!(cands[0], low_csr, "call-crossing bundle must prefer lowest CSR: {cands:?}");
+    }
+
+    #[test]
+    fn csr_reclamation_splits_inner_call_free_temp_to_preserve_outer_call_crossing_csr() {
+        // Environment with 4 caller-saved GPRs (0..4) and 2 CSRs (4..6).
+        // Depth-1 outer loop carries 2 call-crossing values (o0, o1) across an outer depth-1 call.
+        // Depth-2 call-free inner loop uses 2 inner temps (t0, t1) that also cross a cold depth-0
+        // call after exiting the loop (`v_cd = 0 < id_call_d = 1`). Without CSR reclamation,
+        // depth-2 t0/t1 hog both CSRs and force o0/o1 to spill across the outer call; with
+        // reclamation, o0/o1 reclaim the CSRs and t0/t1's call-free depth-2 ranges move cleanly
+        // into caller-saved regs.
+        let env = test_env();
+        let clob = crate::Operand::CallClobberSet(crate::testing::caller_saved_set(&env));
+        let mut t = TFunc::new();
+        let entry = t.block(0);
+        let outer_hdr = t.block(1);
+        let inner = t.block(2);
+        let inner_latch = t.block(2);
+        let outer_latch = t.block(1);
+        let outer_back = t.block(1);
+        let cold_exit = t.block(0);
+
+        let o0 = t.vreg(Gpr64);
+        let o1 = t.vreg(Gpr64);
+        let t0 = t.vreg(Gpr64);
+        let t1 = t.vreg(Gpr64);
+
+        t.inst(entry, vec![Def(o0, AnyReg), Def(o1, AnyReg)]);
+        t.inst(entry, vec![]);
+        t.inst(outer_hdr, vec![Use(o0, AnyReg), Use(o1, AnyReg)]);
+        t.call(outer_hdr, vec![Use(o0, Fixed(PReg(0))), clob]);
+        t.inst(outer_hdr, vec![Def(t0, AnyReg), Def(t1, AnyReg)]);
+        t.inst(outer_hdr, vec![]);
+        t.inst(inner, vec![Use(t0, AnyReg), Use(t1, AnyReg)]);
+        t.inst(inner, vec![Use(t0, AnyReg), Use(t1, AnyReg)]);
+        t.inst(inner, vec![]);
+        t.inst(inner_latch, vec![]);
+        t.inst(outer_latch, vec![Use(o0, AnyReg), Use(o1, AnyReg)]);
+        t.inst(outer_latch, vec![]);
+        t.inst(outer_back, vec![]);
+        t.call(cold_exit, vec![Use(o1, Fixed(PReg(0))), clob]);
+        t.inst(cold_exit, vec![Use(t0, AnyReg), Use(t1, AnyReg), Use(o0, AnyReg), Use(o1, AnyReg)]);
+        t.inst(cold_exit, vec![]);
+
+        t.edge(entry, outer_hdr);
+        t.edge(outer_hdr, inner);
+        t.edge(inner, inner_latch);
+        t.edge(inner_latch, inner);
+        t.edge(inner, outer_latch);
+        t.edge(outer_latch, outer_back);
+        t.edge(outer_back, outer_hdr);
+        t.edge(outer_latch, cold_exit);
+
+        let f = t.finish();
+        let out = crate::allocate(&f, &env).unwrap();
+        crate::verify::verify(&f, &env, &out).unwrap();
+        let info = EnvInfo::new(&env);
+        let allocs = out.inst_allocs(Inst(2));
+        assert!(
+            info.callee_saved.contains(allocs[0]) && info.callee_saved.contains(allocs[1]),
+            "outer depth-1 call-crossing values must retain CSRs, got {allocs:?} (spills={})",
+            out.stats.spills
+        );
     }
 }

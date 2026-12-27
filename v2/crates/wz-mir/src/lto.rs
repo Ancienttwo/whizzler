@@ -718,6 +718,8 @@ impl WzThinData {
             }
         };
 
+        let cold_syms = crate::lto_import_cost::collect_cold_symbols(&mods);
+        let cold_syms_ref = &cold_syms;
         let plan_one_dst = |dst_idx: usize| -> (Vec<(usize, String)>, Vec<String>) {
             // Count direct call sites in `dst_idx` so heavily called cross-CGU helpers
             // (e.g. `Vec::extend_from_slice`, `parse_whitespace`) are imported first.
@@ -752,7 +754,7 @@ impl WzThinData {
                             Some((
                                 sf.meta.always_inline,
                                 sf.meta.always_inline || sf.meta.inline_hint,
-                                count_import_insts(sf),
+                                count_import_insts(sir, sf, cold_syms_ref),
                             ))
                         })
                         .unwrap_or((false, false, usize::MAX));
@@ -843,7 +845,7 @@ impl WzThinData {
                     continue;
                 }
 
-                let live_insts = count_import_insts(func);
+                let live_insts = count_import_insts(src_ir, func, cold_syms_ref);
                 let is_sole_caller = single_caller_tier(&sym_name) == 2;
                 let limit = if func.meta.always_inline {
                     max_always
@@ -851,6 +853,8 @@ impl WzThinData {
                     max_hint
                 } else if is_sole_caller {
                     max_single_caller_insts.max(max_normal)
+                } else if max_normal >= 135 && func.sig.sret_index() == Some(0) {
+                    max_normal + 65
                 } else {
                     max_normal
                 };
@@ -883,6 +887,7 @@ impl WzThinData {
                     &mut visited_helpers,
                     &mut keep_syms,
                     &mut transitive_callees,
+                    cold_syms_ref,
                 );
                 if !refs_ok || budget_insts + live_insts + helper_insts > max_insts_per_cgu {
                     continue;
@@ -990,6 +995,7 @@ fn verify_import_fn_refs(
     visited_helpers: &mut HashSet<FuncId>,
     keep_syms: &mut Vec<String>,
     transitive_callees: &mut Vec<String>,
+    cold_syms: &FxHashSet<&str>,
 ) -> bool {
     let (direct_fids, addr_fids, ref_dids) = collect_function_global_refs(func);
 
@@ -1039,7 +1045,7 @@ fn verify_import_fn_refs(
                     {
                         return false;
                     }
-                    let rf_insts = count_import_insts(rf);
+                    let rf_insts = count_import_insts(src_ir, rf, cold_syms);
                     if rf_insts > max_helper_single
                         || *helper_insts + rf_insts > max_helper_total
                     {
@@ -1063,6 +1069,7 @@ fn verify_import_fn_refs(
                         visited_helpers,
                         keep_syms,
                         transitive_callees,
+                        cold_syms,
                     ) {
                         return false;
                     }
@@ -1096,31 +1103,9 @@ fn verify_import_fn_refs(
     true
 }
 
-/// Counts substantive IR instructions for ThinLTO import budgeting, skipping zero-cost
-/// constants, lifetime markers, slot/global address materializations, and trivial jumps/returns.
-fn count_import_insts(func: &Function) -> usize {
-    let mut n = 0usize;
-    for bi in 0..func.blocks.len() {
-        for iid in func.block_insts(BlockId::from_usize(bi)) {
-            match func.insts[iid.index()].op {
-                Opcode::ConstInt
-                | Opcode::ConstFloat
-                | Opcode::ConstZero
-                | Opcode::ConstUndef
-                | Opcode::ConstPoison
-                | Opcode::ConstVec
-                | Opcode::LifetimeStart
-                | Opcode::LifetimeEnd
-                | Opcode::Jump
-                | Opcode::Return
-                | Opcode::ExtractResult
-                | Opcode::AddrOfSlot
-                | Opcode::AddrOfGlobal => {}
-                _ => n += 1,
-            }
-        }
-    }
-    n
+/// Counts substantive IR instructions for ThinLTO import budgeting (see [`crate::lto_import_cost`]).
+fn count_import_insts(src_ir: &Module, func: &Function, cold_syms: &FxHashSet<&str>) -> usize {
+    crate::lto_import_cost::count_import_insts(src_ir, func, cold_syms)
 }
 
 /// Verifies that `sdid` (and any transitive `DataReloc` targets inside private `Rodata`,

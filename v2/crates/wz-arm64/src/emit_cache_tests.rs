@@ -370,3 +370,118 @@ fn preserves_caches_across_single_pred_fallthrough_and_clears_on_merge_or_invoke
         "Invoke normal edge must clear sp_reload_cache: {ws_i:#x?}"
     );
 }
+
+#[test]
+fn ldp_pairing_rejects_prior_narrow_store_hazard_in_same_and_pred_block() {
+    let layout = FrameLayout {
+        os: Os::MacOs,
+        frameless: true,
+        locals_size: 0,
+        spill_base: 0,
+        ..FrameLayout::default()
+    };
+    let push_mem = |vc: &mut VCode, load: bool, off: i64, rt: PReg, rn: PReg, ops_alloc: &mut Vec<PReg>, inst_op_start: &mut Vec<u32>| {
+        let s = vc.ops.len() as u32;
+        let vt = vc.new_vreg(RegClass::Gpr64);
+        let vn = vc.new_vreg(RegClass::Gpr64);
+        if load {
+            vc.ops.push(Operand::Def(vt, Constraint::Fixed(rt)));
+        } else {
+            vc.ops.push(Operand::Use(vt, Constraint::Fixed(rt)));
+        }
+        vc.ops.push(Operand::Use(vn, Constraint::Fixed(rn)));
+        ops_alloc.push(rt);
+        ops_alloc.push(rn);
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Mem {
+                load,
+                op: MemOp::Int(if load { LdStOp::LdrX } else { LdStOp::StrX }),
+                base: MBase::Reg,
+                off,
+                volatile: false,
+                zero: false,
+            },
+            ops_start: s,
+            ops_len: 2,
+            is_call: false,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+            move_src: crate::vcode::VInst::NO_MOVE,
+            ir_inst: None,
+        });
+        inst_op_start.push(ops_alloc.len() as u32);
+    };
+
+    // Case 1: `str x9, [x21, #16]; b b1` in pred `b0`, then `ldr x1, [x21, #8]; ldr x20, [x21, #16]`
+    // in `b1` MUST NOT pair into `ldp x1, x20, [x21, #8]` (partial store-forwarding stall).
+    let mut vc = VCode::default();
+    let mut allocs = Vec::new();
+    let mut ios = vec![0u32];
+    push_mem(&mut vc, false, 16, px(9), px(21), &mut allocs, &mut ios);
+    vc.insts.push(crate::vcode::VInst {
+        kind: MKind::Jump { target: 1 },
+        ops_start: vc.ops.len() as u32,
+        ops_len: 0,
+        is_call: false,
+        move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
+        ir_inst: None,
+    });
+    ios.push(allocs.len() as u32);
+    push_mem(&mut vc, true, 8, px(1), px(21), &mut allocs, &mut ios);
+    push_mem(&mut vc, true, 16, px(20), px(21), &mut allocs, &mut ios);
+    vc.blocks.push(crate::vcode::VBlock {
+        start: 0,
+        end: 2,
+        succs: vec![wz_regalloc::Block(1)],
+        preds: vec![],
+        ..crate::vcode::VBlock::default()
+    });
+    vc.blocks.push(crate::vcode::VBlock {
+        start: 2,
+        end: 4,
+        succs: vec![],
+        preds: vec![wz_regalloc::Block(0)],
+        ..crate::vcode::VBlock::default()
+    });
+    let alloc = AllocOutput {
+        inst_op_start: ios,
+        allocs,
+        ..AllocOutput::default()
+    };
+    let mut pi = PostIndexPlan {
+        post_index: vec![None; vc.insts.len()],
+        skip_inst: vec![false; vc.insts.len()],
+    };
+    let paired = compute_ldp_stp_pairing(&vc, &alloc, &layout, &mut pi);
+    assert!(
+        paired[2].is_none() && !pi.skip_inst[3],
+        "pred-block narrow store [x21+16] must block ldp [x21+8..24]"
+    );
+
+    // Case 2: Non-overlapping prior store `str x9, [x21, #32]` still allows `ldp [x21+8..24]`.
+    let mut vc2 = VCode::default();
+    let mut allocs2 = Vec::new();
+    let mut ios2 = vec![0u32];
+    push_mem(&mut vc2, false, 32, px(9), px(21), &mut allocs2, &mut ios2);
+    push_mem(&mut vc2, true, 8, px(1), px(21), &mut allocs2, &mut ios2);
+    push_mem(&mut vc2, true, 16, px(20), px(21), &mut allocs2, &mut ios2);
+    vc2.blocks.push(crate::vcode::VBlock {
+        start: 0,
+        end: 3,
+        ..crate::vcode::VBlock::default()
+    });
+    let alloc2 = AllocOutput {
+        inst_op_start: ios2,
+        allocs: allocs2,
+        ..AllocOutput::default()
+    };
+    let mut pi2 = PostIndexPlan {
+        post_index: vec![None; vc2.insts.len()],
+        skip_inst: vec![false; vc2.insts.len()],
+    };
+    let paired2 = compute_ldp_stp_pairing(&vc2, &alloc2, &layout, &mut pi2);
+    assert!(
+        paired2[1].is_some() && pi2.skip_inst[2],
+        "disjoint prior store [x21+32] must still allow ldp [x21+8..24]"
+    );
+}

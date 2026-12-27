@@ -130,7 +130,7 @@ pub enum SymAccess {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum BranchKind {
+pub(super) enum BranchKind {
     B,
     Bl,
     BCond(Cond),
@@ -192,7 +192,7 @@ fn in_range(disp: i64, bits: u32) -> bool {
 }
 
 #[derive(Clone, Debug)]
-enum Item {
+pub(super) enum Item {
     Word(u32),
     /// Non-fusible instruction word (volatile loads/stores, inline asm): emits identically
     /// to `Word`, but is never combined by `peephole_pair_ldst`.
@@ -307,7 +307,7 @@ impl AsmScratch {
 /// Per-function AArch64 assembler.
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
     labels: u32,
     bound: Vec<bool>,
     entries: Vec<PoolEntry>,
@@ -316,9 +316,9 @@ pub struct Assembler {
     pending_since: u32,
     pending_bytes: u32,
     nominal: u32,
-    align: u32,
+    pub(super) align: u32,
     pool_islands: usize,
-    debug_anchors: Vec<(u32, u32)>,
+    pub(super) debug_anchors: Vec<(u32, u32)>,
     pin_emits: bool,
 }
 
@@ -1165,6 +1165,7 @@ impl Assembler {
                 && i + 1 < n
                 && let (Item::Word(w1), Item::Word(w2)) = (&self.items[i], &self.items[i + 1])
                 && let Some(fused) = try_pair_ldst(*w1, *w2)
+                && !has_narrow_store_hazard(&self.items, i, *w1, *w2)
             {
                 first_fuse = Some((i, fused));
                 break;
@@ -1176,50 +1177,29 @@ impl Assembler {
         };
 
         let mut da_read = self.debug_anchors.partition_point(|a| (a.0 as usize) < first_i);
-        let mut da_write = da_read;
-        let mut write_idx = first_i;
-        let mut read_idx = first_i;
+        let (mut da_write, mut write_idx, mut read_idx) = (da_read, first_i, first_i);
 
-        // First fused pair at `first_i`, `first_i + 1`.
-        drain_anchors_to(
-            &mut self.debug_anchors,
-            &mut da_read,
-            &mut da_write,
-            (first_i + 1) as u32,
-            write_idx as u32,
-        );
+        drain_anchors_to(&mut self.debug_anchors, &mut da_read, &mut da_write, (first_i + 1) as u32, write_idx as u32);
         self.items[write_idx] = Item::Word(first_word);
         write_idx += 1;
         read_idx += 2;
 
         while read_idx < n {
             let fused_opt = if read_idx + 1 < n
-                && let (Item::Word(w1), Item::Word(w2)) =
-                    (&self.items[read_idx], &self.items[read_idx + 1])
+                && let (Item::Word(w1), Item::Word(w2)) = (&self.items[read_idx], &self.items[read_idx + 1])
+                && !has_narrow_store_hazard(&self.items, write_idx, *w1, *w2)
             {
                 try_pair_ldst(*w1, *w2)
             } else {
                 None
             };
             if let Some(fused) = fused_opt {
-                drain_anchors_to(
-                    &mut self.debug_anchors,
-                    &mut da_read,
-                    &mut da_write,
-                    (read_idx + 1) as u32,
-                    write_idx as u32,
-                );
+                drain_anchors_to(&mut self.debug_anchors, &mut da_read, &mut da_write, (read_idx + 1) as u32, write_idx as u32);
                 self.items[write_idx] = Item::Word(fused);
                 write_idx += 1;
                 read_idx += 2;
             } else {
-                drain_anchors_to(
-                    &mut self.debug_anchors,
-                    &mut da_read,
-                    &mut da_write,
-                    read_idx as u32,
-                    write_idx as u32,
-                );
+                drain_anchors_to(&mut self.debug_anchors, &mut da_read, &mut da_write, read_idx as u32, write_idx as u32);
                 if write_idx != read_idx {
                     self.items.swap(write_idx, read_idx);
                 }
@@ -1227,13 +1207,7 @@ impl Assembler {
                 read_idx += 1;
             }
         }
-        drain_anchors_to(
-            &mut self.debug_anchors,
-            &mut da_read,
-            &mut da_write,
-            u32::MAX,
-            write_idx as u32,
-        );
+        drain_anchors_to(&mut self.debug_anchors, &mut da_read, &mut da_write, u32::MAX, write_idx as u32);
         self.debug_anchors.truncate(da_write);
         self.items.truncate(write_idx);
     }
@@ -3327,18 +3301,22 @@ impl Assembler {
             return;
         }
         let lbl_idx = build_label_target_idx(&self.items, self.labels as usize);
+        let mut targeted = vec![false; self.labels as usize];
+        for it in &self.items {
+            match it {
+                Item::Branch { target, .. } | Item::Adr { target, .. } => if let Some(s) = targeted.get_mut(target.0 as usize) { *s = true; },
+                Item::JumpTable { base, targets } => {
+                    if let Some(s) = targeted.get_mut(base.0 as usize) { *s = true; }
+                    for t in targets { if let Some(s) = targeted.get_mut(t.0 as usize) { *s = true; } }
+                }
+                _ => {}
+            }
+        }
         let has_anchors = !self.debug_anchors.is_empty();
         let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
         let mut new_items: Vec<Item> = Vec::with_capacity(n);
-        let mut bool_mask = 0u32;
-        let mut byte_mask = 0u32;
-        let mut zext32_mask = 0u32;
-        let mut zext_fp_s_mask = 0u32;
-        let mut zext_fp_d_mask = 0u32;
-        let mut last_word_src: Option<usize> = None;
-        let mut last_cmp_word: Option<u32> = None;
-        let mut i = 0usize;
-        let mut changed = false;
+        let (mut bool_mask, mut byte_mask, mut zext32_mask, mut zext_fp_s_mask, mut zext_fp_d_mask) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut last_word_src, mut last_cmp_word, mut i, mut changed): (Option<usize>, Option<u32>, usize, bool) = (None, None, 0, false);
 
         let update_fp_zext_masks = |w: u32, zext_s: &mut u32, zext_d: &mut u32| {
             let rd = (w & 0x1F) as usize;
@@ -4018,18 +3996,12 @@ impl Assembler {
                 }
                 last_cmp_word = None;
             } else {
-                bool_mask = 0;
-                byte_mask = 0;
-                zext32_mask = 0;
-                zext_fp_s_mask = 0;
-                zext_fp_d_mask = 0;
-                if !matches!(
+                (bool_mask, byte_mask, zext32_mask, zext_fp_s_mask, zext_fp_d_mask) = (0, 0, 0, 0, 0);
+                let keep_cmp = matches!(
                     self.items[i],
-                    Item::Branch {
-                        kind: BranchKind::BCond(_),
-                        ..
-                    }
-                ) {
+                    Item::Branch { kind: BranchKind::BCond(_) | BranchKind::Cbz { .. } | BranchKind::Tbz { .. }, .. }
+                ) || matches!(self.items[i], Item::Bind(l) if !targeted.get(l.0 as usize).copied().unwrap_or(true));
+                if !keep_cmp {
                     last_cmp_word = None;
                 }
             }
@@ -4451,8 +4423,7 @@ impl Assembler {
             return;
         }
         // Zero-allocation fast pre-scan: exit immediately when no edit is possible.
-        let mut byte_off = 0usize;
-        let mut prev_byte_off = 0usize;
+        let (mut byte_off, mut prev_byte_off, mut prev_i) = (0usize, 0usize, 0usize);
         let mut prev_word: Option<u32> = None;
         let mut first_edit: Option<usize> = None;
         for (i, item) in self.items.iter().enumerate() {
@@ -4463,12 +4434,16 @@ impl Assembler {
                             .is_some_and(|t| prev_word.is_some_and(|p| writes_zero_ext_32(p, t))));
                 let fuse = !drop
                     && prev_byte_off >= min_byte_offset
-                    && prev_word.is_some_and(|p| try_pair_ldst(p, w).is_some());
+                    && prev_word.is_some_and(|p| {
+                        try_pair_ldst(p, w).is_some()
+                            && !has_narrow_store_hazard(&self.items, prev_i, p, w)
+                    });
                 if drop || fuse {
                     first_edit = Some(i);
                     break;
                 }
                 prev_byte_off = byte_off;
+                prev_i = i;
                 prev_word = Some(w);
             } else {
                 prev_word = None;
@@ -4480,9 +4455,7 @@ impl Assembler {
         };
 
         let mut da_read = self.debug_anchors.partition_point(|a| (a.0 as usize) < first_i);
-        let mut da_write = da_read;
-        let mut write_idx = first_i;
-        let mut out_byte_off = byte_off;
+        let (mut da_write, mut write_idx, mut out_byte_off) = (da_read, first_i, byte_off);
 
         for read_idx in first_i..n {
             if let Item::Word(w) = self.items[read_idx] {
@@ -4491,18 +4464,13 @@ impl Assembler {
                         || is_mov_w_self(w)
                             .is_some_and(|t| prev_word.is_some_and(|p| writes_zero_ext_32(p, t))))
                 {
-                    drain_anchors_to(
-                        &mut self.debug_anchors,
-                        &mut da_read,
-                        &mut da_write,
-                        read_idx as u32,
-                        write_idx as u32,
-                    );
+                    drain_anchors_to(&mut self.debug_anchors, &mut da_read, &mut da_write, read_idx as u32, write_idx as u32);
                     continue;
                 }
                 if prev_byte_off >= min_byte_offset
                     && let Some(p) = prev_word
                     && let Some(fused) = try_pair_ldst(p, w)
+                    && !has_narrow_store_hazard(&self.items, write_idx - 1, p, w)
                 {
                     let target_idx = (write_idx - 1) as u32;
                     // Clamp any anchor previously mapped to `write_idx` (from dropped item(s)
@@ -4750,15 +4718,15 @@ impl Assembler {
     }
 }
 
-const RET_WORD: u32 = 0xD65F_03C0;
+pub(super) const RET_WORD: u32 = 0xD65F_03C0;
 
 #[inline]
-fn is_brk_word(w: u32) -> bool {
+pub(super) fn is_brk_word(w: u32) -> bool {
     (w & 0xFFE0_001F) == 0xD420_0000
 }
 
 #[inline]
-fn is_udf_word(w: u32) -> bool {
+pub(super) fn is_udf_word(w: u32) -> bool {
     (w & 0xFFFF_0000) == 0
 }
 
@@ -4799,14 +4767,14 @@ fn word_writes_nzcv(w: u32) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RegEffect {
+pub(super) enum RegEffect {
     None,
     Read,
     Kill,
     Unknown,
 }
 
-fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
+pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
     if w == 0xD503_201F {
         return RegEffect::None;
     }
@@ -5023,7 +4991,7 @@ fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
     RegEffect::Unknown
 }
 
-fn flags_dead_at(items: &[Item], start: usize, max_steps: usize) -> bool {
+pub(super) fn flags_dead_at(items: &[Item], start: usize, max_steps: usize) -> bool {
     let mut i = start;
     let mut steps = 0usize;
     while i < items.len() && steps < max_steps {
@@ -5062,7 +5030,7 @@ fn flags_dead_at(items: &[Item], start: usize, max_steps: usize) -> bool {
     i >= items.len()
 }
 
-fn reg_dead_at(items: &[Item], start: usize, r: usize, max_steps: usize) -> bool {
+pub(super) fn reg_dead_at(items: &[Item], start: usize, r: usize, max_steps: usize) -> bool {
     let mut i = start;
     let mut steps = 0usize;
     while i < items.len() && steps < max_steps {
@@ -5320,7 +5288,7 @@ fn written_gpr_mask_for_cse(w: u32) -> u32 {
 }
 
 #[inline]
-fn drain_anchors_to(
+pub(super) fn drain_anchors_to(
     anchors: &mut [(u32, u32)],
     da_read: &mut usize,
     da_write: &mut usize,
@@ -5428,6 +5396,41 @@ fn decode_ldst(w: u32) -> Option<(LdStKind, u8, u8, i32)> {
         0x3c80_0000 => Some((LdStKind::StrQ, rt, rn, imm9)),
         _ => None,
     }
+}
+
+/// Prevents pairing two adjacent `ldr`s into `ldp` right after a narrower `str` to either
+/// half of `[base + off, base + off + 2*sz)`, avoiding ~12-cycle partial store-forwarding stalls.
+#[inline]
+fn has_narrow_store_hazard(items: &[Item], end_idx: usize, w1: u32, w2: u32) -> bool {
+    let (Some((k1, _, rn, off1)), Some((_, _, _, off2))) = (decode_ldst(w1), decode_ldst(w2)) else { return false; };
+    let step = match k1 {
+        LdStKind::LdrW | LdStKind::LdrS => 4i32,
+        LdStKind::LdrX | LdStKind::LdrD => 8i32,
+        LdStKind::LdrQ => 16i32,
+        _ => return false,
+    };
+    let (lo, hi) = (off1.min(off2), off1.min(off2) + step * 2);
+    let (mut idx, mut seen) = (end_idx, 0usize);
+    while idx > 0 && seen < 32 {
+        idx -= 1;
+        match items[idx] {
+            Item::Bind(_) => continue,
+            Item::Word(ws) => {
+                seen += 1;
+                if let Some((sk, _, srn, soff)) = decode_ldst(ws) && srn == rn
+                    && let Some(ssz) = match sk {
+                        LdStKind::StrB => Some(1i32), LdStKind::StrW | LdStKind::StrS => Some(4i32),
+                        LdStKind::StrX | LdStKind::StrD => Some(8i32), LdStKind::StrQ => Some(16i32),
+                        _ => None,
+                    }
+                    && soff < hi && soff + ssz > lo
+                { return true; }
+                if rn < 31 && ((written_gpr_mask_for_cse(ws) >> rn) & 1) != 0 { break; }
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 #[inline]
@@ -7016,33 +7019,29 @@ mod debug_anchor_tests {
         assert_eq!(ws_b[0], encode(&A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x0, 1).unwrap()));
         assert_eq!(ws_b[2], encode(&A64Inst::logic_imm(LogicImmOp::Ands, Size::W, x9, x0, 1).unwrap()));
 
-        // 3. Duplicate consecutive `cmp` across `b.cond`: drop second; keep across `Bind` or write.
+        // 3. Duplicate consecutive `cmp` across `b.cond` and untargeted fallthrough `Bind`:
+        //    drop duplicates; keep across a targeted `Bind` or register write.
         let mut c = Assembler::new();
         let l_out = c.new_label();
-        let l_mid = c.new_label();
+        let l_ft = c.new_label();
+        let l_tgt = c.new_label();
         c.emit(A64Inst::cmp(Size::X, x0, x1));
         c.b_cond(Cond::Lo, l_out);
         c.emit(A64Inst::cmp(Size::X, x0, x1)); // drop
-        c.b_cond(Cond::Hi, l_out);
-        c.bind(l_mid);
-        c.emit(A64Inst::cmp(Size::X, x0, x1)); // keep (after Bind)
+        c.b_cond(Cond::Hi, l_tgt);
+        c.bind(l_ft); // untargeted fallthrough
+        c.emit(A64Inst::cmp(Size::X, x0, x1)); // drop across untargeted Bind
         c.b_cond(Cond::Eq, l_out);
+        c.bind(l_tgt); // targeted by b.hi
+        c.emit(A64Inst::cmp(Size::X, x0, x1)); // keep (after targeted Bind)
         c.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
         c.emit(A64Inst::cmp(Size::X, x0, x1)); // keep (after write to x0)
         c.bind(l_out);
         c.emit(A64Inst::ret());
         c.peephole_size_and_bool_cleanup();
-        let ws_c: Vec<u32> = c
-            .finish()
-            .unwrap()
-            .code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
+        let ws_c: Vec<u32> = c.finish().unwrap().code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let cmp_w = encode(&A64Inst::cmp(Size::X, x0, x1));
-        assert_eq!(ws_c.len(), 8, "expected exactly 1 duplicate cmp dropped: {ws_c:#x?}");
+        assert_eq!(ws_c.len(), 8, "expected 2 duplicate cmps dropped: {ws_c:#x?}");
         assert_eq!(ws_c.iter().filter(|&&w| w == cmp_w).count(), 3);
     }
 

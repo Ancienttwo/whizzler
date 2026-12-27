@@ -655,7 +655,7 @@ impl FunctionPass for GvnPass {
 
                     // Inherit memory forwarding state from immediate dominator when `idom` is the
                     // sole CFG predecessor, intersect predecessor exit states at small acyclic
-                    // merge blocks (`2 <= preds.len() <= 4`), or preserve non-backedge
+                    // merge blocks (`2 <= preds.len() <= 8`), or preserve non-backedge
                     // preheader memory state across pure read-only single-entry loop headers.
                     // Move out of `mem_states[p]` on its final consumer to avoid cloning/retaining.
                     let preds = cfg_info.preds(bb);
@@ -667,7 +667,7 @@ impl FunctionPass for GvnPass {
                                 *single_pred,
                             )
                         }
-                        _ if (2..=4).contains(&preds.len())
+                        _ if (2..=8).contains(&preds.len())
                             && preds.iter().all(|&p| !dom.dominates(bb, p)) =>
                         {
                             intersect_pred_mem_states(
@@ -737,27 +737,25 @@ impl FunctionPass for GvnPass {
 
                     let mut outgoing_branch: Option<(ValueId, BlockId, BlockId)> = None;
                     let mut outgoing_switch: Option<(ValueId, TypeId, BlockId, u16)> = None;
-
+                    let mut seen_phis = Vec::new();
                     let mut next_inst = func.blocks[bb.index()].first_inst;
                     while next_inst.is_valid() {
                         let inst_id = next_inst;
                         next_inst = func.inst_links[inst_id.index()].next;
                         let inst = func.insts[inst_id.index()];
 
-                        // 1. Fold trivial Phi nodes whose resolved incomings agree on one dominating value
-                        //    (including edge-implied equalities such as `phi [n==0: 0], [else: n] -> n`).
+                        // 1. Fold trivial or duplicate same-block Phi nodes.
                         if inst.op == Opcode::Phi {
                             if let Some(unique) = trivial_phi_value(
-                                func,
-                                cfg_info,
-                                dom,
-                                bb,
-                                &inst,
-                                replacements,
-                                expr_table,
+                                func, cfg_info, dom, bb, &inst, replacements, expr_table,
                             ) && inst.result.is_valid()
                             {
                                 replacements[inst.result.index()] = Some(unique);
+                                dead_insts.push(inst_id);
+                            } else if let Some(dup) = super::gvn_loop_mem::dedup_identical_phi(
+                                func, &inst, replacements, &mut seen_phis,
+                            ) {
+                                replacements[inst.result.index()] = Some(dup);
                                 dead_insts.push(inst_id);
                             } else if !known_consts.is_empty() {
                                 func.for_each_phi_incoming(&inst, |inc_pred, raw_v| {
@@ -1435,7 +1433,7 @@ impl FunctionPass for GvnPass {
                         for &s in cfg_info.succs(bb) {
                             let sp = cfg_info.preds(s);
                             if sp.iter().all(|&p| !dom.dominates(s, p)) {
-                                if (2..=4).contains(&sp.len()) {
+                                if (2..=8).contains(&sp.len()) {
                                     consumers += 1;
                                 }
                             } else if !dom.dominates(s, bb)

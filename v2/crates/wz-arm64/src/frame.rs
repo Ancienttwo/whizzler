@@ -168,7 +168,7 @@ impl FrameLayout {
             .collect();
         let eff_align = |idx: usize| -> u32 {
             let o = &l.frame_objs[idx];
-            if o.size >= 32 {
+            if o.size >= 16 {
                 o.align.max(16)
             } else {
                 o.align.max(1)
@@ -257,13 +257,16 @@ impl FrameLayout {
             && self.realign == 0
     }
 
-    /// Whether the epilogue can pop callee-saved pairs directly with `[sp], #16`
-    /// and omit `mov sp, x29` on non-Windows targets (requires `csr_size > 0`,
-    /// no locals, and no dynamic realignment so `sp == fp - csr_size` already holds).
+    /// Whether the epilogue can pop a single callee-saved pair directly with `[sp], #16`
+    /// and omit `mov sp, x29` on non-Windows targets (requires `csr_size == 16`, no locals,
+    /// and no dynamic realignment). Larger CSR sets (`csr_size >= 32`) use parallel
+    /// `[x29, #-off]` restores plus a single `add sp` to avoid chaining 3+ dependent
+    /// post-indexed `sp` updates before `ret`.
     pub fn can_pop_csr_via_sp_post_index(&self) -> bool {
         self.os != Os::Windows
             && !self.frameless
             && self.csr_size > 0
+            && self.csr_size <= 16
             && self.locals_size == 0
             && self.realign == 0
     }
@@ -278,7 +281,7 @@ impl FrameLayout {
             && !self.frameless
             && self.realign == 0
             && !self.needs_probe()
-            && self.locals_size > 0
+            && (self.locals_size > 0 || self.csr_size > 0)
             && self.locals_size.is_multiple_of(8)
             && self.csr_size.is_multiple_of(8)
             && self.locals_size.saturating_add(u64::from(self.csr_size)) <= 496
@@ -536,5 +539,87 @@ mod tests {
         // Sorted descending alignment: obj3@0 (16B), obj1@16 (8B), obj2@24 (2B), obj0@26 (1B).
         assert_eq!(layout.obj_offsets, vec![26, 16, 24, 0, 0]);
         assert_eq!(layout.locals_size, 32, "descending-align packing must fit in 32B (vs 48B raw)");
+    }
+
+    #[test]
+    fn multi_csr_zero_local_epilogue_uses_parallel_restore_and_aligns_16b_buffers() {
+        use crate::isel::FrameObj;
+
+        let mut vc = VCode::default();
+        vc.insts.push(VInst {
+            kind: MKind::FrameAddr { obj: 0, addend: 0 },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
+            ir_inst: None,
+        });
+        vc.insts.push(VInst {
+            kind: MKind::FrameAddr { obj: 1, addend: 0 },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
+            ir_inst: None,
+        });
+        vc.blocks.push(VBlock {
+            start: 0,
+            end: 2,
+            ..VBlock::default()
+        });
+        let lowered_buf = Lowered {
+            vcode: vc,
+            frame_objs: vec![
+                FrameObj { size: 8, align: 8 },
+                FrameObj { size: 24, align: 1 }, // e.g. zmij::Buffer
+            ],
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: true,
+            has_inline_asm: false,
+            force_fp: false,
+            is_naked: false,
+        };
+        let alloc_empty = AllocOutput {
+            inst_op_start: vec![0, 0, 0],
+            ..AllocOutput::default()
+        };
+        let layout_buf = FrameLayout::compute(&lowered_buf, &alloc_empty, Os::MacOs);
+        assert_eq!(layout_buf.obj_offsets[1] % 16, 0, "24B buffer must be 16-byte aligned");
+
+        let lowered_zero_locals = Lowered {
+            vcode: VCode::default(),
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: true,
+            has_inline_asm: false,
+            force_fp: false,
+            is_naked: false,
+        };
+        let mut one_pair = PRegSet::empty();
+        one_pair.insert(px(19));
+        let layout_one = FrameLayout::compute(
+            &lowered_zero_locals,
+            &AllocOutput { clobbered_callee_saved: one_pair, ..AllocOutput::default() },
+            Os::MacOs,
+        );
+        assert!(layout_one.can_pop_csr_via_sp_post_index());
+
+        let mut two_pairs = one_pair;
+        two_pairs.insert(px(21));
+        let layout_two = FrameLayout::compute(
+            &lowered_zero_locals,
+            &AllocOutput { clobbered_callee_saved: two_pairs, ..AllocOutput::default() },
+            Os::MacOs,
+        );
+        assert!(!layout_two.can_pop_csr_via_sp_post_index());
+        assert!(layout_two.can_restore_fp_via_sp_offset());
     }
 }

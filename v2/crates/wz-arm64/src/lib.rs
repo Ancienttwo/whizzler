@@ -19,7 +19,7 @@
 
 pub mod abi;
 pub mod cfg;
-mod emit;
+mod emit; mod emit_copy_small;
 pub mod enc;
 pub mod frame;
 pub mod global_asm;
