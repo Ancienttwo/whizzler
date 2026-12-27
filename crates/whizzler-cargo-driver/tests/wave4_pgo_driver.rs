@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use whizzler_conductor::chores::pgo_cmd::canonical_workspace_key;
 use whizzler_conductor::envplan::child::ConductorEnv;
 use whizzler_conductor::envplan::names;
 use whizzler_conductor::rustcwrap::UnitJob;
@@ -273,7 +274,7 @@ fn cli_pgo_record_merges_multiple_shards_and_stores_in_depot() {
     );
     let depot = Depot::at(&store);
     let latest = depot
-        .latest_pgo(ws.to_str().unwrap(), "aarch64-apple-darwin")
+        .latest_pgo(&canonical_workspace_key(&ws), "aarch64-apple-darwin")
         .expect("merged profile stored in depot");
     assert_eq!(latest.kind, WzPgoKind::Instr);
     let merged = depot.read_pgo(&latest.digest).unwrap();
@@ -290,7 +291,7 @@ fn proc_macros_build_scripts_and_debug_builds_are_hard_excluded_from_pgo_env_and
     claim_root_dir(&store).unwrap();
     let depot = Depot::at(&store);
     let prof = make_instr_profile("aarch64-apple-darwin", "hot_core", 5000);
-    let entry = depot.write_pgo(ws.to_str().unwrap(), "aarch64-apple-darwin", &prof).unwrap();
+    let entry = depot.write_pgo(&canonical_workspace_key(&ws), "aarch64-apple-darwin", &prof).unwrap();
     let handoff = make_handoff(&store, &ws);
 
     let pgo_envs = [
@@ -416,7 +417,9 @@ fn release_auto_apply_resolves_depot_profile_rewrites_env_and_folds_profile_sha(
     // Once a profile is stored in the depot, `WHIZZLER_PGO=auto` resolves to `Use`,
     // rewrites child env to `WHIZZLER_PGO=use` + `WHIZZLER_PGO_PROFILE=<path>`, and folds `pgo-profile-sha`.
     let prof1 = make_instr_profile("aarch64-apple-darwin", "hot_fn", 1000);
-    let entry1 = depot.write_pgo(ws.to_str().unwrap(), "aarch64-apple-darwin", &prof1).unwrap();
+    // Keep the OS path in the handoff, but index profiles as the CLI does, including on Windows.
+    let ws_key = canonical_workspace_key(&ws);
+    let entry1 = depot.write_pgo(&ws_key, "aarch64-apple-darwin", &prof1).unwrap();
     let plan1 = resolve_unit_pgo(&handoff, &rel, &place, &base_auto, &ws).unwrap();
     assert_eq!(
         plan1,
@@ -451,7 +454,7 @@ fn release_auto_apply_resolves_depot_profile_rewrites_env_and_folds_profile_sha(
 
     // Updating the depot with a new profile changes `pgo-profile-sha` and invalidates the old key.
     let prof2 = make_instr_profile("aarch64-apple-darwin", "hot_fn", 99_999);
-    let entry2 = depot.write_pgo(ws.to_str().unwrap(), "aarch64-apple-darwin", &prof2).unwrap();
+    let entry2 = depot.write_pgo(&ws_key, "aarch64-apple-darwin", &prof2).unwrap();
     assert_ne!(entry1.digest, entry2.digest);
     let key_auto_2 = build_key(&handoff, &rel, &base_auto, &ws);
     assert_ne!(key_auto_2, key_auto_1, "new profile digest must produce a distinct cache key");

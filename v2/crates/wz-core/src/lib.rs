@@ -11,6 +11,7 @@ pub mod abi;
 pub mod delta_verify;
 pub mod emit;
 pub mod lto;
+mod lto_import_cost;
 pub mod module;
 pub mod pre_lto;
 pub mod rmeta_slice;

@@ -404,7 +404,7 @@ impl Lower<'_> {
     /// (`[base, idx{, lsl #k}]` or `[base, w_idx, {u,s}xtw{#k}]`).
     /// Cross-block folding is allowed when `ptr` has only scalar `Load`/`Store` address uses so
     /// backend DCE can eliminate the address and shift/mul instructions.
-    fn try_reg_offset_addr(
+    pub(super) fn try_reg_offset_addr(
         &mut self,
         mut ptr: ValueId,
         access_bytes: u32,
@@ -501,7 +501,7 @@ impl Lower<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_reg_offset_mem(
+    pub(super) fn emit_reg_offset_mem(
         &mut self,
         load: bool,
         op: MemOp,
@@ -575,6 +575,7 @@ impl Lower<'_> {
     }
 
     pub(crate) fn lower_load(&mut self, ptr: ValueId, res: ValueId, volatile: bool) -> Result<(), CodegenError> {
+        if self.try_lower_vec_load(ptr, res, volatile)? { return Ok(()); }
         let ty = self.ty(res);
         if ty == TypeId::I128 {
             let addr = self.addr_of(ptr)?;
@@ -1046,24 +1047,22 @@ impl Lower<'_> {
             );
             return Ok(());
         }
-        let d = self.reg(dst)?;
-        let s = self.reg(src)?;
-        let l = self.reg(len)?;
-        let sym = self.mi.helper(if overlap { HelperId::Memmove } else { HelperId::Memcpy });
         let is_cold = self.cfg.blocks[self.cur as usize].cold;
+        if !overlap && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() && self.try_lower_copy_small(dst, src, len)? { return Ok(()); }
+        let (d, s, l) = (self.reg(dst)?, self.reg(src)?, self.reg(len)?);
+        let sym = self.mi.helper(if overlap { HelperId::Memmove } else { HelperId::Memcpy });
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let aggressive = self.opt_level == wz_target::OptLevel::Aggressive
             && !self.f.meta.opt_level.optimize_for_size()
             && self.f.meta.opt_level.is_optimized();
-        if !overlap && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() {
+        let allow_dyn_move = overlap && (in_loop || (aggressive && self.f.insts.len() <= 2400));
+        if (!overlap || allow_dyn_move) && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() {
             let args = self.dedup_fixed(vec![(d, px(0)), (s, px(1)), (l, px(2))]);
             let mut o = OpList::default();
-            for (v, p) in args {
-                o.raw(use_fixed(v, p));
-            }
+            for (v, p) in args { o.raw(use_fixed(v, p)); }
             o.clobbers = Some(self.call_clobber_set());
-            let src_is_slot = self.def_inst(src).is_some_and(|d| d.op == Opcode::AddrOfSlot || (d.op == Opcode::PtrOffset && self.f.inst_raw_operands(d).first().and_then(|&w| self.def_inst(ValueId::new(w))).is_some_and(|b| b.op == Opcode::AddrOfSlot)));
-            let inline_fast = in_loop || (aggressive && self.dyn_memcpy_count == 1 && (self.f.insts.len() <= 120 || (src_is_slot && self.f.insts.len() <= 450)));
+            let src_is_slot = { let (mut cur, mut ok) = (src, false); for _ in 0..4 { let Some(di) = self.def_inst(cur) else { break; }; match di.op { Opcode::AddrOfSlot => { ok = true; break; } Opcode::PtrOffset | Opcode::Bitcast => { let Some(&w) = self.f.inst_raw_operands(di).first() else { break; }; cur = ValueId::new(w); } Opcode::Select => { let ops = self.f.inst_raw_operands(di); if ops.len() >= 3 { cur = ValueId::new(ops[1]); } else { break; } } Opcode::Phi => { let ops = self.f.inst_raw_operands(di); if let Some(v) = ops.as_chunks::<2>().0.iter().map(|p| ValueId::new(p[1])).find(|&v| v != cur) { cur = v; } else { break; } } _ => break, } } ok };
+            let inline_fast = in_loop || overlap || (aggressive && ((self.dyn_memcpy_count == 1 && self.f.insts.len() <= 120) || (src_is_slot && self.f.insts.len() <= 4000) || (self.dyn_memcpy_count <= 8 && self.f.insts.len() <= 4000 && self.cfg.blocks.iter().any(|b| b.loop_depth > 0))));
             self.emit(MKind::InlineCopyDyn { sym, inline_fast }, o);
             return Ok(());
         }
@@ -1115,7 +1114,8 @@ impl Lower<'_> {
             return Ok(());
         }
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
-        if opt_speed && !is_cold && in_loop {
+        let aggressive = self.opt_level == wz_target::OptLevel::Aggressive && !self.f.meta.opt_level.optimize_for_size() && self.f.meta.opt_level.is_optimized();
+        if opt_speed && !is_cold && (in_loop || (aggressive && const_byte.is_some() && self.f.insts.len() <= 500)) {
             let d = self.reg(dst)?;
             let l = self.reg(len)?;
             let cur = self.new_g();

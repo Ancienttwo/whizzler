@@ -441,7 +441,7 @@ impl Depot {
             return Ok(receipt(ObjectForm::Squeezed, Duplication::Copied, true));
         }
         // 3. Write a new object.
-        let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(&src_meta);
+        let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(path, &src_meta);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
         if !plugin && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
             return self.ingest_packed(path, expected, size);
@@ -568,7 +568,7 @@ impl Depot {
         }
         let size = src_meta.len();
         let executable = has_exec_bit(&src_meta);
-        let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(&src_meta);
+        let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(path, &src_meta);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
 
         // Packed path: read once, check needles, hash once, reuse or LZ4-pack.
@@ -901,13 +901,14 @@ impl Depot {
 
     /// Memoised `(depot_dev, clone_capability)` so repeated puts avoid re-statting
     /// `<depot>/ed1[/natives]` once the base directory exists.
-    fn depot_dev_and_clone_cap(&self, src_meta: &Metadata) -> (Option<u64>, Option<CloneCapability>) {
+    fn depot_dev_and_clone_cap(&self, src: &Path, src_meta: &Metadata) -> (Option<u64>, Option<CloneCapability>) {
         if clones_switched_off() {
             return (None, Some(CloneCapability::Unsupported));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            let _ = src;
             let Some(depot_dev) = self.cached_depot_dev() else {
                 return (None, Some(CloneCapability::Unsupported));
             };
@@ -918,9 +919,32 @@ impl Depot {
             }
             (Some(depot_dev), self.inner.clone_memo.recall(pair))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
             let _ = src_meta;
+            let Some(depot_dev) = self.cached_depot_dev() else {
+                return (None, Some(CloneCapability::Unsupported));
+            };
+            let Some(src_dev) = crate::fsguard::device_of_nearest(src) else {
+                return (Some(depot_dev), Some(CloneCapability::Unsupported));
+            };
+            let pair = (src_dev, depot_dev);
+            if pair.0 != pair.1 {
+                self.inner.clone_memo.remember(pair, CloneCapability::CrossDevice);
+                return (Some(depot_dev), Some(CloneCapability::CrossDevice));
+            }
+            if let Some(cap) = self.inner.clone_memo.recall(pair) {
+                return (Some(depot_dev), Some(cap));
+            }
+            if crate::fsguard::win_path_supports_block_refcounting(src) == Some(false) {
+                self.inner.clone_memo.remember(pair, CloneCapability::Unsupported);
+                return (Some(depot_dev), Some(CloneCapability::Unsupported));
+            }
+            (Some(depot_dev), None)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (src, src_meta);
             (None, Some(CloneCapability::Unsupported))
         }
     }
@@ -935,13 +959,25 @@ impl Depot {
         staging: &Path,
         depot_dev: Option<u64>,
     ) -> (CloneCapability, bool) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            use std::os::unix::fs::MetadataExt;
             let Some(depot_dev) = depot_dev else {
                 return (CloneCapability::Unsupported, false);
             };
-            let pair = (src_meta.dev(), depot_dev);
+            #[cfg(unix)]
+            let src_dev = {
+                use std::os::unix::fs::MetadataExt;
+                src_meta.dev()
+            };
+            #[cfg(windows)]
+            let src_dev = {
+                let _ = src_meta;
+                match crate::fsguard::device_of_nearest(src) {
+                    Some(dev) => dev,
+                    None => return (CloneCapability::Unsupported, false),
+                }
+            };
+            let pair = (src_dev, depot_dev);
             let mut res = reflink_or_fail(src, staging);
             if let Err(ref e) = res
                 && e.kind() == io::ErrorKind::NotFound
@@ -974,7 +1010,7 @@ impl Depot {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (src, src_meta, staging, depot_dev);
             (CloneCapability::Unsupported, false)
@@ -1055,9 +1091,8 @@ impl Depot {
     /// Lock-free, per-handle cache of `device_id` for `<real_root>/ed1[/natives]`.
     /// Only caches once `symlink_metadata(base)` proves `base` is a real directory
     /// (not a symlink), avoiding symlink-target poisoning and cross-instance staleness.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn cached_depot_dev(&self) -> Option<u64> {
-        use std::os::unix::fs::MetadataExt;
         if let Some(&dev) = self.inner.depot_dev.get() {
             return Some(dev);
         }
@@ -1065,8 +1100,8 @@ impl Depot {
         if let Ok(meta) = std::fs::symlink_metadata(&base)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
+            && let Some(dev) = crate::fsguard::device_of_nearest(&base)
         {
-            let dev = meta.dev();
             let _ = self.inner.depot_dev.set(dev);
             return Some(dev);
         }

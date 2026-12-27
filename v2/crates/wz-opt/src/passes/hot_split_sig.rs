@@ -9,8 +9,103 @@
 //! hot fast-path parsers like `has_next_key` and `has_next_element` stay
 //! zero-frame leaf functions.
 
-use wz_ir::{BlockId, Function, Inst, Opcode, ParamAttrs, ParamKind, Signature, TypeId, ValueId};
+use rustc_hash::FxHashSet;
+use wz_ir::{
+    BlockId, CallTarget, FuncId, Function, Inst, Module, Opcode, ParamAttrs, ParamKind, Signature,
+    TypeId, ValueId,
+};
+use wz_runtime::ContentCache;
 use wz_target::CallingConv;
+
+use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
+
+/// Thresholds `(min_region_insts, min_substantive_insts, min_net_saved)` for cold-region
+/// outlining. Relaxed when outlining a cold tail-return region removes the sole call(s)
+/// from the caller, enabling `TailRecPass` -> sibling `TailCall` -> zero-frame leaf codegen.
+pub(super) const fn cold_region_thresholds(enables_leaf: bool) -> (usize, usize, usize) {
+    if enables_leaf { (4, 3, 1) } else { (8, 6, 6) }
+}
+
+/// Returns `true` iff `bb` is a pure 1-instruction void `Return` block (zero Phis, zero
+/// return operands — the shared return block used by `SRet` visitors like `__FieldVisitor::visit_str`).
+pub(super) fn is_pure_void_return_block(func: &Function, bb: BlockId) -> bool {
+    let b = &func.blocks[bb.index()];
+    b.first_inst.is_valid()
+        && b.first_inst == b.last_inst
+        && func.insts[b.first_inst.index()].op == Opcode::Return
+        && func.insts[b.first_inst.index()].ops_len == 0
+}
+
+/// Returns `true` iff `PreInlineHotSplitPass` should defer splitting `func` until after
+/// cross-CGU `InlinePass` rounds: `func` is a small/medium inlinable `SRet` callee
+/// (`<= 320` live insts) whose `SRet` pointer does NOT already escape into any non-cold
+/// call (so keeping its cold error blocks unsplit avoids creating a `no_inline` cold
+/// helper that would escape the caller's `Result`/`Option` `SRet` slot before SROA).
+pub(crate) fn should_defer_pre_inline_sret(
+    func: &Function,
+    cold_or_noreturn: &FxHashSet<FuncId>,
+) -> bool {
+    let Some(sret_idx) = func.sig.sret_index() else {
+        return false;
+    };
+    if func.meta.no_inline {
+        return false;
+    }
+    let Some(&sret_val) = func.params.get(sret_idx) else {
+        return false;
+    };
+    let mut live_insts = 0usize;
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            live_insts += 1;
+            if live_insts > 560 {
+                return false;
+            }
+            let inst = func.insts[iid.index()];
+            if matches!(
+                inst.op,
+                Opcode::Call | Opcode::TailCall | Opcode::Invoke | Opcode::IndirectCall
+            ) {
+                let is_cold_call = inst.op != Opcode::IndirectCall
+                    && func
+                        .aux_calls
+                        .get(inst.aux as usize)
+                        .is_some_and(|cd| match cd.target {
+                            CallTarget::Direct(cid) => cold_or_noreturn.contains(&cid),
+                            CallTarget::Indirect(_) => false,
+                        });
+                if !is_cold_call && func.inst_raw_operands(&inst).contains(&sret_val.raw()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Pre-inline variant of [`HotFastPathSplitPass`](super::hot_split::HotFastPathSplitPass)
+/// used before cross-CGU `InlinePass` rounds: skips small/medium inlinable `SRet`
+/// callees (`<= 320` insts) so outlining their cold error blocks does not prematurely
+/// escape the caller's `Result`/`Option` `SRet` slot across a `no_inline` boundary
+/// before inlining, SROA, and jump-threading run. Non-inlined `SRet` functions are
+/// still split by the post-inline `HotFastPathSplitPass`.
+pub struct PreInlineHotSplitPass;
+
+impl ModulePass for PreInlineHotSplitPass {
+    fn name(&self) -> &'static str {
+        "pre-inline-hot-split"
+    }
+
+    fn run(
+        &self,
+        module: &mut Module,
+        cfg: &OptPipelineConfig,
+        analyses: &mut AnalysisCache,
+        _wfc6_cache: Option<&ContentCache>,
+    ) -> Result<PreservedAnalyses, String> {
+        super::hot_split::run_hot_split(module, cfg, analyses, true)
+    }
+}
 
 /// Returns `true` iff `merge_bb` reaches a trivial void-`Return` block through
 /// zero or more `LifetimeEnd* + Jump(next)` trampoline blocks (`caller` has no
@@ -298,5 +393,434 @@ mod tests {
             summary.buffer_only_drop_glue.contains(&drop_fid),
             "HeapOptSummary must still recognize TailCall-terminated buffer-only drop_glue"
         );
+    }
+
+    #[test]
+    fn hot_split_does_not_outline_balanced_unannotated_non_loop_branches() {
+        use crate::passes::HotFastPathSplitPass;
+        use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig};
+        use wz_target::OptLevel;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "zmij_like_format",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let (x, is_fixed) = (fb.param(0), fb.param(1));
+            let entry = fb.create_block();
+            let fixed_bb = fb.create_block();
+            let sci_bb = fb.create_block();
+            let merge = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut pre = x;
+            for _ in 0..30 {
+                pre = fb.add(pre, c1);
+            }
+            fb.branch(is_fixed, fixed_bb, sci_bb);
+
+            // Balanced ~60-inst fixed-point arm vs ~35-inst scientific arm (zero cold calls).
+            fb.switch_to_block(fixed_bb);
+            let mut f = pre;
+            for _ in 0..60 {
+                f = fb.add(f, c1);
+            }
+            fb.jump(merge);
+
+            fb.switch_to_block(sci_bb);
+            let mut s = pre;
+            for _ in 0..35 {
+                s = fb.add(s, c1);
+            }
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let (_, res) = fb.phi(TypeId::I64, &[(fixed_bb, f), (sci_bb, s)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        HotFastPathSplitPass
+            .run(&mut module, &cfg, &mut cache, None)
+            .unwrap();
+        assert_eq!(
+            module.functions.len(),
+            1,
+            "balanced non-cold 2-way branch (60 vs 35 insts) must NOT be mis-outlined"
+        );
+    }
+
+    #[test]
+    fn pre_inline_hot_split_defers_small_sret_callee_until_post_inline() {
+        use crate::passes::{HotFastPathSplitPass, PreInlineHotSplitPass};
+        use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig};
+        use wz_target::OptLevel;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let mut cold_meta = FunctionMeta::new(target.features);
+        cold_meta.cold = true;
+        cold_meta.no_inline = true;
+        let cold_err = mb.declare_function_with_meta(
+            "make_cold_err",
+            Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust),
+            cold_meta,
+        );
+        {
+            let mut fb = mb.build_function(cold_err);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (sret, code) = (fb.param(0), fb.param(1));
+            fb.store(sret, code, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut sret_sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        sret_sig.param_attrs = vec![
+            ParamAttrs {
+                kind: ParamKind::SRet,
+                ..ParamAttrs::default()
+            },
+            ParamAttrs::default(),
+            ParamAttrs::default(),
+        ];
+        let callee_fid = mb.declare_function_with_meta(
+            "small_sret_parser_helper",
+            sret_sig,
+            FunctionMeta::new(target.features),
+        );
+        {
+            let mut fb = mb.build_function(callee_fid);
+            let (sret, x, is_err) = (fb.param(0), fb.param(1), fb.param(2));
+            let entry = fb.create_block();
+            let err_bb = fb.create_block();
+            let ok_bb = fb.create_block();
+            let ret_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut v = x;
+            for _ in 0..40 {
+                v = fb.add(v, c1);
+            }
+            fb.branch(is_err, err_bb, ok_bb);
+
+            fb.switch_to_block(err_bb);
+            let mut ev = v;
+            for _ in 0..20 {
+                ev = fb.add(ev, c1);
+            }
+            fb.call(cold_err, &[sret, ev], TypeId::VOID, None, None);
+            fb.jump(ret_bb);
+
+            fb.switch_to_block(ok_bb);
+            fb.store(sret, v, 8);
+            fb.jump(ret_bb);
+
+            fb.switch_to_block(ret_bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let orig = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let mut pre_mod = orig.clone();
+        let mut cache = AnalysisCache::new();
+        PreInlineHotSplitPass
+            .run(&mut pre_mod, &cfg, &mut cache, None)
+            .unwrap();
+        assert_eq!(
+            pre_mod.functions.len(),
+            2,
+            "PreInlineHotSplitPass must defer small inlinable SRet callee"
+        );
+
+        let mut post_mod = orig;
+        let mut post_cache = AnalysisCache::new();
+        HotFastPathSplitPass
+            .run(&mut post_mod, &cfg, &mut post_cache, None)
+            .unwrap();
+        assert_eq!(
+            post_mod.functions.len(),
+            3,
+            "post-inline HotFastPathSplitPass must still split non-inlined SRet callee"
+        );
+    }
+
+    #[test]
+    fn pre_inline_hot_split_still_splits_sret_callee_forwarding_sret_to_hot_call() {
+        use crate::passes::PreInlineHotSplitPass;
+        use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig};
+        use wz_target::OptLevel;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let mut cold_meta = FunctionMeta::new(target.features);
+        cold_meta.cold = true;
+        cold_meta.no_inline = true;
+        let cold_err = mb.declare_function_with_meta(
+            "make_cold_err",
+            Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust),
+            cold_meta,
+        );
+        {
+            let mut fb = mb.build_function(cold_err);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (sret, code) = (fb.param(0), fb.param(1));
+            fb.store(sret, code, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let hot_tail = mb.declare_extern(
+            "hot_parse_number",
+            Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust),
+        );
+        let mut sret_sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        sret_sig.param_attrs = vec![
+            ParamAttrs {
+                kind: ParamKind::SRet,
+                ..ParamAttrs::default()
+            },
+            ParamAttrs::default(),
+            ParamAttrs::default(),
+        ];
+        let callee_fid = mb.declare_function_with_meta(
+            "parse_int_like_sret_forwarding",
+            sret_sig,
+            FunctionMeta::new(target.features),
+        );
+        {
+            let mut fb = mb.build_function(callee_fid);
+            let (sret, x, is_err) = (fb.param(0), fb.param(1), fb.param(2));
+            let entry = fb.create_block();
+            let err_bb = fb.create_block();
+            let ok_bb = fb.create_block();
+            let ret_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut v = x;
+            for _ in 0..40 {
+                v = fb.add(v, c1);
+            }
+            fb.branch(is_err, err_bb, ok_bb);
+
+            fb.switch_to_block(err_bb);
+            let mut ev = v;
+            for _ in 0..20 {
+                ev = fb.add(ev, c1);
+            }
+            fb.call(cold_err, &[sret, ev], TypeId::VOID, None, None);
+            fb.jump(ret_bb);
+
+            fb.switch_to_block(ok_bb);
+            fb.call(hot_tail, &[sret, v], TypeId::VOID, None, None);
+            fb.jump(ret_bb);
+
+            fb.switch_to_block(ret_bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        PreInlineHotSplitPass
+            .run(&mut m, &cfg, &mut cache, None)
+            .unwrap();
+        assert_eq!(
+            m.functions.len(),
+            3,
+            "PreInlineHotSplitPass must still split SRet callee whose SRet already escapes to a hot call"
+        );
+    }
+
+    #[test]
+    fn leaf_enabling_small_cold_tail_return_splits_for_frameless_tailcall() {
+        use crate::passes::{HotFastPathSplitPass, TailRecPass};
+        use crate::pipeline::{AnalysisCache, FunctionAnalysisCache, FunctionPass, ModulePass, OptPipelineConfig};
+        use wz_target::OptLevel;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let unknown_field = mb.declare_extern(
+            "unknown_field_err",
+            Signature::new(vec![TypeId::PTR, TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+        );
+        let mut vis_meta = FunctionMeta::new(target.features);
+        vis_meta.opt_level = OptLevel::Aggressive;
+        let vis_fid = mb.declare_function_with_meta(
+            "visit_str_like",
+            Signature::new(vec![TypeId::PTR, TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            vis_meta,
+        );
+        {
+            let mut fb = mb.build_function(vis_fid);
+            let (ptr, len) = (fb.param(0), fb.param(1));
+            let entry = fb.create_block();
+            let hit1 = fb.create_block();
+            let chk2 = fb.create_block();
+            let hit2 = fb.create_block();
+            let err_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let mut acc = len;
+            for _ in 0..55 {
+                acc = fb.add(acc, c1);
+            }
+            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, len, c1);
+            fb.branch(eq1, hit1, chk2);
+
+            fb.switch_to_block(hit1);
+            fb.ret(&[acc]);
+
+            fb.switch_to_block(chk2);
+            let eq2 = fb.icmp(wz_ir::ICmpPred::Eq, len, c2);
+            fb.branch(eq2, hit2, err_bb);
+
+            fb.switch_to_block(hit2);
+            let r2 = fb.add(acc, c2);
+            fb.ret(&[r2]);
+
+            // 5-inst cold TailReturn block (below standard 8-inst threshold, but sole call in fn).
+            fb.switch_to_block(err_bb);
+            let c99 = fb.const_int(TypeId::I64, 99);
+            let arg = fb.add(len, c99);
+            let err_v = fb.call(unknown_field, &[ptr, arg], TypeId::I64, None, None).unwrap();
+            fb.ret(&[err_v]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(vis_fid).unwrap().blocks[4].cold = true;
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        HotFastPathSplitPass.run(&mut m, &cfg, &mut cache, None).unwrap();
+        assert_eq!(m.functions.len(), 2, "leaf-enabling 5-inst cold TailReturn must split");
+        let sigs: rustc_hash::FxHashMap<_, _> = m
+            .functions
+            .iter()
+            .map(|f| (f.id, f.sig.clone()))
+            .collect();
+        let mut fcache = FunctionAnalysisCache::default();
+        fcache.set_func_sigs(Some(std::sync::Arc::new(sigs)));
+        TailRecPass
+            .run(m.defined_func_mut(vis_fid).unwrap(), None, &cfg, &mut fcache)
+            .unwrap();
+        let caller = m.defined_func(vis_fid).unwrap();
+        let has_non_tail_call = caller
+            .blocks
+            .iter()
+            .enumerate()
+            .any(|(bi, _)| caller.block_insts(BlockId::from_usize(bi)).any(|iid| caller.insts[iid.index()].op == Opcode::Call));
+        let has_tail_call = caller
+            .blocks
+            .iter()
+            .enumerate()
+            .any(|(bi, _)| caller.block_insts(BlockId::from_usize(bi)).any(|iid| caller.insts[iid.index()].op == Opcode::TailCall));
+        assert!(!has_non_tail_call && has_tail_call, "caller must become call-free via TailCall");
+    }
+
+    #[test]
+    fn leaf_enabling_small_cold_sret_void_merge_return_splits_to_tailcall() {
+        use crate::passes::{HotFastPathSplitPass, TailRecPass};
+        use crate::pipeline::{
+            AnalysisCache, FunctionAnalysisCache, FunctionPass, ModulePass, OptPipelineConfig,
+        };
+        use wz_target::OptLevel;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let unknown_field = mb.declare_extern(
+            "unknown_field_sret",
+            Signature::new(vec![TypeId::PTR, TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+        );
+        let mut sret_sig = Signature::new(
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        sret_sig.param_attrs = vec![
+            ParamAttrs {
+                kind: ParamKind::SRet,
+                ..ParamAttrs::default()
+            },
+            ParamAttrs::default(),
+            ParamAttrs::default(),
+        ];
+        let mut vis_meta = FunctionMeta::new(target.features);
+        vis_meta.opt_level = OptLevel::Aggressive;
+        let vis_fid = mb.declare_function_with_meta("visit_str_sret_merge", sret_sig, vis_meta);
+        {
+            let mut fb = mb.build_function(vis_fid);
+            let (sret, ptr, len) = (fb.param(0), fb.param(1), fb.param(2));
+            let entry = fb.create_block();
+            let hit1 = fb.create_block();
+            let err_bb = fb.create_block();
+            let ret_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = len;
+            for _ in 0..55 {
+                acc = fb.add(acc, c1);
+            }
+            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, len, c1);
+            fb.branch(eq1, hit1, err_bb);
+
+            fb.switch_to_block(hit1);
+            fb.store(sret, acc, 8);
+            fb.jump(ret_bb);
+
+            // 5-inst cold block jumping to shared void `ret_bb` (like `User::__FieldVisitor::visit_str`).
+            fb.switch_to_block(err_bb);
+            let err_v = fb.call(unknown_field, &[ptr, len], TypeId::I64, None, None).unwrap();
+            fb.store(sret, err_v, 8);
+            let c9 = fb.const_int(TypeId::I64, 9);
+            let p8 = fb.ptr_offset(sret, c9);
+            fb.store(p8, c9, 1);
+            fb.jump(ret_bb);
+
+            fb.switch_to_block(ret_bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(vis_fid).unwrap().blocks[2].cold = true;
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        HotFastPathSplitPass.run(&mut m, &cfg, &mut cache, None).unwrap();
+        assert_eq!(m.functions.len(), 2, "leaf-enabling small cold void-merge block must split");
+        let sigs: rustc_hash::FxHashMap<_, _> = m
+            .functions
+            .iter()
+            .map(|f| (f.id, f.sig.clone()))
+            .collect();
+        let mut fcache = FunctionAnalysisCache::default();
+        fcache.set_func_sigs(Some(std::sync::Arc::new(sigs)));
+        TailRecPass
+            .run(m.defined_func_mut(vis_fid).unwrap(), None, &cfg, &mut fcache)
+            .unwrap();
+        let caller = m.defined_func(vis_fid).unwrap();
+        let has_call = caller.blocks.iter().enumerate().any(|(bi, _)| {
+            caller.block_insts(BlockId::from_usize(bi)).any(|iid| caller.insts[iid.index()].op == Opcode::Call)
+        });
+        let has_tail = caller.blocks.iter().enumerate().any(|(bi, _)| {
+            caller.block_insts(BlockId::from_usize(bi)).any(|iid| caller.insts[iid.index()].op == Opcode::TailCall)
+        });
+        assert!(!has_call && has_tail, "SRet caller must become call-free via TailCall");
     }
 }

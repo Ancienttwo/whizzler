@@ -235,24 +235,23 @@ fn change_stamp(meta: &Metadata) -> (SystemTime, u32) {
     (stamp, nanos)
 }
 
-/// True when the nearest existing ancestors of `a` and `b` are on different devices.
-/// Always false off Unix.
+/// True when the nearest existing ancestors of `a` and `b` are on different devices/volumes.
 pub fn straddles_devices(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         match (device_of_nearest(a), device_of_nearest(b)) {
             (Some(x), Some(y)) => x != y,
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (a, b);
         false
     }
 }
 
-/// Device id of the nearest existing ancestor of `path` (itself included).
+/// Device/volume id of the nearest existing ancestor of `path` (itself included).
 #[cfg(unix)]
 pub(crate) fn device_of_nearest(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -261,6 +260,22 @@ pub(crate) fn device_of_nearest(path: &Path) -> Option<u64> {
         let probe = if p.as_os_str().is_empty() { Path::new(".") } else { p };
         if let Ok(meta) = std::fs::metadata(probe) {
             return Some(meta.dev());
+        }
+        cursor = p.parent();
+    }
+    None
+}
+
+/// Volume serial number of the nearest existing ancestor of `path` (itself included).
+#[cfg(windows)]
+pub(crate) fn device_of_nearest(path: &Path) -> Option<u64> {
+    let mut cursor = Some(path);
+    while let Some(p) = cursor {
+        let probe = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+        if let Ok(stamp) = win_ntfs_stamp_followed(probe)
+            && stamp.dev != 0
+        {
+            return Some(stamp.dev);
         }
         cursor = p.parent();
     }
@@ -706,8 +721,8 @@ pub(crate) fn lexical_normalise(path: &Path) -> PathBuf {
 }
 
 /// Identity of a file used to detect changes between two observations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InodeStamp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InodeStamp {
     pub dev: u64,
     pub ino: u64,
     pub len: u64,
@@ -716,7 +731,7 @@ pub(crate) struct InodeStamp {
 }
 
 impl InodeStamp {
-    pub(crate) fn of(meta: &Metadata) -> InodeStamp {
+    pub fn of(meta: &Metadata) -> InodeStamp {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -742,7 +757,7 @@ impl InodeStamp {
     }
 
     /// Reads file/directory identity and timestamps at `path` without following a final symlink.
-    pub(crate) fn at(path: &Path) -> io::Result<InodeStamp> {
+    pub fn at(path: &Path) -> io::Result<InodeStamp> {
         #[cfg(windows)]
         {
             win_ntfs_stamp(path)
@@ -864,6 +879,58 @@ fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<InodeStam
     let len = ((handle_info.size_high as u64) << 32) | (handle_info.size_low as u64);
     let ino = ((handle_info.index_high as u64) << 32) | (handle_info.index_low as u64);
     Ok(InodeStamp { dev: u64::from(handle_info.volume_serial), ino, len, mtime_ns, ctime_ns })
+}
+
+/// Returns whether the volume backing `handle` advertises `FILE_SUPPORTS_BLOCK_REFCOUNTING`
+/// (true on Windows ReFS / Dev Drive volumes, false on NTFS/FAT).
+#[cfg(windows)]
+pub(crate) fn win_handle_supports_block_refcounting(handle: *mut std::ffi::c_void) -> Option<bool> {
+    const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeInformationByHandleW(
+            file: *mut std::ffi::c_void,
+            vol_name_buf: *mut u16,
+            vol_name_size: u32,
+            vol_serial: *mut u32,
+            max_comp_len: *mut u32,
+            fs_flags: *mut u32,
+            fs_name_buf: *mut u16,
+            fs_name_size: u32,
+        ) -> i32;
+    }
+    let mut fs_flags: u32 = 0;
+    // SAFETY: valid file/dir handle and out pointer for `fs_flags`; optional buffers are null/0.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut fs_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok != 0).then_some((fs_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0)
+}
+
+/// Returns whether the volume holding `path` supports ReFS / Dev Drive block cloning.
+#[cfg(windows)]
+pub(crate) fn win_path_supports_block_refcounting(path: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    win_handle_supports_block_refcounting(file.as_raw_handle().cast())
 }
 
 /// Sets Unix permission bits (no-op elsewhere).

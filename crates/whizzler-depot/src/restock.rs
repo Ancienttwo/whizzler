@@ -77,7 +77,7 @@ impl Depot {
         let leaf = dest.file_name().unwrap_or_default();
         let bare = self.bare_path(&out.key);
         let have_bare = self.holds_bare(&out.key, out.size);
-        if cfg!(unix) && have_bare {
+        if (cfg!(unix) || cfg!(windows)) && have_bare {
             if wants_hard_link(leaf, out.executable) && std::fs::hard_link(&bare, temp).is_ok() {
                 return Ok(Duplication::HardLinked);
             }
@@ -94,8 +94,7 @@ impl Depot {
         let bytes = self.read_object(&out.key, Some(out.size))?;
         let written = (|| {
             let mut file = crate::fsguard::mint_owner_file(temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()
+            file.write_all(&bytes)
         })();
         if let Err(e) = written {
             let _ = std::fs::remove_file(temp);
@@ -134,7 +133,9 @@ impl Depot {
             refresh_mtime(temp).map_err(|e| DepotError::io("stamp", temp, e))?;
         }
         let before = std::fs::symlink_metadata(temp).map_err(|e| DepotError::io("inspect", temp, e))?;
-        let must_hash = always_hash || !cfg!(unix) || method == Duplication::Copied || self.verify_reads();
+        // `Duplication::Copied` already verified `bytes` via `read_object` right before writing
+        // to the exclusive temp file, so skip redundant disk read-back unless explicitly requested.
+        let must_hash = always_hash || self.verify_reads();
         if must_hash {
             let (found, len) = digest_file(temp).map_err(|e| DepotError::io("verify", temp, e))?;
             if found != out.key || len != out.size {
@@ -173,11 +174,11 @@ impl Depot {
     }
 
     fn restore_pair(&self, dest: &Path) -> Option<(u64, u64)> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             Some((crate::fsguard::device_of_nearest(dest)?, crate::fsguard::device_of_nearest(&self.base())?))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = dest;
             None

@@ -47,87 +47,19 @@ pub(crate) fn emit_copy_dyn_32_body(
     let gt32 = a.new_label();
     let gt64 = a.new_label();
     let slow = a.new_label();
-    let lt16 = a.new_label();
-    let lt8 = a.new_label();
-    let lt4 = a.new_label();
+    let ge8 = a.new_label();
+    let ge4 = a.new_label();
+    let ge16 = a.new_label();
 
+    // Binary split at 8B: 1..=3B falls straight through with 0 taken branches and skips `cmp #32`;
+    // 4..=7B and 8..=15B take 1 branch and skip `cmp #32`; 16..=32B and >32B check `#32` under `ge16`.
     a.cbz(Size::X, len, done);
-    a.emit(A64Inst::cmp_imm(Size::X, len, 32));
-    a.b_cond(Cond::Hi, gt32);
-
-    // 16..=32 bytes: two overlapping 16B NEON loads before two 16B stores.
-    a.emit(A64Inst::cmp_imm(Size::X, len, 16));
-    a.b_cond(Cond::Lo, lt16);
-    a.emit(A64Inst::LoadStoreFp {
-        load: true,
-        size: FpMemSize::Q,
-        rt: q0,
-        rn: src,
-        mode: AddrMode::Scaled(0),
-    });
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, src, len));
-    a.emit(A64Inst::LoadStoreFp {
-        load: true,
-        size: FpMemSize::Q,
-        rt: q1,
-        rn: X16,
-        mode: AddrMode::Unscaled(-16),
-    });
-    a.emit(A64Inst::LoadStoreFp {
-        load: false,
-        size: FpMemSize::Q,
-        rt: q0,
-        rn: dst,
-        mode: AddrMode::Scaled(0),
-    });
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, dst, len));
-    a.emit(A64Inst::LoadStoreFp {
-        load: false,
-        size: FpMemSize::Q,
-        rt: q1,
-        rn: X17,
-        mode: AddrMode::Unscaled(-16),
-    });
-    if tail_branch {
-        a.emit(A64Inst::ret());
-    } else {
-        a.b(done);
-    }
-
-    // 8..=15 bytes: two overlapping 8B loads before two 8B stores.
-    a.bind(lt16);
     a.emit(A64Inst::cmp_imm(Size::X, len, 8));
-    a.b_cond(Cond::Lo, lt8);
-    a.emit(A64Inst::ldst(LdStOp::LdrX, X16, src, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
-    a.emit(A64Inst::ldst(LdStOp::LdrX, X17, X17, AddrMode::Unscaled(-8)));
-    a.emit(A64Inst::ldst(LdStOp::StrX, X16, dst, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
-    a.emit(A64Inst::ldst(LdStOp::StrX, X17, X16, AddrMode::Unscaled(-8)));
-    if tail_branch {
-        a.emit(A64Inst::ret());
-    } else {
-        a.b(done);
-    }
-
-    // 4..=7 bytes: two overlapping 4B loads before two 4B stores.
-    a.bind(lt8);
+    a.b_cond(Cond::Hs, ge8);
     a.emit(A64Inst::cmp_imm(Size::X, len, 4));
-    a.b_cond(Cond::Lo, lt4);
-    a.emit(A64Inst::ldst(LdStOp::LdrW, X16, src, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
-    a.emit(A64Inst::ldst(LdStOp::LdrW, X17, X17, AddrMode::Unscaled(-4)));
-    a.emit(A64Inst::ldst(LdStOp::StrW, X16, dst, AddrMode::Scaled(0)));
-    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
-    a.emit(A64Inst::ldst(LdStOp::StrW, X17, X16, AddrMode::Unscaled(-4)));
-    if tail_branch {
-        a.emit(A64Inst::ret());
-    } else {
-        a.b(done);
-    }
+    a.b_cond(Cond::Hs, ge4);
 
     // 1..=3 bytes: branchless 3-byte overlapping copy (offsets 0, len>>1, len-1).
-    a.bind(lt4);
     a.emit(A64Inst::ldst(LdStOp::Ldrb, t3, src, AddrMode::Scaled(0)));
     a.emit(A64Inst::lsr_imm(Size::X, X16, len, 1));
     a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, X17, len, 1));
@@ -172,6 +104,76 @@ pub(crate) fn emit_copy_dyn_32_body(
             shifted: false,
         },
     ));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 4..=7 bytes: two overlapping 4B loads before two 4B stores.
+    a.bind(ge4);
+    a.emit(A64Inst::ldst(LdStOp::LdrW, X16, src, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+    a.emit(A64Inst::ldst(LdStOp::LdrW, X17, X17, AddrMode::Unscaled(-4)));
+    a.emit(A64Inst::ldst(LdStOp::StrW, X16, dst, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+    a.emit(A64Inst::ldst(LdStOp::StrW, X17, X16, AddrMode::Unscaled(-4)));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 8..=15 bytes: two overlapping 8B loads before two 8B stores.
+    a.bind(ge8);
+    a.emit(A64Inst::cmp_imm(Size::X, len, 16));
+    a.b_cond(Cond::Hs, ge16);
+    a.emit(A64Inst::ldst(LdStOp::LdrX, X16, src, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+    a.emit(A64Inst::ldst(LdStOp::LdrX, X17, X17, AddrMode::Unscaled(-8)));
+    a.emit(A64Inst::ldst(LdStOp::StrX, X16, dst, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+    a.emit(A64Inst::ldst(LdStOp::StrX, X17, X16, AddrMode::Unscaled(-8)));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 16..=32 bytes: two overlapping 16B NEON loads before two 16B stores.
+    a.bind(ge16);
+    a.emit(A64Inst::cmp_imm(Size::X, len, 32));
+    a.b_cond(Cond::Hi, gt32);
+    a.emit(A64Inst::LoadStoreFp {
+        load: true,
+        size: FpMemSize::Q,
+        rt: q0,
+        rn: src,
+        mode: AddrMode::Scaled(0),
+    });
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, src, len));
+    a.emit(A64Inst::LoadStoreFp {
+        load: true,
+        size: FpMemSize::Q,
+        rt: q1,
+        rn: X16,
+        mode: AddrMode::Unscaled(-16),
+    });
+    a.emit(A64Inst::LoadStoreFp {
+        load: false,
+        size: FpMemSize::Q,
+        rt: q0,
+        rn: dst,
+        mode: AddrMode::Scaled(0),
+    });
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, dst, len));
+    a.emit(A64Inst::LoadStoreFp {
+        load: false,
+        size: FpMemSize::Q,
+        rt: q1,
+        rn: X17,
+        mode: AddrMode::Unscaled(-16),
+    });
     if tail_branch {
         a.emit(A64Inst::ret());
     } else {

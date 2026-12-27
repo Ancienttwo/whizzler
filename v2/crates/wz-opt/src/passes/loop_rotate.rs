@@ -522,12 +522,6 @@ fn loop_has_first_flag_phi_shape(
     {
         return false;
     }
-    let Some(pre) = lp.preheader else {
-        return false;
-    };
-    if pre == header {
-        return false;
-    }
     let [latch] = *lp.latches.as_slice() else {
         return false;
     };
@@ -535,7 +529,11 @@ fn loop_has_first_flag_phi_shape(
         return false;
     }
     let hdr_preds = cfg.preds(header);
-    if hdr_preds.len() != 2 || !hdr_preds.contains(&pre) || !hdr_preds.contains(&latch) {
+    if hdr_preds.len() != 2 || !hdr_preds.contains(&latch) {
+        return false;
+    }
+    let pre = lp.preheader.unwrap_or(if hdr_preds[0] == latch { hdr_preds[1] } else { hdr_preds[0] });
+    if pre == header || !hdr_preds.contains(&pre) {
         return false;
     }
     for iid in func.block_insts(header) {
@@ -556,9 +554,9 @@ fn loop_has_first_flag_phi_shape(
         } else {
             continue;
         };
-        if let (Some((c0, w0)), Some((c1, w1))) = (const_int_of(func, vp), const_int_of(func, vl))
-            && c0 != c1
-            && w0 == w1
+        if let Some((c1, w1)) = const_int_of(func, vl)
+            && const_int_of(func, vp) != Some((c1, w1))
+            && func.value_type(vp) == func.value_type(vl)
         {
             return true;
         }
@@ -628,6 +626,7 @@ fn peel_first_iteration_flag_loop(
     let mut total_insts = 0usize;
     let mut non_cold_insts = 0usize;
     let mut call_count = 0usize;
+    let mut non_cold_call_count = 0usize;
     let mut invoke_count = 0usize;
     let mut switch_count = 0usize;
     let mut loop_vals: FxHashSet<ValueId> = FxHashSet::default();
@@ -679,9 +678,8 @@ fn peel_first_iteration_flag_loop(
             }
             if inst.op == Opcode::Call || inst.op == Opcode::Invoke {
                 call_count += 1;
-                if call_count > if pre_is_branch { 1 } else { 4 } {
-                    return false;
-                }
+                if !blk_is_cold { non_cold_call_count += 1; }
+                if (pre_is_branch && non_cold_call_count > 1) || call_count > 4 { return false; }
                 if inst.op == Opcode::Invoke {
                     invoke_count += 1;
                     if invoke_count > 3 {
@@ -809,15 +807,8 @@ fn peel_first_iteration_flag_loop(
 
     let mut flag_phi_info: Option<(InstId, ValueId, ValueId, u128)> = None;
     for &(phi_iid, phi_val, vp, vl) in &hdr_phis {
-        let Some((c0, w0)) = const_int_of(func, vp) else {
-            continue;
-        };
-        let Some((c1, w1)) = const_int_of(func, vl) else {
-            continue;
-        };
-        if c0 == c1 || w0 != w1 {
-            continue;
-        }
+        let Some((c1, w1)) = const_int_of(func, vl) else { continue; };
+        if const_int_of(func, vp) == Some((c1, w1)) || func.value_type(vp) != func.value_type(vl) { continue; }
         let drives_branch = lp.blocks.iter().any(|&bb| {
             let last = func.blocks[bb.index()].last_inst;
             if last.is_invalid() {
@@ -850,34 +841,24 @@ fn peel_first_iteration_flag_loop(
         return false;
     };
 
-    // Determine whether there is a unique dedicated non-EH normal exit block that can
-    // receive merge `Phi`s for any loop-defined values with non-`Phi` outside uses.
+    // Collect every dedicated non-EH normal exit block (`cfg.preds(ex_bb) == [ex_src]`)
+    // that can receive merge `Phi`s for loop-defined values escaping along that exit edge.
     let mut non_unwind_exits: Vec<(BlockId, BlockId)> = Vec::new();
     for &(src, dst, is_unwind) in &exit_edges {
-        if !is_unwind && !non_unwind_exits.contains(&(src, dst)) {
-            non_unwind_exits.push((src, dst));
-        }
+        if !is_unwind && !non_unwind_exits.contains(&(src, dst)) { non_unwind_exits.push((src, dst)); }
     }
-    let dedicated_exit: Option<(BlockId, BlockId)> = if non_unwind_exits.len() == 1 {
-        let (ex_src, ex_bb) = non_unwind_exits[0];
-        let is_non_eh = !func
-            .block_insts(ex_bb)
-            .any(|iid| {
-                let op = func.insts[iid.index()].op;
-                op.is_eh_pad() || op == Opcode::CatchSwitch
-            });
-        (ex_bb.index() != 0 && is_non_eh && cfg.preds(ex_bb) == [ex_src]).then_some((ex_src, ex_bb))
-    } else {
-        None
-    };
+    let dedicated_exits: Vec<(BlockId, BlockId)> = non_unwind_exits.iter().copied().filter(|&(ex_src, ex_bb)| {
+        ex_bb.index() != 0 && cfg.preds(ex_bb) == [ex_src] && !func.block_insts(ex_bb).any(|iid| {
+            let op = func.insts[iid.index()].op; op.is_eh_pad() || op == Opcode::CatchSwitch
+        })
+    }).collect();
 
-    let mut escaping_vals: Vec<ValueId> = Vec::new();
-    let mut escaping_set: FxHashSet<ValueId> = FxHashSet::default();
+    let mut escaping_vals: Vec<(BlockId, BlockId, ValueId)> = Vec::new();
+    let mut escaping_set: FxHashSet<(BlockId, ValueId)> = FxHashSet::default();
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
-        if loop_set.contains(&bb) {
-            continue;
-        }
+        if loop_set.contains(&bb) { continue; }
+        let bb_dom_exit = dedicated_exits.iter().copied().find(|&(_, ex_bb)| dom.dominates(ex_bb, bb));
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
             if inst.op == Opcode::Phi {
@@ -885,41 +866,19 @@ fn peel_first_iteration_flag_loop(
                 for &[p_raw, v_raw] in ops.as_chunks::<2>().0 {
                     let pred_bb = BlockId::new(p_raw);
                     let v = ValueId::new(v_raw);
-                    if !loop_vals.contains(&v) || loop_set.contains(&pred_bb) {
-                        continue;
-                    }
-                    let Some((_, ex_bb)) = dedicated_exit else {
-                        return false;
-                    };
-                    if !dom.dominates(ex_bb, pred_bb) {
-                        return false;
-                    }
-                    if escaping_set.insert(v) {
-                        escaping_vals.push(v);
-                    }
+                    if !loop_vals.contains(&v) || loop_set.contains(&pred_bb) { continue; }
+                    let Some((ex_src, ex_bb)) = dedicated_exits.iter().copied().find(|&(_, eb)| dom.dominates(eb, pred_bb)) else { return false; };
+                    if escaping_set.insert((ex_bb, v)) { escaping_vals.push((ex_src, ex_bb, v)); }
                 }
                 continue;
             }
             let mut bad = false;
             for_each_inst_value_use(func, &inst, |v| {
-                if !loop_vals.contains(&v) {
-                    return;
-                }
-                let Some((_, ex_bb)) = dedicated_exit else {
-                    bad = true;
-                    return;
-                };
-                if !dom.dominates(ex_bb, bb) {
-                    bad = true;
-                    return;
-                }
-                if escaping_set.insert(v) {
-                    escaping_vals.push(v);
-                }
+                if !loop_vals.contains(&v) { return; }
+                let Some((ex_src, ex_bb)) = bb_dom_exit else { bad = true; return; };
+                if escaping_set.insert((ex_bb, v)) { escaping_vals.push((ex_src, ex_bb, v)); }
             });
-            if bad {
-                return false;
-            }
+            if bad { return false; }
         }
     }
 
@@ -1178,13 +1137,12 @@ fn peel_first_iteration_flag_loop(
         }
     }
 
-    // Insert exit-merge `Phi`s in the dedicated exit block for any escaping loop values.
+    // Insert exit-merge `Phi`s in each dedicated exit block for its escaping loop values.
     if !escaping_vals.is_empty() {
-        let (ex_src, ex_bb) = dedicated_exit.unwrap();
-        let peel_ex_src = peel_map[&ex_src];
-        let ex_first = func.blocks[ex_bb.index()].first_inst;
-        let mut exit_remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
-        for &v in &escaping_vals {
+        let mut exit_remap: FxHashMap<(BlockId, ValueId), ValueId> = FxHashMap::default();
+        for &(ex_src, ex_bb, v) in &escaping_vals {
+            let peel_ex_src = peel_map[&ex_src];
+            let ex_first = func.blocks[ex_bb.index()].first_inst;
             let ty = func.value_type(v).unwrap();
             let pv = vmap.get(&v).copied().unwrap_or(v);
             let next_id = func.insts.len() as u32;
@@ -1193,36 +1151,27 @@ fn peel_first_iteration_flag_loop(
                 func.push_operands(&[ex_src.raw(), v.raw(), peel_ex_src.raw(), pv.raw()]);
             func.insert_inst_before(
                 ex_first,
-                Inst {
-                    op: Opcode::Phi,
-                    flags: InstFlags::NONE,
-                    result: ev,
-                    ops_start,
-                    ops_len,
-                    aux: 0,
-                },
+                Inst { op: Opcode::Phi, flags: InstFlags::NONE, result: ev, ops_start, ops_len, aux: 0 },
             );
-            exit_remap.insert(v, ev);
+            exit_remap.insert((ex_bb, v), ev);
         }
         for bi in 0..num_orig_blocks {
             let bb = BlockId::from_usize(bi);
-            if loop_set.contains(&bb) {
-                continue;
-            }
+            if loop_set.contains(&bb) { continue; }
+            let bb_dom_ex = dedicated_exits.iter().copied().find(|&(_, eb)| dom.dominates(eb, bb)).map(|(_, eb)| eb);
             let insts: Vec<InstId> = func.block_insts(bb).collect();
             for iid in insts {
                 let inst = func.insts[iid.index()];
                 if inst.op == Opcode::Phi {
-                    if exit_remap.values().any(|&ev| ev == inst.result) {
-                        continue;
-                    }
+                    if exit_remap.values().any(|&ev| ev == inst.result) { continue; }
                     let mut new_ops = func.inst_raw_operands(&inst).to_vec();
                     let mut touched = false;
                     for pair in new_ops.as_chunks_mut::<2>().0 {
                         let pred = BlockId::new(pair[0]);
                         if !loop_set.contains(&pred)
                             && !peel_map.values().any(|&pb| pb == pred)
-                            && let Some(&ev) = exit_remap.get(&ValueId::new(pair[1]))
+                            && let Some((_, eb)) = dedicated_exits.iter().copied().find(|&(_, eb)| dom.dominates(eb, pred))
+                            && let Some(&ev) = exit_remap.get(&(eb, ValueId::new(pair[1])))
                         {
                             pair[1] = ev.raw();
                             touched = true;
@@ -1235,15 +1184,12 @@ fn peel_first_iteration_flag_loop(
                     }
                     continue;
                 }
+                let Some(eb) = bb_dom_ex else { continue; };
                 let mut pairs = Vec::new();
                 for_each_inst_value_use(func, &inst, |v| {
-                    if let Some(&ev) = exit_remap.get(&v) {
-                        pairs.push((v, ev));
-                    }
+                    if let Some(&ev) = exit_remap.get(&(eb, v)) { pairs.push((v, ev)); }
                 });
-                for (old_v, new_v) in pairs {
-                    replace_use_in_inst(func, iid, old_v, new_v);
-                }
+                for (old_v, new_v) in pairs { replace_use_in_inst(func, iid, old_v, new_v); }
             }
         }
     }
@@ -3262,5 +3208,59 @@ mod tests {
         );
         let after: Vec<i64> = [0, 1, 2, 5].into_iter().map(|n| eval_i64(&module, fid, &[n])).collect();
         assert_eq!(before, after, "peeled loop must match interpreter output");
+    }
+
+    #[test]
+    fn peels_multi_exit_loop_with_non_const_initial_flag() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("peel_multi_exit_flag", vec![TypeId::I64, TypeId::I8], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let (pre, hdr, body, comma, body2, early_err, latch, exit) = (
+                fb.create_block(), fb.create_block(), fb.create_block(), fb.create_block(),
+                fb.create_block(), fb.create_block(), fb.create_block(), fb.create_block(),
+            );
+            fb.switch_to_block(pre);
+            let (n, init_flag) = (fb.param(0), fb.param(1));
+            let (z, one, ten, c2_8, c1_8) = (fb.const_int(TypeId::I64, 0), fb.const_int(TypeId::I64, 1), fb.const_int(TypeId::I64, 10), fb.const_int(TypeId::I8, 2), fb.const_int(TypeId::I8, 1));
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (st_phi, st) = fb.phi(TypeId::I8, &[(pre, init_flag)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let is_rest = fb.icmp(ICmpPred::Eq, st, c2_8);
+            fb.branch(is_rest, comma, body2);
+            fb.switch_to_block(comma);
+            let acc_c = fb.add(acc, ten);
+            fb.jump(body2);
+            fb.switch_to_block(body2);
+            let (_, acc1) = fb.phi(TypeId::I64, &[(body, acc), (comma, acc_c)]);
+            let is_first = fb.icmp(ICmpPred::Eq, st, c1_8);
+            let bad = fb.icmp(ICmpPred::Eq, i, ten);
+            let err_cond = fb.binop(Opcode::And, InstFlags::NONE, bad, is_first);
+            fb.branch(err_cond, early_err, latch);
+            fb.switch_to_block(latch);
+            let acc2 = fb.add(acc1, one);
+            let i_next = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, latch, i_next); fb.add_phi_incoming(acc_phi, latch, acc2); fb.add_phi_incoming(st_phi, latch, c2_8);
+            fb.jump(hdr);
+            fb.switch_to_block(early_err); fb.ret(&[acc1]);
+            fb.switch_to_block(exit); fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let orig_blocks = module.defined_func(fid).unwrap().blocks.len();
+        let inputs = [(0, 1), (1, 1), (3, 1), (3, 2), (12, 1)];
+        let before: Vec<i64> = inputs.iter().map(|&(n, f)| eval_i64(&module, fid, &[n, f])).collect();
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        LoopRotatePass.run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut FunctionAnalysisCache::default()).unwrap();
+        verify_module(&module).unwrap();
+        assert!(module.defined_func(fid).unwrap().blocks.len() > orig_blocks);
+        assert_eq!(before, inputs.iter().map(|&(n, f)| eval_i64(&module, fid, &[n, f])).collect::<Vec<_>>());
     }
 }

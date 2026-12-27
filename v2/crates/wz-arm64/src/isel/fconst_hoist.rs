@@ -100,7 +100,6 @@ impl Lower<'_> {
     /// regalloc doesn't rematerialize `movi` inside the hot loop.
     pub(super) fn lookup_hoisted_vconst_for_val(&self, v: ValueId) -> Option<VReg> {
         if self.is_o0
-            || self.cfg.blocks[self.cur as usize].loop_depth == 0
             || self.cfg.blocks[self.cur as usize].cold
             || self.hoisted_vconsts.is_empty()
         {
@@ -112,14 +111,7 @@ impl Lower<'_> {
         }
         let def = self.def_inst(v)?;
         let bytes = self.extract_single_chunk_vconst_bytes(def)?;
-        let entries = self.hoisted_vconsts.get(&bytes)?;
-        entries
-            .iter()
-            .find(|(def_mb, _, allowed)| {
-                (self.cur == *def_mb || allowed.contains(&self.cur))
-                    && self.cfg.dominates(*def_mb, self.cur)
-            })
-            .map(|&(_, r, _)| r)
+        self.lookup_hoisted_vconst(bytes)
     }
 
     fn extract_single_chunk_vconst_bytes(&self, def: &Inst) -> Option<[u8; 16]> {

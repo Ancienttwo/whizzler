@@ -274,7 +274,10 @@ fn run_hotpatch_scenario(tag: &str, patchable_min_prefix: usize, wide_trampoline
         &[delta_obj.as_path()],
         &["wz_hp_compute"],
         &symidx_path,
-        PePatchOptions { wide_trampolines },
+        PePatchOptions {
+            wide_trampolines,
+            ..PePatchOptions::default()
+        },
     )
     .expect("patch_pe_amd64_with_options");
     match outcome {

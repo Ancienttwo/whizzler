@@ -16,6 +16,12 @@ use crate::toolfacts::plugin_file::{BACKEND_DIR, driver_tag_of, v2_dylib_leaf};
 use crate::toolfacts::run::exe_leaf;
 
 /// How long a fresh worker may take to say `READY` (or, on Windows, to accept).
+/// Windows Defender cold-scans newly deployed `whizzlerd-v2.exe` + `rustc_driver.dll`
+/// binaries on first launch, so allow extra startup headroom on Windows.
+#[cfg(windows)]
+pub const READY_WAIT: Duration = Duration::from_secs(30);
+/// How long a fresh worker may take to say `READY`.
+#[cfg(not(windows))]
 pub const READY_WAIT: Duration = Duration::from_secs(10);
 /// Pool workers exit after this many idle seconds.
 pub const IDLE_SECS: u32 = 300;
@@ -30,6 +36,13 @@ const WORKER_OWN_GROUP_FLAG: u32 = 0x0000_0200;
 /// Win32 `CREATE_NO_WINDOW`: and no console window.
 #[cfg(windows)]
 const WORKER_NO_CONSOLE_FLAG: u32 = 0x0800_0000;
+/// Win32 `CREATE_BREAKAWAY_FROM_JOB`: detach from a parent Job Object (e.g. kill-on-close
+/// task runners) when permitted; returns `ERROR_ACCESS_DENIED` (5) if the job forbids breakaway.
+#[cfg(windows)]
+const WORKER_BREAKAWAY_JOB_FLAG: u32 = 0x0100_0000;
+/// Win32 `ERROR_ACCESS_DENIED`.
+#[cfg(windows)]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
 
 /// whizzlerd: `WHIZZLER_POOL_EXE`, next to the running whizzler, then `$WHIZZLER_HOME/bin`
 /// (`whizzlerd-v2`).
@@ -445,13 +458,62 @@ pub(crate) fn detach(cmd: &mut Command) {
     std::os::windows::process::CommandExt::creation_flags(cmd, WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG);
 }
 
+/// Spawns a detached helper guaranteed to outlive the current process.
+///
+/// On Windows, sets `CREATE_BREAKAWAY_FROM_JOB` so the child escapes any parent Job Object
+/// with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When the host Job Object forbids breakaway
+/// (`ERROR_ACCESS_DENIED`), returns `Err` so callers like `hotedit::note_build_async` run
+/// synchronously instead of spawning a helper that gets terminated before writing state.
+pub(crate) fn spawn_detached_surviving_parent(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        std::os::windows::process::CommandExt::creation_flags(
+            cmd,
+            WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | WORKER_BREAKAWAY_JOB_FLAG,
+        );
+        cmd.spawn()
+    }
+    #[cfg(not(windows))]
+    {
+        detach(cmd);
+        cmd.spawn()
+    }
+}
+
+/// Spawns a detached helper, attempting `CREATE_BREAKAWAY_FROM_JOB` on Windows and falling
+/// back without breakaway if the host Job Object returns `ERROR_ACCESS_DENIED`.
+pub(crate) fn spawn_detached_best_effort(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        std::os::windows::process::CommandExt::creation_flags(
+            cmd,
+            WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | WORKER_BREAKAWAY_JOB_FLAG,
+        );
+        match cmd.spawn() {
+            Ok(child) => Ok(child),
+            Err(err) if err.raw_os_error() == Some(WIN_ERROR_ACCESS_DENIED) => {
+                detach(cmd);
+                cmd.spawn()
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        detach(cmd);
+        cmd.spawn()
+    }
+}
+
 #[cfg(windows)]
 mod win_spawn {
     use std::ffi::{OsStr, OsString, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::{WORKER_NO_CONSOLE_FLAG, WORKER_OWN_GROUP_FLAG};
+    use super::{
+        WIN_ERROR_ACCESS_DENIED, WORKER_BREAKAWAY_JOB_FLAG, WORKER_NO_CONSOLE_FLAG, WORKER_OWN_GROUP_FLAG,
+    };
 
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const WAIT_OBJECT_0: u32 = 0;
@@ -644,21 +706,29 @@ mod win_spawn {
         let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
         si.cb = std::mem::size_of::<StartupInfoW>() as u32;
         let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
-        let flags = WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | CREATE_UNICODE_ENVIRONMENT;
-        let ok = unsafe {
-            CreateProcessW(
-                app.as_ptr(),
-                cmdline.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0, // bInheritHandles = FALSE
-                flags,
-                env_block.as_mut_ptr().cast(),
-                cwd_ptr,
-                &si,
-                &mut pi,
-            )
+        let base_flags = WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | CREATE_UNICODE_ENVIRONMENT;
+        let mut try_create = |flags: u32, pi: &mut ProcessInformation| -> i32 {
+            // SAFETY: null-terminated UTF-16 buffers, valid Win32 structs, `bInheritHandles = FALSE`.
+            unsafe {
+                CreateProcessW(
+                    app.as_ptr(),
+                    cmdline.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0, // bInheritHandles = FALSE
+                    flags,
+                    env_block.as_mut_ptr().cast(),
+                    cwd_ptr,
+                    &si,
+                    pi,
+                )
+            }
         };
+        let mut ok = try_create(base_flags | WORKER_BREAKAWAY_JOB_FLAG, &mut pi);
+        if ok == 0 && std::io::Error::last_os_error().raw_os_error() == Some(WIN_ERROR_ACCESS_DENIED) {
+            pi = unsafe { std::mem::zeroed() };
+            ok = try_create(base_flags, &mut pi);
+        }
         if ok == 0 {
             let err = std::io::Error::last_os_error();
             return Err(format!("cannot start {} ({err})", whizzlerd.display()));
@@ -754,6 +824,11 @@ mod tests {
         let d3 = next_ready_poll_delay(d2);
         let d4 = next_ready_poll_delay(d3);
         assert_eq!([d0, d1, d2, d3, d4].map(|d| d.as_millis()), [1, 2, 5, 10, 10]);
+        if cfg!(windows) {
+            assert!(READY_WAIT >= Duration::from_secs(30));
+        } else {
+            assert_eq!(READY_WAIT, Duration::from_secs(10));
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

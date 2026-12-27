@@ -10,7 +10,7 @@
 //! loop-header memory value for that address.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use wz_ir::{BlockId, CallTarget, FuncId, Function, InstFlags, Module, Opcode, TypeId, ValueId};
+use wz_ir::{BlockId, CallTarget, FuncId, Function, Inst, InstFlags, Module, Opcode, TypeId, ValueId};
 
 use crate::analysis::alias::PtrDecomp;
 use crate::analysis::{AliasResult, CfgInfo, DomTree, EscapeKind, FnEffectSummary};
@@ -300,6 +300,45 @@ pub(crate) fn filter_and_seed_loop_mem_state(
     mem_state.extend(phi_seeded);
 }
 
+/// Canonical `(type, sorted_incomings, result)` record for same-block `Phi` CSE.
+pub(super) type SeenPhiEntry = (TypeId, Vec<(u32, u32)>, ValueId);
+
+/// Deduplicates identical `Phi` nodes in the same basic block (same result type and
+/// same resolved `(pred, val)` incoming set) during [`GvnPass`].
+pub(super) fn dedup_identical_phi(
+    func: &Function,
+    inst: &Inst,
+    replacements: &[Option<ValueId>],
+    seen_phis: &mut Vec<SeenPhiEntry>,
+) -> Option<ValueId> {
+    if !inst.result.is_valid() {
+        return None;
+    }
+    let ty = func.value_type(inst.result)?;
+    let mut incomings: Vec<(u32, u32)> = Vec::new();
+    func.for_each_phi_incoming(inst, |pred, mut v| {
+        while let Some(next) = replacements.get(v.index()).copied().flatten() {
+            if next == v {
+                break;
+            }
+            v = next;
+        }
+        incomings.push((pred.raw(), v.raw()));
+    });
+    if incomings.is_empty() {
+        return None;
+    }
+    incomings.sort_unstable();
+    if let Some(&(_, _, prev)) = seen_phis
+        .iter()
+        .find(|&&(t, ref inc, _)| t == ty && *inc == incomings)
+    {
+        return Some(prev);
+    }
+    seen_phis.push((ty, incomings, inst.result));
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::gvn::GvnPass;
@@ -450,5 +489,61 @@ mod tests {
             exit_loads, 0,
             "both disjoint `len` and inductive `idx` reloads in exit_bb must be eliminated"
         );
+    }
+
+    #[test]
+    fn gvn_deduplicates_identical_phis_in_same_block() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "dedup_phis",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let hdr;
+        {
+            let mut fb = mb.build_function(fid);
+            let init = fb.param(0);
+            let lim = fb.param(1);
+            let entry = fb.create_block();
+            hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (p1_iid, p1) = fb.phi(TypeId::I64, &[(entry, init)]);
+            let (p2_iid, p2) = fb.phi(TypeId::I64, &[(entry, init)]);
+            let go = fb.icmp(ICmpPred::Ult, p1, lim);
+            fb.branch(go, body, exit);
+
+            fb.switch_to_block(body);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let next = fb.add(p1, c1);
+            fb.add_phi_incoming(p1_iid, body, next);
+            fb.add_phi_incoming(p2_iid, body, next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            let sum = fb.add(p1, p2);
+            fb.ret(&[sum]);
+        }
+        let mut m = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let mut func = m.defined_func(fid).unwrap().clone();
+        GvnPass.run(&mut func, Some(&m), &cfg, &mut cache).unwrap();
+        *m.defined_func_mut(fid).unwrap() = func;
+        verify_module(&m).expect("IR must verify");
+
+        let f = m.defined_func(fid).unwrap();
+        let phis = f
+            .block_insts(hdr)
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Phi)
+            .count();
+        assert_eq!(phis, 1, "identical Phis in hdr must coalesce to a single Phi");
     }
 }

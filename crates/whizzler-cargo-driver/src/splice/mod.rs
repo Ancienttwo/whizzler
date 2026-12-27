@@ -616,8 +616,7 @@ pub fn spawn_stager(snap: &Path, prepared: &Path) {
     for marker in [names::ROLE_LINK, names::REAL_LINKER, names::ROLE_WRAPPER, names::ROLE_RUSTDOC, names::ROLE_CC] {
         cmd.env_remove(marker);
     }
-    crate::pool::launch::detach(&mut cmd);
-    let _ = cmd.spawn();
+    let _ = crate::pool::launch::spawn_detached_best_effort(&mut cmd);
 }
 
 #[cfg(test)]

@@ -2659,7 +2659,7 @@ fn scalarize_noescape_slot_memcpys(
 fn record_slot_slice(entry: &mut Option<Vec<(u32, u32, TypeId)>>, off: u32, sz: u32, ty: TypeId) {
     if let Some(vec) = entry {
         if let Some(&(_, prev_sz, prev_ty)) = vec.iter().find(|&&(o, _, _)| o == off) {
-            if prev_sz != sz || prev_ty != ty {
+            if prev_sz != sz || !can_same_size_cast(prev_ty, ty) {
                 *entry = None;
             }
         } else {
@@ -3038,15 +3038,8 @@ fn plan_memcpy_chunks(
                 break;
             }
         }
-        let (sz, ty) = if limit >= 8 {
-            (8, TypeId::I64)
-        } else if limit >= 4 {
-            (4, TypeId::I32)
-        } else if limit >= 2 {
-            (2, TypeId::I16)
-        } else {
-            (1, TypeId::I8)
-        };
+        let eff = limit.min(if off == 0 { 8 } else { (1u32 << off.trailing_zeros()).min(8) });
+        let (sz, ty) = if eff >= 8 { (8, TypeId::I64) } else if eff >= 4 { (4, TypeId::I32) } else if eff >= 2 { (2, TypeId::I16) } else { (1, TypeId::I8) };
         out.push((off, sz, ty, ty));
         off += sz;
     }

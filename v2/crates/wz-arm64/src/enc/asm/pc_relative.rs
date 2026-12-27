@@ -2,7 +2,7 @@
 use super::{A64Inst, AsmError, Assembler, Gpr, Item, Label, try_encode};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum PcRelative {
+pub(in crate::enc) enum PcRelative {
     Adr(Gpr),
     /// LDR (literal), LDRSW or PRFM with an empty imm19.
     Literal(u32),

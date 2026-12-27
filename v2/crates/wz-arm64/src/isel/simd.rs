@@ -838,6 +838,7 @@ impl Lower<'_> {
                     && self.is_vec_upper_64_zero_depth(ValueId::new(ops[0]), depth + 1)
                     && self.is_vec_upper_64_zero_depth(ValueId::new(ops[1]), depth + 1)
             }
+            Opcode::InlineAsm => self.inline_asm_zeros_upper_64(def),
             _ => false,
         }
     }
@@ -945,16 +946,12 @@ impl Lower<'_> {
                 return Ok(());
             }
         }
-        // Avoid `mov w/x, #imm; dup` for byte-repeated and `movi`/`mvni`-encodable constants,
-        // routing them through `vconst` for per-block CSE and loop-invariant hoisting.
-        if lane.is_int()
-            && let Some(c) = self.const_int(scalar)
-            && let Some(bytes) = vec_splat_const_bytes(lane, c as u64)
-        {
+        if lane.is_int() && let Some(c) = self.const_int(scalar) && let Some(bytes) = vec_splat_const_bytes(lane, c as u64) {
             let d = self.vconst(bytes);
             self.set(res, vec![d; chunks]);
             return Ok(());
         }
+        if self.try_lower_splat_from_vec_load(arr, lane, chunks, scalar, res)? { return Ok(()); }
         let rs = self.reg(scalar)?;
         let d = self.new_f();
         if lane.is_int() {
@@ -1080,6 +1077,7 @@ impl Lower<'_> {
                     }
                 }
             }
+            if self.try_lower_insert_from_vec_load(lane, chunks, scalar, res)? { return Ok(()); }
             let rs = self.reg(scalar)?;
             let d = self.new_f();
             self.real(|o| A64Inst::FmovFromGpr {
@@ -2433,7 +2431,7 @@ impl Lower<'_> {
 
     // --------------------------------------------------- comparisons & select
 
-    fn is_vec_const_zero(&self, v: ValueId) -> bool {
+    pub(super) fn is_vec_const_zero(&self, v: ValueId) -> bool {
         let Some(def) = self.def_inst(v) else {
             return false;
         };

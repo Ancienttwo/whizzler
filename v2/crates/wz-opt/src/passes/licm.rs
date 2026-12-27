@@ -71,15 +71,14 @@ impl FunctionPass for LicmPass {
         let mut escapes = compute_escape_map(func, effects);
         let mut param_safe = compute_noalias_param_safe(func, effects);
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let mut changed = false;
-        let mut cfg_changed = false;
+        let (mut changed, mut cfg_changed, mut done_headers) = (false, false, FxHashSet::<BlockId>::default());
 
-        for _split_round in 0..2 {
-            let mut created_phs: Vec<BlockId> = Vec::new();
-            let mut split_created_ph = false;
+        for _split_round in 0..12 {
+            let mut round_cfg_changed = false;
             // `loops.loops` is ordered outer-before-inner by header RPO; iterate in reverse
             // so inner loops hoist into their preheaders before enclosing outer loops run.
             for lp in loops.loops.iter().rev() {
+                if done_headers.contains(&lp.header) { continue; }
                 let orig_ph = lp.preheader.and_then(|ph| {
                     preheader_jump_terminator(func, ph, lp.header).map(|ph_term| (ph, ph_term))
                 });
@@ -93,8 +92,10 @@ impl FunctionPass for LicmPass {
                 }
                 let mut active_ph = orig_ph;
                 let had_orig_ph = orig_ph.is_some();
+                let mut loop_split_ph = false;
 
                 let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+                let loop_has_call = lp.blocks.iter().any(|&b| func.block_insts(b).any(|id| matches!(func.insts[id.index()].op, Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall)));
 
                 // Fixed-point hoisting in RPO order (`lp.blocks` is already sorted in RPO).
                 loop {
@@ -103,7 +104,7 @@ impl FunctionPass for LicmPass {
                         let insts: Vec<InstId> = func.block_insts(bb).collect();
                         for inst_id in insts {
                             let inst = func.insts[inst_id.index()];
-                            if !is_hoist_candidate(func, &inst) {
+                            if !is_hoist_candidate(func, &inst) || (inst.op == Opcode::AddrOfGlobal && loop_has_call && super::licm_store_sink::has_non_load_use_in_loop(func, &lp.blocks, inst.result)) {
                                 continue;
                             }
                             if !all_operands_loop_invariant(func, &inst, &loop_blocks) {
@@ -184,8 +185,8 @@ impl FunctionPass for LicmPass {
                                     );
                                     let pair = (new_ph, func.blocks[new_ph.index()].last_inst);
                                     active_ph = Some(pair);
-                                    created_phs.push(new_ph);
-                                    split_created_ph = true;
+                                    loop_split_ph = true;
+                                    round_cfg_changed = true;
                                     cfg_changed = true;
                                     pair
                                 }
@@ -207,15 +208,16 @@ impl FunctionPass for LicmPass {
                 }
 
                 if !had_orig_ph {
-                    if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, active_ph, split_branch, &loop_blocks, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; break; }
-                    if split_created_ph { break; }
-                    continue;
+                    if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, active_ph, split_branch, &loop_blocks, effects, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
+                    if loop_split_ph { break; }
+                    done_headers.insert(lp.header); continue;
                 }
                 let (ph, ph_term) = orig_ph.unwrap();
 
                 // Promote non-aliasing loop-invariant address load+store pairs (e.g. parser
                 // cursor fields `self.pos`, `&mut Vec` `len`/`cap`) into SSA loop-carried
                 // values with exit writebacks and cold-call flush/reload barriers.
+                let mut promoted_cfg_changed = false;
                 if try_promote_loop_fields(
                     func,
                     module,
@@ -231,20 +233,20 @@ impl FunctionPass for LicmPass {
                     &param_safe,
                     ptr_bytes,
                     cfg.allow_uninit_memcpy_scalarize,
-                    &mut cfg_changed,
+                    &mut promoted_cfg_changed,
                 ) {
                     changed = true;
-                    if cfg_changed {
+                    if promoted_cfg_changed {
+                        cfg_changed = true;
+                        round_cfg_changed = true;
                         break;
                     }
                 }
 
-                if !cfg_changed && super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, Some((ph, ph_term)), None, &loop_blocks, &escapes, &param_safe, ptr_bytes) {
-                    changed = true; cfg_changed = true; break;
-                }
+                if super::licm_store_sink::try_constantize_loop_exit_conds(func, &cfg_info, &dom, lp, &loop_blocks) { changed = true; }
+                if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, Some((ph, ph_term)), None, &loop_blocks, effects, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
                 // Delete provably-terminating empty pure counted loops.
-                if !cfg_changed
-                    && lp.children.is_empty()
+                if lp.children.is_empty()
                     && try_delete_empty_counted_loop(
                         func,
                         &cfg_info,
@@ -255,33 +257,19 @@ impl FunctionPass for LicmPass {
                         (ptr_bytes * 8) as u8,
                     )
                 {
-                    changed = true;
-                    cfg_changed = true;
-                    break;
+                    changed = true; cfg_changed = true; round_cfg_changed = true; break;
                 }
+                done_headers.insert(lp.header);
             }
 
-            if split_created_ph && !cfg_changed {
-                break;
-            }
-            if split_created_ph && _split_round + 1 < 2 {
+            if round_cfg_changed && _split_round + 1 < 12 {
                 func.recompute_cfg();
-                let next_cfg = CfgInfo::compute(func);
-                let next_dom = DomTree::compute(func, &next_cfg);
-                let next_loops = LoopForest::compute(func, &next_cfg, &next_dom);
-                let has_more = next_loops.loops.iter().any(|lp| {
-                    (lp.preheader.is_none()
-                        && splittable_branch_preheader(func, &next_cfg, &next_dom, lp).is_some())
-                        || (!lp.children.is_empty()
-                            && lp.preheader.is_some()
-                            && lp.blocks.iter().any(|b| created_phs.contains(b)))
-                });
-                if !has_more {
+                cfg_info = CfgInfo::compute(func);
+                dom = DomTree::compute(func, &cfg_info);
+                loops = LoopForest::compute(func, &cfg_info, &dom);
+                if loops.loops.is_empty() {
                     break;
                 }
-                cfg_info = next_cfg;
-                dom = next_dom;
-                loops = next_loops;
                 escapes = compute_escape_map(func, effects);
                 param_safe = compute_noalias_param_safe(func, effects);
             } else {
@@ -2281,8 +2269,6 @@ fn is_hoist_candidate(func: &Function, inst: &Inst) -> bool {
     ) {
         return false;
     }
-    // Avoid hoisting bare constants only? Hoisting constants out of loops is fine and
-    // unlocks hoisting dependent expressions; avoid hoisting unlinked/invalid ops.
     let _ = func;
     true
 }

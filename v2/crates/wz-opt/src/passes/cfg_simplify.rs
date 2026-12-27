@@ -19,12 +19,12 @@ use crate::passes::util::{
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Sparse value -> `(BlockId, InstId)` use map built lazily at most once per CFG mutation epoch.
-type ValUses = Vec<Vec<(BlockId, InstId)>>;
+pub(super) type ValUses = Vec<Vec<(BlockId, InstId)>>;
 
 /// Thread-local reusable `ValUses` cache avoiding repeated `Vec<Vec<_>>` heap allocations
 /// across rounds and functions while preserving 100% deterministic iteration order.
 #[derive(Default)]
-struct LazyValUses {
+pub(super) struct LazyValUses {
     uses: ValUses,
     valid: bool,
 }
@@ -67,7 +67,7 @@ impl LazyValUses {
         self.valid.then_some(&mut self.uses)
     }
 
-    fn get_or_build(&mut self, func: &Function) -> &mut ValUses {
+    pub(super) fn get_or_build(&mut self, func: &Function) -> &mut ValUses {
         if !self.valid {
             for v in &mut self.uses {
                 v.clear();
@@ -97,7 +97,7 @@ impl LazyValUses {
 }
 
 #[inline]
-fn record_val_use(uses: &mut ValUses, v: ValueId, bb: BlockId, iid: InstId) {
+pub(super) fn record_val_use(uses: &mut ValUses, v: ValueId, bb: BlockId, iid: InstId) {
     if v.is_invalid() {
         return;
     }
@@ -441,6 +441,46 @@ impl FunctionPass for CfgSimplifyPass {
                         &mut shared_dom,
                         &mut shared_val_uses,
                         &mut dirty_bw,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && flags.has_phi
+                    && flags.has_non_const_branch
+                    && super::cfg_empty_thread::thread_partial_phi_merge_branches(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && flags.has_phi
+                    && flags.has_switch
+                    && super::cfg_switch_thread::thread_phi_merge_switches(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
                     )
                 {
                     shared_cfg = None;
@@ -2520,7 +2560,7 @@ fn fold_identical_diamond_arms(
 
         let t_insts: Vec<InstId> = func.block_insts(t_bb).collect();
         let f_insts: Vec<InstId> = func.block_insts(f_bb).collect();
-        if t_insts.len() < 2 || t_insts.len() != f_insts.len() || t_insts.len() > 9 {
+        if t_insts.len() < 2 || t_insts.len() != f_insts.len() || t_insts.len() > 16 {
             continue;
         }
         let t_term_id = *t_insts.last().unwrap();
@@ -2535,125 +2575,9 @@ fn fold_identical_diamond_arms(
         for (&ti, &fi) in t_body.iter().zip(f_body.iter()) {
             let ti_inst = func.insts[ti.index()];
             let fi_inst = func.insts[fi.index()];
-            if ti_inst.op != fi_inst.op
-                || ti_inst.flags != fi_inst.flags
-                || ti_inst.aux != fi_inst.aux
-                || ti_inst.result.is_valid() != fi_inst.result.is_valid()
-            {
+            if !super::cfg_empty_thread::diamond_arm_inst_matches(func, &ti_inst, &fi_inst, &val_map) {
                 match_ok = false;
                 break;
-            }
-            if ti_inst.result.is_valid()
-                && func.value_type(ti_inst.result) != func.value_type(fi_inst.result)
-            {
-                match_ok = false;
-                break;
-            }
-            // Allow pure ops and non-volatile reads (`Load` / `VecMaskedLoad`); both arms
-            // execute unconditionally so hoisting into `a` is non-speculative and sound.
-            let op_allowed = match ti_inst.op {
-                Opcode::ConstInt
-                | Opcode::ConstFloat
-                | Opcode::ConstZero
-                | Opcode::ConstUndef
-                | Opcode::ConstPoison
-                | Opcode::ConstVec
-                | Opcode::AddrOfSlot
-                | Opcode::AddrOfGlobal
-                | Opcode::PtrOffset
-                | Opcode::Add
-                | Opcode::Sub
-                | Opcode::Mul
-                | Opcode::And
-                | Opcode::Or
-                | Opcode::Xor
-                | Opcode::Not
-                | Opcode::Neg
-                | Opcode::Shl
-                | Opcode::LShr
-                | Opcode::AShr
-                | Opcode::ZExt
-                | Opcode::SExt
-                | Opcode::Trunc
-                | Opcode::Bitcast
-                | Opcode::ICmp
-                | Opcode::FCmp
-                | Opcode::Select => true,
-                Opcode::Load | Opcode::VecMaskedLoad => {
-                    !ti_inst.flags.contains(InstFlags::VOLATILE)
-                }
-                _ => false,
-            };
-            if !op_allowed {
-                match_ok = false;
-                break;
-            }
-            match ti_inst.op {
-                Opcode::ConstInt => {
-                    if const_int_of(func, ti_inst.result) != const_int_of(func, fi_inst.result) {
-                        match_ok = false;
-                        break;
-                    }
-                }
-                Opcode::ConstFloat | Opcode::ConstVec => {
-                    if func.aux_consts.get(ti_inst.ops_start as usize)
-                        != func.aux_consts.get(fi_inst.ops_start as usize)
-                    {
-                        match_ok = false;
-                        break;
-                    }
-                }
-                Opcode::ConstZero | Opcode::ConstUndef | Opcode::ConstPoison => {}
-                Opcode::AddrOfSlot | Opcode::AddrOfGlobal => {
-                    if func.inst_raw_operands(&ti_inst) != func.inst_raw_operands(&fi_inst) {
-                        match_ok = false;
-                        break;
-                    }
-                }
-                Opcode::Load => {
-                    let to = func.inst_raw_operands(&ti_inst);
-                    let fo = func.inst_raw_operands(&fi_inst);
-                    if to.len() != 2 || fo.len() != 2 || to[1] != fo[1] {
-                        match_ok = false;
-                        break;
-                    }
-                    let tv = ValueId::new(to[0]);
-                    let fv = ValueId::new(fo[0]);
-                    if val_map.get(&tv).copied().unwrap_or(tv) != fv {
-                        match_ok = false;
-                        break;
-                    }
-                }
-                Opcode::VecMaskedLoad => {
-                    let to = func.inst_raw_operands(&ti_inst);
-                    let fo = func.inst_raw_operands(&fi_inst);
-                    if to.len() != 4 || fo.len() != 4 || to[3] != fo[3] {
-                        match_ok = false;
-                        break;
-                    }
-                    if !(0..3).all(|k| {
-                        let tv = ValueId::new(to[k]);
-                        let fv = ValueId::new(fo[k]);
-                        val_map.get(&tv).copied().unwrap_or(tv) == fv
-                    }) {
-                        match_ok = false;
-                        break;
-                    }
-                }
-                _ => {
-                    let to = func.inst_raw_operands(&ti_inst);
-                    let fo = func.inst_raw_operands(&fi_inst);
-                    if to.len() != fo.len()
-                        || !to.iter().zip(fo.iter()).all(|(&tr, &fr)| {
-                            let tv = ValueId::new(tr);
-                            let fv = ValueId::new(fr);
-                            val_map.get(&tv).copied().unwrap_or(tv) == fv
-                        })
-                    {
-                        match_ok = false;
-                        break;
-                    }
-                }
             }
             if ti_inst.result.is_valid() {
                 val_map.insert(ti_inst.result, fi_inst.result);
@@ -3719,8 +3643,13 @@ fn thread_phi_switch_blocks(
                         | Opcode::Add
                         | Opcode::Sub
                         | Opcode::LShr
+                        | Opcode::Bitcast
+                        | Opcode::PtrToInt
+                        | Opcode::IntToPtr
                         | Opcode::ConstInt
                         | Opcode::ConstZero
+                        | Opcode::LifetimeStart
+                        | Opcode::LifetimeEnd
                 )
             {
                 pure_ok = false;
@@ -3997,8 +3926,13 @@ fn thread_correlated_branches(
                         | Opcode::Add
                         | Opcode::Sub
                         | Opcode::LShr
+                        | Opcode::Bitcast
+                        | Opcode::PtrToInt
+                        | Opcode::IntToPtr
                         | Opcode::ConstInt
                         | Opcode::ConstZero
+                        | Opcode::LifetimeStart
+                        | Opcode::LifetimeEnd
                 )
             {
                 pure_ok = false;
@@ -6977,8 +6911,14 @@ fn thread_full_phi_merge_branches(
                         | Opcode::Xor
                         | Opcode::Not
                         | Opcode::LShr
+                        | Opcode::Bitcast
+                        | Opcode::PtrToInt
+                        | Opcode::IntToPtr
+                        | Opcode::Select
                         | Opcode::ConstInt
                         | Opcode::ConstZero
+                        | Opcode::LifetimeStart
+                        | Opcode::LifetimeEnd
                 )
             {
                 pure_ok = false;
@@ -7006,7 +6946,7 @@ fn thread_full_phi_merge_branches(
         }
         let preds = cfg.preds(m);
         if preds.len() < 2
-            || preds.len() > 8
+            || preds.len() > 64
             || preds.contains(&m)
             || preds.iter().any(|&p| touched[p.index()] || orphaned[p.index()])
         {
@@ -7027,14 +6967,8 @@ fn thread_full_phi_merge_branches(
         {
             continue;
         }
-        if cfg.preds(t_bb) != [m] || cfg.preds(f_bb) != [m] {
-            continue;
-        }
-        if func.block_insts(t_bb).any(|id| func.insts[id.index()].op == Opcode::Phi)
-            || func.block_insts(f_bb).any(|id| func.insts[id.index()].op == Opcode::Phi)
-        {
-            continue;
-        }
+        let t_sole = cfg.preds(t_bb) == [m];
+        let f_sole = cfg.preds(f_bb) == [m];
 
         let m_insts: Vec<InstId> = func.block_insts(m).collect();
 
@@ -7183,17 +7117,23 @@ fn thread_full_phi_merge_branches(
             continue;
         }
 
+        let t_edge_bbs: Vec<BlockId> = t_edges.iter().map(|&(p, _)| p).collect();
+        let f_edge_bbs: Vec<BlockId> = f_edges.iter().map(|&(p, _)| p).collect();
+        let t_phi_map: rustc_hash::FxHashMap<ValueId, Vec<(BlockId, ValueId)>> = phi_list.iter().map(|tp| (tp.orig, tp.t_incomings.clone())).collect();
+        let f_phi_map: rustc_hash::FxHashMap<ValueId, Vec<(BlockId, ValueId)>> = phi_list.iter().map(|tp| (tp.orig, tp.f_incomings.clone())).collect();
+        if !super::cfg_empty_thread::arm_phis_threadable(func, cfg, dom, m, t_bb, &t_edge_bbs, &t_phi_map, value_dominates_pred_end)
+            || !super::cfg_empty_thread::arm_phis_threadable(func, cfg, dom, m, f_bb, &f_edge_bbs, &f_phi_map, value_dominates_pred_end)
+        {
+            continue;
+        }
+
         // Validate every external use via the sparse ValUses map before mutating.
         let val_uses = shared_val_uses.get_or_build(func);
         let mut all_uses_ok = true;
         'check_nonphi: for &v in &non_phi_defs {
             if let Some(uses) = val_uses.get(v.index()) {
                 for &(ubb, iid) in uses {
-                    if ubb == m
-                        || orphaned[ubb.index()]
-                        || !cfg.is_reachable(ubb)
-                        || func.inst_links[iid.index()].block != ubb
-                    {
+                    if ubb == m || orphaned[ubb.index()] || !cfg.is_reachable(ubb) || func.inst_links[iid.index()].block != ubb {
                         continue;
                     }
                     all_uses_ok = false;
@@ -7204,47 +7144,41 @@ fn thread_full_phi_merge_branches(
         if all_uses_ok {
             'check_phi: for tp in &mut phi_list {
                 let v = tp.orig;
-                let Some(uses) = val_uses.get(v.index()) else {
-                    continue;
-                };
+                let Some(uses) = val_uses.get(v.index()) else { continue; };
                 for &(ubb, iid) in uses {
-                    if ubb == m
-                        || orphaned[ubb.index()]
-                        || !cfg.is_reachable(ubb)
-                        || func.inst_links[iid.index()].block != ubb
-                    {
+                    if ubb == m || orphaned[ubb.index()] || !cfg.is_reachable(ubb) || func.inst_links[iid.index()].block != ubb {
                         continue;
                     }
                     let inst = func.insts[iid.index()];
                     if inst.op == Opcode::Phi {
                         func.for_each_phi_incoming(&inst, |inc_bb, inc_v| {
-                            if !all_uses_ok || inc_v != v {
-                                return;
-                            }
-                            if dom.dominates(t_bb, inc_bb) {
+                            if !all_uses_ok || inc_v != v { return; }
+                            if (ubb == t_bb || ubb == f_bb) && inc_bb == m {
+                                // Expanded directly when rewriting `t_bb`/`f_bb` Phis.
+                            } else if t_sole && dom.dominates(t_bb, inc_bb) {
                                 tp.used_in_t = true;
-                            } else if dom.dominates(f_bb, inc_bb) {
+                            } else if f_sole && dom.dominates(f_bb, inc_bb) {
                                 tp.used_in_f = true;
                             } else {
                                 all_uses_ok = false;
                             }
                         });
-                    } else if dom.dominates(t_bb, ubb) {
+                    } else if t_sole && dom.dominates(t_bb, ubb) {
                         tp.used_in_t = true;
-                    } else if dom.dominates(f_bb, ubb) {
+                    } else if f_sole && dom.dominates(f_bb, ubb) {
                         tp.used_in_f = true;
                     } else {
                         all_uses_ok = false;
                     }
-                    if !all_uses_ok {
-                        break 'check_phi;
-                    }
+                    if !all_uses_ok { break 'check_phi; }
                 }
             }
         }
-        if !all_uses_ok {
-            continue;
-        }
+        if !all_uses_ok { continue; }
+        let mut expanded_uses: Vec<(ValueId, BlockId, InstId)> = Vec::new();
+        super::cfg_empty_thread::expand_arm_phis_for_threaded_edges(func, m, t_bb, &t_edge_bbs, &t_phi_map, &mut expanded_uses);
+        super::cfg_empty_thread::expand_arm_phis_for_threaded_edges(func, m, f_bb, &f_edge_bbs, &f_phi_map, &mut expanded_uses);
+        for (v, ubb, iid) in expanded_uses { record_val_use(val_uses, v, ubb, iid); }
 
         // Materialize arm-specific replacement values (single incoming directly, or a fresh
         // Phi at the top of `t_bb` / `f_bb` when multiple predecessors thread to that arm).
@@ -7331,7 +7265,7 @@ fn thread_full_phi_merge_branches(
                         let inc_bb = BlockId::new(func.operand_pool[start + i]);
                         let inc_v = ValueId::new(func.operand_pool[start + i + 1]);
                         if let Some(&(vt, vf)) = phi_lookup.get(&inc_v) {
-                            let repl = if dom.dominates(t_bb, inc_bb) {
+                            let repl = if t_sole && dom.dominates(t_bb, inc_bb) {
                                 vt.unwrap()
                             } else {
                                 vf.unwrap()
@@ -7345,7 +7279,7 @@ fn thread_full_phi_merge_branches(
                     let mut repl_map: Vec<(ValueId, ValueId)> = Vec::new();
                     for_each_inst_value_use(func, &inst, |v| {
                         if let Some(&(vt, vf)) = phi_lookup.get(&v) {
-                            let repl = if dom.dominates(t_bb, ubb) {
+                            let repl = if t_sole && dom.dominates(t_bb, ubb) {
                                 vt.unwrap()
                             } else {
                                 vf.unwrap()
@@ -8736,7 +8670,7 @@ fn match_ptr_zero_test(func: &Function, mut v: ValueId) -> Option<(ValueId, bool
     None
 }
 
-fn determine_threaded_target(
+pub(super) fn determine_threaded_target(
     func: &Function,
     m: BlockId,
     cond: ValueId,
@@ -10244,7 +10178,7 @@ fn is_undef_or_poison_val(func: &Function, v: ValueId) -> bool {
 
 /// Ensures no `Undef`/`Poison` value (direct or via a Phi incoming from `pred`) is consumed by
 /// a non-`Select` instruction (or the selected arm/condition of a `Select`) inside `m`.
-fn m_body_trap_free_along_pred(func: &Function, m: BlockId, pred: BlockId) -> bool {
+pub(super) fn m_body_trap_free_along_pred(func: &Function, m: BlockId, pred: BlockId) -> bool {
     let mut bad_phis: FxHashSet<ValueId> = FxHashSet::default();
     for iid in func.block_insts(m) {
         let inst = func.insts[iid.index()];
@@ -10434,7 +10368,7 @@ fn const_along_pred(
     const_along_pred_with_term(func, m, pred, None, v, depth)
 }
 
-fn const_along_pred_with_term(
+pub(super) fn const_along_pred_with_term(
     func: &Function,
     m: BlockId,
     pred: BlockId,
@@ -10818,12 +10752,12 @@ fn ptr_nullness_along_pred(
     branch_arm_ptr_nullness_for(func, m, p_term, v)
 }
 
-fn block_has_eh_pad(func: &Function, bb: BlockId) -> bool {
+pub(super) fn block_has_eh_pad(func: &Function, bb: BlockId) -> bool {
     func.block_insts(bb)
         .any(|iid| func.insts[iid.index()].op.is_eh_pad())
 }
 
-fn value_dominates_pred_end(
+pub(super) fn value_dominates_pred_end(
     func: &Function,
     dom: &DomTree,
     val: ValueId,

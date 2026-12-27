@@ -24,6 +24,9 @@ mod peephole;
 mod select_opt;
 mod simd;
 mod simd_bsl;
+mod hoist;
+mod mem_small;
+mod simd_lane;
 
 pub(crate) use simd::match_vec_movi_bytes;
 
@@ -37,7 +40,8 @@ use wz_target::{Arm64Features, CpuFeatures, ObjectFormat, Os};
 use crate::abi::{self, Part, type_parts};
 use crate::cfg::{self, MachCfg};
 use crate::enc::{
-    A64Inst, AddSubOp, CarryOp, Cond, CondSelOp, FpSize, Gpr, LogicImmOp, LogicOp, Size, SymRef,
+    A64Inst, AddSubOp, CarryOp, Cond, CondSelOp, FpMemSize, FpSize, Gpr, LogicImmOp, LogicOp,
+    Size, SymRef,
 };
 use crate::unwind::ItaniumLpDesc;
 use crate::vcode::{
@@ -322,13 +326,14 @@ pub(crate) struct Lower<'a> {
     /// across reachable blocks is `ICmp(Eq|Ne, _, 0)` or `Ctz`, allowing them to share a
     /// single 64-bit 4-bit-per-lane `shrn.8b + fmov x` representation cross-block.
     pub(crate) shrn_movemask_vals: Vec<bool>,
+    /// Non-volatile `i16`/`i32`/`i64` loads promoted to direct FP loads for NEON splat lanes.
+    pub(super) vec_load_fp: FxHashMap<ValueId, FpMemSize>,
     /// Multi-instruction (`cost >= 2`) non-zero `u64` constants used inside non-cold loops,
     /// keyed by the dominating machine block (loop preheader / common dominator) where each
     /// constant should be hoisted.
     hoisted_imms_plan: FxHashMap<MBlock, Vec<u64>>,
-    /// Pre-materialized hoisted constant `u64 -> (def_mblock, VReg)` (only reused in blocks
-    /// strictly dominated by `def_mblock`).
-    hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
+    /// Pre-materialized hoisted constant `u64 -> [(def_mblock, VReg)]` (reused in dominated blocks).
+    hoisted_imms: hoist::HoistedImms,
     /// Loop-invariant constant 16-byte vector patterns (`ConstVec` / `VecSplat(const)`)
     /// keyed by dominating machine block where each constant should be hoisted, along with
     /// the exact verified vec-clobber-free loop `use_blocks`.
@@ -390,8 +395,9 @@ pub struct LowerScratch {
     low_bits_only: Vec<bool>,
     sext_load_dst: Vec<Option<TypeId>>,
     shrn_movemask_vals: Vec<bool>,
+    vec_load_fp: FxHashMap<ValueId, FpMemSize>,
     hoisted_imms_plan: FxHashMap<MBlock, Vec<u64>>,
-    hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
+    hoisted_imms: hoist::HoistedImms,
     hoisted_vconsts_plan: HoistedVConstsPlan,
     hoisted_vconsts: HoistedVConsts,
     fconst_hoist: fconst_hoist::FConstHoistState,
@@ -541,6 +547,8 @@ pub fn lower_function_with_opt_and_scratch(
     let mut shrn_movemask_vals = std::mem::take(&mut scratch.shrn_movemask_vals);
     shrn_movemask_vals.clear();
     shrn_movemask_vals.resize(nv, false);
+    let mut vec_load_fp = std::mem::take(&mut scratch.vec_load_fp);
+    vec_load_fp.clear();
 
     let mut hoisted_imms_plan = std::mem::take(&mut scratch.hoisted_imms_plan);
     hoisted_imms_plan.clear();
@@ -586,6 +594,7 @@ pub fn lower_function_with_opt_and_scratch(
         low_bits_only,
         sext_load_dst,
         shrn_movemask_vals,
+        vec_load_fp,
         hoisted_imms_plan,
         hoisted_imms,
         hoisted_vconsts_plan,
@@ -627,6 +636,7 @@ pub fn lower_function_with_opt_and_scratch(
     scratch.low_bits_only = l.low_bits_only;
     scratch.sext_load_dst = l.sext_load_dst;
     scratch.shrn_movemask_vals = l.shrn_movemask_vals;
+    scratch.vec_load_fp = l.vec_load_fp;
     scratch.hoisted_imms_plan = l.hoisted_imms_plan;
     scratch.hoisted_imms = l.hoisted_imms;
     scratch.hoisted_vconsts_plan = l.hoisted_vconsts_plan;
@@ -701,6 +711,9 @@ impl<'a> Lower<'a> {
             }
         }
         self.compute_shrn_movemasks();
+        if self.has_v128 {
+            self.plan_vec_load_splats();
+        }
         // Bottom-up single-block DAG fusion (reverse block order so outer roots
         // claim inner single-use producers before children are visited):
         // - `ICmp` / `ccmp` (`And`/`Or` of two scalar `ICmp`s) into `Branch` or `cset`
@@ -1469,76 +1482,14 @@ impl<'a> Lower<'a> {
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
 
-        let entry_succs = self.cfg.blocks[0].succs.len();
-        let entry_branches = entry_succs > 1;
-        let mut placed_per_dom: FxHashMap<MBlock, usize> = FxHashMap::default();
-        let mut total_placed = 0usize;
-        for (cost, _uses, val, use_blocks, reg_only_alu) in candidates {
-            if total_placed >= 12 || use_blocks.is_empty() {
-                continue;
-            }
-            let Some(mut dom) = dom_outside_loops(&use_blocks) else {
-                continue;
-            };
-            let mut has_call_in_loop =
-                block_has_call[dom as usize] || path_has_flag(&block_has_call, dom, &use_blocks);
-            // If the outer region contains a call, check whether the deepest loop level
-            // using this constant is call-free so SWAR masks still hoist out of the inner loop.
-            if has_call_in_loop {
-                let max_depth = use_blocks
-                    .iter()
-                    .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
-                    .max()
-                    .unwrap_or(0);
-                let min_depth = use_blocks
-                    .iter()
-                    .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
-                    .min()
-                    .unwrap_or(0);
-                if max_depth > min_depth {
-                    let deepest: Vec<MBlock> = use_blocks
-                        .iter()
-                        .copied()
-                        .filter(|&ub| self.cfg.blocks[ub as usize].loop_depth == max_depth)
-                        .collect();
-                    if let Some(deep_dom) = dom_outside_loops(&deepest)
-                        && !block_has_call[deep_dom as usize]
-                        && !path_has_flag(&block_has_call, deep_dom, &deepest)
-                        && cost <= 1
-                    {
-                        dom = deep_dom;
-                        has_call_in_loop = false;
-                    }
-                }
-            }
-            if cost <= 1 && (has_call_in_loop || (!reg_only_alu && val <= u64::from(u32::MAX))) {
-                continue;
-            }
-            let dom_cap = if has_call_in_loop { 4 } else { 6 };
-            let dom_used = placed_per_dom.get(&dom).copied().unwrap_or(0);
-            if dom_used >= dom_cap {
-                continue;
-            }
-            if dom == 0 && entry_branches {
-                let arms_with_use = self.cfg.blocks[0]
-                    .succs
-                    .iter()
-                    .filter(|&&s| use_blocks.iter().any(|&ub| self.cfg.dominates(s, ub)))
-                    .count();
-                // Allow hoisting `cost >= 2` and 64-bit SWAR constants (`val > u32::MAX`)
-                // out of call-free hot loops even when `arms_with_use == 1` (single-arm
-                // validate/escape loops), while keeping the conservative guard when calls exist.
-                let allow_call_free_loop =
-                    !has_call_in_loop && (cost >= 2 || val > u64::from(u32::MAX));
-                if !allow_call_free_loop && ((cost < 3 && arms_with_use < 2) || arms_with_use == 1)
-                {
-                    continue;
-                }
-            }
-            self.hoisted_imms_plan.entry(dom).or_default().push(val);
-            *placed_per_dom.entry(dom).or_insert(0) += 1;
-            total_placed += 1;
-        }
+        hoist::place_hoisted_imm_candidates(
+            &self.cfg,
+            &mut self.hoisted_imms_plan,
+            candidates,
+            &block_has_call,
+            &mut path_has_flag,
+            &dom_outside_loops,
+        );
 
         self.plan_hoisted_vconsts_and_fconsts(&block_has_vec_clobber);
     }
@@ -2294,8 +2245,7 @@ impl<'a> Lower<'a> {
         if !self.is_o0
             && self.cfg.blocks[self.cur as usize].loop_depth > 0
             && !self.cfg.blocks[self.cur as usize].cold
-            && let Some(&(def_mb, r)) = self.hoisted_imms.get(&bits)
-            && self.cfg.dominates(def_mb, self.cur)
+            && let Some(r) = self.lookup_hoisted_imm(bits)
         {
             return r;
         }
@@ -2318,7 +2268,7 @@ impl<'a> Lower<'a> {
                 let mut o = OpList::default();
                 o.dg(d);
                 self.emit(MKind::Const { bits }, o);
-                self.hoisted_imms.insert(bits, (mb, d));
+                self.hoisted_imms.entry(bits).or_default().push((mb, d));
             }
         }
         if let Some(vplan) = self.hoisted_vconsts_plan.remove(&mb) {
@@ -2389,7 +2339,6 @@ impl<'a> Lower<'a> {
         if !self.is_o0
             && !self.hoisted_vconsts.is_empty()
             && !self.cfg.blocks[self.cur as usize].cold
-            && self.cfg.blocks[self.cur as usize].loop_depth > 0
             && self.ty(v).is_vec()
             && let Some(r) = self.try_hoisted_vec_const_for_val(v)
         {
@@ -4705,7 +4654,7 @@ mod tests {
     };
     use wz_target::{CallingConv, OptLevel, TargetSpec};
 
-    fn compile_and_lower_with_opt(
+    pub(super) fn compile_and_lower_with_opt(
         m: &Module,
         opt_level: OptLevel,
     ) -> (Lowered, Vec<u32>, Vec<wz_obj::Relocation>) {

@@ -3,7 +3,7 @@
 //! irreducible control flow (retreating edges whose target does not dominate the
 //! source simply do not form a loop).
 
-use wz_ir::{BlockId, Function, Opcode};
+use wz_ir::{BlockId, ConstData, Function, ICmpPred, Opcode, ValueFlags, ValueId};
 use wz_target::OptLevel;
 
 use crate::{CodegenError, FxHashMap};
@@ -81,6 +81,67 @@ fn counter_edge_weights(f: &Function, bb: BlockId, cond: u32) -> Option<(u32, u3
         }
     }
     (init && inc).then_some(weights)
+}
+
+/// Static branch-weight fallback for unweighted non-loop diamond branches comparing
+/// a wide integer (`I64`) against `0` (`x != 0` likely) or an unsigned upper bound
+/// `>= 0x7ff` (`x < bound` likely, e.g. IEEE-754 finite-exponent guards).
+fn static_icmp_branch_weight(f: &Function, cond_raw: u32) -> Option<(u32, u32)> {
+    let cond = ValueId::new(cond_raw);
+    let meta = f.value_meta(cond)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = f.insts.get(meta.def as usize)?;
+    if inst.op != Opcode::ICmp {
+        return None;
+    }
+    let ops = f.inst_raw_operands(inst);
+    if ops.len() < 2 {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(inst.aux)?;
+    let const_u64 = |v: ValueId| -> Option<(u64, u8)> {
+        let vm = f.value_meta(v)?;
+        if vm.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let bits = vm.ty.int_bits()?;
+        let di = f.insts.get(vm.def as usize)?;
+        match di.op {
+            Opcode::ConstZero => Some((0, bits)),
+            Opcode::ConstInt => match f.aux_consts.get(di.ops_start as usize) {
+                Some(&ConstData::Int(c)) => u64::try_from(c).ok().map(|v| (v, bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let lhs = ValueId::new(ops[0]);
+    let rhs = ValueId::new(ops[1]);
+    let (p, c, bits) = if let Some((c, b)) = const_u64(rhs) {
+        (pred, c, b)
+    } else if let Some((c, b)) = const_u64(lhs) {
+        let swapped = match pred {
+            ICmpPred::Eq => ICmpPred::Eq,
+            ICmpPred::Ne => ICmpPred::Ne,
+            ICmpPred::Ult => ICmpPred::Ugt,
+            ICmpPred::Ule => ICmpPred::Uge,
+            ICmpPred::Ugt => ICmpPred::Ult,
+            ICmpPred::Uge => ICmpPred::Ule,
+            _ => return None,
+        };
+        (swapped, c, b)
+    } else {
+        return None;
+    };
+    match (p, c, bits) {
+        (ICmpPred::Eq, 0, 64) => Some((37, 63)),
+        (ICmpPred::Ne, 0, 64) => Some((63, 37)),
+        (ICmpPred::Ult, 0x7ff..=u64::MAX, 32 | 64) => Some((63, 37)),
+        (ICmpPred::Uge, 0x7ff..=u64::MAX, 32 | 64) => Some((37, 63)),
+        _ => None,
+    }
 }
 
 /// One machine block of the CFG.
@@ -565,17 +626,23 @@ pub fn build_with_opt_and_scratch(
         let u = scratch.order[b];
         match inst.op {
             Opcode::Branch if ops.len() >= 3 => {
-                let weights = scratch.bw_by_ir.get(&bb.raw()).copied().or_else(|| {
-                    if out.blocks[u as usize].loop_depth >= 2 {
-                        counter_edge_weights(f, bb, ops[0])
-                    } else {
-                        None
-                    }
-                });
-                if let Some((tw, fw)) = weights {
-                    let tm = scratch.order[scratch.edge_node[&(b as u32, ops[1])]];
-                    let em = scratch.order[scratch.edge_node[&(b as u32, ops[2])]];
-                    if tm != em {
+                let tm = scratch.order[scratch.edge_node[&(b as u32, ops[1])]];
+                let em = scratch.order[scratch.edge_node[&(b as u32, ops[2])]];
+                if tm != em {
+                    if let Some((tw, fw)) = scratch.bw_by_ir.get(&bb.raw()).copied().or_else(|| {
+                        if out.blocks[u as usize].loop_depth >= 2 {
+                            counter_edge_weights(f, bb, ops[0])
+                        } else {
+                            None
+                        }
+                    }) {
+                        scratch.edge_weights.insert((u, tm), tw);
+                        scratch.edge_weights.insert((u, em), fw);
+                    } else if out.blocks[u as usize].loop_depth == 0
+                        && !out.blocks[tm as usize].succs.contains(&em)
+                        && !out.blocks[em as usize].succs.contains(&tm)
+                        && let Some((tw, fw)) = static_icmp_branch_weight(f, ops[0])
+                    {
                         scratch.edge_weights.insert((u, tm), tw);
                         scratch.edge_weights.insert((u, em), fw);
                     }
