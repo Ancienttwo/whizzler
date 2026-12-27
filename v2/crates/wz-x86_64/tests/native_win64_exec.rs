@@ -2846,9 +2846,9 @@ fn wave3_dead_v256_value_meta_and_unreachable_block_on_baseline_sse2() {
     }
 
     let mut module = mb.finish();
+    module.defined_func_mut(dead_v256_fn).unwrap().meta.no_inline = true;
     // Run `wz-opt` Default (O2) to leave unlinked dead `V256` `ValueMeta` entries in `dead_v256_after_dce`.
-    let pipeline = OptPipeline::for_level(OptLevel::Default, target);
-    pipeline.run_module(&mut module, None).expect("wz-opt O2");
+    OptPipeline::for_level(OptLevel::Default, target).run_module(&mut module, None).expect("wz-opt O2");
 
     // Verify that `dead_v256_after_dce` still retains dead `V256_I8` `ValueMeta` entries
     // in `func.values` so this test genuinely exercises dead-ValueMeta skipping on baseline SSE2.
