@@ -466,7 +466,7 @@ pub fn dev_dylib_eligible_for_unit(
     manifest.starts_with(&registry_src)
 }
 
-const SHELF_CONFIG_ID_LEAF: &str = ".wz-config-id";
+pub(super) const SHELF_CONFIG_ID_LEAF: &str = ".wz-config-id";
 
 /// Stamps `<shelf>/.wz-config-id` with `config_id`. If a previous stamp exists and differs
 /// from `config_id`, purges stale `<shelf>/incremental` sessions so Cargo/rustc never reuse

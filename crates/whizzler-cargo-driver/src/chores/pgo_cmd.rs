@@ -23,7 +23,7 @@ use crate::toolfacts::{cargo_layout, host_triple};
 use crate::voice::lines::{self, Said};
 
 /// Canonical workspace key shared between `whizzler pgo` CLI commands and `rustcwrap` auto-apply.
-pub(crate) fn canonical_workspace_key(root: &Path) -> String {
+pub fn canonical_workspace_key(root: &Path) -> String {
     canonical_clean(root).to_string_lossy().into_owned()
 }
 

@@ -418,6 +418,16 @@ fn normalized_resource_include_layout(real_inc: &Path, canonical_compiler: &Path
         .unwrap_or_else(|| "include".to_string())
 }
 
+/// Tool names such as /usr/bin/as often link to a versioned binary. Resolve
+/// them before the depot's no-follow read. The memo still watches the original
+/// name, so both a retargeted link and a replaced binary invalidate the probe.
+fn tool_digest(path: &Path) -> Result<whizzler_depot::HexKey, String> {
+    let target = std::fs::canonicalize(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    digest_file(&target)
+        .map(|(digest, _)| digest)
+        .map_err(|e| format!("cannot hash {}: {e}", path.display()))
+}
+
 /// Builds the container-portable identity of the compiler at `invoked` (version banner +
 /// binary content hashes + normalized relative search layout), plus every local path it
 /// was read from (for the local fast-memo stat witness sheet).
@@ -474,7 +484,7 @@ fn sketch_with_witnesses(
         seen.push(dir_path.clone());
         seen.push(clang.clone());
         if clang.is_file() {
-            let (clang_sha, _) = digest_file(&clang).map_err(|e| format!("cannot hash {}: {e}", clang.display()))?;
+            let clang_sha = tool_digest(&clang)?;
             text.push_str(&format!("installed clang {clang_sha}\n"));
             installed_clang_fingerprinted = true;
         }
@@ -498,9 +508,10 @@ fn sketch_with_witnesses(
             }
             match found {
                 Some(p) => {
-                    let (part_sha, _) = digest_file(&p).map_err(|e| format!("cannot hash {}: {e}", p.display()))?;
+                    let p = cwd.join(p);
+                    let part_sha = tool_digest(&p)?;
                     text.push_str(&format!("part {part} {part_sha}\n"));
-                    seen.push(cwd.join(p));
+                    seen.push(p);
                 }
                 None => text.push_str(&format!("part {part} absent\n")),
             }
@@ -709,7 +720,7 @@ mod tests {
         for dir in [&bin_dir, &res_inc, &home] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let cc = bin_dir.join("clang");
+        let cc = bin_dir.join("cc");
         let script = format!(
             "#!/bin/sh\n\
 if [ \"$*\" = \"-v\" ]; then printf 'clang version 17.0.0\\nInstalledDir: {}\\n' >&2; exit 0; fi\n\
@@ -722,6 +733,11 @@ exit 1\n",
             bin_dir.display(),
         );
         std::fs::write(&cc, script).unwrap();
+        // Keep the driver unchanged when the linked tools are updated.
+        std::fs::write(bin_dir.join("clang-17"), b"first clang").unwrap();
+        std::os::unix::fs::symlink("clang-17", bin_dir.join("clang")).unwrap();
+        std::fs::write(bin_dir.join("as-1"), b"first assembler").unwrap();
+        std::os::unix::fs::symlink("as-1", bin_dir.join("as")).unwrap();
         std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Wait for quiescence so the memo is filed and recalled cleanly.
         std::thread::sleep(Duration::from_millis(1100));
@@ -749,6 +765,13 @@ exit 1\n",
         assert!(memo.recalled);
         assert!(memo.print.sdk_roots.contains(&res_inc), "recalled sdk_roots={:?}", memo.print.sdk_roots);
         assert_eq!(memo.print.text, fresh.print.text);
+
+        // macOS uses Clang's integrated assembler.
+        let tool = if cfg!(target_os = "macos") { "clang-17" } else { "as-1" };
+        std::fs::write(bin_dir.join(tool), b"replacement tool").unwrap();
+        let changed = sight_tool_print(&cc, &env, None, &root).expect("updated tool print");
+        assert!(!changed.recalled);
+        assert_ne!(changed.print.text, fresh.print.text);
 
         let _ = std::fs::remove_dir_all(&root);
     }

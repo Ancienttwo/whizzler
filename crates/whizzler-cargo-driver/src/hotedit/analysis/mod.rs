@@ -25,8 +25,6 @@ pub(crate) fn eligible(ctx: &Ctx, plan: &BuildPlan) -> bool {
     cfg!(unix)
         && !ctx.knobs.hotedit_off
         && plan.depot.is_some()
-        && plan.nightly_ok
-        && plan.compiler_banner.contains("8eb778d04")
         && [
             "CARGO_BUILD_TARGET",
             "RUSTFLAGS",
@@ -160,6 +158,9 @@ pub(crate) fn record_unit(job: &UnitJob<'_>, flags: &[String], meta: &Path) {
 pub(crate) struct Analysis {
     dir: PathBuf,
     cue: HotCue,
+    // Only this rustc version has a verified metadata layout. Other compilers
+    // still need source stamps to catch changes hidden from Cargo's mtime check.
+    pub(crate) can_verify: bool,
 }
 
 fn trace(ctx: &Ctx, why: &str) {
@@ -172,6 +173,7 @@ impl Analysis {
     pub(crate) fn new(plan: &BuildPlan, shape: String) -> Self {
         Self {
             dir: plan.shelf.join(".wz-analysis").join(&shape),
+            can_verify: plan.nightly_ok && plan.compiler_banner.contains("8eb778d04"),
             cue: HotCue {
                 shape: Some(shape),
                 started: SystemTime::now(),
@@ -180,6 +182,9 @@ impl Analysis {
     }
 
     pub(crate) fn record(&self, ctx: &Ctx, plan: &BuildPlan) {
+        if !self.can_verify && super::state::hot_state_file(&self.dir).is_file() {
+            return;
+        }
         if self.capture(ctx, plan).is_none() {
             trace(ctx, "not recorded");
         }
@@ -225,6 +230,10 @@ impl Analysis {
         })?;
         if state.gears.is_empty() || state.sources.is_empty() || !state.open_packages.is_empty() {
             return None;
+        }
+        if !self.can_verify {
+            whizzler_depot::mint_owner_dirs(&self.dir).ok()?;
+            return state.write(&self.dir).ok();
         }
         let mut files = std::collections::BTreeMap::new();
         for file in [
@@ -293,6 +302,17 @@ impl Analysis {
     }
 
     pub(crate) fn hit(&self, ctx: &Ctx, plan: &BuildPlan) -> bool {
+        if !self.can_verify {
+            // Always let Cargo run. Refresh the stamps after a successful edit
+            // without issuing a second listing on unchanged invocations.
+            if let Some(state) = HotState::read(&self.dir)
+                && (state.first_pinned_change().is_some() || !state.changed_sources_in(&self.dir).is_empty())
+            {
+                super::invalidate_spoofed_fingerprints_with(&plan.shelf, &self.dir, Some(&state));
+                let _ = fs::remove_file(super::state::hot_state_file(&self.dir));
+            }
+            return false;
+        }
         let path = self.dir.join("baseline.json");
         let Some(v) = fs::read(&path)
             .ok()

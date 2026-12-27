@@ -16,6 +16,8 @@ jobs:
     if: github.event_name != 'push' || !github.event.deleted
     runs-on: [self-hosted, macOS, ARM64, whizzler]
     timeout-minutes: 60
+    env:
+      LLVM_BUNDLE: LLVM-23.1.2-macOS-ARM64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +56,27 @@ jobs:
           done < "$scratch/commits"
       - name: Check cached encodings at HEAD
         run: python3 bench/asm_conformance --strict
+      # rustup's llvm-tools-preview does not ship llvm-mc. Keep the live
+      # reference tools at the version used for the pinned encodings.
+      - name: Restore LLVM reference tools
+        id: llvm
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/${{ env.LLVM_BUNDLE }}/bin
+          key: asm-conformance-${{ env.LLVM_BUNDLE }}-v1
+      - name: Install LLVM reference tools
+        if: steps.llvm.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive="$LLVM_BUNDLE.tar.xz"
+          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.2/$archive" -o "$archive"
+          echo "d7c26fc6177e42842e2d1ffaad31aec057c56a924392b1a23d830abe2c5d53b1  $archive" | shasum -a 256 -c -
+          tar -xJf "$archive" "$LLVM_BUNDLE/bin/llvm-mc" "$LLVM_BUNDLE/bin/llvm-objcopy" "$LLVM_BUNDLE/bin/llvm-readobj"
+          rm -f "$archive"
+      - name: Select LLVM reference tools
+        run: echo "$RUNNER_TEMP/$LLVM_BUNDLE/bin" >> "$GITHUB_PATH"
       - name: Compare pinned LLVM and GNU inputs on pushes and pull requests
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: python3 bench/asm_conformance --strict --full

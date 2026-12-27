@@ -825,7 +825,14 @@ fn shelf_is_cold_existing(yard: &Path, shelf: &Path) -> bool {
     if !shelf.starts_with(yard) && yard_is_cold(yard) {
         return true;
     }
-    if shelf.join(".fingerprint").is_dir() || shelf.join("incremental").is_dir() {
+    // A detached Cargo listing can recreate empty directories, invoked.timestamp
+    // and a diagnostic after target was deleted. None is a completed unit.
+    let incremental = shelf.join("incremental");
+    let legacy = shelf.join(".fingerprint");
+    if (shelf.join(plan::SHELF_CONFIG_ID_LEAF).is_file() && (incremental.is_dir() || legacy.is_dir()))
+        || !yard_is_cold(&incremental)
+        || std::fs::read_dir(legacy).is_ok_and(|mut units| units.any(|unit| unit.is_ok_and(|u| has_fingerprint(&u.path()))))
+    {
         return false;
     }
     if let Ok(pkgs) = std::fs::read_dir(shelf.join("build")) {
@@ -835,7 +842,7 @@ fn shelf_is_cold_existing(yard: &Path, shelf: &Path) -> bool {
             }
             if let Ok(hashes) = std::fs::read_dir(pkg.path()) {
                 for hash in hashes.flatten() {
-                    if hash.file_type().is_ok_and(|t| t.is_dir()) && hash.path().join("fingerprint").is_dir() {
+                    if hash.file_type().is_ok_and(|t| t.is_dir()) && has_fingerprint(&hash.path().join("fingerprint")) {
                         return false;
                     }
                 }
@@ -843,6 +850,12 @@ fn shelf_is_cold_existing(yard: &Path, shelf: &Path) -> bool {
         }
     }
     true
+}
+
+fn has_fingerprint(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.any(|entry| entry.is_ok_and(|e| e.path().extension().is_some_and(|s| s == "json")))
+    })
 }
 
 impl BuildErrand<'_> {
@@ -1272,7 +1285,9 @@ impl BuildErrand<'_> {
                 clock_build(build_started_us, 0);
                 return RunCode::OK;
             }
-            plan.env.set(crate::hotedit::analysis::SHELF, plan.shelf.clone());
+            if trial.can_verify {
+                plan.env.set(crate::hotedit::analysis::SHELF, plan.shelf.clone());
+            }
         }
         // Fast whole-tree replay runs BEFORE scanning `build/` for cold-shelf detection,
         // creating a session directory, sweeping tmp leftovers, querying host battery/seat

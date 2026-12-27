@@ -61,9 +61,12 @@ fn shelf_is_cold_distinguishes_cast_restores_from_warm_cargo_state() {
         ("missing", &[], &[], true),
         ("empty", &[""], &[], true),
         ("cast", &["debug/build/ripgrep/hash/out"], &["debug/build/ripgrep/hash/out/rg-hash", "debug/.whizzler-cast-head"], true),
-        ("dot-fingerprint", &["debug/.fingerprint"], &[], false),
-        ("incremental", &["debug/incremental"], &[], false),
-        ("per-unit-fingerprint", &["debug/build/ripgrep/hash/fingerprint"], &[], false),
+        ("aborted-listing", &["debug/incremental", "debug/build/rg/hash/fingerprint"],
+            &["debug/build/rg/hash/fingerprint/invoked.timestamp", "debug/build/rg/hash/fingerprint/output-bin-rg"], true),
+        ("empty-legacy", &["debug/.fingerprint/rg-hash", "debug/incremental"], &[], true),
+        ("dot-fingerprint", &["debug/.fingerprint/rg-hash"], &["debug/.fingerprint/rg-hash/bin-rg.json"], false),
+        ("incremental", &["debug/incremental/rg-hash"], &[], false),
+        ("per-unit-fingerprint", &["debug/build/rg/hash/fingerprint"], &["debug/build/rg/hash/fingerprint/bin-rg.json"], false),
     ];
 
     for &(label, dirs, files, expect_cold) in cases {

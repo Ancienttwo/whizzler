@@ -159,6 +159,8 @@ jobs:
       - name: Run wz-mir and whizzlerd-v2 tests
         env:
           RUSTC_BOOTSTRAP: "1"
+          # Cargo's test executables may live several levels below target/debug.
+          WHIZZLER_CORE_LIB: ${{ github.workspace }}/target/release/${{ matrix.core_lib }}
         run: >
           cargo +1.101.0 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
           --lib --bin whizzlerd-v2
@@ -180,6 +182,7 @@ jobs:
         if: matrix.target == 'aarch64-apple-darwin'
         env:
           RUSTC_BOOTSTRAP: "1"
+          WHIZZLER_CORE_LIB: ${{ github.workspace }}/target/release/${{ matrix.core_lib }}
         run: >
           cargo +1.101.0 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
           --test e2e_native_arm64
@@ -188,6 +191,7 @@ jobs:
         if: runner.os == 'Windows'
         env:
           RUSTC_BOOTSTRAP: "1"
+          WHIZZLER_CORE_LIB: ${{ github.workspace }}/target/release/${{ matrix.core_lib }}
         run: >
           cargo +1.101.0 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
           --test e2e_native_win64
