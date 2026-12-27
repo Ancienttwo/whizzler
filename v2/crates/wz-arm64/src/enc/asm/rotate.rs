@@ -3,12 +3,14 @@
 //! they need only one taken branch. Invert the guard of the first update
 //! and let that update fall through to the latch, too.
 //!
+//! ```text
 //!     head:    tests; b.fail other       b head
 //!     update:  ...; b latch         update: ...
 //!     other:   tests; ...           latch:  step; b.done exit
 //!     latch:   step; b.more head    head:   tests; b.pass update
 //!     exit:                         other:  tests; ...; b latch
 //!                                   exit:
+//! ```
 use super::{Assembler, BranchKind, Item, Label};
 
 struct Layout {

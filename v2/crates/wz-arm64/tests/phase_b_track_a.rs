@@ -1712,11 +1712,30 @@ fn inline_asm_audit_fixes_bounds_sp_zr_vec_regclass_multi_out_and_discarded_inou
         );
     }
 
-    // BUG 7: Vector `.suffix` validation rejects lane/narrow suffixes and scalar regs for vector `mov`,
-    // and rejects any `.` suffix on `ldr`/`str`.
+    // BUG 7: Check the actual lane indices and vector width against LLVM MC.
+    // A full-width copy would silently change the semantics of either shorter move.
+    for (template, expected) in [
+        ("mov v0.s[1], v1.s[2]", 0x6e0c_4420),
+        ("mov v0.8b, v1.8b", 0x0ea1_1c20),
+        ("mov v0.16b, v1.16b", 0x4ea1_1c20),
+    ] {
+        let compiled = compile_asm(vec![], None, &|_, _| AsmData {
+            template: template.to_owned(),
+            operands: Vec::new(),
+            clobbers: Vec::new(),
+            options: AsmOptions::default(),
+        })
+        .unwrap_or_else(|err| panic!("failed to compile `{template}`: {err}"));
+        let insns = words(&compiled.functions[0].bytes);
+        assert!(insns.contains(&expected), "wrong encoding for `{template}`: {insns:#x?}");
+    }
+
+    // Reject mismatched widths, out-of-range lanes and invalid register spellings.
     for bad_vec_tpl in [
-        "mov v0.s[1], v1.s[2]",
-        "mov v0.8b, v1.8b",
+        "mov v0.s[4], v1.s[2]",
+        "mov v0.s[1], v1.s[4]",
+        "mov v0.s[1], v1.h[2]",
+        "mov v0.8b, v1.16b",
         "mov d0, d1",
         "ldr v0.16b, [{0:x}]",
         "ldr v0, [{0:x}]",

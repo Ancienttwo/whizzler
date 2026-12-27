@@ -64,6 +64,19 @@ fn main() {
         );
         assert_eq!(src, dst);
 
+        // A narrow self-move clears the high half. The lane move must then
+        // replace just bytes 4..8 with the original bytes 8..12.
+        asm!(
+            "ld1 {{v0.16b}}, [{src}]",
+            "mov v1.16b, v0.16b",
+            "mov v0.8b, v0.8b",
+            "mov v0.s[1], v1.s[2]",
+            "st1 {{v0.16b}}, [{dst}]",
+            src = in(reg) src.as_ptr(), dst = in(reg) dst.as_mut_ptr(),
+            out("v0") _, out("v1") _, options(nostack),
+        );
+        assert_eq!(dst, [0x55, 1, 2, 3, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0]);
+
         // Each vector access is in bounds. Only compare the one-past pointers.
         let mut src_end = src.as_ptr();
         let mut copy = [0_u8; 16];

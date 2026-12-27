@@ -1181,8 +1181,18 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             Ok(AsmStep::Msr { reg, rt })
         }
         "mov" if ops.len() == 2 => {
-            if let Ok((rd, rn)) = parse_vec_mov_pair(ops[0], ops[1], slots) {
-                return Ok(ParsedStmt::Step(AsmStep::VMov { rd, rn }));
+            if ops[0].contains('.') {
+                let (rd, dst) = parse_vec_arranged_operand(ops[0], slots)?;
+                let (rn, src) = parse_vec_arranged_operand(ops[1], slots)?;
+                let step = match (dst, src) {
+                    (VArr::B16, VArr::B16) => AsmStep::VMov { rd, rn },
+                    // MOV .8b aliases ORR with Q=0, clearing the upper half even for rd == rn.
+                    (VArr::B8, VArr::B8) => AsmStep::VecBin(VecBinOp::Orr, VArr::B8, rd, rn, rn),
+                    _ => return Err(CodegenError::unsupported(
+                        "inline asm vector `mov` requires matching 8b/16b arrangements",
+                    )),
+                };
+                return Ok(ParsedStmt::Step(step));
             }
             let (rd, sz) = parse_gpr_operand(ops[0], slots)?;
             let src = parse_rhs(ops[1], sz, slots)?;
@@ -3055,48 +3065,6 @@ fn parse_vec_indexed_operand(
     Err(CodegenError::unsupported(&format!(
         "inline asm indexed vector operand `{tok}`"
     )))
-}
-
-fn parse_vec_16b_operand(tok: &str, slots: &[ArgSlot]) -> Result<AsmFpr, CodegenError> {
-    let t = tok.trim();
-    let Some((base, suffix)) = t.split_once('.') else {
-        return Err(CodegenError::unsupported(&format!(
-            "inline asm vector `mov` operand `{tok}` requires `.16b` arrangement"
-        )));
-    };
-    if !suffix.eq_ignore_ascii_case("16b") {
-        return Err(CodegenError::unsupported(&format!(
-            "inline asm vector `mov` arrangement `.{suffix}` (expected `.16b`)"
-        )));
-    }
-    if let Some((idx, modifier)) = parse_placeholder(base) {
-        let Some(&slot) = slots.get(idx) else {
-            return Err(CodegenError::unsupported(&format!(
-                "inline asm operand index `{idx}` out of bounds"
-            )));
-        };
-        if let ArgSlot::Vec { op_idx, .. } = slot {
-            return match modifier {
-                None | Some("v" | "V") => Ok(AsmFpr::Op(op_idx)),
-                Some(m) => Err(CodegenError::unsupported(&format!(
-                    "inline asm vector `mov` modifier `:{m}` requires `:v`"
-                ))),
-            };
-        }
-    }
-    let low = base.to_ascii_lowercase();
-    if let Some((n, VecMod::V)) = parse_vec_reg_name(&low) {
-        return Ok(AsmFpr::Fixed(PhysVReg::new(n)));
-    }
-    Err(CodegenError::unsupported(&format!(
-        "inline asm vector `mov` operand `{tok}`"
-    )))
-}
-
-fn parse_vec_mov_pair(a: &str, b: &str, slots: &[ArgSlot]) -> Result<(AsmFpr, AsmFpr), CodegenError> {
-    let rd = parse_vec_16b_operand(a, slots)?;
-    let rn = parse_vec_16b_operand(b, slots)?;
-    Ok((rd, rn))
 }
 
 fn parse_vec_elem_operand(
