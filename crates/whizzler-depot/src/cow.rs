@@ -78,7 +78,10 @@ pub(crate) fn create_exclusive_like(dst: &Path, meta: &std::fs::Metadata) -> io:
 
 /// Copies a reader into a writer in fixed chunks (never via clone-capable syscalls).
 pub(crate) fn pump(input: &mut dyn Read, output: &mut dyn Write) -> io::Result<u64> {
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    // Use 1 MiB streaming chunks on Windows to cut NTFS ReadFile/WriteFile syscall overhead
+    // when copying large `.rlib` and `.exe` artifacts.
+    let chunk_len = if cfg!(windows) { 1024 * 1024 } else { STREAM_CHUNK_BYTES };
+    let mut buf = vec![0u8; chunk_len];
     let mut total = 0u64;
     loop {
         let n = match input.read(&mut buf) {
@@ -147,7 +150,163 @@ pub(crate) fn reflink_or_fail(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows ReFS / Dev Drive copy-on-write block cloning via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+/// On NTFS volumes (where `FILE_SUPPORTS_BLOCK_REFCOUNTING` is unset), fails immediately with
+/// `ErrorKind::Unsupported` before creating `dst`, keeping NTFS safe against in-place overwrite
+/// aliasing (`rustc` opens outputs with `CREATE_ALWAYS`) without wasted metadata traffic.
+#[cfg(windows)]
+pub(crate) fn reflink_or_fail(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const FSCTL_GET_INTEGRITY_INFORMATION: u32 = 0x0009_027C;
+    const FSCTL_SET_INTEGRITY_INFORMATION: u32 = 0x0009_C280;
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+    const DEFAULT_REFS_CLUSTER_BYTES: u64 = 64 * 1024;
+    const MAX_EXTENT_CHUNK_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB (< 4 GiB ReFS per-call cap)
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IntegrityInfo {
+        checksum_algorithm: u16,
+        reserved: u16,
+        flags: u32,
+        checksum_chunk_size_in_bytes: u32,
+        cluster_size_in_bytes: u32,
+    }
+
+    #[repr(C)]
+    struct SetIntegrityInfo {
+        checksum_algorithm: u16,
+        reserved: u16,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: *mut c_void,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            device: *mut c_void,
+            control_code: u32,
+            in_buf: *const c_void,
+            in_buf_size: u32,
+            out_buf: *mut c_void,
+            out_buf_size: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let input = open_unfollowed(src)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    if crate::fsguard::win_handle_supports_block_refcounting(input.as_raw_handle().cast()) != Some(true) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "volume does not support block cloning"));
+    }
+    let output = OpenOptions::new().read(true).write(true).create_new(true).open(dst)?;
+    let res = (|| -> io::Result<()> {
+        let len = meta.len();
+        if len > 0 {
+            let mut integrity = IntegrityInfo::default();
+            let mut returned: u32 = 0;
+            // SAFETY: valid file handle and POD output struct for FSCTL_GET_INTEGRITY_INFORMATION.
+            let got_integrity = unsafe {
+                DeviceIoControl(
+                    input.as_raw_handle().cast(),
+                    FSCTL_GET_INTEGRITY_INFORMATION,
+                    std::ptr::null(),
+                    0,
+                    (&mut integrity as *mut IntegrityInfo).cast(),
+                    std::mem::size_of::<IntegrityInfo>() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            } != 0;
+            if got_integrity && integrity.checksum_algorithm != 0 {
+                let set = SetIntegrityInfo {
+                    checksum_algorithm: integrity.checksum_algorithm,
+                    reserved: integrity.reserved,
+                    flags: integrity.flags,
+                };
+                // SAFETY: valid output handle and POD input struct for FSCTL_SET_INTEGRITY_INFORMATION.
+                let _ = unsafe {
+                    DeviceIoControl(
+                        output.as_raw_handle().cast(),
+                        FSCTL_SET_INTEGRITY_INFORMATION,
+                        (&set as *const SetIntegrityInfo).cast(),
+                        std::mem::size_of::<SetIntegrityInfo>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+            }
+            let cluster = if got_integrity && integrity.cluster_size_in_bytes > 0 {
+                u64::from(integrity.cluster_size_in_bytes)
+            } else {
+                DEFAULT_REFS_CLUSTER_BYTES
+            };
+            output.set_len(len)?;
+            let total_aligned = len
+                .checked_add(cluster - 1)
+                .map(|v| (v / cluster) * cluster)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file size overflow"))?;
+            let chunk_cap = (MAX_EXTENT_CHUNK_BYTES / cluster).max(1) * cluster;
+            let mut offset = 0u64;
+            while offset < total_aligned {
+                let count = (total_aligned - offset).min(chunk_cap);
+                let data = DuplicateExtentsData {
+                    file_handle: input.as_raw_handle().cast(),
+                    source_file_offset: i64::try_from(offset)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "offset overflow"))?,
+                    target_file_offset: i64::try_from(offset)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "offset overflow"))?,
+                    byte_count: i64::try_from(count)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "count overflow"))?,
+                };
+                // SAFETY: valid handles and POD DuplicateExtentsData struct for ReFS extent duplication.
+                let ok = unsafe {
+                    DeviceIoControl(
+                        output.as_raw_handle().cast(),
+                        FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                        (&data as *const DuplicateExtentsData).cast(),
+                        std::mem::size_of::<DuplicateExtentsData>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                offset += count;
+            }
+        }
+        if let Ok(modified) = meta.modified() {
+            let _ = output.set_modified(modified);
+        }
+        Ok(())
+    })();
+    if let Err(err) = res {
+        drop(output);
+        let _ = std::fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(crate) fn reflink_or_fail(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no copy-on-write clones on this platform"))
 }
@@ -322,7 +481,12 @@ pub(crate) fn is_cross_device(err: &io::Error) -> bool {
     {
         err.raw_os_error() == Some(libc::EXDEV)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SAME_DEVICE (17)
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = err;
         false

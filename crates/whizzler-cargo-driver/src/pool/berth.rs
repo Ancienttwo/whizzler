@@ -141,10 +141,25 @@ pub struct BerthHold {
     _file: File,
 }
 
+impl Drop for BerthHold {
+    fn drop(&mut self) {
+        // Explicitly release the OS advisory lock before closing the handle so a concurrent
+        // `fork()` child that inherited the open file description on Unix cannot keep the
+        // berth locked after this hold drops.
+        let _ = self._file.unlock();
+    }
+}
+
 /// Exclusive non-blocking hold on one cold-spawn gate slot; dropped immediately after
 /// the spawned worker announces `READY` (before the compile runs).
 pub struct SpawnGateHold {
     _file: File,
+}
+
+impl Drop for SpawnGateHold {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 /// Acquires one of `COLD_SPAWN_CONCURRENCY` non-blocking cold-spawn gate locks under

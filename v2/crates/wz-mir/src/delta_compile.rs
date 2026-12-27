@@ -3613,7 +3613,7 @@ fn lower_driver_delta_module<'tcx>(
     new_local_defs: &HashSet<LocalDefId>,
     pruned_files: Option<&HashSet<PathBuf>>,
 ) -> Result<WzModule, DeltaFallbackReason> {
-    const MAX_TRANSITIVE_HELPERS: usize = 128;
+    const MAX_TRANSITIVE_HELPERS: usize = 4096;
 
     let cwd = std::env::current_dir().ok();
     let mut sf_cache = SourceFileCache::new(tcx, cwd.as_deref());

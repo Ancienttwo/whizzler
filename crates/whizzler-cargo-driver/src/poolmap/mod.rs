@@ -18,6 +18,11 @@ pub use berths::{
 /// Every pool probe waits at most this long (Appendix A `pool`).
 pub const HAIL_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long `checkup` waits for a trial whizzlerd to print `READY`.
+/// Allow extra headroom on Windows where Defender cold-scans newly deployed binaries.
+#[cfg(windows)]
+pub const TRIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `checkup` waits for a trial whizzlerd to print `READY`.
+#[cfg(not(windows))]
 pub const TRIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PING_LINE: &[u8] = b"PING\n";

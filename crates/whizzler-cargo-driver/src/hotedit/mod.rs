@@ -722,6 +722,7 @@ pub(crate) fn wait_for_pending_hot_state(delta_dir: &Path) {
             .is_some_and(|age| age > HOT_STATE_PENDING_STALE);
         if stale || !pending_pid_alive(pid) {
             let _ = std::fs::remove_file(&pending);
+            state::sweep_stale_job_files(delta_dir);
             return;
         }
         if Instant::now() >= deadline {
@@ -878,8 +879,7 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
     for marker in [names::ROLE_LINK, names::REAL_LINKER, names::ROLE_WRAPPER, names::ROLE_RUSTDOC, names::ROLE_CC] {
         cmd.env_remove(marker);
     }
-    crate::pool::launch::detach(&mut cmd);
-    match cmd.spawn() {
+    match crate::pool::launch::spawn_detached_surviving_parent(&mut cmd) {
         Ok(child) => {
             if pending_marker_matches(&pending, &token) {
                 let _ = write_pending_marker(&pending, &token, child.id());

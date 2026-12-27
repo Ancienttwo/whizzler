@@ -4766,18 +4766,16 @@ pub fn set_daemon_mode(on: bool) {
 /// hot in RAM and batch disk publishes (every 16384 new entries, or immediately if `latest` does
 /// not exist yet) to avoid O(K²) lock-contended snapshot rewrites on large multi-crate builds.
 pub fn publish_mono_cache() {
-    let Some(cache) = opened_content_cache() else {
-        return;
-    };
+    let Some(cache) = opened_content_cache() else { return };
     let dirty = cache.dirty_puts();
-    if dirty == 0 {
-        return;
-    }
-    if DAEMON_MODE.load(AtomicOrdering::Relaxed)
-        && cache.is_dir_backed()
-        && cache.has_latest_pointer()
-        && dirty < 16384
-    {
+    if dirty == 0 { return }
+    if cache.is_dir_backed() && cache.has_latest_pointer() {
+        if DAEMON_MODE.load(AtomicOrdering::Relaxed) {
+            if dirty < 16384 { return }
+            let _ = cache.publish_namespace(WFC6_NS_MONO_BODY);
+        } else if cache.active_snapshot_bytes() < 16 * 1024 * 1024 || dirty >= 512 {
+            let _ = cache.try_publish_namespace(WFC6_NS_MONO_BODY);
+        }
         return;
     }
     if cache.is_dir_backed() || cache.snapshot_path().is_some() {

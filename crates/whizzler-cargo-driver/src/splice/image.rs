@@ -429,7 +429,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 #[cfg(windows)]
 fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
-    use wz_patcher::x86_64_pe::patch_pe_amd64_with_roots;
+    use wz_patcher::x86_64_pe::{PePatchOptions, patch_pe_amd64_with_options};
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
         if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
@@ -441,8 +441,14 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    match patch_pe_amd64_with_roots(twin, &objs, &root_refs, &dir.symidx()) {
-        Ok(PatchOutcome::Patched(_)) => GraftVerdict::Patched { image: twin.to_path_buf(), roots: roots.len() },
+    let opts = PePatchOptions { allow_dead_stripped_roots: true, ..PePatchOptions::default() };
+    match patch_pe_amd64_with_options(twin, &objs, &root_refs, &dir.symidx(), opts) {
+        Ok(PatchOutcome::Patched(rep)) => {
+            if rep.functions_trampolined == 0 {
+                let _ = whizzler_depot::refresh_mtime(twin);
+            }
+            GraftVerdict::Patched { image: twin.to_path_buf(), roots: rep.functions_trampolined }
+        }
         Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
         Err(e) => GraftVerdict::Refused(e.to_string()),
     }

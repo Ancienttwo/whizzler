@@ -1001,8 +1001,7 @@ pub(crate) fn spawn_detached_prewarm(
     for marker in [names::ROLE_LINK, names::REAL_LINKER, names::ROLE_WRAPPER, names::ROLE_RUSTDOC, names::ROLE_CC] {
         cmd.env_remove(marker);
     }
-    launch::detach(&mut cmd);
-    if cmd.spawn().is_err() {
+    if launch::spawn_detached_best_effort(&mut cmd).is_err() {
         let _ = std::fs::remove_file(&job_path);
     }
 }

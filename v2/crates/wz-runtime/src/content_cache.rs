@@ -907,21 +907,44 @@ impl ContentCache {
             .unwrap_or_default()
     }
 
+    /// Returns the byte length of the currently mapped snapshot, or `0` if none is active.
+    pub fn active_snapshot_bytes(&self) -> usize {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |s| s.byte_len())
+    }
+
     /// Atomically publishes merged RAM LRU + existing snapshot entries to the configured file or
     /// generation directory store and swaps the newly verified snapshot into this cache.
     pub fn publish(&self) -> Result<PublishStats, ContentCacheError> {
-        self.publish_filtered(None)
+        self.publish_filtered(None, true)
     }
 
     /// Atomically publishes entries belonging to `namespace_id` (plus existing snapshot entries)
     /// to the configured file or generation directory store.
     pub fn publish_namespace(&self, namespace_id: u32) -> Result<PublishStats, ContentCacheError> {
-        self.publish_filtered(Some(namespace_id))
+        self.publish_filtered(Some(namespace_id), true)
     }
 
-    fn publish_filtered(&self, only_namespace: Option<u32>) -> Result<PublishStats, ContentCacheError> {
+    /// Non-blocking variant of [`Self::publish_namespace`] for directory-backed stores: returns
+    /// immediately with `io::ErrorKind::WouldBlock` if another process currently holds
+    /// `publish.lock`, avoiding multi-second lock stalls during concurrent cold builds.
+    pub fn try_publish_namespace(
+        &self,
+        namespace_id: u32,
+    ) -> Result<PublishStats, ContentCacheError> {
+        self.publish_filtered(Some(namespace_id), false)
+    }
+
+    fn publish_filtered(
+        &self,
+        only_namespace: Option<u32>,
+        blocking: bool,
+    ) -> Result<PublishStats, ContentCacheError> {
         if let Some(ref dir) = self.store_dir {
-            return self.publish_to_dir(dir, self.max_snapshot_bytes, only_namespace);
+            return self.publish_to_dir(dir, self.max_snapshot_bytes, only_namespace, blocking);
         }
         let Some(ref path) = self.snapshot_path else {
             return Err(ContentCacheError::NoSnapshotPath);
@@ -944,6 +967,7 @@ impl ContentCache {
         dir: &Path,
         max_snapshot_bytes: usize,
         only_namespace: Option<u32>,
+        blocking: bool,
     ) -> Result<PublishStats, ContentCacheError> {
         if !(WFC6_HEADER_SIZE..=MAX_SNAPSHOT_BYTES).contains(&max_snapshot_bytes) {
             return Err(ContentCacheError::InvalidMaxSnapshotBytes(
@@ -955,7 +979,7 @@ impl ContentCache {
         let start_time = Instant::now();
         fs::create_dir_all(dir)?;
 
-        let _file_lock = acquire_dir_publish_lock(dir)?;
+        let _file_lock = acquire_dir_publish_lock(dir, blocking)?;
         let put_epoch = self.dirty_puts.load(AtomicOrdering::Acquire);
 
         let staged = self.snapshot_ram_filtered(only_namespace);
@@ -1128,7 +1152,7 @@ fn merge_snapshot_entries(
     (retained, evicted)
 }
 
-fn acquire_dir_publish_lock(dir: &Path) -> io::Result<File> {
+fn acquire_dir_publish_lock(dir: &Path, blocking: bool) -> io::Result<File> {
     let lock_path = dir.join(PUBLISH_LOCK_NAME);
     let file = OpenOptions::new()
         .read(true)
@@ -1136,6 +1160,16 @@ fn acquire_dir_publish_lock(dir: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(lock_path)?;
+    if !blocking {
+        return match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "WFC6 publish.lock is busy",
+            )),
+            Err(fs::TryLockError::Error(err)) => Err(err),
+        };
+    }
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match file.try_lock() {
@@ -1884,6 +1918,35 @@ mod tests {
         assert_eq!(reader.get(1, k_ns1).as_deref(), Some(&b"ns1-on-disk"[..]));
         assert_eq!(reader.get(2, k_ns2).as_deref(), Some(&b"ns2-published"[..]));
         assert!(reader.get(3, k_ns3_ram).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_publish_namespace_returns_would_block_immediately_when_locked() {
+        let dir = temp_dir("dir-try-lock");
+        let cache = ContentCache::open_dir(&dir, DEFAULT_RAM_LRU_BYTES, MAX_SNAPSHOT_BYTES).unwrap();
+        let k = hash::blake3_bytes(b"contended");
+        assert!(cache.put(2, k, b"payload".to_vec()));
+
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(PUBLISH_LOCK_NAME))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+
+        let started = Instant::now();
+        let err = cache.try_publish_namespace(2).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(matches!(err, ContentCacheError::Io(ref e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        let _ = lock_file.unlock();
+        drop(lock_file);
+        assert!(cache.try_publish_namespace(2).is_ok());
+        assert!(cache.active_snapshot_bytes() > WFC6_HEADER_SIZE);
 
         let _ = fs::remove_dir_all(&dir);
     }
