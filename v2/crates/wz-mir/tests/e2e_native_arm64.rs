@@ -345,3 +345,10 @@ fn invoke_landing_pad_runs_drop_and_matches_llvm() {
     let out = diff_binary("invoke_abort", "invoke_fails_closed.rs", &["-C", "panic=abort"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2\ndrop 1\n");
 }
+
+#[test]
+fn packed_neon_integer_comparisons() {
+    let output = diff_binary("packed_compare", "packed_compare.rs", &["-Copt-level=3"]);
+    assert_ok("packed_compare", &output);
+    assert!(!output.stdout.is_empty());
+}

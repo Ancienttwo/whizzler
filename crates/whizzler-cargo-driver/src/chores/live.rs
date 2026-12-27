@@ -1,5 +1,10 @@
 //! `whizzler live`: rebuild (fast edit first, inside `whizzler build`) and restart
-//! the app on every saved change. Unix only; a std-only 200 ms poller (D4.4).
+//! the app on every save, or opt into in-process native or portable reload.
+
+#[cfg(unix)]
+mod hot;
+#[cfg(unix)]
+mod native;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -97,14 +102,22 @@ pub fn run_live(ctx: &Ctx, m: &Matches) -> RunCode {
     use crate::surface::values::EXPECT_DURATION;
     use crate::toolfacts::cargo_layout::{LAYOUT_PROBE_SPAN, cargo_metadata, layout_from_metadata, member_homes};
 
+    let hot = m.has("--hot") || m.has("--hot-file") || m.has("--hot-crate");
     let debounce = match (m.text("--debounce"), ctx.knobs.live_debounce.as_deref()) {
         (Some(flag), _) => spell_from_text(flag).unwrap_or(LIVE_QUIET_SPELL),
         (None, Some(knob)) => match spell_from_text(knob) {
             Some(d) => d,
             None => return ctx.voice.usage(&lines::bad_value(knob, names::LIVE_DEBOUNCE, EXPECT_DURATION)),
         },
+        (None, None) if hot => hot::DEBOUNCE,
         (None, None) => LIVE_QUIET_SPELL,
     };
+    if m.has("--native") {
+        return native::run(ctx, m, debounce);
+    }
+    if hot {
+        return hot::run(ctx, m, debounce);
+    }
     let Some(meta) = cargo_metadata(&ctx.cwd, ctx.toolchain_arg.as_deref(), LAYOUT_PROBE_SPAN) else {
         return ctx.voice.failure(&lines::live_no_project());
     };
@@ -139,7 +152,7 @@ pub fn run_live(ctx: &Ctx, m: &Matches) -> RunCode {
             if !first {
                 ctx.voice.status_pair(lines::status_restarting(&label));
             }
-            app = spawn_app(ctx, &m.forwarded, &m.after_dashes);
+            app = spawn_app(ctx, &m.forwarded, &m.after_dashes, None);
         }
         first = false;
         crate::pool::prewarm(ctx, &prewarm_run, claimed_root.as_deref());
@@ -189,13 +202,24 @@ fn build_once(ctx: &Ctx, run_args: &[OsString]) -> bool {
 
 /// `whizzler [+tc] run <run-args> -- <app-args>` in its own process group.
 #[cfg(unix)]
-fn spawn_app(ctx: &Ctx, run_args: &[OsString], app_args: &[OsString]) -> Option<std::process::Child> {
+fn spawn_app(ctx: &Ctx, run_args: &[OsString], app_args: &[OsString], live: Option<(&std::path::Path, &hot::Target)>) -> Option<std::process::Child> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(&ctx.self_exe);
     if let Some(tc) = &ctx.toolchain_arg {
         cmd.arg(format!("+{tc}"));
     }
     cmd.arg("run").args(run_args);
+    if let Some((path, target)) = live {
+        cmd.env_remove("WHIZZLER_LIVE_MODULE").env_remove("WHIZZLER_LIVE_ROOT");
+        cmd.env("WHIZZLER_LIVE_SOCKET", path).env(target.variable(), target.identity());
+        cmd.env("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS", "true");
+        if !target.scalar() {
+            // Pay for an optimized interpreter once. Parsing a fresh module and
+            // running it on every frame are both expensive at opt-level 0.
+            cmd.args(["--config=profile.dev.package.wasmi.opt-level=2",
+                      "--config=profile.dev.package.wasmparser.opt-level=2"]);
+        }
+    }
     if !app_args.is_empty() {
         cmd.arg("--").args(app_args);
     }
@@ -229,6 +253,8 @@ mod watch {
             action.sa_sigaction = on_interrupt as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut());
         }
         &CTRL_C_SEEN
     }

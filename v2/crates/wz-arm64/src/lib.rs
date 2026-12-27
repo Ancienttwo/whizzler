@@ -20,6 +20,7 @@
 pub mod abi;
 pub mod cfg;
 mod emit;
+mod emit_copy;
 pub mod enc;
 pub mod frame;
 pub mod global_asm;
@@ -28,7 +29,6 @@ pub mod outline;
 pub mod regs;
 pub mod unwind;
 pub mod vcode;
-
 pub use global_asm::{GlobalAsmData, GlobalAsmExtern, GlobalAsmFunction, GlobalAsmOutput};
 
 use std::cmp::Reverse;

@@ -211,7 +211,7 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
             if reply.delta_hit
                 && reply.exit_code == 0
                 && let Some(artifact) = shaped.delta_rlib.as_deref()
-                && !crate::hotedit::settle_delta_hit(artifact, &job.order.args)
+                && !crate::hotedit::settle_delta_hit(artifact, &job.order.args, job.env)
             {
                 return PoolVerdict::NotHandled;
             }
@@ -1439,6 +1439,8 @@ mod prewarm_tests {
             abi_stamp: "2".into(),
             env_deps: Vec::new(),
             macro_hashes: std::collections::BTreeMap::new(),
+            metadata_copy: None,
+            extern_stamps: Default::default(),
         };
         make_recipe("libhelper.rlib", false, vec!["--emit=link".into(), "--extern".into(), "a=1".into(), "--extern".into(), "b=2".into()]).write().unwrap();
         make_recipe("small_bin", true, vec!["--emit=dep-info,link".into(), "-Zthreads=8".into()]).write().unwrap();

@@ -8,6 +8,81 @@ use wz_target::OptLevel;
 
 use crate::{CodegenError, FxHashMap};
 
+// In a nested traversal, prefer the off-diagonal path when the inner
+// induction variable is compared to an outer phi. Require an actual
+// unit step, so two arbitrary loop-carried values do not get this bias.
+fn counter_edge_weights(f: &Function, bb: BlockId, cond: u32) -> Option<(u32, u32)> {
+    use wz_ir::{ConstData, ICmpPred, ValueFlags, ValueId};
+    let definition = |v| {
+        let m = f.value_meta(v)?;
+        if m.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        Some((f.insts[m.def as usize], f.inst_links[m.def as usize].block))
+    };
+    let (cmp, _) = definition(ValueId::new(cond))?;
+    if cmp.op != Opcode::ICmp {
+        return None;
+    }
+    let weights = match ICmpPred::from_u16(cmp.aux)? {
+        ICmpPred::Eq => (1, 16),
+        ICmpPred::Ne => (16, 1),
+        _ => return None,
+    };
+    let &[lhs, rhs] = f.inst_raw_operands(&cmp) else {
+        return None;
+    };
+    // Arrays of records often compare element offsets after applying
+    // the same constant stride to each counter. Look through that scale
+    // for layout only. Never change the comparison itself.
+    let scaled = |raw| {
+        let (op, block) = definition(ValueId::new(raw))?;
+        if op.op != Opcode::Shl {
+            return Some((op, block, 0));
+        }
+        let &[v, k] = f.inst_raw_operands(&op) else {
+            return None;
+        };
+        let (amount, _) = definition(ValueId::new(k))?;
+        if amount.op != Opcode::ConstInt {
+            return None;
+        }
+        let ConstData::Int(n @ 1..=8) = *f.aux_consts.get(amount.ops_start as usize)? else {
+            return None;
+        };
+        let (phi, block) = definition(ValueId::new(v))?;
+        Some((phi, block, n))
+    };
+    let (a, x, ax) = scaled(lhs)?;
+    let (b, y, by) = scaled(rhs)?;
+    if ax != by {
+        return None;
+    }
+    if x == y || (x != bb && y != bb) || a.op != Opcode::Phi || b.op != Opcode::Phi {
+        return None;
+    }
+    let iv = if x == bb { a } else { b };
+    let mut inc = false;
+    let mut init = false;
+    if f.inst_raw_operands(&iv).len() != 4 {
+        return None;
+    }
+    for (_, v) in f.phi_incomings(&iv) {
+        let (op, _) = definition(v)?;
+        match op.op {
+            Opcode::ConstInt | Opcode::ConstZero => init = true,
+            Opcode::Add => {
+                let &[i, k] = f.inst_raw_operands(&op) else { return None };
+                let (one, _) = definition(ValueId::new(k))?;
+                inc = i == iv.result.raw() && one.op == Opcode::ConstInt
+                    && matches!(f.aux_consts.get(one.ops_start as usize), Some(ConstData::Int(1)));
+            }
+            _ => return None,
+        }
+    }
+    (init && inc).then_some(weights)
+}
+
 /// One machine block of the CFG.
 #[derive(Clone, Debug)]
 pub struct MBlockInfo {
@@ -490,7 +565,14 @@ pub fn build_with_opt_and_scratch(
         let u = scratch.order[b];
         match inst.op {
             Opcode::Branch if ops.len() >= 3 => {
-                if let Some(&(tw, fw)) = scratch.bw_by_ir.get(&bb.raw()) {
+                let weights = scratch.bw_by_ir.get(&bb.raw()).copied().or_else(|| {
+                    if out.blocks[u as usize].loop_depth >= 2 {
+                        counter_edge_weights(f, bb, ops[0])
+                    } else {
+                        None
+                    }
+                });
+                if let Some((tw, fw)) = weights {
                     let tm = scratch.order[scratch.edge_node[&(b as u32, ops[1])]];
                     let em = scratch.order[scratch.edge_node[&(b as u32, ops[2])]];
                     if tm != em {
@@ -1052,6 +1134,64 @@ mod tests {
     use super::*;
     use wz_ir::{ICmpPred, ModuleBuilder, TypeId};
     use wz_target::{CallingConv, TargetSpec};
+
+    #[test]
+    fn nested_counter_layout_respects_explicit_weights() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        for (explicit, scaled) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function("nested", vec![], vec![TypeId::I64], CallingConv::C);
+            let mut fb = mb.build_function(fid);
+            let [entry, outer, inner, work, skip, latch, advance, exit] =
+                std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let end = fb.const_int(TypeId::I64, 32);
+            fb.jump(outer);
+            fb.switch_to_block(outer);
+            let (oi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            fb.jump(inner);
+            fb.switch_to_block(inner);
+            let (ii, j) = fb.phi(TypeId::I64, &[(outer, zero)]);
+            let next = fb.add(j, one);
+            let (lhs, rhs) = if scaled {
+                let shift = fb.const_int(TypeId::I64, 3);
+                (
+                    fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, i, shift),
+                    fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, j, shift),
+                )
+            } else {
+                (i, j)
+            };
+            let eq = fb.icmp(ICmpPred::Eq, lhs, rhs);
+            fb.branch(eq, skip, work);
+            fb.switch_to_block(work);
+            fb.jump(latch);
+            fb.switch_to_block(skip);
+            fb.jump(latch);
+            fb.switch_to_block(latch);
+            let more = fb.icmp(ICmpPred::Ult, next, end);
+            fb.branch(more, inner, advance);
+            fb.add_phi_incoming(ii, latch, next);
+            fb.switch_to_block(advance);
+            let inc = fb.add(i, one);
+            let rows = fb.icmp(ICmpPred::Ult, inc, end);
+            fb.branch(rows, outer, exit);
+            fb.add_phi_incoming(oi, advance, inc);
+            fb.switch_to_block(exit);
+            fb.ret(&[inc]);
+            fb.finish();
+            let mut module = mb.finish();
+            let f = module.defined_func_mut(fid).unwrap();
+            if explicit {
+                f.branch_weights.push((inner, 16, 1));
+            }
+            let cfg = build_with_opt(f, OptLevel::Aggressive).unwrap();
+            let pos = |bb: BlockId| cfg.ir_to_m[bb.index()].unwrap();
+            assert_eq!(pos(work) < pos(skip), !explicit);
+        }
+    }
 
     #[test]
     fn propagates_coldness_and_orders_likely_branch_fallthrough() {

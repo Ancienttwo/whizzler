@@ -283,6 +283,11 @@ pub struct Recipe {
     /// Structural digests of `macro_rules!` / `macro` definitions in baseline `.rs`
     /// sources that define macros (empty for crates without macro definitions).
     pub macro_hashes: BTreeMap<PathBuf, u64>,
+    /// The dependent rmeta must never be restored against a different
+    /// upstream crate version, even when none of its own sources changed.
+    pub extern_stamps: BTreeMap<PathBuf, String>,
+    /// (original rmeta identity, private copy identity) for a verified restore.
+    pub metadata_copy: Option<(String, String)>,
 }
 
 /// `<delta dir>/recipes/<leaf>.recipe.json`.
@@ -312,6 +317,23 @@ fn json_pairs<'v>(doc: &'v Value, key: &str) -> Option<Vec<(String, &'v Value)>>
         .collect()
 }
 
+/// Cargo supplies explicit metadata paths even in a native build. The
+/// compiler's Makefile dep-info covers the source inputs but omits these.
+pub(super) fn extern_stamps(line: &crate::rustcwrap::invocation::RustcLine, cwd: &Path) -> Option<BTreeMap<PathBuf, String>> {
+    let mut stamps = BTreeMap::new();
+    for (_, path) in &line.externs {
+        if let Some(path) = path.as_ref().filter(|p| p.extension().is_some_and(|e| e == "rmeta")) {
+            let path = cwd.join(path);
+            let stamp = crate::splice::image::rlib_identity(&path);
+            if stamp == "missing" {
+                return None;
+            }
+            stamps.insert(path, stamp);
+        }
+    }
+    Some(stamps)
+}
+
 impl Recipe {
     pub fn render(&self) -> String {
         let stamps: serde_json::Map<String, Value> =
@@ -334,6 +356,8 @@ impl Recipe {
             "rlib_stamp": self.rlib_stamp,
             "abi_stamp": self.abi_stamp,
             "env_deps": self.env_deps,
+            "extern_stamps": self.extern_stamps,
+            "metadata_copy": self.metadata_copy,
         });
         if !self.macro_hashes.is_empty() {
             let hashes: serde_json::Map<String, Value> = self
@@ -387,6 +411,11 @@ impl Recipe {
             base_stamps,
             env_deps,
             macro_hashes,
+            metadata_copy: serde_json::from_value(doc["metadata_copy"].clone()).ok()?,
+            extern_stamps: match doc.get("extern_stamps") {
+                Some(v) => serde_json::from_value(v.clone()).ok()?,
+                None => BTreeMap::new(),
+            },
         })
     }
 
@@ -570,6 +599,8 @@ mod tests {
             abi_stamp: "4 5".into(),
             env_deps: vec![("FOO".into(), Some("a b".into())), ("BAR".into(), None)],
             macro_hashes: BTreeMap::new(),
+            metadata_copy: None,
+            extern_stamps: BTreeMap::new(),
         }
     }
 

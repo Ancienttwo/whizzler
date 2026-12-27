@@ -554,7 +554,72 @@ impl VCode {
     /// Full mark-and-sweep DCE over pure side-effect-free `VInst`s and `VBlock::phis`.
     /// Never removes calls, loads, stores, atomics, branches, flag-setters, fixed/early-clobber
     /// defs, or inline asm; reclaims dead `Const`/`SymAddr`/ALU chains and dead phi cycles.
+    // Test an extracted bit directly in its source register. Run this
+    // before marking liveness so the shift disappears if no one else uses
+    // it. A mask/truncation can still be present until the sweep.
+    fn fold_bit_branches(&mut self) {
+        use crate::enc::BitfieldOp;
+        for block in &self.blocks {
+            let end = block.end as usize;
+            if end <= block.start as usize + 1 {
+                continue;
+            }
+            let branch = end - 1;
+            let MKind::BrBit { bit, .. } = self.insts[branch].kind else {
+                continue;
+            };
+            let &[Operand::Use(v, Constraint::AnyReg)] = self.inst_ops(branch) else {
+                continue;
+            };
+            for idx in ((block.start as usize).max(branch.saturating_sub(3))..branch).rev() {
+                let &[
+                    Operand::Def(dst, Constraint::AnyReg),
+                    Operand::Use(src, Constraint::AnyReg),
+                ] = self.inst_ops(idx)
+                else {
+                    break;
+                };
+                if dst != v {
+                    continue;
+                }
+                let MKind::Real(A64Inst::Bitfield {
+                    op: BitfieldOp::Ubfm | BitfieldOp::Sbfm,
+                    rd,
+                    rn,
+                    immr,
+                    imms,
+                    ..
+                }) = self.insts[idx].kind
+                else {
+                    break;
+                };
+                if rd != Gpr::new(0)
+                    || rn != Gpr::new(1)
+                    || dst == src
+                    || immr > imms
+                    || bit > imms - immr
+                {
+                    break;
+                }
+                // VCode may have multiple definitions. Do not read a
+                // different instance of the source value at the branch.
+                if (idx + 1..branch)
+                    .any(|j| matches!(self.inst_ops(j)[0],Operand::Def(x,_) if x==src))
+                {
+                    break;
+                }
+                let pos = self.insts[branch].ops_start as usize;
+                self.ops[pos] = Operand::Use(src, Constraint::AnyReg);
+                if let MKind::BrBit { bit, .. } = &mut self.insts[branch].kind {
+                    *bit += immr;
+                }
+                break;
+            }
+        }
+    }
+
     fn eliminate_dead_mark_sweep(&mut self) {
+        self.fold_bit_branches();
         let n_insts = self.insts.len();
         let n_vregs = self.classes.len();
 
@@ -1292,5 +1357,80 @@ mod dce_tests {
         ));
         assert!(matches!(vc.insts[3].kind, MKind::Jump { target: 1 }));
         assert!(matches!(vc.insts[4].kind, MKind::Ret));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn branch_on_extracted_bits_obeys_source_liveness_and_width() {
+    use crate::enc::BitfieldOp;
+    for (op, lo, hi, bit, redefine, expect) in [
+        (BitfieldOp::Ubfm, 5, 17, 2, false, true),
+        (BitfieldOp::Sbfm, 19, 27, 8, false, true),
+        (BitfieldOp::Sbfm, 19, 27, 9, false, false),
+        (BitfieldOp::Ubfm, 19, 27, 9, false, false),
+        (BitfieldOp::Ubfm, 35, 18, 1, false, false),
+        (BitfieldOp::Ubfm, 1, 63, 0, true, false),
+    ] {
+        let mut vc = VCode::default();
+        let src = vc.new_vreg(RegClass::Gpr64);
+        let dst = vc.new_vreg(RegClass::Gpr64);
+        let tmp = vc.new_vreg(RegClass::Gpr64);
+        let mut push = |kind, ops: &[Operand]| {
+            let start = vc.ops.len() as u32;
+            vc.ops.extend_from_slice(ops);
+            vc.insts.push(VInst {
+                kind,
+                ops_start: start,
+                ops_len: ops.len() as u16,
+                is_call: false,
+                move_dst: VInst::NO_MOVE,
+                move_src: VInst::NO_MOVE,
+                ir_inst: None,
+            });
+        };
+        let field = |immr, imms| {
+            MKind::Real(A64Inst::Bitfield {
+                op,
+                size: Size::X,
+                rd: Gpr::new(0),
+                rn: Gpr::new(1),
+                immr,
+                imms,
+            })
+        };
+        let read = |r| Operand::Use(r, Constraint::AnyReg);
+        let write = |r| Operand::Def(r, Constraint::AnyReg);
+        push(field(lo, hi), &[write(dst), read(src)]);
+        push(
+            field(0, 1),
+            &[write(if redefine { src } else { tmp }), read(dst)],
+        );
+        push(
+            MKind::BrBit {
+                bit,
+                nonzero: false,
+                taken: 1,
+                not_taken: 2,
+            },
+            &[read(dst)],
+        );
+        vc.blocks.push(VBlock {
+            start: 0,
+            end: 3,
+            ..VBlock::default()
+        });
+        vc.fold_bit_branches();
+        let MKind::BrBit {
+            bit: actual,
+            nonzero,
+            ..
+        } = vc.insts[2].kind
+        else {
+            panic!()
+        };
+        assert!(!nonzero);
+        assert_eq!(actual, if expect { bit + lo } else { bit });
+        assert_eq!(vc.inst_ops(2), &[read(if expect { src } else { dst })]);
     }
 }

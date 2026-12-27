@@ -16,10 +16,13 @@ pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
 mod call;
+mod fconst_hoist;
 mod float;
 mod int;
 mod mem;
+mod select_opt;
 mod simd;
+mod simd_bsl;
 
 pub(crate) use simd::match_vec_movi_bytes;
 
@@ -329,6 +332,7 @@ pub(crate) struct Lower<'a> {
     hoisted_vconsts_plan: HoistedVConstsPlan,
     /// Pre-materialized hoisted vector constants `[u8; 16] -> [(def_mblock, VReg, use_blocks)]`.
     hoisted_vconsts: HoistedVConsts,
+    fconst_hoist: fconst_hoist::FConstHoistState,
     pub frame_objs: Vec<FrameObj>,
     pub out_args: u32,
     ret_regs: Vec<Vec<PReg>>,
@@ -383,6 +387,7 @@ pub struct LowerScratch {
     hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
     hoisted_vconsts_plan: HoistedVConstsPlan,
     hoisted_vconsts: HoistedVConsts,
+    fconst_hoist: fconst_hoist::FConstHoistState,
     frame_objs: Vec<FrameObj>,
     entry_actions: FxHashMap<MBlock, Vec<EntryAction>>,
     lp_direct: FxHashMap<u32, (VReg, VReg)>,
@@ -536,6 +541,8 @@ pub fn lower_function_with_opt_and_scratch(
     hoisted_vconsts_plan.clear();
     let mut hoisted_vconsts = std::mem::take(&mut scratch.hoisted_vconsts);
     hoisted_vconsts.clear();
+    let mut fconst_hoist = std::mem::take(&mut scratch.fconst_hoist);
+    fconst_hoist.clear();
     let mut entry_actions = std::mem::take(&mut scratch.entry_actions);
     entry_actions.clear();
     let mut lp_direct = std::mem::take(&mut scratch.lp_direct);
@@ -575,6 +582,7 @@ pub fn lower_function_with_opt_and_scratch(
         hoisted_imms,
         hoisted_vconsts_plan,
         hoisted_vconsts,
+        fconst_hoist,
         frame_objs,
         out_args: 0,
         ret_regs,
@@ -612,6 +620,7 @@ pub fn lower_function_with_opt_and_scratch(
     scratch.hoisted_imms = l.hoisted_imms;
     scratch.hoisted_vconsts_plan = l.hoisted_vconsts_plan;
     scratch.hoisted_vconsts = l.hoisted_vconsts;
+    scratch.fconst_hoist = l.fconst_hoist;
     scratch.entry_actions = l.entry_actions;
     scratch.lp_direct = l.lp_direct;
     scratch.lp_objs = l.lp_objs;
@@ -625,6 +634,7 @@ pub fn lower_function_with_opt_and_scratch(
     }
     if !fast_o0 {
         l.vc.eliminate_dead_insts();
+        select_opt::reorder_cset_after_csel(&mut l.vc);
     }
     let has_calls = l.vc.insts.iter().any(|vi| vi.is_call);
     let has_inline_asm = l
@@ -798,6 +808,11 @@ impl<'a> Lower<'a> {
                             continue;
                         }
                         if matches!(inst.op, Opcode::Or | Opcode::And)
+                            && self.mark_vec_bsl_bic_fused(bb, inst)
+                        {
+                            continue;
+                        }
+                        if matches!(inst.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(bb, inst)
                         {
                             for fv in bm.fused {
@@ -850,6 +865,7 @@ impl<'a> Lower<'a> {
         if !self.is_o0 {
             self.plan_hoisted_loop_consts();
             self.compute_low_bits_only();
+            self.fuse_select_bitflags();
         }
     }
 
@@ -1319,186 +1335,7 @@ impl<'a> Lower<'a> {
             total_placed += 1;
         }
 
-        // Hoist non-zero loop-invariant `ConstVec` chunks and `movi`/`mvni`-encodable
-        // `VecSplat(const)` patterns out of call-free hot loops with `remat = None` so
-        // `wz-regalloc` keeps them pinned in vector registers instead of rematerializing
-        // `movi` inside the loop body. Clobber checks are strictly per-loop via exact
-        // reverse-CFG reachability from `use_blocks` back to the loop preheader `dom`,
-        // allowing call-free inner loops inside call-containing outer loops to hoist.
-        // Pure, `nomem`, `nostack`, non-unwinding `InlineAsm` with empty clobbers and no
-        // fixed physical vector registers (e.g. `umaxp.16b`) does NOT mark a vec clobber.
-        let mut vconst_stats: FxHashMap<[u8; 16], Vec<MBlock>> = FxHashMap::default();
-        let record_vdef =
-            |def: &Inst, mb: MBlock, stats: &mut FxHashMap<[u8; 16], Vec<MBlock>>| {
-            let mut push = |bytes: [u8; 16]| {
-                if bytes == [0u8; 16] {
-                    return;
-                }
-                let entry = stats.entry(bytes).or_default();
-                if !entry.contains(&mb) {
-                    entry.push(mb);
-                }
-            };
-            match def.op {
-                Opcode::ConstVec => {
-                    if let Some(wz_ir::ConstData::Vec { bytes, len }) =
-                        f.aux_consts.get(def.ops_start as usize)
-                    {
-                        let nbytes = usize::from(*len);
-                        if matches!(nbytes, 16 | 32 | 64) {
-                            for &chunk in bytes[..nbytes].as_chunks::<16>().0 {
-                                push(chunk);
-                            }
-                        }
-                    }
-                }
-                Opcode::VecSplat => {
-                    let sops = f.inst_raw_operands(def);
-                    if let Some(&s_raw) = sops.first()
-                        && let Some(c) = self.ir_const_int(ValueId::new(s_raw))
-                        && let Ok((_, lane, _, _, _)) = simd::vec_neon_info(self.ty(def.result))
-                        && let Some(bytes) = simd::vec_splat_const_bytes(lane, c as u64)
-                    {
-                        push(bytes);
-                    }
-                }
-                _ => {}
-            }
-        };
-        for (b, _) in f.blocks.iter().enumerate() {
-            let Some(mb) = self.cfg.ir_to_m[b] else {
-                continue;
-            };
-            let is_hot_loop = !self.cfg.blocks[mb as usize].cold
-                && self.cfg.blocks[mb as usize].loop_depth > 0;
-            if !is_hot_loop {
-                continue;
-            }
-            for iid in f.block_insts(BlockId::from_usize(b)) {
-                let inst = &f.insts[iid.index()];
-                let ops = f.inst_raw_operands(inst);
-                if inst.op != Opcode::ICmp
-                    && inst.result.is_valid()
-                    && (self.fused[inst.result.index()]
-                        || (is_pure(inst.op) && self.uses[inst.result.index()] == 0))
-                {
-                    continue;
-                }
-                if matches!(inst.op, Opcode::ConstVec | Opcode::VecSplat) {
-                    record_vdef(inst, mb, &mut vconst_stats);
-                    continue;
-                }
-                if matches!(inst.op, Opcode::Shl | Opcode::LShr | Opcode::AShr) && ops.len() >= 2 {
-                    let lhs = ValueId::new(ops[0]);
-                    if self.ty(lhs).is_vec()
-                        && let Some(def) = self.def_inst(lhs)
-                    {
-                        record_vdef(def, mb, &mut vconst_stats);
-                    }
-                    continue;
-                }
-                for_each_value_operand(f, inst, |v| {
-                    if self.ty(v).is_vec()
-                        && let Some(def) = self.def_inst(v)
-                    {
-                        record_vdef(def, mb, &mut vconst_stats);
-                    }
-                });
-            }
-        }
-        if !vconst_stats.is_empty() {
-            let mut vcands: Vec<(usize, [u8; 16], Vec<MBlock>)> = vconst_stats
-                .into_iter()
-                .map(|(bytes, ubs)| (ubs.len(), bytes, ubs))
-                .collect();
-            vcands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            let v_cap_per_dom = 4usize;
-            let v_total_cap = 12usize;
-            let mut v_placed_per_dom: FxHashMap<MBlock, usize> = FxHashMap::default();
-            let mut v_total_placed = 0usize;
-            let mut is_clobber_free = |dom: MBlock, ubs: &[MBlock]| -> bool {
-                !block_has_vec_clobber[dom as usize]
-                    && !path_has_flag(&block_has_vec_clobber, dom, ubs)
-            };
-            for (_nblocks, bytes, use_blocks) in vcands {
-                if v_total_placed >= v_total_cap {
-                    break;
-                }
-                if use_blocks.is_empty() {
-                    continue;
-                }
-                let direct_opt = dom_outside_loops(&use_blocks)
-                    .filter(|&d| is_clobber_free(d, &use_blocks))
-                    .map(|dom| (dom, use_blocks.clone()))
-                    .or_else(|| {
-                        let max_depth = use_blocks
-                            .iter()
-                            .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
-                            .max()
-                            .unwrap_or(0);
-                        let min_depth = use_blocks
-                            .iter()
-                            .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
-                            .min()
-                            .unwrap_or(0);
-                        if max_depth <= min_depth {
-                            return None;
-                        }
-                        let deepest: Vec<MBlock> = use_blocks
-                            .iter()
-                            .copied()
-                            .filter(|&ub| self.cfg.blocks[ub as usize].loop_depth == max_depth)
-                            .collect();
-                        dom_outside_loops(&deepest)
-                            .filter(|&d| is_clobber_free(d, &deepest))
-                            .map(|dom| (dom, deepest))
-                    });
-                if let Some((dom, target_blocks)) = direct_opt {
-                    let dom_used = v_placed_per_dom.get(&dom).copied().unwrap_or(0);
-                    if dom_used < v_cap_per_dom {
-                        self.hoisted_vconsts_plan
-                            .entry(dom)
-                            .or_default()
-                            .push((bytes, target_blocks));
-                        *v_placed_per_dom.entry(dom).or_insert(0) += 1;
-                        v_total_placed += 1;
-                    }
-                    continue;
-                }
-                // Fallback for sibling or disjoint loops where one loop (or intervening path)
-                // clobbers vector registers: hoist independently into each clobber-free loop.
-                let mut by_dom: Vec<(MBlock, Vec<MBlock>)> = Vec::new();
-                for &ub in &use_blocks {
-                    let Some(ldom) = dom_outside_loops(&[ub]) else {
-                        continue;
-                    };
-                    if let Some((_, group)) = by_dom.iter_mut().find(|(d, _)| *d == ldom) {
-                        group.push(ub);
-                    } else {
-                        by_dom.push((ldom, vec![ub]));
-                    }
-                }
-                by_dom.sort_by_key(|(d, _)| *d);
-                for (ldom, group) in by_dom {
-                    if v_total_placed >= v_total_cap {
-                        break;
-                    }
-                    let dom_used = v_placed_per_dom.get(&ldom).copied().unwrap_or(0);
-                    if dom_used >= v_cap_per_dom {
-                        continue;
-                    }
-                    if !is_clobber_free(ldom, &group) {
-                        continue;
-                    }
-                    self.hoisted_vconsts_plan
-                        .entry(ldom)
-                        .or_default()
-                        .push((bytes, group));
-                    *v_placed_per_dom.entry(ldom).or_insert(0) += 1;
-                    v_total_placed += 1;
-                }
-            }
-        }
+        self.plan_hoisted_vconsts_and_fconsts(&block_has_vec_clobber);
     }
 
     /// Marks `i8`/`i16` values whose every live use across reachable blocks ignores bits above
@@ -1564,6 +1401,32 @@ impl<'a> Lower<'a> {
                             *slot = true;
                         }
                     }
+                    Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+                        let res_ty = self.ty(inst.result);
+                        for &raw in &ops[..2] {
+                            let v = ValueId::new(raw);
+                            if self.ty(v) != res_ty
+                                && let Some(slot) = needs_zext.get_mut(v.index())
+                            {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    Opcode::Select if ops.len() >= 3 => {
+                        let res_ty = self.ty(inst.result);
+                        let cond = ValueId::new(ops[0]);
+                        if let Some(slot) = needs_zext.get_mut(cond.index()) {
+                            *slot = true;
+                        }
+                        for &raw in &ops[1..3] {
+                            let v = ValueId::new(raw);
+                            if self.ty(v) != res_ty
+                                && let Some(slot) = needs_zext.get_mut(v.index())
+                            {
+                                *slot = true;
+                            }
+                        }
+                    }
                     Opcode::And if ops.len() >= 2 => {
                         let res_ty = self.ty(inst.result);
                         let (a, b_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
@@ -1571,20 +1434,19 @@ impl<'a> Lower<'a> {
                             && matches!(bits, 8 | 16)
                         {
                             let limit = u128::from(mask64(bits));
-                            if self.ir_const_int(b_v).is_some_and(|c| c <= limit)
-                                && self.ty(a) == res_ty
-                            {
-                                continue;
-                            }
-                            if self.ir_const_int(a).is_some_and(|c| c <= limit)
-                                && self.ty(b_v) == res_ty
+                            if (self.ir_const_int(b_v).is_some_and(|c| c <= limit)
+                                && self.ty(a) == res_ty)
+                                || (self.ir_const_int(a).is_some_and(|c| c <= limit)
+                                    && self.ty(b_v) == res_ty)
                             {
                                 continue;
                             }
                         }
                         for &raw in &ops[..2] {
                             let v = ValueId::new(raw);
-                            if let Some(slot) = needs_zext.get_mut(v.index()) {
+                            if self.ty(v) != res_ty
+                                && let Some(slot) = needs_zext.get_mut(v.index())
+                            {
                                 *slot = true;
                             }
                         }
@@ -1607,6 +1469,52 @@ impl<'a> Lower<'a> {
                         });
                     }
                 }
+            }
+        }
+        // Propagate `needs_zext` backward across ops that forward upper bits without masking
+        // (`And` without a subword mask immediate, `Or`, `Xor`, `Select`).
+        let mut worklist: Vec<ValueId> = needs_zext
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &nz)| nz.then_some(ValueId::new(i as u32)))
+            .collect();
+        while let Some(v) = worklist.pop() {
+            let Some(def) = self.def_inst(v) else {
+                continue;
+            };
+            let res_ty = self.ty(v);
+            if !matches!(res_ty, TypeId::I8 | TypeId::I16) {
+                continue;
+            }
+            let ops = f.inst_raw_operands(def);
+            let mut mark = |op_v: ValueId| {
+                if let Some(slot) = needs_zext.get_mut(op_v.index())
+                    && !*slot
+                {
+                    *slot = true;
+                    worklist.push(op_v);
+                }
+            };
+            match def.op {
+                Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+                    mark(ValueId::new(ops[0]));
+                    mark(ValueId::new(ops[1]));
+                }
+                Opcode::And if ops.len() >= 2 => {
+                    let (a, b_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                    let limit = u128::from(mask64(int_bits(res_ty).unwrap_or(8)));
+                    let masked_by_const = self.ir_const_int(b_v).is_some_and(|c| c <= limit)
+                        || self.ir_const_int(a).is_some_and(|c| c <= limit);
+                    if !masked_by_const {
+                        mark(a);
+                        mark(b_v);
+                    }
+                }
+                Opcode::Select if ops.len() >= 3 => {
+                    mark(ValueId::new(ops[1]));
+                    mark(ValueId::new(ops[2]));
+                }
+                _ => {}
             }
         }
         for (idx, meta) in f.values.iter().enumerate() {
@@ -2120,6 +2028,7 @@ impl<'a> Lower<'a> {
         );
         if is_call {
             self.block_vconst_cache.clear();
+            self.fconst_hoist.block_fconst_cache.clear();
         }
         self.vc.insts.push(VInst {
             kind,
@@ -2200,20 +2109,7 @@ impl<'a> Lower<'a> {
                     .push((mb, d, target_blocks));
             }
         }
-    }
-
-    /// A fresh FP register holding a scalar constant.
-    pub(crate) fn fconst(&mut self, size: FpSize, bits: u64) -> VReg {
-        let d = self.new_f();
-        self.vc.remat[d.index()] = Some(if size == FpSize::S {
-            RematKind::ConstF32(bits as u32)
-        } else {
-            RematKind::ConstF64(bits)
-        });
-        let mut o = OpList::default();
-        o.dv(d);
-        self.emit(MKind::FConst { size, bits }, o);
-        d
+        self.materialize_hoisted_fconsts_for_block(mb);
     }
 
     /// Materializes a constant part (`Part::Vec` constants are always zero here;
@@ -2245,6 +2141,9 @@ impl<'a> Lower<'a> {
     /// Registers holding `v` (materializing constants at the current point, or reusing
     /// a loop-hoisted rematerializable `VReg` when planned).
     pub(crate) fn regs(&mut self, v: ValueId) -> Result<Vec<VReg>, CodegenError> {
+        if let Some(hr) = self.lookup_hoisted_vconst_for_val(v) {
+            return Ok(vec![hr]);
+        }
         match self.vals.get(v.index()) {
             Some(&ValState::Reg1(r)) => Ok(vec![r]),
             Some(ValState::Regs(r)) => Ok(r.clone()),
@@ -2291,6 +2190,9 @@ impl<'a> Lower<'a> {
 
     /// The single register of a scalar value (zero heap allocation on the fast path).
     pub(crate) fn reg(&mut self, v: ValueId) -> Result<VReg, CodegenError> {
+        if let Some(hr) = self.lookup_hoisted_vconst_for_val(v) {
+            return Ok(hr);
+        }
         match self.vals.get(v.index()) {
             Some(&ValState::Reg1(r)) => Ok(r),
             Some(&ValState::Const1(p, bits)) => Ok(self.part_const(p, bits)),
@@ -2530,6 +2432,7 @@ impl<'a> Lower<'a> {
             self.cur = mb as MBlock;
             self.block_remat_cache.clear();
             self.block_vconst_cache.clear();
+            self.fconst_hoist.block_fconst_cache.clear();
             self.live_flags_state = None;
             let start = self.vc.insts.len() as u32;
             match self.cfg.blocks[mb].ir {
@@ -2561,22 +2464,36 @@ impl<'a> Lower<'a> {
         let single_pred = self.cfg.ir_preds[bb.index()].len() == 1;
         for iid in f.block_insts(bb) {
             let inst = &f.insts[iid.index()];
-            if inst.op == Opcode::Phi {
-                if single_pred {
-                    // Trivial phi: alias its only incoming value.
-                    let pred = self.cfg.ir_preds[bb.index()][0];
-                    let input = f
-                        .phi_incomings(inst)
-                        .into_iter()
-                        .find(|(p, _)| *p == pred)
-                        .map(|(_, v)| v)
-                        .ok_or_else(|| CodegenError::new("wz-arm64: phi without incoming value".into()))?;
-                    self.alias(inst.result, input)?;
-                }
-                continue;
+            if inst.op != Opcode::Phi {
+                break;
             }
-            self.cur_ir_inst = Some(iid.raw());
-            self.lower_inst(iid, inst)?;
+            if single_pred {
+                // Trivial phi: alias its only incoming value.
+                let pred = self.cfg.ir_preds[bb.index()][0];
+                let input = f
+                    .phi_incomings(inst)
+                    .into_iter()
+                    .find(|(p, _)| *p == pred)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| CodegenError::new("wz-arm64: phi without incoming value".into()))?;
+                self.alias(inst.result, input)?;
+            }
+        }
+        if let Some(ordered) = self.order_block_insts_for_selects(bb) {
+            for iid in ordered {
+                let inst = &f.insts[iid.index()];
+                self.cur_ir_inst = Some(iid.raw());
+                self.lower_inst(iid, inst)?;
+            }
+        } else {
+            for iid in f.block_insts(bb) {
+                let inst = &f.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    continue;
+                }
+                self.cur_ir_inst = Some(iid.raw());
+                self.lower_inst(iid, inst)?;
+            }
         }
         self.cur_ir_inst = None;
         Ok(())
@@ -3988,13 +3905,17 @@ impl<'a> Lower<'a> {
             .then_some(cc)
     }
 
-    /// Reuses live NZCV flags for `cond` when provably intact; otherwise emits `tst w, #1`.
-    fn reuse_or_test_cond(&mut self, cond: ValueId) -> Result<Cond, CodegenError> {
+    /// Reuses live NZCV flags for `cond` when provably intact; otherwise emits `tst w, #1`
+    /// and snapshots `live_flags_state` so subsequent selects on `cond` skip duplicate `tst`.
+    pub(crate) fn reuse_or_test_cond(&mut self, cond: ValueId) -> Result<Cond, CodegenError> {
         if let Some(cc) = self.live_flags_cond(cond) {
             return Ok(cc);
         }
         let rc = self.reg(cond)?;
         self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, o.ug(rc), 1).unwrap());
+        if !self.is_o0 {
+            self.live_flags_state = Some((cond, Cond::Ne, self.vc.insts.len()));
+        }
         Ok(Cond::Ne)
     }
 
@@ -4007,6 +3928,9 @@ impl<'a> Lower<'a> {
         f: ValueId,
         res: ValueId,
     ) -> Result<(), CodegenError> {
+        if !self.is_o0 && self.try_lower_select_bitflag(c, t, f, res)? {
+            return Ok(());
+        }
         if self.live_flags_cond(c).is_none()
             || self.is_fused(c)
             || self.ty(t).is_vec()
@@ -7959,9 +7883,9 @@ mod tests {
             let s1 = fb.select(eq, a, b);
             let lt = fb.icmp(ICmpPred::Slt, c, d);
             let lt_i64 = fb.cast(Opcode::ZExt, lt, TypeId::I64);
-            let s2 = fb.select(eq, b, a);
+            let s2 = fb.select(eq, lt_i64, a);
             let sum = fb.add(s1, s2);
-            let out = fb.add(sum, lt_i64);
+            let out = fb.add(sum, b);
             fb.ret(&[out]);
         }
         let (l_icmp, _) = compile_and_lower(&m_icmp);

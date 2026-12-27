@@ -1,7 +1,6 @@
 //! Clean-Room Whizzler v2 Resident Compilation Daemon (`whizzlerd-v2`).
 //!
-//! Speaks the authoritative v2 wire protocol (`01-outer-crates.md` §4.3 /
-//! `04-wz-mir.md` §7.2):
+//! v2 protocol (`01-outer-crates.md` §4.3 and `04-wz-mir.md` §7.2):
 //! - Transport: Unix domain socket (`0600` in a `0700` directory, bound under
 //!   `umask(0o077)` with zero TOCTOU exposure) on Unix; loopback TCP
 //!   (`127.0.0.1:0`) with 256-bit OS CSPRNG hex auth token file on Windows.
@@ -40,20 +39,18 @@
 //!     persisted, so the next delta request will fall back to a full compile) and, when
 //!     a requested delta missed, `"delta_fallback":{"kind":<DeltaFallbackReason>,"detail":...}`.
 //!     `ok:false` always carries a non-zero `exit_code`.
-//! - Source loading: `prune_untouched` attaches `PruningFileLoader`, a verbatim
-//!   stat-validated read cache (`04-wz-mir.md` §7.3). It never rewrites source text,
-//!   so every artifact, exported MIR/metadata and ABI baseline of a full compile is
-//!   identical to an uncached compile.
-
+//! - Source loading uses a stat-validated verbatim read cache.
 #![feature(rustc_private)]
 #![allow(internal_features)]
-
 extern crate rustc_data_structures;
 extern crate rustc_driver;
+extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+#[path = "whizzlerd_v2/local_const.rs"]
+mod local_const;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -4331,6 +4328,7 @@ fn run_windows_daemon(cfg: CliConfig) -> io::Result<()> {
 
 fn main() {
     configure_daemon_allocator();
+    local_const::dispatch();
     let cfg = match parse_cli() {
         Ok(c) => c,
         Err(e) => {

@@ -1,7 +1,5 @@
-//! Code sinking for entry-block hoisted address definitions (`AddrOfGlobal`,
-//! `AddrOfSlot`, and constant-offset `PtrOffset`s thereof) into their lowest
-//! common dominating use block when doing so reduces live register pressure
-//! across hot loops without adding work to unconditional loop spines.
+//! Sink address calculations into conditional blocks to reduce loop register
+//! pressure. Recompute cheap predicates across calls when registers run short.
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
@@ -16,9 +14,10 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
-/// Sinks pure address materializations (`AddrOfGlobal`, `AddrOfSlot`, and constant-offset
-/// `PtrOffset`s) out of outer/entry blocks into cold or conditional use blocks so cold
-/// literals and panic metadata never occupy callee-saved registers across hot loops.
+#[path = "sink_remat.rs"]
+mod sink_remat;
+
+/// Sink slot, global and constant-offset addresses out of hot paths.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SinkColdDefsPass;
 
@@ -38,9 +37,7 @@ impl FunctionPass for SinkColdDefsPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast pre-scan: skip CfgInfo/DomTree/LoopForest computation when no sinkable
-        // address materialization, conditional pure ALU def, or loop-exit-only pure
-        // candidate exists in the function, or when the CFG is too small/acyclic.
+        // Avoid building graph analyses when no instruction can move.
         let mut has_addr_candidate = false;
         let mut has_exit_candidate = false;
         let mut has_cond_pure_candidate = false;
@@ -159,8 +156,7 @@ impl FunctionPass for SinkColdDefsPass {
         if may_run_cfg {
             if want_addr_sink {
                 let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
-                // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
-                // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
+                // Sink constant offsets before their slot or global bases.
                 for _ in 0..4 {
                     if !sink_one_round(func, cfg, dom, loops) {
                         break;
@@ -199,6 +195,9 @@ impl FunctionPass for SinkColdDefsPass {
                         break;
                     }
                     any_changed = true;
+                }
+                if opt_cfg.level == OptLevel::Aggressive {
+                    any_changed |= sink_remat::remat_across_calls(func, cfg, dom, loops, opt_cfg);
                 }
             }
         }

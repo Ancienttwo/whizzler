@@ -146,6 +146,14 @@ pub fn status_restarting(bin: &str) -> (&'static str, String) {
     ("Restarting", bin.to_string())
 }
 
+pub fn live_hot_conflict() -> Said {
+    Said::plain("choose only one of --native, --hot, --hot-file, --hot-crate and --no-restart")
+}
+
+pub fn live_hot_function_needs_source() -> Said {
+    Said::plain("--hot-fn needs --hot-file or --hot-crate")
+}
+
 // ---- kit ---------------------------------------------------------------------
 
 pub fn kit_path_warning(bin_dir: &Path) -> Said {

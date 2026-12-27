@@ -437,6 +437,12 @@ fn check_combinations(found: &Matches) -> Result<(), Said> {
         ["kit", "deploy"] if found.has("--toolchain") && found.values("--plugin").len() > 1 => {
             return Err(lines::toolchain_needs_one_plugin());
         }
+        ["live"] if ["--native", "--hot", "--hot-file", "--hot-crate", "--no-restart"].iter().filter(|flag| found.has(flag)).count() > 1 => {
+            return Err(lines::live_hot_conflict());
+        }
+        ["live"] if found.has("--hot-fn") && !(found.has("--hot-file") || found.has("--hot-crate")) => {
+            return Err(lines::live_hot_function_needs_source());
+        }
         _ => {}
     }
     Ok(())
@@ -646,6 +652,34 @@ mod tests {
         assert_eq!(found.forwarded, words(&["--bin", "server", "--release"]));
         assert_eq!(found.after_dashes, words(&["--port", "8080"]));
         assert_eq!(found.text("--debounce"), Some("300ms"));
+    }
+
+    #[test]
+    fn parse_live_hot_is_opt_in_and_preserves_app_arguments() {
+        assert!(!utility(&["live"]).has("--hot"));
+        let found = utility(&["live", "--bin", "server", "--hot", "--debounce=5ms", "--", "--no-restart"]);
+        assert!(found.has("--hot"));
+        assert_eq!(found.forwarded, words(&["--bin", "server"]));
+        assert_eq!(found.after_dashes, words(&["--no-restart"]));
+        assert_eq!(found.text("--debounce"), Some("5ms"));
+        assert_eq!(parse(&["live", "--hot", "--no-restart"]).unwrap_err(), lines::live_hot_conflict());
+        assert_eq!(parse(&["live", "--no-restart", "--hot"]).unwrap_err(), lines::live_hot_conflict());
+        assert!(parse(&["live", "--hot=yes"]).is_err());
+        assert!(parse(&["live", "--hot-file", "x.rs", "--hot-crate", "panel"]).is_err());
+        assert!(parse(&["live", "--hot-crate", "panel", "--no-restart"]).is_err());
+        assert!(parse(&["live", "--hot-fn", "render"]).is_err());
+        assert_eq!(utility(&["live", "--hot-crate=panel"]).text("--hot-crate"), Some("panel"));
+    }
+
+    #[test]
+    fn native_is_a_live_mode_and_preserves_app_arguments() {
+        let m = utility(&["live", "--bin", "app", "--native", "--", "--hot"]);
+        assert!(m.has("--native"));
+        assert_eq!(m.forwarded, ["--bin", "app"]);
+        assert_eq!(m.after_dashes, ["--hot"]);
+        for flag in ["--hot", "--hot-file=x.rs", "--hot-crate=x", "--hot-fn=x", "--no-restart", "--native=yes"] {
+            assert!(parse(&["live", "--native", flag]).is_err(), "{flag}");
+        }
     }
 
     #[test]

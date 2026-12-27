@@ -1,0 +1,249 @@
+//! Pack two adjacent differences and their squares. The final two-lane
+//! addition has precisely the original operand order. Sink both reads
+//! past the original guards only along a path with no memory clobber.
+use super::*;
+use crate::analysis::CfgInfo;
+use crate::passes::util::{batch_unlink_insts_clean, const_int_of, value_use_counts};
+
+const V: TypeId = TypeId::V128_F64;
+
+fn binary(f: &Function, i: Inst, op: Opcode) -> Option<(ValueId, ValueId)> {
+    let &[x, y] = f.inst_raw_operands(&i) else {
+        return None;
+    };
+    (i.op == op && i.flags == InstFlags::NONE).then_some((ValueId::new(x), ValueId::new(y)))
+}
+
+fn addresses(f: &Function, lo: ValueId, hi: ValueId) -> Option<ValueId> {
+    let field = |v| {
+        let i = def(f, v)?;
+        if i.op != Opcode::Load || i.flags != InstFlags::NONE {
+            return None;
+        }
+        let &[raw, 8] = f.inst_raw_operands(&i) else {
+            return None;
+        };
+        let ptr = ValueId::new(raw);
+        let (base, idx, 3) = fields::parts(f, def(f, ptr)?)? else {
+            return None;
+        };
+        Some((ptr, base, idx))
+    };
+    let (first, base, x) = field(lo)?;
+    let (_, other, y) = field(hi)?;
+    let (a, b) = binary(f, def(f, y)?, Opcode::Add)?;
+    if base != other || a != x || const_int_of(f, b)?.0 != 1 {
+        return None;
+    }
+    // An even low index leaves room for the next field in the same
+    // 16-byte pair, including at the signed offset boundary.
+    let (_, amount) = binary(f, def(f, x)?, Opcode::Shl)?;
+    if !(1..64).contains(&const_int_of(f, amount)?.0) {
+        return None;
+    }
+    Some(first)
+}
+
+fn clean_path(f: &Function, cfg: &CfgInfo, site: InstId, loads: [ValueId; 4]) -> bool {
+    let mut id = site;
+    let mut found = 0u8;
+    for _ in 0..48 {
+        let l = f.inst_links[id.index()];
+        if l.prev.is_valid() {
+            id = l.prev
+        } else {
+            let &[pred] = cfg.preds(l.block) else {
+                return false;
+            };
+            id = f.blocks[pred.index()].last_inst;
+            if !id.is_valid() {
+                return false;
+            }
+        }
+        let i = f.insts[id.index()];
+        if i.flags != InstFlags::NONE {
+            return false;
+        }
+        match i.op {
+            Opcode::Load if loads.contains(&i.result) => {
+                for (lane, &v) in loads.iter().enumerate() {
+                    if v == i.result {
+                        found |= 1 << lane;
+                    }
+                }
+                if found == 0b1111 {
+                    return true;
+                }
+            }
+            Opcode::Load
+            | Opcode::Jump
+            | Opcode::Branch
+            | Opcode::ICmp
+            | Opcode::Add
+            | Opcode::Shl
+            | Opcode::PtrOffset
+            | Opcode::FSub
+            | Opcode::FMul
+            | Opcode::ConstInt
+            | Opcode::ConstZero => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+struct Pair {
+    site: InstId,
+    bases: [ValueId; 2],
+    dead: [ValueId; 8],
+}
+fn recognize(f: &Function, cfg: &CfgInfo, site: InstId) -> Option<Pair> {
+    let i = f.insts[site.index()];
+    if i.op != Opcode::FAdd || f.value_type(i.result) != Some(TypeId::F64) {
+        return None;
+    }
+    let (x, y) = binary(f, i, Opcode::FAdd)?;
+    let term = |v| {
+        let (s, t) = binary(f, def(f, v)?, Opcode::FMul)?;
+        if s != t {
+            return None;
+        }
+        let (a, b) = binary(f, def(f, s)?, Opcode::FSub)?;
+        Some((s, a, b))
+    };
+    let (s, a, b) = term(x)?;
+    let (t, c, d) = term(y)?;
+    let bases = [addresses(f, a, c)?, addresses(f, b, d)?];
+    if !clean_path(f, cfg, site, [a, b, c, d]) {
+        return None;
+    }
+    Some(Pair {
+        site,
+        bases,
+        dead: [x, y, s, t, a, b, c, d],
+    })
+}
+
+pub(super) fn pack(
+    f: &mut Function,
+    cfg: &CfgInfo,
+    blocks: &[BlockId],
+    counts: &mut Option<Vec<u32>>,
+) -> bool {
+    let mut plans = Vec::new();
+    for &bb in blocks {
+        for id in f.block_insts(bb) {
+            if let Some(p) = recognize(f, cfg, id) {
+                let uses = counts.get_or_insert_with(|| value_use_counts(f));
+                if p.dead
+                    .iter()
+                    .zip([1, 1, 2, 2, 1, 1, 1, 1])
+                    .all(|(v, n)| uses.get(v.index()) == Some(&n))
+                {
+                    plans.push(p);
+                }
+            }
+        }
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    let mut remove = Vec::new();
+    for p in plans {
+        let [a, b] = p
+            .bases
+            .map(|ptr| before(f, p.site, Opcode::Load, V, &[ptr.raw(), 8], 0));
+        let delta = before(f, p.site, Opcode::FSub, V, &[a.raw(), b.raw()], 0);
+        let sq = before(f, p.site, Opcode::FMul, V, &[delta.raw(), delta.raw()], 0);
+        let (ops_start, ops_len) = f.push_operands(&[sq.raw()]);
+        let i = &mut f.insts[p.site.index()];
+        i.op = Opcode::VecReduceAdd;
+        i.ops_start = ops_start;
+        i.ops_len = ops_len;
+        i.aux = 0;
+        remove.extend(p.dead.map(|v| InstId::new(f.values[v.index()].def)));
+    }
+    batch_unlink_insts_clean(f, &remove);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuzz::diff_check_module;
+    use wz_ir::{
+        CallingConv, ICmpPred, InterpConfig, InterpValue, ModuleBuilder, TargetSpec, verify_module,
+    };
+
+    #[test]
+    fn adjacent_pairs_keep_guards_and_decline_an_intervening_write() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let i = TypeId::I64;
+        let real = TypeId::F64;
+        for (gap, write, enabled) in [(1, false, true), (2, false, false), (1, true, false)] {
+            let mut m = ModuleBuilder::new(target);
+            let id = m.declare_function("squares", vec![i, i, i], vec![i], CallingConv::C);
+            let mut b = m.build_function(id);
+            let [pre, hi, early] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(pre);
+            let slot = b.create_slot(64, 8);
+            let ptr = b.addr_of_slot(slot);
+            for (idx, x) in [0.25, -1e50, -0.0, 1.5, 1e-30, 9.0, 42.125, -17.25]
+                .into_iter()
+                .enumerate()
+            {
+                let off = b.const_int(i, (idx * 8) as u128);
+                let p = b.ptr_offset(ptr, off);
+                let v = b.const_f64(x);
+                b.store(p, v, 8);
+            }
+            let one = b.const_int(i, 1);
+            let stride = b.const_int(i, 3);
+            let skip = b.const_int(i, gap);
+            let lo = [0, 1].map(|arg| b.binop(Opcode::Shl, InstFlags::NONE, b.param(arg), one));
+            let addr = lo.map(|x| {
+                let off = b.binop(Opcode::Shl, InstFlags::NONE, x, stride);
+                b.ptr_offset(ptr, off)
+            });
+            let a = b.load(addr[0], real, 8);
+            let c = b.load(addr[1], real, 8);
+            let x = b.binop(Opcode::FSub, InstFlags::NONE, a, c);
+            let xx = b.binop(Opcode::FMul, InstFlags::NONE, x, x);
+            if write {
+                b.store(addr[0], xx, 8);
+            }
+            let ok = b.icmp(ICmpPred::Eq, b.param(2), one);
+            b.branch(ok, hi, early);
+            b.switch_to_block(early);
+            b.ret(&[one]);
+            b.switch_to_block(hi);
+            let [a, c] = lo.map(|v| {
+                let idx = b.add(v, skip);
+                let off = b.binop(Opcode::Shl, InstFlags::NONE, idx, stride);
+                let p = b.ptr_offset(ptr, off);
+                b.load(p, real, 8)
+            });
+            let y = b.binop(Opcode::FSub, InstFlags::NONE, a, c);
+            let yy = b.binop(Opcode::FMul, InstFlags::NONE, y, y);
+            let sum = b.binop(Opcode::FAdd, InstFlags::NONE, xx, yy);
+            let bits = b.cast(Opcode::Bitcast, sum, i);
+            b.ret(&[bits]);
+            b.finish();
+            let before = m.finish();
+            let mut after = before.clone();
+            let f = after.defined_func_mut(id).unwrap();
+            let cfg = CfgInfo::compute(f);
+            assert_eq!(pack(f, &cfg, &[pre, hi], &mut None), enabled);
+            verify_module(&after).unwrap();
+            for a in 0..3 {
+                for c in 0..3 {
+                    for flag in [0, 1] {
+                        let args = [a, c, flag].map(InterpValue::i64);
+                        diff_check_module(&before, &after, id, &args, InterpConfig::default())
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+}

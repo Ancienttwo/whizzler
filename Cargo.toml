@@ -10,6 +10,7 @@ members = [
     "crates/whizzler-cargo-driver",
     "crates/whizzler-cc",
     "crates/whizzler-depot",
+    "crates/whizzler-live",
     "v2/crates/wz-arm64",
     "v2/crates/wz-ir",
     "v2/crates/wz-obj",

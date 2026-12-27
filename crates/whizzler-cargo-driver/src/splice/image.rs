@@ -304,8 +304,8 @@ pub fn drop_sidecars(artifact: &Path) {
     let _ = std::fs::remove_file(dir.join("delta.o"));
 }
 
-/// Marks an rlib put back from its baseline copy after a delta hit: the restored file
-/// is byte-for-byte the rlib whose stamp was recorded, so it keeps that identity.
+/// Marks an rlib or rmeta put back from its baseline after a delta hit. The restored file
+/// has the recorded contents, so it keeps that identity.
 const RESTORED_SUFFIX: &str = "whizzler-restored";
 
 /// Records that `rlib` (as it is now) holds the bytes of the rlib stamped `original`.
@@ -364,7 +364,7 @@ pub enum GraftVerdict {
 /// Patches a private copy of the prepared base (prepared on the spot when the
 /// background preparer has not finished) with `objects`. With no objects at all the
 /// copy is the snapshot itself.
-pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
+pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
     let twin = whizzler_depot::scratch_twin(publish_next_to);
     let ensure_exec = |path: &Path| {
         #[cfg(unix)]
@@ -389,7 +389,7 @@ pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots:
             }
         };
     }
-    let verdict = graft_objects(dir, &twin, objects, roots);
+    let verdict = graft_objects(dir, &twin, objects, roots, require_unwind);
     if matches!(verdict, GraftVerdict::Patched { .. }) {
         ensure_exec(&twin);
     } else {
@@ -399,8 +399,8 @@ pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots:
 }
 
 #[cfg(target_os = "macos")]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
-    use wz_patcher::arm64_macho::{PatchOutcome, patch_macho_arm64_with_roots_and_symbol_index, prepared_base_matches_source};
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
+    use wz_patcher::arm64_macho::{PatchOutcome, patch_driver_delta, prepared_base_matches_source};
     if !cfg!(target_arch = "aarch64") {
         return GraftVerdict::Refused("no patcher for this host".to_string());
     }
@@ -419,7 +419,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    match patch_macho_arm64_with_roots_and_symbol_index(twin, &objs, &root_refs, symidx.as_deref(), true) {
+    match patch_driver_delta(twin, &objs, &root_refs, symidx.as_deref(), require_unwind) {
         Ok(PatchOutcome::Patched(_)) => GraftVerdict::Patched { image: twin.to_path_buf(), roots: roots.len() },
         Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
         Err(e) => GraftVerdict::Refused(e.to_string()),
@@ -427,7 +427,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(windows)]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], _require_unwind: bool) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
     use wz_patcher::x86_64_pe::patch_pe_amd64_with_roots;
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
@@ -449,7 +449,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn graft_objects(_dir: &ImageDir, _twin: &Path, _objects: &[PathBuf], _roots: &[String]) -> GraftVerdict {
+fn graft_objects(_dir: &ImageDir, _twin: &Path, _objects: &[PathBuf], _roots: &[String], _require_unwind: bool) -> GraftVerdict {
     GraftVerdict::Refused("no patcher for this host".to_string())
 }
 
@@ -581,7 +581,7 @@ mod tests {
         std::fs::File::options().write(true).open(&dir.snap).unwrap().set_modified(past).unwrap();
         let snap_mtime = std::fs::metadata(&dir.snap).unwrap().modified().unwrap();
 
-        let GraftVerdict::Patched { image, roots } = graft(&dir, &out, &[], &[]) else {
+        let GraftVerdict::Patched { image, roots } = graft(&dir, &out, &[], &[], false) else {
             panic!("empty graft should succeed");
         };
         assert_eq!(roots, 0);

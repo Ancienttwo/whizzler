@@ -150,6 +150,73 @@ pub(super) fn try_fold_or_repack(
     None
 }
 
+// A shift by the word width is poison, even for zero. A mask bounds
+// the count but does not make a poison operand defined.
+fn bounded_count(f: &Function, count: ValueId, width: u8) -> bool {
+    let small = |v| const_int_of(f, v).is_some_and(|(c, _)| c < u128::from(width));
+    small(count)
+        || defining_inst(f, count).is_some_and(|i| {
+            i.op == Opcode::And
+                && f.inst_raw_operands(&i)
+                    .iter()
+                    .any(|&r| small(ValueId::new(r)))
+        })
+}
+
+// Follow small, wrapping induction expressions through loop phis. The
+// visited set breaks cycles, but all incoming initializers must still pass.
+fn concrete_count(f: &Function, v: ValueId, seen: &mut Vec<ValueId>) -> bool {
+    use Opcode::*;
+    if const_int_of(f, v).is_some() || seen.contains(&v) {
+        return true;
+    }
+    let Some(m) = f.value_meta(v) else {
+        return false;
+    };
+    if m.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+        return m.flags.contains(wz_ir::ValueFlags::NO_UNDEF);
+    }
+    if seen.len() >= 16 {
+        return false;
+    }
+    seen.push(v);
+    let Some(i) = defining_inst(f, v) else {
+        return false;
+    };
+    if i.flags != InstFlags::NONE {
+        return false;
+    }
+    let ops = f.inst_raw_operands(&i);
+    match i.op {
+        Phi => {
+            let mut ok = true;
+            let mut any = false;
+            f.for_each_phi_incoming(&i, |_, arg| {
+                any = true;
+                ok = ok && concrete_count(f, arg, seen);
+            });
+            return any && ok;
+        }
+        Trunc | ZExt | SExt | Neg | Not if ops.len() == 1 => (),
+        Add | Sub | Mul | And | Or | Xor if ops.len() == 2 => (),
+        Shl | LShr | AShr
+            if ops.len() == 2
+                && m.ty
+                    .int_bits()
+                    .is_some_and(|w| bounded_count(f, ValueId::new(ops[1]), w)) => {}
+        _ => return false,
+    }
+    ops.iter()
+        .all(|&r| concrete_count(f, ValueId::new(r), seen))
+}
+
+pub(super) fn zero_shift(f: &Function, bits: u8, x: ValueId, count: ValueId) -> Option<Action> {
+    (const_int_of(f, x) == Some((0, bits))
+        && bounded_count(f, count, bits)
+        && concrete_count(f, count, &mut Vec::new()))
+    .then_some(Action::ReplaceWithValue(x))
+}
+
 /// Folds constant-amount `Shl`/`LShr`/`AShr` (`0 < sh < bits`) using `KnownBits`
 /// and packed-integer shift patterns.
 pub(super) fn try_fold_shift_pack(
@@ -689,6 +756,92 @@ mod tests {
                 Interpreter::new(&opt, InterpConfig::default()).run(f_mid_lshr, &args64).unwrap().status,
                 Interpreter::new(&orig, InterpConfig::default()).run(f_mid_lshr, &args64).unwrap().status,
             );
+        }
+    }
+
+    #[test]
+    fn zero_shift_poison_undef() {
+        let mut orig = wz_ir::parse_module(
+            r#"target = "aarch64-apple-darwin"
+func @masked(%b: i64, %x: i64) -> i64 {
+bb0:
+  %z: i64 = const_zero
+  %m: i64 = const.i64 63
+  %d: i64 = sub.wrap %b, %x
+  %a: i64 = and %d, %m
+  %e: i64 = shl.nuw %z, %a
+  %f: i64 = lshr.exact %z, %a
+  %g: i64 = ashr %z, %a
+  %h: i64 = add.wrap %b, %e
+  %j: i64 = add.wrap %h, %f
+  %o: i64 = add.wrap %j, %g
+  ret %o
+}
+func @hazards(%x: i64, %y: i64) -> [i64, i64, i64, i64] {
+bb0:
+  %z: i64 = const_zero
+  %c: i64 = const.i64 63
+  %k: i64 = const.i64 64
+  %q: i64 = poison
+  %w: i64 = and %x, %k
+  %s: i64 = add.nsw %x, %y
+  %t: i64 = and %s, %c
+  %p: i64 = and %q, %c
+  %e: i64 = shl.wrap %z, %x
+  %f: i64 = shl.wrap %z, %w
+  %g: i64 = shl.wrap %z, %t
+  %h: i64 = shl.wrap %z, %p
+  ret %e, %f, %g, %h
+}
+func @uninitialized() -> i64 {
+bb0:
+  %z: i64 = const_zero
+  %c: i64 = const.i64 63
+  %u: i64 = undef
+  %a: i64 = and %u, %c
+  %r: i64 = shl.wrap %z, %a
+  ret %r
+}"#,
+        )
+        .unwrap();
+        // An unannotated parameter may be poison even after masking.
+        let mut unknown = orig.clone();
+        run_ic_and_dce(&mut unknown.functions[0], orig.target);
+        let f = &unknown.functions[0];
+        assert!(f.block_insts(wz_ir::BlockId::new(0)).any(|id| matches!(
+            f.insts[id.index()].op,
+            Opcode::Shl | Opcode::LShr | Opcode::AShr
+        )));
+        let f = &mut orig.functions[0];
+        for &param in &f.params {
+            let flags = &mut f.values[param.index()].flags;
+            *flags = flags.union(wz_ir::ValueFlags::NO_UNDEF);
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        for f in &mut opt.functions {
+            run_ic_and_dce(f, orig.target);
+        }
+        verify_module(&opt).unwrap();
+        let (b0, f, i) = (wz_ir::BlockId::new(0), &opt.functions, InterpValue::i64);
+        let shls = |k: usize| {
+            f[k].block_insts(b0)
+                .filter(|&j| f[k].insts[j.index()].op == Opcode::Shl)
+                .count()
+        };
+        assert_eq!((f[0].block_insts(b0).count(), shls(1), shls(2)), (1, 4, 1));
+        let ev = |m: &wz_ir::Module, k: usize, a: &[InterpValue]| {
+            Interpreter::new(m, InterpConfig::default())
+                .run(m.functions[k].id, a)
+                .map(|o| o.status)
+        };
+        for (k, a) in [
+            (0, &[i(7), i(9)][..]),
+            (1, &[i(64), i(0)]),
+            (1, &[i(i64::MAX), i(1)]),
+            (2, &[]),
+        ] {
+            assert_eq!(ev(&opt, k, a), ev(&orig, k, a));
         }
     }
 }

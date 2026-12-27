@@ -1,18 +1,5 @@
-//! General counted-loop SIMD auto-vectorizer and tiny constant-trip pointer-loop unroller.
-//!
-//! Contains two complementary passes:
-//! 1. [`TinyConstLoopUnrollPass`]: fully unrolls tiny (`trip in 1..=4`) counted pointer loops
-//!    over stack arrays (e.g., `for r in &rows` where `rows: [&[T]; N]`), exposing slice
-//!    `(ptr, len)` fields to SROA, LICM, and outer-loop SIMD vectorization while cloning any
-//!    cold panic exit blocks so panic arguments remain exact.
-//! 2. [`SimdLoopVecPass`]: vectorizes two general counted-loop families over contiguous slices:
-//!    - **Widening / clamped multi-accumulator reductions** (ARM64 `V128(I16)` -> `V256(I32)`
-//!      using `SExt`/`ZExt` + `Mul` + `Add`, fused by `wz-arm64` into `smlal`/`smlal2`, with
-//!      canonicalized `clamp` -> `smin`/`smax` and 4×8-lane unrolling).
-//!    - **Contiguous elementwise slice maps** (`dst[i] = expr(src_0[i], src_1[i], ...)` for
-//!      `i8`/`i16`/`i32`/`i64`, including in-place `dst[i] op= ...`), hoisting loop-invariant
-//!      slice bounds checks and emitting runtime no-alias guards in a preheader that falls back
-//!      to the untouched original scalar loop if any guard fails.
+//! General counted-loop SIMD auto-vectorizer (`TinyConstLoopUnrollPass`, `SimdLoopVecPass`).
+//! Covers widening reductions, contiguous elementwise maps, shifted/stencil maps, and `BitTest16`.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -21,6 +8,8 @@ use wz_ir::{
 };
 use wz_target::{Arch, TargetSpec};
 
+#[path = "simd_loop_vec_stencil.rs"]
+mod simd_loop_vec_stencil;
 #[path = "simd_loop_vec_x86.rs"]
 mod simd_loop_vec_x86;
 
@@ -265,19 +254,7 @@ fn is_loop_invariant(v: ValueId, loop_defs: &FxHashMap<ValueId, BlockId>) -> boo
     !loop_defs.contains_key(&v)
 }
 
-fn is_cold_terminal_block(func: &Function, bb: BlockId, loop_set: &FxHashSet<BlockId>) -> bool {
-    if loop_set.contains(&bb) {
-        return false;
-    }
-    let last = func.blocks[bb.index()].last_inst;
-    if !last.is_valid() {
-        return false;
-    }
-    matches!(
-        func.insts[last.index()].op,
-        Opcode::Unreachable | Opcode::Trap
-    )
-}
+use simd_loop_vec_stencil::is_cold_terminal_block;
 
 fn invert_icmp(pred: ICmpPred) -> ICmpPred {
     match pred {
@@ -2424,6 +2401,12 @@ fn run_simd_loop_vec_inner(
                         found = Some(SimdPlan::ElemMap(p));
                         break;
                     }
+                    if let Some(p) = simd_loop_vec_stencil::analyze_stencil_map(
+                        func, cfg_info, lp, cold_tiers, cfg,
+                    ) {
+                        found = Some(SimdPlan::StencilMap(p));
+                        break;
+                    }
                     if let Some(p) = analyze_le_slice_copy(func, cfg_info, lp, cold_tiers, cfg)
                         .or_else(|| {
                             analyze_le_slice_copy_bottom_tested(
@@ -2457,6 +2440,10 @@ fn run_simd_loop_vec_inner(
                 claimed.insert(p.base.hdr);
                 emit_elem_map(func, &p, target);
             }
+            SimdPlan::StencilMap(p) => {
+                claimed.insert(p.header());
+                simd_loop_vec_stencil::emit_stencil_map(func, &p, target);
+            }
             SimdPlan::LeSliceCopy(p) => {
                 claimed.insert(p.hdr);
                 emit_le_slice_copy(func, &p);
@@ -2478,6 +2465,7 @@ enum SimdPlan {
     FusedMapWideReduce(Box<FusedMapWideReducePlan>),
     WideReduce(WideReducePlan),
     ElemMap(ElemMapPlan),
+    StencilMap(simd_loop_vec_stencil::StencilMapPlan),
     LeSliceCopy(LeSliceCopyPlan),
 }
 

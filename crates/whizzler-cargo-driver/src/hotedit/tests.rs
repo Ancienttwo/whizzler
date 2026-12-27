@@ -161,6 +161,8 @@ impl Tree {
             abi_stamp: inode_stamp(&abi),
             env_deps: vec![("GEAR_MODE".into(), Some("fast".into()))],
             macro_hashes,
+            metadata_copy: None,
+            extern_stamps: BTreeMap::new(),
         }
         .write()
         .unwrap();
@@ -1118,7 +1120,7 @@ fn hot_units_activity_log_fails_closed_on_missing_corrupt_or_write_error() {
 
 #[test]
 fn delta_sink_strict_filtering_fails_closed_on_unexpected_stderr() {
-    let mut sink = DeltaSink { diagnostics: 0, last_trace: None, artifact_lines: Vec::new(), echo_trace: false };
+    let mut sink = DeltaSink::new(false);
     sink.stderr_line(b"\n");
     sink.stderr_line(b"[whizzler-delta] hit: 1 fn\n");
     sink.stderr_line(b"[whizzler-v2] delta-cache warm\n");
@@ -1135,6 +1137,8 @@ fn delta_sink_strict_filtering_fails_closed_on_unexpected_stderr() {
     sink.stderr_line(b"{\"$message_type\":\"diagnostic\",\"level\":\"note\",\"message\":\"some note\"}\n");
     assert_eq!(sink.diagnostics, 0);
     assert_eq!(sink.artifact_lines.len(), 2);
+    assert_eq!(sink.messages.len(), 5);
+    assert_eq!(sink.messages[0], b"warning: unused variable `x`\n");
     assert_eq!(sink.last_trace.as_deref(), Some("hit: 1 fn"));
 
     for rejected in [

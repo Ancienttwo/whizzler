@@ -29,8 +29,19 @@ const MAX_CLONES_PER_CALLEE: usize = 4;
 /// Maximum total specialized clones created across one module run.
 const MAX_TOTAL_CLONES: usize = 20;
 
+// A small dispatcher may itself be cold even when the selected function
+// contains hot loops. Budget those clones separately, so they cannot take
+// the regular inliner's specialization slots.
+const MAX_LOOP_BODY: usize = 800;
+const MAX_LOOP_MODES: usize = 6;
+const MAX_MODE_COPIES: usize = 24;
+const MAX_MODE_INSTS: usize = 6_144;
+
 /// `-O3`-only module pass cloning internal callees on constant integer arguments.
 pub struct ConstSpecializePass;
+
+#[path = "bounded_calls.rs"]
+mod bounded_calls;
 
 impl ModulePass for ConstSpecializePass {
     fn name(&self) -> &'static str {
@@ -54,12 +65,20 @@ impl ModulePass for ConstSpecializePass {
         // Snapshot existing defined function IDs before adding clones.
         let caller_ids: Vec<FuncId> = module.functions.iter().map(|f| f.id).collect();
 
-        // Collect candidate `(caller_id, call_iid, callee_id, spec_args)` sites with
-        // per-module memoization so large modules never re-scan callee bodies per call site.
-        type SpecCandidate = (FuncId, InstId, FuncId, Vec<(usize, u128, TypeId)>);
+        // Memoize callee sizes and parameter benefits across call sites.
+        enum Kind {
+            Regular,
+            LoopMode,
+            ZeroInit,
+            Reuse,
+        }
+        type SpecCandidate = (FuncId, InstId, FuncId, Kind, Vec<(usize, u128, TypeId)>);
         let mut candidates: Vec<SpecCandidate> = Vec::new();
-        let mut callee_insts_cache: FxHashMap<FuncId, Option<usize>> = FxHashMap::default();
-        let mut param_benefit_cache: FxHashMap<(FuncId, usize), bool> = FxHashMap::default();
+        let mut budget = bounded_calls::Budget::new();
+        let mut folds = Vec::new();
+        let mut mode_params = FxHashMap::default();
+        let mut sizes = FxHashMap::default();
+        let mut param_benefit_cache = FxHashMap::default();
         for &caller_id in &caller_ids {
             let Some(caller) = module.defined_func(caller_id) else {
                 continue;
@@ -75,7 +94,8 @@ impl ModulePass for ConstSpecializePass {
                 let mut block_tier: Option<Tier> = None;
                 for iid in caller.block_insts(bb) {
                     let inst = caller.insts[iid.index()];
-                    if !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
+                    let tail = inst.op == Opcode::TailCall;
+                    if !tail && !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
                         continue;
                     }
                     let Some(cd) = caller.aux_calls.get(inst.aux as usize) else {
@@ -90,17 +110,32 @@ impl ModulePass for ConstSpecializePass {
                     let Some(callee) = module.defined_func(callee_id) else {
                         continue;
                     };
-                    let Some(callee_live_insts) = *callee_insts_cache
+                    let Some(callee_live_insts) = *sizes
                         .entry(callee_id)
                         .or_insert_with(|| callee_eligible_live_insts(callee))
                     else {
                         continue;
                     };
+                    if !tail && callee_live_insts > MAX_CALLEE_INSTS {
+                        continue;
+                    }
                     let args = call_arg_slice(caller, &inst);
                     if args.len() != callee.params.len() {
                         continue;
                     }
+                    if let Some(fold) = budget.try_call(callee, caller, &inst, args) {
+                        folds.push((caller_id, iid, fold));
+                        continue;
+                    }
                     let mut spec_args: Vec<(usize, u128, TypeId)> = Vec::new();
+                    if !tail
+                        && callee_live_insts <= 180
+                        && callee.sig.sret_index() == Some(0)
+                        && let Some(mode) = zero_selector(callee, caller, args)
+                    {
+                        candidates.push((caller_id, iid, callee_id, Kind::ZeroInit, vec![mode]));
+                        continue;
+                    }
                     let mut types_match = true;
                     for (idx, &raw_arg) in args.iter().enumerate() {
                         let arg_v = ValueId::new(raw_arg);
@@ -114,16 +149,25 @@ impl ModulePass for ConstSpecializePass {
                         }
                         if arg_ty.int_bits().is_some()
                             && let Some((bits, _width)) = const_int_of(caller, arg_v)
-                            && *param_benefit_cache
-                                .entry((callee_id, idx))
-                                .or_insert_with(|| {
+                            && if tail {
+                                mode_params
+                                    .entry(callee_id)
+                                    .or_insert_with(|| loop_selectors(callee, analyses))
+                                    .contains(&callee.params[idx])
+                            } else {
+                                *param_benefit_cache.entry((callee_id, idx)).or_insert_with(|| {
                                     param_benefits_from_const(callee, callee.params[idx])
                                 })
+                            }
                         {
                             spec_args.push((idx, bits, arg_ty));
                         }
                     }
                     if types_match && !spec_args.is_empty() {
+                        if tail {
+                            candidates.push((caller_id, iid, callee_id, Kind::LoopMode, spec_args));
+                            continue;
+                        }
                         let tier = *block_tier.get_or_insert_with(|| {
                             analyses
                                 .func_cache(caller_id)
@@ -137,15 +181,22 @@ impl ModulePass for ConstSpecializePass {
                             && callee_live_insts > MAX_CALLEE_INSTS_DEFAULT_TIER
                             && !(spec_args.len() >= 2 && callee_live_insts <= 260)
                         {
+                            // A matching hot call may already pay for this specialization.
+                            // Resolve these last so declaration order cannot hide reuse.
+                            candidates.push((caller_id, iid, callee_id, Kind::Reuse, spec_args));
                             continue;
                         }
-                        candidates.push((caller_id, iid, callee_id, spec_args));
+                        candidates.push((caller_id, iid, callee_id, Kind::Regular, spec_args));
                     }
                 }
             }
         }
 
-        if candidates.is_empty() {
+        let folded = !folds.is_empty();
+        for (id, site, fold) in folds {
+            fold.apply(module.defined_func_mut(id).unwrap(), site);
+        }
+        if candidates.is_empty() && !folded {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -179,7 +230,7 @@ impl ModulePass for ConstSpecializePass {
         type SpecKeyArgs = Vec<(usize, u128)>;
         let mut group_counts: FxHashMap<(FuncId, SpecKeyArgs), usize> = FxHashMap::default();
         let mut key_args_list: Vec<SpecKeyArgs> = Vec::with_capacity(candidates.len());
-        for (_, _, callee_id, spec_args) in &candidates {
+        for (_, _, callee_id, _, spec_args) in &candidates {
             let key_args: SpecKeyArgs =
                 spec_args.iter().map(|&(idx, bits, _)| (idx, bits)).collect();
             *group_counts.entry((*callee_id, key_args.clone())).or_insert(0) += 1;
@@ -191,37 +242,63 @@ impl ModulePass for ConstSpecializePass {
             .map(|(cand, key_args)| {
                 let score =
                     group_counts.get(&(cand.2, key_args.clone())).copied().unwrap_or(1)
-                        * cand.3.len();
+                        * cand.4.len();
                 (score, cand, key_args)
             })
             .collect();
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.2.cmp(&b.1.2))
-                .then_with(|| a.1.0.cmp(&b.1.0))
-                .then_with(|| a.1.1.cmp(&b.1.1))
+        // Rewrite constructors before cloning their callers. Only reuse a
+        // specialization after every eligible site has had a chance to create it.
+        scored.sort_unstable_by_key(|(score, (caller, site, callee, kind, _), _)| {
+            let phase = match kind {
+                Kind::ZeroInit => 0,
+                Kind::Regular | Kind::LoopMode => 1,
+                Kind::Reuse => 2,
+            };
+            (phase, std::cmp::Reverse(*score), *callee, *caller, *site)
         });
 
         // Deduplicate clones by `(callee_id, [(param_idx, bits)])`.
         let mut clone_map: FxHashMap<(FuncId, SpecKeyArgs), FuncId> = FxHashMap::default();
         let mut clones_per_callee: FxHashMap<FuncId, usize> = FxHashMap::default();
         let mut mutated_callers: FxHashSet<FuncId> = FxHashSet::default();
+        let mut modes_per_callee: FxHashMap<FuncId, usize> = FxHashMap::default();
+        let mut mode_copies = 0;
+        let mut mode_insts = 0;
         let mut total_clones = 0usize;
         let mut name_seq = 0usize;
-        let mut changed = false;
 
-        for (_, (caller_id, call_iid, callee_id, spec_args), key_args) in scored {
+        for (_, (caller_id, call_iid, callee_id, kind, spec_args), key_args) in scored {
+            let caller = module.defined_func(caller_id).unwrap();
+            if caller.aux_calls.len() > u16::MAX as usize {
+                continue;
+            }
             let key = (callee_id, key_args);
 
             let target_fid = if let Some(&existing) = clone_map.get(&key) {
                 existing
             } else {
-                if total_clones >= MAX_TOTAL_CLONES {
-                    break;
-                }
-                let per_callee = clones_per_callee.get(&callee_id).copied().unwrap_or(0);
-                if per_callee >= MAX_CLONES_PER_CALLEE {
+                if matches!(kind, Kind::Reuse) {
                     continue;
+                }
+                if !matches!(kind, Kind::Regular) {
+                    let size = sizes[&callee_id].unwrap();
+                    let count = modes_per_callee.entry(callee_id).or_default();
+                    if mode_copies >= MAX_MODE_COPIES
+                        || *count >= MAX_LOOP_MODES
+                        || mode_insts + size > MAX_MODE_INSTS
+                    {
+                        continue;
+                    }
+                    *count += 1;
+                    mode_copies += 1;
+                    mode_insts += size;
+                } else {
+                    let count = clones_per_callee.entry(callee_id).or_default();
+                    if total_clones >= MAX_TOTAL_CLONES || *count >= MAX_CLONES_PER_CALLEE {
+                        continue;
+                    }
+                    *count += 1;
+                    total_clones += 1;
                 }
                 let Some(orig_callee) = module.defined_func(callee_id) else {
                     continue;
@@ -239,6 +316,22 @@ impl ModulePass for ConstSpecializePass {
                 cloned.meta.address_significant = false;
 
                 materialize_const_params(&mut cloned, &spec_args);
+                if matches!(kind, Kind::ZeroInit) {
+                    // The tested bit pattern is all zero. Fold only the branch,
+                    // keeping the full function signature including unwind edges.
+                    let br = cloned.blocks[0].last_inst;
+                    let c = ValueId::new(cloned.inst_raw_operands(&cloned.insts[br.index()])[0]);
+                    let ci = cloned.insts[cloned.value_meta(c).unwrap().def as usize];
+                    let value = ci.aux == wz_ir::ICmpPred::Eq as u16;
+                    let folded = crate::passes::util::insert_const_int_before(
+                        &mut cloned,
+                        br,
+                        TypeId::I1,
+                        u128::from(value),
+                    );
+                    crate::passes::util::replace_use_in_inst(&mut cloned, br, c, folded);
+                    cloned.meta.always_inline = true;
+                }
 
                 let new_fid = module.define_function(
                     fresh_name,
@@ -250,22 +343,23 @@ impl ModulePass for ConstSpecializePass {
                 analyses.copy_effect_summary(callee_id, new_fid);
 
                 clone_map.insert(key, new_fid);
-                clones_per_callee.insert(callee_id, per_callee + 1);
-                total_clones += 1;
                 new_fid
             };
 
             if let Some(caller) = module.defined_func_mut(caller_id) {
-                let aux = caller.insts[call_iid.index()].aux as usize;
-                if let Some(cd) = caller.aux_calls.get_mut(aux) {
-                    cd.target = CallTarget::Direct(target_fid);
-                    mutated_callers.insert(caller_id);
-                    changed = true;
-                }
+                // A descriptor may be shared with a call passing different arguments.
+                let inst = &mut caller.insts[call_iid.index()];
+                let mut cd = caller.aux_calls[inst.aux as usize].clone();
+                cd.target = CallTarget::Direct(target_fid);
+                inst.aux = caller.aux_calls.len() as u16;
+                caller.aux_calls.push(cd);
+                mutated_callers.insert(caller_id);
             }
         }
 
-        if changed {
+        if folded {
+            Ok(PreservedAnalyses::NONE)
+        } else if !mutated_callers.is_empty() {
             // Specialized clones inherit their original callee's effect summary and only
             // mutated callers redirect direct call targets; keep untouched functions' caches.
             let preserved = PreservedAnalyses::CFG_ONLY
@@ -279,6 +373,73 @@ impl ModulePass for ConstSpecializePass {
             Ok(PreservedAnalyses::ALL)
         }
     }
+}
+
+// Some aggregate constructors select a cheap initialization branch by
+// testing all bits of a parameter. This is not a floating-point equality:
+// negative zero, in particular, does not take the all-zero path.
+fn tested_param(f: &Function) -> Option<usize> {
+    let term = f.insts.get(f.blocks.first()?.last_inst.index())?;
+    if term.op != Opcode::Branch {
+        return None;
+    }
+    let def = |v: ValueId| {
+        let m = f.value_meta(v)?;
+        if m.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        f.insts.get(m.def as usize)
+    };
+    let cond = def(ValueId::new(f.inst_raw_operands(term)[0]))?;
+    if cond.op != Opcode::ICmp
+        || cond.flags != InstFlags::NONE
+        || !matches!(
+            wz_ir::ICmpPred::from_u16(cond.aux)?,
+            wz_ir::ICmpPred::Eq | wz_ir::ICmpPred::Ne
+        )
+    {
+        return None;
+    }
+    let &[a, b] = f.inst_raw_operands(cond) else {
+        return None;
+    };
+    if !matches!(const_int_of(f, ValueId::new(b)), Some((0, 64))) {
+        return None;
+    }
+    let mut value = ValueId::new(a);
+    if let Some(i) = def(value)
+        && i.op == Opcode::Bitcast
+        && i.flags == InstFlags::NONE
+    {
+        value = ValueId::new(f.inst_raw_operands(i)[0]);
+    }
+    f.params.iter().position(|v| *v == value)
+}
+fn zero_selector(f: &Function, caller: &Function, args: &[u32]) -> Option<(usize, u128, TypeId)> {
+    let idx = tested_param(f)?;
+    let ty = f.sig.params[idx];
+    if !matches!(ty, TypeId::I64 | TypeId::F64)
+        || args
+            .iter()
+            .zip(&f.sig.params)
+            .any(|(&v, &t)| caller.value_type(ValueId::new(v)) != Some(t))
+    {
+        return None;
+    }
+    let arg = ValueId::new(args[idx]);
+    let m = caller.value_meta(arg)?;
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let i = caller.insts[m.def as usize];
+    (i.op == Opcode::ConstZero
+        || matches!(const_int_of(caller, arg), Some((0, 64)))
+        || (i.op == Opcode::ConstFloat
+            && matches!(
+                caller.aux_consts.get(i.ops_start as usize),
+                Some(ConstData::Float(0))
+            )))
+    .then_some((idx, 0, ty))
 }
 
 fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
@@ -307,7 +468,46 @@ fn callee_eligible_live_insts(callee: &Function) -> Option<usize> {
     let live_insts: usize = (0..callee.blocks.len())
         .map(|bi| callee.block_insts(BlockId::from_usize(bi)).count())
         .sum();
-    (live_insts > 0 && live_insts <= MAX_CALLEE_INSTS).then_some(live_insts)
+    (live_insts > 0 && live_insts <= MAX_LOOP_BODY).then_some(live_insts)
+}
+
+/// Specialize a mode passed through a sibling call only when it directly
+/// selects a branch of a looping callee. Do not clone it for buffer lengths,
+/// seeds or ordinary arithmetic parameters.
+fn loop_selectors(f: &Function, analyses: &mut AnalysisCache) -> FxHashSet<ValueId> {
+    let mut modes = FxHashSet::default();
+    if f.params.len() > 16 || f.blocks.len() < 2 {
+        return modes;
+    }
+    for b in &f.blocks {
+        if b.cold || b.last_inst.is_invalid() {
+            continue;
+        }
+        let term = &f.insts[b.last_inst.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let cond = ValueId::new(f.inst_raw_operands(term)[0]);
+        if f.params.contains(&cond) {
+            modes.insert(cond);
+        } else if let Some(m) = f.value_meta(cond)
+            && !m.flags.contains(ValueFlags::IS_PARAM)
+            && let cmp = &f.insts[m.def as usize]
+            && cmp.op == Opcode::ICmp
+            && let &[a, b] = f.inst_raw_operands(cmp)
+        {
+            for (param, other) in [(a, b), (b, a)] {
+                let v = ValueId::new(param);
+                if f.params.contains(&v) && const_int_of(f, ValueId::new(other)).is_some() {
+                    modes.insert(v);
+                }
+            }
+        }
+    }
+    if !modes.is_empty() && analyses.func_cache(f.id).loop_forest(f).loops.is_empty() {
+        modes.clear();
+    }
+    modes
 }
 
 /// Returns `true` when `param` flows within 2 pure hops into a branch, switch,
@@ -397,18 +597,26 @@ fn param_benefits_from_const(func: &Function, param: ValueId) -> bool {
     false
 }
 
-/// Inserts `ConstInt` definitions at the top of `bb0` for each specialized parameter
+/// Inserts constant definitions at the top of `bb0` for each specialized parameter
 /// and rewrites all uses of `func.params[param_idx]` to the materialized constant.
 fn materialize_const_params(func: &mut Function, spec_args: &[(usize, u128, TypeId)]) {
     let entry = BlockId::new(0);
     for &(param_idx, bits, ty) in spec_args {
         let param_vid = func.params[param_idx];
         let cidx = func.aux_consts.len() as u32;
-        func.aux_consts.push(ConstData::Int(bits));
+        func.aux_consts.push(if ty == TypeId::F64 {
+            ConstData::Float(bits)
+        } else {
+            ConstData::Int(bits)
+        });
         let next_iid = func.insts.len() as u32;
         let c_vid = func.alloc_value(next_iid, ty, ValueFlags::CONST);
         let c_inst = Inst {
-            op: Opcode::ConstInt,
+            op: if ty == TypeId::F64 {
+                Opcode::ConstFloat
+            } else {
+                Opcode::ConstInt
+            },
             flags: InstFlags::NONE,
             aux: 0,
             ops_start: cidx,
@@ -485,8 +693,12 @@ mod tests {
             let x = fb.param(0);
             let t = fb.const_int(TypeId::I1, 1);
             let f = fb.const_int(TypeId::I1, 0);
-            let a = fb.call(helper_id, &[x, t], TypeId::I64, None, None).unwrap();
-            let b = fb.call(helper_id, &[x, f], TypeId::I64, None, None).unwrap();
+            let a = fb
+                .call(helper_id, &[x, t], TypeId::I64, None, None)
+                .unwrap();
+            let b = fb
+                .call(helper_id, &[x, f], TypeId::I64, None, None)
+                .unwrap();
             let sum = fb.binop(Opcode::Add, InstFlags::NONE, a, b);
             fb.ret(&[sum]);
         }
@@ -661,10 +873,11 @@ mod tests {
             let z = fb.const_int(TypeId::I64, 0);
             let one = fb.const_int(TypeId::I64, 1);
             let t = fb.const_int(TypeId::I1, 1);
+            let seed = fb.call(h2, &[n, t], TypeId::I64, None, None).unwrap();
             fb.jump(hdr);
             fb.switch_to_block(hdr);
             let (ip, i) = fb.phi(TypeId::I64, &[(ph, z)]);
-            let (ap, acc) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let (ap, acc) = fb.phi(TypeId::I64, &[(ph, seed)]);
             let more = fb.icmp(wz_ir::ICmpPred::Ult, i, n);
             fb.branch(more, body, exit);
             fb.switch_to_block(body);
@@ -684,10 +897,270 @@ mod tests {
         ConstSpecializePass
             .run(&mut hot_mod, &cfg_o3, &mut hot_cache, None)
             .unwrap();
+        verify_module(&hot_mod).unwrap();
+        let caller = hot_mod.defined_func(hot_caller).unwrap();
+        let calls: Vec<_> = caller
+            .insts
+            .iter()
+            .filter(|i| i.op == Opcode::Call)
+            .map(|i| caller.aux_calls[i.aux as usize].target.clone())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert_ne!(calls[0], wz_ir::CallTarget::Direct(h2));
         assert_eq!(
             hot_mod.functions.len(),
             3,
             "Tier::Hot loop site must retain full 450-inst specialization budget"
         );
+    }
+
+    #[test]
+    fn tail_dispatch_only_specializes_a_loop_selector() {
+        use wz_ir::{CallTarget, ICmpPred};
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let i = TypeId::I64;
+        let mut mb = ModuleBuilder::new(target);
+        let callee = mb.declare_function("sum_or_scale", vec![i, i, i], vec![i], CallingConv::Rust);
+        let mut b = mb.build_function(callee);
+        let [entry, hdr, body, yes, no, cont, end] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let (n, mode, x) = (b.param(0), b.param(1), b.param(2));
+        let z = b.const_int(i, 0);
+        let one = b.const_int(i, 1);
+        b.jump(hdr);
+        b.switch_to_block(hdr);
+        let (idx, k) = b.phi(i, &[(entry, z)]);
+        let (aid, acc) = b.phi(i, &[(entry, one)]);
+        let test = b.icmp(ICmpPred::Slt, k, n);
+        b.branch(test, body, end);
+        b.switch_to_block(body);
+        let pred = b.icmp(ICmpPred::Eq, mode, z);
+        b.branch(pred, yes, no);
+        b.switch_to_block(yes);
+        let sum = b.add(acc, x);
+        b.jump(cont);
+        b.switch_to_block(no);
+        let product = b.mul(acc, x);
+        b.jump(cont);
+        b.switch_to_block(cont);
+        let (_, v) = b.phi(i, &[(yes, sum), (no, product)]);
+        let next = b.add(k, one);
+        b.add_phi_incoming(idx, cont, next);
+        b.add_phi_incoming(aid, cont, v);
+        b.jump(hdr);
+        b.switch_to_block(end);
+        b.ret(&[acc]);
+        b.finish();
+        let mut entries = vec![];
+        for (name, mode, value) in [
+            ("sum", Some(0), 2),
+            ("more", Some(0), 4),
+            ("scale", Some(1), 2),
+            ("dynamic", None, 2),
+        ] {
+            let id = mb.declare_function(name, vec![i, i], vec![i], CallingConv::Rust);
+            let mut b = mb.build_function(id);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let n = b.param(0);
+            let m = if let Some(raw) = mode {
+                b.const_int(i, raw)
+            } else {
+                b.param(1)
+            };
+            let x = b.const_int(i, value);
+            b.tail_call(callee, &[n, m, x], None);
+            b.finish();
+            entries.push(id);
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(callee).unwrap().meta.linkage = Linkage::Internal;
+        verify_module(&m).unwrap();
+        let run = |m: &wz_ir::Module| {
+            entries
+                .iter()
+                .map(|&id| {
+                    Interpreter::new(m, InterpConfig::default())
+                        .run(id, &[InterpValue::i64(7), InterpValue::i64(1)])
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = run(&m);
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_module_pass(ConstSpecializePass);
+        pipe.add_function_pass(SccpPass);
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        for (a, b) in before.iter().zip(run(&m)) {
+            assert_eq!(a.status, b.status);
+            assert_eq!(a.memory_digest, b.memory_digest);
+        }
+        assert_eq!(m.functions.len(), 7);
+        let target_of = |idx: usize| {
+            let f = m.defined_func(entries[idx]).unwrap();
+            let term = f.insts[f.blocks[0].last_inst.index()];
+            assert_eq!(term.op, Opcode::TailCall);
+            f.aux_calls[term.aux as usize].target.clone()
+        };
+        assert_eq!(target_of(0), target_of(1));
+        assert_ne!(target_of(0), target_of(2));
+        assert_eq!(target_of(3), CallTarget::Direct(callee));
+    }
+
+    #[test]
+    fn aggregate_initializer_tests_the_sign_bit_of_zero() {
+        use wz_ir::{ICmpPred, ParamAttrs, ParamKind};
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let i = TypeId::I64;
+        let helper = mb.declare_function(
+            "init",
+            vec![TypeId::PTR, TypeId::F64],
+            vec![],
+            CallingConv::Rust,
+        );
+        let mut b = mb.build_function(helper);
+        let [pre, init, fill] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let ptr = b.param(0);
+        let arg = b.param(1);
+        let bits = b.cast(Opcode::Bitcast, arg, i);
+        let zero = b.const_int(i, 0);
+        let c = b.icmp(ICmpPred::Eq, bits, zero);
+        b.branch(c, init, fill);
+        b.switch_to_block(init);
+        let value = b.const_int(i, 17);
+        b.store(ptr, value, 8);
+        b.ret(&[]);
+        b.switch_to_block(fill);
+        b.store(ptr, bits, 8);
+        b.ret(&[]);
+        b.finish();
+        let caller = mb.declare_function("caller", vec![], vec![i], CallingConv::Rust);
+        let mut b = mb.build_function(caller);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let slot = b.create_slot(8, 8);
+        let ptr = b.addr_of_slot(slot);
+        let mut result = b.const_int(i, 0);
+        for v in [0f64, -0f64] {
+            let x = b.const_float_bits(TypeId::F64, v.to_bits() as u128);
+            b.call(helper, &[ptr, x], TypeId::VOID, None, None);
+            let word = b.load(ptr, i, 8);
+            result = b.add(result, word);
+        }
+        b.ret(&[result]);
+        b.finish();
+        let mut m = mb.finish();
+        let h = m.defined_func_mut(helper).unwrap();
+        h.sig.param_attrs = vec![
+            ParamAttrs {
+                kind: ParamKind::SRet,
+                ..ParamAttrs::PLAIN
+            },
+            ParamAttrs::PLAIN,
+        ];
+        h.meta.linkage = Linkage::Internal;
+        verify_module(&m).unwrap();
+        let run = |m: &wz_ir::Module| {
+            Interpreter::new(m, InterpConfig::default())
+                .run(caller, &[])
+                .unwrap()
+                .status
+        };
+        let before = run(&m);
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_module_pass(ConstSpecializePass);
+        pipe.add_function_pass(SccpPass);
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        assert_eq!(run(&m), before);
+        assert_eq!(m.functions.len(), 3);
+        assert!(m.functions.last().unwrap().meta.always_inline);
+    }
+
+    #[test]
+    fn caller_clone_inherits_specialized_constructor() {
+        use wz_ir::{CallTarget, ICmpPred, ParamAttrs, ParamKind};
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let i = TypeId::I64;
+        // Intentionally declare the caller first. Cloning the worker before
+        // rewriting its constructor used to leave a generic call in the copy.
+        let entry = mb.declare_function("entry", vec![i], vec![i], CallingConv::Rust);
+        let worker = mb.declare_function("worker", vec![i, i], vec![i], CallingConv::Rust);
+        let ctor = mb.declare_function("init", vec![TypeId::PTR, i], vec![], CallingConv::Rust);
+        let mut b = mb.build_function(entry);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let x = b.param(0);
+        let mode = b.const_int(i, 1);
+        let result = b.call(worker, &[x, mode], i, None, None).unwrap();
+        b.ret(&[result]);
+        b.finish();
+        let mut b = mb.build_function(worker);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let slot = b.create_slot(8, 8);
+        let ptr = b.addr_of_slot(slot);
+        let zero = b.const_int(i, 0);
+        b.call(ctor, &[ptr, zero], TypeId::VOID, None, None);
+        let base = b.load(ptr, i, 8);
+        let data = b.param(0);
+        let flag = b.param(1);
+        let pred = b.icmp(ICmpPred::Ne, flag, zero);
+        let value = b.select(pred, data, base);
+        b.ret(&[value]);
+        b.finish();
+        let mut b = mb.build_function(ctor);
+        let [before, a, z] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(before);
+        let dest = b.param(0);
+        let value = b.param(1);
+        let zero = b.const_int(i, 0);
+        let one = b.const_int(i, 1);
+        let c = b.icmp(ICmpPred::Eq, value, zero);
+        b.branch(c, z, a);
+        b.switch_to_block(z);
+        b.store(dest, one, 8);
+        b.ret(&[]);
+        b.switch_to_block(a);
+        b.store(dest, value, 8);
+        b.ret(&[]);
+        b.finish();
+        let mut m = mb.finish();
+        m.defined_func_mut(worker).unwrap().meta.linkage = Linkage::Internal;
+        let init = m.defined_func_mut(ctor).unwrap();
+        init.meta.linkage = Linkage::Internal;
+        init.sig.param_attrs = vec![
+            ParamAttrs {
+                kind: ParamKind::SRet,
+                ..ParamAttrs::PLAIN
+            },
+            ParamAttrs::PLAIN,
+        ];
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        ConstSpecializePass
+            .run(&mut m, &cfg, &mut AnalysisCache::new(), None)
+            .unwrap();
+        verify_module(&m).unwrap();
+        let clone = m
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with("worker.__wz_spec_"))
+            .unwrap();
+        let call = clone.insts.iter().find(|i| i.op == Opcode::Call).unwrap();
+        let CallTarget::Direct(init) = clone.aux_calls[call.aux as usize].target else {
+            panic!()
+        };
+        assert_ne!(init, ctor);
+        assert!(m.defined_func(init).unwrap().meta.always_inline);
     }
 }

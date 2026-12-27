@@ -19,6 +19,8 @@ use crate::pipeline::{
 
 #[path = "instcombine_pack_fold.rs"]
 mod pack_fold;
+#[path = "instcombine_sub_fold.rs"]
+mod sub_fold;
 
 /// Forward known-bits algebraic peephole, strength-reduction, cast-simplification,
 /// and min/max canonicalization pass.
@@ -2461,6 +2463,9 @@ fn try_combine_inst(
                     }
                 }
             }
+            if let Some(act) = sub_fold::fold_sub_identities(func, res_ty, bits, a, b) {
+                return Some(act);
+            }
             // `ptrtoint(ptr_offset(base, off)) - ptrtoint(base) -> off` (slice `end - start`
             // emitted by `as_ptr_range()` / `Vec::extend_from_slice`), and constant-offset
             // difference `ptrtoint(ptr_offset(base, c1)) - ptrtoint(ptr_offset(base, c2)) -> c1 - c2`.
@@ -2502,36 +2507,31 @@ fn try_combine_inst(
             }
             None
         }
-        Opcode::Load
-            if !inst.flags.contains(InstFlags::VOLATILE) && !ops.is_empty() =>
-        {
+        Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && !ops.is_empty() => {
             let m = module?;
             let byte_len: usize = match res_ty {
                 TypeId::I1 | TypeId::I8 => 1,
                 TypeId::I16 => 2,
                 TypeId::I32 => 4,
                 TypeId::I64 => 8,
+                TypeId::PTR => m.target.pointer_bytes(),
                 _ => return None,
             };
             let ptr = ValueId::new(ops[0]);
             if let Some(mut val) = read_immutable_rodata_le(func, m, ptr, byte_len) {
-                if res_ty == TypeId::I1 {
-                    val &= 1;
+                if res_ty == TypeId::PTR {
+                    return (val == 0).then_some(Action::ReplaceWithConst(TypeId::PTR, 0));
                 }
+                if res_ty == TypeId::I1 { val &= 1; }
                 return Some(Action::ReplaceWithConst(res_ty, val));
             }
             if res_ty == TypeId::I8
                 && let Some(idx_v) = match_immutable_rodata_identity_byte_load(func, m, ptr)
             {
                 let idx_ty = func.value_type(idx_v)?;
-                if idx_ty == TypeId::I8 {
-                    return Some(Action::ReplaceWithValue(idx_v));
-                }
+                if idx_ty == TypeId::I8 { return Some(Action::ReplaceWithValue(idx_v)); }
                 if idx_ty.int_bits().is_some_and(|b| b > 8) {
-                    return Some(Action::RewriteUnary {
-                        op: Opcode::Trunc,
-                        src: idx_v,
-                    });
+                    return Some(Action::RewriteUnary { op: Opcode::Trunc, src: idx_v });
                 }
             }
             None
@@ -2873,15 +2873,15 @@ fn try_combine_inst(
         }
         Opcode::Shl | Opcode::LShr | Opcode::AShr if res_ty.is_int() && ops.len() >= 2 => {
             let bits = res_ty.int_bits()?;
-            let a = ValueId::new(ops[0]);
-            let b = ValueId::new(ops[1]);
-            let cb = const_int_of(func, b).map(|(c, _)| c)?;
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let Some((cb, _)) = const_int_of(func, b) else {
+                return pack_fold::zero_shift(func, bits, a, b);
+            };
             if cb == 0 {
                 return Some(Action::ReplaceWithValue(a));
             }
-            if let Some((va, _)) = const_int_of(func, a)
-                && cb < u128::from(bits)
-                && inst.flags == InstFlags::NONE
+            if cb < u128::from(bits) && inst.flags == InstFlags::NONE
+                && let Some((va, _)) = const_int_of(func, a)
             {
                 let sh = cb as u32;
                 let res = match inst.op {

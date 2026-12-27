@@ -388,8 +388,8 @@ impl Lower<'_> {
         );
         if super::inline_asm_may_clobber_vec(&asm) {
             self.block_vconst_cache.clear();
+            self.fconst_hoist.block_fconst_cache.clear();
         }
-
         if inst.result.is_valid() {
             let ty = self.ty(inst.result);
             if ty == TypeId::TOKEN {

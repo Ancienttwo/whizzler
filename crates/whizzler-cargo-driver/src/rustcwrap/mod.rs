@@ -447,8 +447,13 @@ fn run_compile(
         }
         return (outcome, false);
     }
+    let record = crate::hotedit::analysis::prepare(job, &mut direct_flags);
     let line = CompileLine { programs: job.programs, words, extra: &direct_flags, extra_os: &job.dress.os_flags, cwd: None };
-    (spawn_compiler(&line, env, &mut relay, None), false)
+    let outcome = spawn_compiler(&line, env, &mut relay, None);
+    if outcome.succeeded() && let Some(path) = record {
+        crate::hotedit::analysis::record_unit(job, &direct_flags, &path);
+    }
+    (outcome, false)
 }
 
 fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &ConductorEnv) -> i32 {

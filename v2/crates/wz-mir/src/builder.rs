@@ -4642,18 +4642,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 let (elem, count) = multi_ty.multi_elements().unwrap();
                 let (se, ae) = self.cx.state.borrow().type_size_align(WzType::Ir(elem));
                 let stride = align_up(se, u64::from(ae));
-                let mut elems = Vec::with_capacity(usize::from(count));
-                for idx in 0..u64::from(count) {
-                    let off = idx * stride;
-                    let ep = if off == 0 {
-                        ptr
-                    } else {
-                        self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                    };
-                    let eal = align.restrict_for_offset(Size::from_bytes(off));
-                    elems.push(self.load_with_flags(WzType::Ir(elem), ep, eal, flags));
-                }
-                self.cx.state.borrow_mut().intern_agg_val(ty, elems)
+                self.load_elements(ty, (WzType::Ir(elem), count.into(), stride), ptr, align, flags)
             }
             WzType::Agg(id) => {
                 let def = self.cx.state.borrow().agg_types[id.0 as usize].clone();
@@ -4674,35 +4663,20 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                     AggTypeDef::Array { elem, count } => {
                         let (esz, eal) = self.cx.state.borrow().type_size_align(elem);
                         let stride = align_up(esz, u64::from(eal));
-                        let mut elems = Vec::with_capacity(count as usize);
-                        for i in 0..count {
-                            let off = i * stride;
-                            let fp = if off == 0 {
-                                ptr
-                            } else {
-                                self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                            };
-                            let fal = align.restrict_for_offset(Size::from_bytes(off));
-                            elems.push(self.load_with_flags(elem, fp, fal, flags));
-                        }
-                        self.cx.state.borrow_mut().intern_agg_val(ty, elems)
+                        self.load_elements(ty, (elem, count, stride), ptr, align, flags)
                     }
                     AggTypeDef::SoftVec { elem, count } => {
-                        let esz = elem
-                            .byte_size(self.cx.target.pointer_bytes() as u32)
-                            .unwrap_or(1) as u64;
-                        let mut elems = Vec::with_capacity(count as usize);
-                        for i in 0..count {
-                            let off = i * esz;
-                            let fp = if off == 0 {
-                                ptr
-                            } else {
-                                self.inbounds_ptradd(ptr, self.cx.const_usize(off))
-                            };
-                            let fal = align.restrict_for_offset(Size::from_bytes(off));
-                            elems.push(self.load_with_flags(WzType::Ir(elem), fp, fal, flags));
+                        // Use one exact-width load even for unaligned NEON groups.
+                        if self.cx.target.arch == Arch::AArch64
+                            && !flags.contains(InstFlags::VOLATILE)
+                            && elem.is_int()
+                            && self.is_packed_64bit_soft_vec(ty)
+                        {
+                            let bits = self.load_with_flags(WzType::Ir(TypeId::I64), ptr, align, flags);
+                            return self.bitcast(bits, ty);
                         }
-                        self.cx.state.borrow_mut().intern_agg_val(ty, elems)
+                        let esz = elem.byte_size(self.cx.target.pointer_bytes() as u32).unwrap_or(1);
+                        self.load_elements(ty, (WzType::Ir(elem), count, esz.into()), ptr, align, flags)
                     }
                     AggTypeDef::Opaque { size: 0, .. } => WzValue::Zst,
                     AggTypeDef::Opaque { size, .. } => {
@@ -4721,6 +4695,28 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             }
             WzType::Ir(_) => WzValue::Zst,
         }
+    }
+
+    fn load_elements(
+        &mut self,
+        ty: WzType,
+        (elem, count, stride): (WzType, u64, u64),
+        ptr: WzValue,
+        align: Align,
+        flags: InstFlags,
+    ) -> WzValue {
+        let mut elems = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let off = i * stride;
+            let fp = if off == 0 {
+                ptr
+            } else {
+                self.inbounds_ptradd(ptr, self.cx.const_usize(off))
+            };
+            let fal = align.restrict_for_offset(Size::from_bytes(off));
+            elems.push(self.load_with_flags(elem, fp, fal, flags));
+        }
+        self.cx.state.borrow_mut().intern_agg_val(ty, elems)
     }
 
     fn store_value_with_flags(
@@ -4939,8 +4935,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             && let Some((_, elems)) = self.unpack_agg_elements(v)
             && elems.len() == count as usize
         {
-            if elems.is_empty() {
-                return self.hoist_const_zero(dst_ty);
+            if let Some(packed) = self.pack_neon_splat(&elems, elem, dst_ty) {
+                return packed;
             }
             let mut acc: Option<ValueId> = None;
             for (i, e) in elems.into_iter().enumerate() {

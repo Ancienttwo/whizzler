@@ -2,9 +2,7 @@
 //! Cargo's arguments and the per-unit environment of the compiler.
 
 use std::ffi::{OsStr, OsString};
-#[cfg(target_os = "macos")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use wz_runtime::conductor::env_registry::{lookup, Readers};
 
@@ -251,6 +249,18 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             push(&mut dress, "-Clink-arg=-Wl,-dead_strip".to_string(), true);
         }
     }
+    if direct_ld64.is_some()
+        && let Some((minos, sdk_ver)) = resolve_direct_ld64_platform_version(line, base, direct_ld64.as_deref())
+    {
+        // `rustc -Clinker-flavor=ld` passes `-platform_version macos <minos> <minos>`,
+        // stamping `sdk = minos` (e.g. `11.0`) instead of the host macOS SDK version.
+        // On modern macOS, `libmalloc` gates `xzone_malloc` on `dyld_program_sdk_at_least`,
+        // so stamping the real SDK version from `SDKSettings.json` matches `clang` linking.
+        push(&mut dress, "-Clink-arg=-platform_version".to_string(), false);
+        push(&mut dress, "-Clink-arg=macos".to_string(), false);
+        push(&mut dress, format!("-Clink-arg={minos}"), false);
+        push(&mut dress, format!("-Clink-arg={sdk_ver}"), false);
+    }
     if line.links_artifact() && line.yields_exe() {
         let shape = UnitShape {
             target,
@@ -341,6 +351,92 @@ fn is_valid_macos_sdk_dir(path: &Path) -> bool {
     path.is_absolute()
         && path.is_dir()
         && (path.join("SDKSettings.json").is_file() || path.join("SDKSettings.plist").is_file())
+}
+
+fn is_valid_apple_version(ver: &str) -> bool {
+    let mut parts = ver.split('.');
+    let mut count = 0usize;
+    for p in &mut parts {
+        if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    (2..=3).contains(&count)
+}
+
+#[cfg(target_os = "macos")]
+fn sdk_dir_from_ld_path(ld: &Path) -> Option<PathBuf> {
+    for anc in ld.ancestors() {
+        let xcode_sdk = anc.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
+        if is_valid_macos_sdk_dir(&xcode_sdk) {
+            return Some(xcode_sdk);
+        }
+        let clt_sdk = anc.join("SDKs/MacOSX.sdk");
+        if is_valid_macos_sdk_dir(&clt_sdk) {
+            return Some(clt_sdk);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_sdk_version_from_dir(sdk_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(sdk_dir.join("SDKSettings.json")).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ver = parsed.get("Version")?.as_str()?.trim();
+    is_valid_apple_version(ver).then(|| ver.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_direct_ld64_platform_version(
+    _line: &RustcLine,
+    _env: &ConductorEnv,
+    _ld: Option<&Path>,
+) -> Option<(String, String)> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_direct_ld64_platform_version(
+    line: &RustcLine,
+    env: &ConductorEnv,
+    ld: Option<&Path>,
+) -> Option<(String, String)> {
+    let user_set_platform = line.words.iter().any(|w| {
+        w.contains("-platform_version")
+            || w.contains("-macos_version_min")
+            || w.contains("-macosx_version_min")
+            || w.contains("-sdk_version")
+    }) || line.codegen.iter().any(|(k, v)| {
+        k == "link-arg"
+            && v.as_deref().is_some_and(|s| {
+                matches!(
+                    s.trim(),
+                    "-platform_version"
+                        | "-macos_version_min"
+                        | "-macosx_version_min"
+                        | "-sdk_version"
+                )
+            })
+    });
+    if user_set_platform {
+        return None;
+    }
+    let sdk_dir = env
+        .present_value(names::SDKROOT)
+        .or_else(|| env.present_value(names::CC_SDK))
+        .map(PathBuf::from)
+        .filter(|p| is_valid_macos_sdk_dir(p))
+        .or_else(|| ld.and_then(sdk_dir_from_ld_path))?;
+    let sdk_ver = read_sdk_version_from_dir(&sdk_dir)?;
+    let minos = env
+        .text("MACOSX_DEPLOYMENT_TARGET")
+        .map(str::trim)
+        .filter(|v| is_valid_apple_version(v))
+        .unwrap_or("11.0.0")
+        .to_string();
+    Some((minos, sdk_ver))
 }
 
 #[cfg(target_os = "macos")]
@@ -1248,5 +1344,67 @@ mod tests {
         assert_eq!(flags.last().map(String::as_str), Some("-Zthreads=10"));
         set_injected_zthreads(&mut flags, 1);
         assert!(!flags.iter().any(|f| f.starts_with("-Zthreads=")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_ld64_injects_platform_version_sdk_from_sdk_settings_and_honors_overrides() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wz-inject-sdkver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sdk = dir.join("MacOSX.sdk");
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(sdk.join("SDKSettings.json"), r#"{"Version":"26.2"}"#).unwrap();
+        let fake_ld = dir.join("fake-ld");
+        std::fs::write(&fake_ld, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut p = std::fs::metadata(&fake_ld).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&fake_ld, p).unwrap();
+
+        let mac = handoff("aarch64-apple-darwin", &[]);
+        let ld_str = fake_ld.to_str().unwrap();
+        let sdk_str = sdk.to_str().unwrap();
+
+        if !Path::new("/usr/local/lib").is_dir() {
+            let env_default = env_of(&[(names::MACOS_LD, ld_str), (names::SDKROOT, sdk_str)]);
+            let d = dress(
+                &mac,
+                "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3",
+                true,
+                false,
+                &env_default,
+            );
+            let idx = d.flags.iter().position(|f| f == "-Clink-arg=-platform_version").expect("platform_version");
+            assert_eq!(d.flags[idx + 1], "-Clink-arg=macos");
+            assert_eq!(d.flags[idx + 2], "-Clink-arg=11.0.0");
+            assert_eq!(d.flags[idx + 3], "-Clink-arg=26.2");
+            assert!(!d.keyed_flags.contains(&"-Clink-arg=-platform_version".to_string()));
+
+            let env_dep = env_of(&[
+                (names::MACOS_LD, ld_str),
+                (names::SDKROOT, sdk_str),
+                ("MACOSX_DEPLOYMENT_TARGET", "14.5"),
+            ]);
+            let d_dep = dress(
+                &mac,
+                "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3",
+                true,
+                false,
+                &env_dep,
+            );
+            let idx2 = d_dep.flags.iter().position(|f| f == "-Clink-arg=-platform_version").unwrap();
+            assert_eq!(d_dep.flags[idx2 + 2], "-Clink-arg=14.5");
+            assert_eq!(d_dep.flags[idx2 + 3], "-Clink-arg=26.2");
+
+            let d_user = dress(
+                &mac,
+                "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-platform_version",
+                true,
+                false,
+                &env_default,
+            );
+            assert!(!d_user.flags.iter().any(|f| f == "-Clink-arg=-platform_version"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

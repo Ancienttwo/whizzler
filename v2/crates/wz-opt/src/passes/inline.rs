@@ -1,6 +1,8 @@
 //! Cost-model function inliner with bottom-up SCC traversal and `cold_tier`
 //! `-O3` auto-tiering (`06-wz-opt.md` §3.9).
 
+mod resolve;
+mod reuse;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -52,6 +54,7 @@ impl ModulePass for InlinePass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        let mut any_inlined = reuse::prepare(module, cfg, analyses);
         let cg: Arc<CallGraph> = analyses.call_graph_arc(module);
 
         // Map each defined FuncId -> SCC index and collect recursive functions
@@ -91,7 +94,6 @@ impl ModulePass for InlinePass {
                 }
             }
         }
-        let mut any_inlined = false;
         let mut callee_summaries: FxHashMap<FuncId, CalleeSummary> = FxHashMap::default();
         let mut interposable_tainted: Option<FxHashSet<FuncId>> = None;
 
@@ -502,10 +504,7 @@ fn call_has_large_ptr_arg(caller: &Function, callee: &Function, call_inst: &Inst
                 return true;
             }
             crate::analysis::ptr_base_slot(caller, ValueId::new(raw_arg)).is_some_and(|s| {
-                caller
-                    .slots
-                    .get(s.index())
-                    .is_some_and(|sl| sl.size >= 64)
+                caller.slots.get(s.index()).is_some_and(|sl| sl.size >= 64)
             })
         })
 }
@@ -621,7 +620,8 @@ fn inline_into_caller(
     let mut same_scc_added_insts = 0usize;
     let mut inlined_same_scc: FxHashSet<FuncId> = FxHashSet::default();
     let allow_same_scc = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
-    let mut changed = false;
+    let aggressive = cfg.level == OptLevel::Aggressive && !caller_is_recursive;
+    let mut changed = aggressive && reuse::run(module, caller_id, &mut call_insts, &mut block_tiers);
     let mut caller_has_seh_cache: Option<bool> = None;
     let mut caller_has_itanium_eh_cache: Option<bool> = None;
 
@@ -688,9 +688,7 @@ fn inline_into_caller(
             let Some(callee) = module.defined_func(callee_id) else {
                 continue;
             };
-            if !is_same_scc
-                && !callee.meta.always_inline
-                && recursive_funcs.contains(&callee_id)
+            if !is_same_scc && !callee.meta.always_inline && recursive_funcs.contains(&callee_id)
             {
                 continue;
             }
@@ -848,7 +846,8 @@ fn inline_into_caller(
             }
 
             let mut accepted_callee_non_cold: Option<usize> = None;
-            if !callee.meta.always_inline {
+            let mixer = aggressive && !is_same_scc && reuse::mixer(callee, callee_inst_count);
+            if !(callee.meta.always_inline || mixer) {
                 // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
                 // instead of duplicating large formatters into every reference-impl wrapper.
                 let fmt_thunk_limit = if call_site_tier == Tier::Default { 24 } else { 12 };
@@ -1654,11 +1653,11 @@ fn inline_into_caller(
             &callee_nounwind_targets,
         );
 
-        // When a non-drop helper (e.g. a const-specialized function creating local Vec/VecDeque
-        // buffers) is inlined into a `Tier::Hot` loop, its own `Tier::Default` drop-glue calls
-        // become `Tier::Hot` in the caller. Enqueue those newly exposed non-cold drop-glue calls
-        // ONLY when the caller actually contains a local `Alloc`/`AllocZeroed` so `HeapOptPass`
-        // can promote/hoist loop-local allocations without pulling in unrelated `__rust_dealloc`s.
+        if callee.aux_calls.iter().any(|c| matches!(c.target, CallTarget::Indirect(_))) {
+            resolve::resolve_calls(module, ci, prev_inst_len);
+        }
+        let caller = &module.functions[ci];
+        // Follow newly exposed hot calls, including drop glue for heap optimization.
         let mut newly_exposed_calls: Vec<FuncId> = Vec::new();
         let mut newly_exposed_hot_drops: Vec<(InstId, FuncId)> = Vec::new();
         let mut newly_exposed_hot_calls: Vec<(InstId, FuncId)> = Vec::new();

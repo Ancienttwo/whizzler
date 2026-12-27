@@ -298,13 +298,17 @@ whizzler footprint [DIR] [--format text|json]
 whizzler pool [list] [--format text|json]
 whizzler pool shutdown
 
-# Run the app; rebuild, fast-patch and restart it on every change (Unix)
-whizzler live [--debounce DURATION] [--no-restart] [RUN-ARGS...] [-- APP-ARGS...]
+# Restart on edits or update a running development build (Unix)
+whizzler live [--debounce DURATION] [--no-restart | --hot] [RUN-ARGS...] [-- APP-ARGS...]
+whizzler live --hot-file FILE [--hot-fn NAME] [RUN-ARGS...] [-- APP-ARGS...]
+whizzler live --hot-crate DIR [--hot-fn NAME] [RUN-ARGS...] [-- APP-ARGS...]
 
 # Help & version
 whizzler help [COMMAND]       # or: whizzler COMMAND --help; `whizzler help env` lists every variable
 whizzler --version            # also -V; -vV adds commit, channel, toolchains and host
 ~~~
+
+[In-process hot reload](docs/usage-and-store.md#in-process-hot-reload) keeps the app running across compatible edits. In the [plain Rust example](bench/workloads/live-shortcuts), `whizzler live --hot-file src/keys.rs` generates a temporary dev build without adding a dependency to the app. Use `--hot-crate .` to reload changes across the library's Rust modules.
 
 Help prints to stdout and exits `0`. Usage errors print a `[wz error] …` line and a `[wz hint] …` line to stderr and exit `2`. Other exit codes: `1` when a whizzler command fails (including a `checkup` failure, a corrupt entry found by `depot audit`, or an LLVM fallback refused under `WHIZZLER_STRICT`), `127` when a required tool is not found, and Cargo's or `rustc`'s own code (such as `101`) passed through unchanged.
 </details>

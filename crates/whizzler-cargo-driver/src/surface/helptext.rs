@@ -41,7 +41,7 @@ Commands:
   timeline            Run a build and report where the time went
   pool                List or shut down compile daemon workers
                         list | shutdown
-  live                Run the app; rebuild, fast-patch and restart on change
+  live                Restart on changes or reload a Rust file or library in place
   help [<command>]    Show help for a command ('whizzler help env' for variables)
 
 Options:

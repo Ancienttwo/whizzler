@@ -650,7 +650,7 @@ static int verify_copy(uint64_t n, uint64_t dst_off, uint64_t src_off) {
 }
 
 int main(void) {
-    const uint64_t lens[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 64, 65, 100};
+    const uint64_t lens[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 88, 96, 100, 127, 128, 129, 160};
     for (size_t i = 0; i < sizeof(lens)/sizeof(lens[0]); i++) {
         for (uint64_t doff = 0; doff < 4; doff++) {
             for (uint64_t soff = 0; soff < 4; soff++) {

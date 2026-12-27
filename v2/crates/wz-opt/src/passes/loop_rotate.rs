@@ -1571,6 +1571,32 @@ fn try_rotate_loop(
         }
     }
     let dedicated_exit = exit_preds.len() == 1 && exit_preds[0] == header;
+    let mut other_exit_preds: Vec<BlockId> = Vec::new();
+    let mut exit_closed_in_loop = !exit_preds.is_empty();
+    for &p in exit_preds {
+        if !loop_set.contains(&p) { exit_closed_in_loop = false; break; }
+        if p != header {
+            if other_exit_preds.contains(&p) { exit_closed_in_loop = false; break; }
+            other_exit_preds.push(p);
+        }
+    }
+    let mut trampoline_merge: Option<(BlockId, Vec<BlockId>)> = None;
+    if dedicated_exit {
+        let efirst = func.blocks[exit_bb.index()].first_inst;
+        if efirst.is_valid() && efirst == func.blocks[exit_bb.index()].last_inst && func.insts[efirst.index()].op == Opcode::Jump {
+            let mbb = BlockId::new(func.inst_raw_operands(&func.insts[efirst.index()])[0]);
+            if mbb != exit_bb && mbb != header && mbb != preheader && mbb != latch && !loop_set.contains(&mbb) && !func.block_insts(mbb).any(|i| func.insts[i.index()].op.is_eh_pad()) {
+                let (mut others, mut ok, mut saw_exit) = (Vec::new(), !cfg.preds(mbb).is_empty(), false);
+                for &p in cfg.preds(mbb) {
+                    if p == exit_bb { if saw_exit { ok = false; break; } saw_exit = true; }
+                    else if dom.dominates(body_bb, p) && !others.contains(&p) { others.push(p); }
+                    else { ok = false; break; }
+                }
+                if ok && saw_exit && !others.is_empty() { trampoline_merge = Some((mbb, others)); }
+            }
+        }
+    }
+    let merge_bb_opt = trampoline_merge.as_ref().map(|&(m, _)| m);
 
     // 6. Inspect header instructions: separate `Phi`s from non-phi instructions.
     let mut hdr_phis: Vec<(InstId, ValueId, ValueId, ValueId)> = Vec::new();
@@ -1657,18 +1683,13 @@ fn try_rotate_loop(
                         }
                     }
                     if !in_loop && hdr_phi_set.contains(&v) {
-                        if bb == exit_bb && pred_bb == header {
-                            // Handled by Step 2 (splitting `[header, v]` into `[eff_ph, vp]` and `[latch, vl]`).
-                        } else if loop_set.contains(&pred_bb) {
-                            // Early-exit edge from inside the loop: `body_bb` dominates `pred_bb`,
-                            // so `v` remains valid as `hdr_phi` and must NOT be rewritten to `exit_val`.
-                        } else {
-                            // Incoming from outside the loop (e.g. `pred_bb == exit_bb` in a downstream
-                            // block `Z`): requires `dedicated_exit` and `exit_bb` dominating `pred_bb`.
-                            if !dedicated_exit || !dom.dominates(exit_bb, pred_bb) {
-                                return false;
-                            }
+                        if (bb == exit_bb && pred_bb == header) || dom.dominates(body_bb, pred_bb) {
+                        } else if (exit_closed_in_loop && dom.dominates(exit_bb, pred_bb))
+                            || merge_bb_opt.is_some_and(|mbb| dom.dominates(mbb, pred_bb))
+                        {
                             phis_used_outside.insert(v);
+                        } else {
+                            return false;
                         }
                     }
                 }
@@ -1677,22 +1698,14 @@ fn try_rotate_loop(
             let mut invalid = false;
             for_each_inst_value_use(func, &inst, |v| {
                 if hdr_non_phi_vals.contains(&v) && bb != header {
-                    if in_loop {
-                        non_phis_used_in_body.insert(v);
-                    } else if dedicated_exit && dom.dominates(exit_bb, bb) {
-                        non_phis_used_outside.insert(v);
-                    } else {
-                        invalid = true;
-                    }
+                    if in_loop { non_phis_used_in_body.insert(v); }
+                    else if dedicated_exit && dom.dominates(exit_bb, bb) { non_phis_used_outside.insert(v); }
+                    else { invalid = true; }
                 }
-                // A side exit reached only through the body (e.g. a bounds
-                // panic) still sees the current iteration's phi after rotation.
                 if !in_loop && hdr_phi_set.contains(&v) && !dom.dominates(body_bb, bb) {
-                    if !dedicated_exit || !dom.dominates(exit_bb, bb) {
-                        invalid = true;
-                    } else {
-                        phis_used_outside.insert(v);
-                    }
+                    if (exit_closed_in_loop && dom.dominates(exit_bb, bb))
+                        || merge_bb_opt.is_some_and(|mbb| dom.dominates(mbb, bb))
+                    { phis_used_outside.insert(v); } else { invalid = true; }
                 }
             });
             if invalid {
@@ -1869,86 +1882,60 @@ fn try_rotate_loop(
         func.insts[phi_iid.index()].ops_len = ops_len;
     }
 
-    // 3. For any `header` phi or non-phi used outside the loop, insert a merge `Phi`
-    //    in the dedicated `exit_bb` and rewrite outside uses.
+    // 3. For any `header` phi or non-phi used outside the loop, insert merge `Phi`s in `exit_bb`
+    //    (and `merge_bb` for trampoline-merged exits) and rewrite outside uses.
     if !phis_used_outside.is_empty() || !non_phis_used_outside.is_empty() {
         let mut exit_remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        let mut merge_remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        let mut new_merge_phi_vals: FxHashSet<ValueId> = FxHashSet::default();
         let exit_first = func.blocks[exit_bb.index()].first_inst;
         for &(_, phi_val, vp, vl) in &hdr_phis {
-            if !phis_used_outside.contains(&phi_val) {
-                continue;
-            }
+            if !phis_used_outside.contains(&phi_val) { continue; }
             let ty = func.value_type(phi_val).unwrap();
-            let next_id = func.insts.len() as u32;
-            let exit_val = func.alloc_value(next_id, ty, ValueFlags::NONE);
-            let (ops_start, ops_len) =
-                func.push_operands(&[eff_preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
-            func.insert_inst_before(
-                exit_first,
-                Inst {
-                    op: Opcode::Phi,
-                    flags: InstFlags::NONE,
-                    result: exit_val,
-                    ops_start,
-                    ops_len,
-                    aux: 0,
-                },
-            );
+            let exit_val = func.alloc_value(func.insts.len() as u32, ty, ValueFlags::NONE);
+            let mut phi_ops = Vec::with_capacity(4 + 2 * other_exit_preds.len());
+            phi_ops.extend_from_slice(&[eff_preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
+            for &op in &other_exit_preds { phi_ops.extend_from_slice(&[op.raw(), phi_val.raw()]); }
+            let (ops_start, ops_len) = func.push_operands(&phi_ops);
+            func.insert_inst_before(exit_first, Inst { op: Opcode::Phi, flags: InstFlags::NONE, result: exit_val, ops_start, ops_len, aux: 0 });
             exit_remap.insert(phi_val, exit_val);
+            if let Some((mbb, ref m_others)) = trampoline_merge {
+                let mfirst = func.blocks[mbb.index()].first_inst;
+                let mval = func.alloc_value(func.insts.len() as u32, ty, ValueFlags::NONE);
+                let mut mops = Vec::with_capacity(2 + 2 * m_others.len());
+                mops.extend_from_slice(&[exit_bb.raw(), exit_val.raw()]);
+                for &op in m_others { mops.extend_from_slice(&[op.raw(), phi_val.raw()]); }
+                let (mos, mol) = func.push_operands(&mops);
+                func.insert_inst_before(mfirst, Inst { op: Opcode::Phi, flags: InstFlags::NONE, result: mval, ops_start: mos, ops_len: mol, aux: 0 });
+                merge_remap.insert(phi_val, mval);
+                new_merge_phi_vals.insert(mval);
+            }
         }
         for &src_iid in &hdr_non_phis {
             let v = func.insts[src_iid.index()].result;
-            if !v.is_valid() || !non_phis_used_outside.contains(&v) {
-                continue;
-            }
-            let vp = map_p[&v];
-            let vl = map_l[&v];
+            if !v.is_valid() || !non_phis_used_outside.contains(&v) { continue; }
             let ty = func.value_type(v).unwrap();
-            let next_id = func.insts.len() as u32;
-            let exit_val = func.alloc_value(next_id, ty, ValueFlags::NONE);
-            let (ops_start, ops_len) =
-                func.push_operands(&[eff_preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
-            func.insert_inst_before(
-                exit_first,
-                Inst {
-                    op: Opcode::Phi,
-                    flags: InstFlags::NONE,
-                    result: exit_val,
-                    ops_start,
-                    ops_len,
-                    aux: 0,
-                },
-            );
+            let exit_val = func.alloc_value(func.insts.len() as u32, ty, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[eff_preheader.raw(), map_p[&v].raw(), latch.raw(), map_l[&v].raw()]);
+            func.insert_inst_before(exit_first, Inst { op: Opcode::Phi, flags: InstFlags::NONE, result: exit_val, ops_start, ops_len, aux: 0 });
             exit_remap.insert(v, exit_val);
         }
-        // Rewrite uses in all blocks outside the loop:
-        // - For non-Phi instructions: use `replace_use_in_inst` so BlockId/SlotId/pool indices
-        //   are never touched.
-        // - For `Phi` instructions outside `exit_bb`: rewrite ONLY incoming slots whose
-        //   predecessor is NOT in `loop_set` (keeping early-exit `[in_loop_pred, val]` intact).
         for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
-            if loop_set.contains(&bb) {
-                continue;
-            }
+            if loop_set.contains(&bb) { continue; }
+            let use_merge = merge_bb_opt.is_some_and(|mbb| dom.dominates(mbb, bb));
             let insts: Vec<InstId> = func.block_insts(bb).collect();
             for iid in insts {
                 let inst = func.insts[iid.index()];
                 if inst.op == Opcode::Phi {
-                    if bb == exit_bb {
-                        continue;
-                    }
-                    let orig_ops = func.inst_raw_operands(&inst);
-                    let mut new_ops = orig_ops.to_vec();
+                    if bb == exit_bb || new_merge_phi_vals.contains(&inst.result) { continue; }
+                    let mut new_ops = func.inst_raw_operands(&inst).to_vec();
                     let mut touched = false;
                     for pair in new_ops.as_chunks_mut::<2>().0 {
                         let pred_bb = BlockId::new(pair[0]);
-                        if !loop_set.contains(&pred_bb)
-                            && let Some(&rep) = exit_remap.get(&ValueId::new(pair[1]))
-                        {
-                            pair[1] = rep.raw();
-                            touched = true;
-                        }
+                        if dom.dominates(body_bb, pred_bb) { continue; }
+                        let rm = if merge_bb_opt.is_some_and(|mbb| dom.dominates(mbb, pred_bb)) { &merge_remap } else { &exit_remap };
+                        if let Some(&rep) = rm.get(&ValueId::new(pair[1])) { pair[1] = rep.raw(); touched = true; }
                     }
                     if touched {
                         let (ops_start, ops_len) = func.push_operands(&new_ops);
@@ -1957,20 +1944,11 @@ fn try_rotate_loop(
                     }
                     continue;
                 }
-                // Only normal-exit uses require the final value. The same phi
-                // may also be consumed directly by an early return.
-                if dom.dominates(body_bb, bb) {
-                    continue;
-                }
+                if dom.dominates(body_bb, bb) { continue; }
+                let rm = if use_merge { &merge_remap } else { &exit_remap };
                 let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();
-                for_each_inst_value_use(func, &inst, |v| {
-                    if let Some(&rep) = exit_remap.get(&v) {
-                        pairs.push((v, rep));
-                    }
-                });
-                for (old_v, new_v) in pairs {
-                    replace_use_in_inst(func, iid, old_v, new_v);
-                }
+                for_each_inst_value_use(func, &inst, |v| { if let Some(&rep) = rm.get(&v) { pairs.push((v, rep)); } });
+                for (old_v, new_v) in pairs { replace_use_in_inst(func, iid, old_v, new_v); }
             }
         }
     }

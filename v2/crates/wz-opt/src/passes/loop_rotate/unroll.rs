@@ -7,6 +7,37 @@ use crate::analysis::LoopInfo;
 use crate::passes::util::const_int_of;
 use wz_ir::{FunctionBuilder, ICmpPred, TypeId};
 
+mod bounded_extremum;
+mod forward_store;
+
+fn def(f: &Function, v: ValueId) -> Option<(InstId, Inst)> {
+    let meta = f.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let id = InstId::new(meta.def);
+    let i = f.insts[id.index()];
+    (i.flags == InstFlags::NONE).then_some((id, i))
+}
+
+fn emit(f: &mut Function, site: InstId, op: Opcode, ty: TypeId, aux: u16, args: &[u32]) -> ValueId {
+    let result = f.alloc_value(f.insts.len() as u32, ty, ValueFlags::NONE);
+    let (ops_start, ops_len) = f.push_operands(args);
+    let id = f.insert_inst_before(
+        site,
+        Inst {
+            op,
+            flags: InstFlags::NONE,
+            aux,
+            result,
+            ops_start,
+            ops_len,
+        },
+    );
+    f.values[result.index()].def = id.raw();
+    result
+}
+
 const WIDTH: u128 = 4;
 
 struct State {
@@ -22,6 +53,12 @@ pub(super) fn counter_loop(
     dom: &DomTree,
     lp: &LoopInfo,
 ) -> Option<()> {
+    if lp.blocks.len() == 5 {
+        return bounded_extremum::shorten(f, cfg, lp);
+    }
+    if lp.blocks.len() == 2 && forward_store::run(f, cfg, lp).is_some() {
+        return Some(());
+    }
     let head = lp.header;
     let pre = lp.preheader?;
     let [latch] = *lp.latches.as_slice() else {
@@ -348,3 +385,6 @@ fn expand_checked(
     b.jump(head);
     set_inputs(f, iv, tail, start, latch, iv.next);
 }
+
+#[cfg(test)]
+mod recurrence_tests;

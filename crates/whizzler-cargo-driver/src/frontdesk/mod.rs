@@ -2,6 +2,7 @@
 //! bounded retries → summary → cast recording → fast-edit state.
 
 pub mod aliases;
+mod analysis;
 pub mod cargo_facts;
 pub mod config_layers;
 pub mod install_fast;
@@ -1138,6 +1139,13 @@ impl BuildErrand<'_> {
                 }
             }
         }
+        let separate_analysis = same_cwd
+            && tree_top.is_some()
+            && !self.flags.uncached
+            && knobs.pin_cargo.is_none()
+            && self.pick.cargo.parent() == Some(self.pick.tools_dir().as_path())
+            && analysis::supports_build_dir(&self.pick.release)
+            && analysis::isolate(&mut plan, &mut ctx_configs, cargo_home.as_deref());
         refresh_setup(&mut plan, &policy);
 
         let quiet = quiet_of(&words);
@@ -1154,7 +1162,8 @@ impl BuildErrand<'_> {
             || (matches!(sub.as_str(), "test" | "t") && is_no_run_test_build(&words)))
             && !self.flags.uncached
             && crate::hotedit::fast_edit_applies(&plan);
-        if layers.is_none() && fast_edit_eligible && plan.depot.is_some() {
+        let analysis_eligible = separate_analysis && crate::hotedit::analysis::eligible(ctx, &plan);
+        if layers.is_none() && (fast_edit_eligible || analysis_eligible) && plan.depot.is_some() {
             layers = Some(match raw_facts.discovered_for(&ctx.cwd) {
                 Some(discovered) => ConfigLayers::from_discovered(&ctx.cwd, discovered, &words),
                 None => ConfigLayers::gather(&ctx.cwd, cargo_home.as_deref(), &words),
@@ -1163,7 +1172,7 @@ impl BuildErrand<'_> {
         // Files named by the build's flags are keyed by content; one that cannot be read
         // makes whole-tree restore not applicable (never keyed around).
         let flag_files = if let Some(layers) = layers.as_ref()
-            && (cast_eligible || fast_edit_eligible)
+            && (cast_eligible || fast_edit_eligible || analysis_eligible)
             && plan.depot.is_some()
         {
             let bases: Vec<PathBuf> = tree_top.iter().cloned().chain([ctx.cwd.clone()]).collect();
@@ -1182,7 +1191,7 @@ impl BuildErrand<'_> {
         // Fast edit compares this print with the one of the last successful build (§3.10);
         // it is taken again after the build (Cargo may have written the lock file).
         let hot_shape = |plan: &BuildPlan, shape_env: &ConductorEnv, inc_hinted: bool| match (&flag_files, &tree_top) {
-            (Some(flag_files), Some(top)) if fast_edit_eligible => {
+            (Some(flag_files), Some(top)) if fast_edit_eligible || analysis_eligible => {
                 let mut handed = shape_env.pairs();
                 handed.retain(|(name, _)| name != names::DELTA && !(inc_hinted && name == names::CARGO_INCREMENTAL));
                 let words: Vec<OsString> = crate::hotedit::state::words_without_jobs(&plan.cargo_words).into_iter().map(OsString::from).collect();
@@ -1200,6 +1209,16 @@ impl BuildErrand<'_> {
             }
             _ => None,
         };
+        let analysis = if analysis_eligible {
+            hot_shape(&plan, &plan.env, false).map(|shape| crate::hotedit::analysis::Analysis::new(&plan, shape))
+        } else { None };
+        if let Some(trial) = &analysis {
+            if trial.hit(ctx, &plan) {
+                clock_build(build_started_us, 0);
+                return RunCode::OK;
+            }
+            plan.env.set(crate::hotedit::analysis::SHELF, plan.shelf.clone());
+        }
         // Fast whole-tree replay runs BEFORE scanning `build/` for cold-shelf detection,
         // creating a session directory, sweeping tmp leftovers, querying host battery/seat
         // load, opening the seat board, or setting up native C/C++ alias symlinks / ccache.
@@ -1282,8 +1301,10 @@ impl BuildErrand<'_> {
         // Deferred until early replay misses so warm replays skip the `build/` scan.
         let shelf_exists = plan.shelf.is_dir();
         let cold = !shelf_exists || shelf_is_cold_existing(&plan.yard, &plan.shelf);
+        // Preserve Cargo's incremental state for the first edit in the analysis directory.
+        let keep_incremental = knobs.cold_incremental || separate_analysis;
         let need_incremental_check = cold
-            && !knobs.cold_incremental
+            && !keep_incremental
             && plan.env.get(names::CARGO_INCREMENTAL).is_none()
             && plan.env.get(names::CARGO_BUILD_INCREMENTAL).is_none();
         if need_incremental_check && layers.is_none() {
@@ -1307,7 +1328,7 @@ impl BuildErrand<'_> {
         if cold {
             plan.env.set(names::TREE_COLD, "1");
         }
-        let incremental_hinted = cold_drops_incremental(cold, knobs.cold_incremental, &plan.env, config_chooses);
+        let incremental_hinted = cold_drops_incremental(cold, keep_incremental, &plan.env, config_chooses);
         if incremental_hinted {
             // The rustc wrapper drops Cargo's `-C incremental` from every unit. Cargo
             // itself must not see CARGO_INCREMENTAL=0: it hashes the setting into every
@@ -1637,6 +1658,9 @@ impl BuildErrand<'_> {
             worker.drain();
         }
         plan.env.remove(shelf_worker::SHELF_SOCK_ENV);
+        if code == RunCode::OK && let Some(trial) = &analysis {
+            trial.record(ctx, &plan);
+        }
         if code == RunCode::OK {
             summary::speak_digest(voice, &summary::digest_records(&records), quiet, &warned);
         }

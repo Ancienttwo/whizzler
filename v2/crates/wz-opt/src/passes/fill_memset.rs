@@ -5,7 +5,10 @@
 //! loops (`a[i] = val` or `*p = val`) and Rust `SpecExtendWith`-style `Memcpy`
 //! loops copying a constant/splattable local slot into `base + i * elem_sz`—and
 //! lowers them to a guarded `Opcode::Memset` fast path while keeping exact
-//! zero-trip and overflow-safe semantics.
+//! zero-trip and overflow-safe semantics. ARM64 can also broadcast a full
+//! integer word when its bytes differ.
+
+mod wide;
 
 use rustc_hash::FxHashSet;
 use wz_ir::{
@@ -72,6 +75,11 @@ impl FunctionPass for FillMemsetPass {
                 continue;
             }
             if let Some(fill) = plan_fill_loop(func, cfg_info, dom, &escapes, lp, ptr_bytes) {
+                if let FillValue::Word(_) = fill.pattern.fill_byte
+                    && !wide::eligible(func, lp, cfg)
+                {
+                    continue;
+                }
                 fills.push(fill);
             }
         }
@@ -90,9 +98,10 @@ impl FunctionPass for FillMemsetPass {
     }
 }
 
-enum FillByte {
+enum FillValue {
     Const(u8),
     RuntimeI8(ValueId),
+    Word(ValueId),
 }
 
 struct FillPattern {
@@ -102,7 +111,7 @@ struct FillPattern {
     base: ValueId,
     count: ValueId,
     elem_bytes: u64,
-    fill_byte: FillByte,
+    fill_byte: FillValue,
     align: u32,
 }
 
@@ -166,6 +175,10 @@ fn plan_fill_loop(
 }
 
 fn lower_fill_loop(func: &mut Function, FillPlan { pattern, exit_phis }: FillPlan) {
+    if let FillValue::Word(v) = pattern.fill_byte {
+        wide::lower(func, &pattern, v);
+        return;
+    }
     let ph_term = func.blocks[pattern.preheader.index()].last_inst;
     let check_bb = func.create_block();
     let memset_bb = func.create_block();
@@ -239,8 +252,9 @@ fn lower_fill_loop(func: &mut Function, FillPlan { pattern, exit_phis }: FillPla
         )
     };
     let fill_i8 = match pattern.fill_byte {
-        FillByte::Const(b) => append_const_int(func, memset_bb, TypeId::I8, u128::from(b)),
-        FillByte::RuntimeI8(v) => v,
+        FillValue::Const(b) => append_const_int(func, memset_bb, TypeId::I8, u128::from(b)),
+        FillValue::RuntimeI8(v) => v,
+        FillValue::Word(_) => unreachable!("handled before byte fill lowering"),
     };
     let align = pattern.align.max(1).next_power_of_two();
     let (ms_start, ms_len) =
@@ -400,7 +414,11 @@ fn match_fill_loop(
             }
             let ty = func.value_type(val)?;
             let elem_bytes = u64::from(ty.byte_size(ptr_bytes)?);
-            let fill_byte = extract_fill_byte(func, val, ty, elem_bytes)?;
+            let fill_byte = extract_fill_byte(func, val, ty, elem_bytes).or_else(|| {
+                (ty == TypeId::I64 && func.insts[write_iid.index()].flags == InstFlags::NONE
+                    && value_dominates_block(func, dom, val, preheader))
+                    .then_some(FillValue::Word(val))
+            })?;
             (ptr, elem_bytes, fill_byte, align)
         }
         Opcode::Memcpy => {
@@ -467,6 +485,9 @@ fn match_fill_loop(
 
     let iv_ty = func.value_type(iv_phi)?;
     if iv_ty == TypeId::PTR {
+        if matches!(fill_byte, FillValue::Word(_)) {
+            return None;
+        }
         // Pointer-range IV: `p = phi [preheader: start], [latch: PtrOffset(p, elem_bytes)]`
         // with `dst_ptr == p` and `end == PtrOffset(start, count * elem_bytes)`.
         if dst_ptr != iv_phi {
@@ -524,12 +545,12 @@ fn match_fill_loop(
     })
 }
 
-fn extract_fill_byte(func: &Function, val: ValueId, ty: TypeId, elem_bytes: u64) -> Option<FillByte> {
+fn extract_fill_byte(func: &Function, val: ValueId, ty: TypeId, elem_bytes: u64) -> Option<FillValue> {
     if ty == TypeId::I8 {
         if let Some((bits, _)) = const_int_of(func, val) {
-            return Some(FillByte::Const(bits as u8));
+            return Some(FillValue::Const(bits as u8));
         }
-        return Some(FillByte::RuntimeI8(val));
+        return Some(FillValue::RuntimeI8(val));
     }
     let (bits, width) = const_int_of(func, val)?;
     if u64::from(width) != elem_bytes * 8 {
@@ -541,7 +562,7 @@ fn extract_fill_byte(func: &Function, val: ValueId, ty: TypeId, elem_bytes: u64)
             return None;
         }
     }
-    Some(FillByte::Const(byte))
+    Some(FillValue::Const(byte))
 }
 
 fn block_reaches(cfg_info: &CfgInfo, start: BlockId, target: BlockId) -> bool {
@@ -573,7 +594,7 @@ fn extract_slot_fill_byte(
     preheader: BlockId,
     exit_bb: BlockId,
     ptr_bytes: u32,
-) -> Option<FillByte> {
+) -> Option<FillValue> {
     let meta = func.value_meta(src)?;
     if meta.flags.contains(ValueFlags::IS_PARAM) {
         return None;
@@ -700,7 +721,7 @@ fn extract_slot_fill_byte(
         if len < elem_bytes {
             return None;
         }
-        return Some(FillByte::Const(byte));
+        return Some(FillValue::Const(byte));
     }
     None
 }

@@ -2569,96 +2569,61 @@ fn lower_simd_cmp<'a, 'tcx>(
     in_shape: SimdShape<'tcx>,
     out_shape: SimdShape<'tcx>,
 ) -> WzValue {
+    let (op, pred) = if in_shape.elem_is_float {
+        let pred = match name {
+            "simd_eq" => FCmpPred::Oeq,
+            "simd_ne" => FCmpPred::Une,
+            "simd_lt" => FCmpPred::Olt,
+            "simd_le" => FCmpPred::Ole,
+            "simd_gt" => FCmpPred::Ogt,
+            "simd_ge" => FCmpPred::Oge,
+            _ => unreachable!(),
+        };
+        (Opcode::FCmp, pred as u16)
+    } else {
+        let pred = match (name, in_shape.elem_signed) {
+            ("simd_eq", _) => ICmpPred::Eq,
+            ("simd_ne", _) => ICmpPred::Ne,
+            ("simd_lt", true) => ICmpPred::Slt,
+            ("simd_lt", false) => ICmpPred::Ult,
+            ("simd_le", true) => ICmpPred::Sle,
+            ("simd_le", false) => ICmpPred::Ule,
+            ("simd_gt", true) => ICmpPred::Sgt,
+            ("simd_gt", false) => ICmpPred::Ugt,
+            ("simd_ge", true) => ICmpPred::Sge,
+            ("simd_ge", false) => ICmpPred::Uge,
+            _ => unreachable!(),
+        };
+        (Opcode::ICmp, pred as u16)
+    };
+
     if let (Some(in_vty), Some(out_vty)) = (in_shape.native_vec_ty(), out_shape.native_vec_ty())
         && in_vty.vec_mask_type() == Some(out_vty)
     {
         let a = bx.ensure_scalar(lhs, in_vty);
         let b = bx.ensure_scalar(rhs, in_vty);
-        let v = if in_shape.elem_is_float {
-            let pred = match name {
-                "simd_eq" => FCmpPred::Oeq,
-                "simd_ne" => FCmpPred::Une,
-                "simd_lt" => FCmpPred::Olt,
-                "simd_le" => FCmpPred::Ole,
-                "simd_gt" => FCmpPred::Ogt,
-                "simd_ge" => FCmpPred::Oge,
-                _ => unreachable!(),
-            };
-            bx.emit_inst(
-                Opcode::FCmp,
-                out_vty,
-                &[a.raw(), b.raw()],
-                pred as u16,
-                InstFlags::NONE,
-            )
-        } else {
-            let pred = match (name, in_shape.elem_signed) {
-                ("simd_eq", _) => ICmpPred::Eq,
-                ("simd_ne", _) => ICmpPred::Ne,
-                ("simd_lt", true) => ICmpPred::Slt,
-                ("simd_lt", false) => ICmpPred::Ult,
-                ("simd_le", true) => ICmpPred::Sle,
-                ("simd_le", false) => ICmpPred::Ule,
-                ("simd_gt", true) => ICmpPred::Sgt,
-                ("simd_gt", false) => ICmpPred::Ugt,
-                ("simd_ge", true) => ICmpPred::Sge,
-                ("simd_ge", false) => ICmpPred::Uge,
-                _ => unreachable!(),
-            };
-            bx.emit_inst(
-                Opcode::ICmp,
-                out_vty,
-                &[a.raw(), b.raw()],
-                pred as u16,
-                InstFlags::NONE,
-            )
-        };
+        let v = bx.emit_inst(op, out_vty, &[a.raw(), b.raw()], pred, InstFlags::NONE);
         return bx.ssa(v, out_vty);
+    }
+
+    // Integer comparisons are lane independent. Only the low half of the
+    // NEON mask is observable, including when the high lanes compare equal.
+    if bx.cx().target.arch == wz_target::Arch::AArch64
+        && !in_shape.elem_is_ptr
+        && in_shape.elem_ir == out_shape.elem_ir
+        && let Some((_, _, vty)) = aarch64_vec64_shape_info(in_shape)
+    {
+        let a = pack_aarch64_vec64_to_v128(bx, lhs, in_shape, vty);
+        let b = pack_aarch64_vec64_to_v128(bx, rhs, in_shape, vty);
+        let mask = bx.emit_inst(op, vty, &[a.raw(), b.raw()], pred, InstFlags::NONE);
+        return wrap_v128_low64(bx, mask, out_shape.wz_ty);
     }
 
     let la = unpack_lanes(bx, lhs, in_shape);
     let lb = unpack_lanes(bx, rhs, in_shape);
     let mut out = Vec::with_capacity(la.len());
     for (a, b) in la.into_iter().zip(lb) {
-        let cond = if in_shape.elem_is_float {
-            let pred = match name {
-                "simd_eq" => FCmpPred::Oeq,
-                "simd_ne" => FCmpPred::Une,
-                "simd_lt" => FCmpPred::Olt,
-                "simd_le" => FCmpPred::Ole,
-                "simd_gt" => FCmpPred::Ogt,
-                "simd_ge" => FCmpPred::Oge,
-                _ => unreachable!(),
-            };
-            bx.emit_inst(
-                Opcode::FCmp,
-                TypeId::I1,
-                &[a.raw(), b.raw()],
-                pred as u16,
-                InstFlags::NONE,
-            )
-        } else {
-            let pred = match (name, in_shape.elem_signed) {
-                ("simd_eq", _) => ICmpPred::Eq,
-                ("simd_ne", _) => ICmpPred::Ne,
-                ("simd_lt", true) => ICmpPred::Slt,
-                ("simd_lt", false) => ICmpPred::Ult,
-                ("simd_le", true) => ICmpPred::Sle,
-                ("simd_le", false) => ICmpPred::Ule,
-                ("simd_gt", true) => ICmpPred::Sgt,
-                ("simd_gt", false) => ICmpPred::Ugt,
-                ("simd_ge", true) => ICmpPred::Sge,
-                ("simd_ge", false) => ICmpPred::Uge,
-                _ => unreachable!(),
-            };
-            bx.emit_inst(
-                Opcode::ICmp,
-                TypeId::I1,
-                &[a.raw(), b.raw()],
-                pred as u16,
-                InstFlags::NONE,
-            )
-        };
+        let cond = bx.emit_inst(op, TypeId::I1, &[a.raw(), b.raw()], pred, InstFlags::NONE);
         out.push(bool_to_mask_lane(bx, cond, out_shape.elem_ir));
     }
     pack_lanes(bx, &out, out_shape)

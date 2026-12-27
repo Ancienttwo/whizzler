@@ -25,6 +25,12 @@ use std::path::Path;
 use std::process::Command;
 
 use object::macho;
+
+mod inputs;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod unwind;
+pub use inputs::{has_driver_unwind_record, patch_driver_delta};
+use inputs::collect_needed_symbols;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::PatchError;
@@ -151,6 +157,9 @@ struct TextSlot {
     vmaddr: u64,
     fileoff: usize,
     slot_size: usize,
+    /// Only the prepared index verifies that a text address has no aliases.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    indexed_unique: bool,
 }
 
 struct ExeInfo {
@@ -384,17 +393,18 @@ fn lookup_needed_via_symbol_index(
                 let flags = u32::from_le_bytes(entries[o + 24..o + 28].try_into().unwrap());
                 if let Ok(name_str) = std::str::from_utf8(sym_bytes) {
                     let name = name_str.to_string();
-                    sym_addrs.insert(name.clone(), n_value);
+                    let distinct = sym_addrs.insert(name.clone(), n_value).is_none();
+                    if !distinct && let Some(slot) = text_slots.get_mut(&name) {
+                        slot.indexed_unique = false;
+                    }
                     if (flags & SYMIDX_FLAG_IN_TEXT) != 0 && slot_size > 0 {
-                        let fileoff = text_offset as usize + (n_value - text_addr) as usize;
-                        text_slots.insert(
-                            name,
-                            TextSlot {
-                                vmaddr: n_value,
-                                fileoff,
-                                slot_size,
-                            },
-                        );
+                        let Some(slot) = TextSlot::indexed(text_addr, text_offset, n_value,
+                            slot_size, distinct && flags == SYMIDX_FLAG_IN_TEXT, buf.len()) else {
+                            sym_addrs.clear();
+                            text_slots.clear();
+                            return false;
+                        };
+                        text_slots.insert(name, slot);
                     }
                 }
             }
@@ -689,6 +699,7 @@ fn parse_executable_needed(
                             vmaddr: addr,
                             fileoff,
                             slot_size,
+                            indexed_unique: false,
                         },
                     );
                 }
@@ -746,6 +757,7 @@ fn parse_executable_needed(
                         vmaddr: addr,
                         fileoff,
                         slot_size,
+                        indexed_unique: false,
                     },
                 );
             }
@@ -886,6 +898,7 @@ struct ObjConstDataSect {
 }
 
 struct ParsedObject {
+    unwind: Option<unwind::Record>,
     funcs: Vec<ObjFunc>,
     rodata_sects: Vec<ObjRodataSect>,
     const_data_sects: Vec<ObjConstDataSect>,
@@ -913,7 +926,7 @@ fn is_ignorable_section(segname: &str, sectname: &str) -> bool {
         || sectname == "__cg_profile"
 }
 
-fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
+fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObject, String> {
     if buf.len() < 32 {
         return Err("object file too small".into());
     }
@@ -992,6 +1005,9 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
         });
     }
 
+    let unwind = driver_root
+        .map(|root| unwind::Record::parse(buf, root).ok_or("unsupported Rust unwind record"))
+        .transpose()?;
     let mut text_sect_idx: Option<usize> = None;
     let mut rodata_sects = Vec::new();
     let mut const_data_indices: Vec<usize> = Vec::new();
@@ -1014,8 +1030,10 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
             if *size > 0 {
                 const_data_indices.push(idx);
             }
-        } else if is_ignorable_section(seg, sect) {
-            // Debug/unwind metadata: ignored for dev patching.
+        } else if is_ignorable_section(seg, sect)
+            || (seg == "__TEXT" && sect == "__gcc_except_tab" && unwind.is_some())
+        {
+            // The driver root's compact record was validated above.
         } else if *size > 0 {
             return Err(format!(
                 "unsupported non-empty section {seg},{sect} ({size} bytes)"
@@ -1025,6 +1043,7 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
 
     let Some(text_idx) = text_sect_idx else {
         return Ok(ParsedObject {
+            unwind,
             funcs: Vec::new(),
             rodata_sects,
             const_data_sects: Vec::new(),
@@ -1288,7 +1307,11 @@ fn parse_object_file(buf: &[u8]) -> Result<ParsedObject, String> {
         });
     }
 
+    if let Some(record) = &unwind {
+        record.select_root(&mut funcs)?;
+    }
     Ok(ParsedObject {
+        unwind,
         funcs,
         rodata_sects,
         const_data_sects,
@@ -1495,11 +1518,7 @@ fn apply_arm64_relocs(
                 }
                 let mut imm26 = delta >> 2;
                 if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-                    if let Some(pool) = branch_islands.as_deref_mut() {
-                        eff_target = pool.get_or_alloc(target)?;
-                        delta = (eff_target as i128) - (pc as i128);
-                        imm26 = delta >> 2;
-                    } else if let Some((exe_bytes, slot_fileoff)) = existing_in_place
+                    if let Some((exe_bytes, slot_fileoff)) = existing_in_place
                         && let Ok(existing_insn) = read_le_u32(exe_bytes, slot_fileoff + r.offset)
                         && (existing_insn & 0xFC00_0000) == (insn & 0xFC00_0000)
                     {
@@ -1511,6 +1530,13 @@ fn apply_arm64_relocs(
                         {
                             imm26 = existing_imm26;
                         }
+                    }
+                    if !(-(1 << 25)..(1 << 25)).contains(&imm26)
+                        && let Some(pool) = branch_islands.as_deref_mut()
+                    {
+                        eff_target = pool.get_or_alloc(target)?;
+                        delta = (eff_target as i128) - (pc as i128);
+                        imm26 = delta >> 2;
                     }
                     if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
                         return Err(format!("BRANCH26 target out of ±128 MiB range ({delta})"));
@@ -2205,49 +2231,6 @@ impl Drop for MmapRo {
     }
 }
 
-fn collect_needed_symbols<'a>(
-    parsed_objs: &'a [ParsedObject],
-    required_roots: &'a [&'a str],
-    owned_alt: &'a [String],
-) -> FxHashSet<&'a [u8]> {
-    let mut set: FxHashSet<&'a [u8]> = FxHashSet::default();
-    for obj in parsed_objs {
-        for f in &obj.funcs {
-            set.insert(f.name.as_bytes());
-            for r in &f.relocs {
-                match &r.target {
-                    ObjRelocTarget::Symbol(s) | ObjRelocTarget::LocalText(s) => {
-                        set.insert(s.as_bytes());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for csect in &obj.const_data_sects {
-            for dr in &csect.relocs {
-                match &dr.target {
-                    ObjRelocTarget::Symbol(s) | ObjRelocTarget::LocalText(s) => {
-                        set.insert(s.as_bytes());
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    for &r in required_roots {
-        if !r.is_empty() {
-            set.insert(r.as_bytes());
-            if let Some(stripped) = r.strip_prefix('_') {
-                set.insert(stripped.as_bytes());
-            }
-        }
-    }
-    for alt in owned_alt {
-        set.insert(alt.as_bytes());
-    }
-    set
-}
-
 fn prepared_stamp_path(dst_prepared: &Path) -> std::path::PathBuf {
     dst_prepared.with_extension("prepared.src")
 }
@@ -2628,6 +2611,11 @@ fn try_patch_mmap_in_place(
 
     for (obj_idx, obj) in parsed_objs.iter().enumerate() {
         for (func_idx, func) in obj.funcs.iter().enumerate() {
+            if let Some(record) = &obj.unwind
+                && record.verify(mmap.as_slice(), &exe, obj, func).is_none()
+            {
+                return Ok(Some(PatchOutcome::Fallback("changed or unverified Rust unwind record".into())));
+            }
             let Some(slot) = exe.text_slots.get(&func.name) else {
                 placed.push(PendingPlaced {
                     obj_idx,
@@ -2717,16 +2705,9 @@ fn try_patch_mmap_in_place(
         let mut code_cursor = 0usize;
         let mut rodata_offsets: Vec<FxHashMap<usize, usize>> =
             vec![FxHashMap::default(); parsed_objs.len()];
-        let mut needed_rodata: Vec<bool> = vec![false; parsed_objs.len()];
-        let mut needed_const_data: Vec<bool> = vec![false; parsed_objs.len()];
-        for t in &placed {
-            if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_rodata {
-                needed_rodata[t.obj_idx] = true;
-            }
-            if parsed_objs[t.obj_idx].funcs[t.func_idx].uses_local_const_data {
-                needed_const_data[t.obj_idx] = true;
-            }
-        }
+        let (needed_rodata, needed_const_data) = inputs::required_data(
+            parsed_objs, placed.iter().map(|t| (t.obj_idx, t.func_idx)),
+        );
         let any_const_data = needed_const_data.iter().any(|&n| n);
         for (obj_idx, needed) in needed_rodata.iter().enumerate() {
             if *needed {
@@ -2741,7 +2722,9 @@ fn try_patch_mmap_in_place(
         for t in &placed {
             code_cursor = align_up(code_cursor as u64, 4) as usize;
             func_offsets.push(code_cursor);
-            code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
+            if parsed_objs[t.obj_idx].unwind.is_none() {
+                code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
+            }
         }
         let max_branch_islands: usize = placed
             .iter()
@@ -2947,7 +2930,10 @@ fn try_patch_mmap_in_place(
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             let rel_off = func_offsets[idx];
-            let new_vmaddr = seg_vmaddr + rel_off as u64;
+            // A root with verified unwind metadata must keep its original PC range.
+            // Only its constants go in the reserved segments.
+            let fixed = t.trampoline_from.filter(|_| parsed_objs[t.obj_idx].unwind.is_some());
+            let new_vmaddr = fixed.map_or(seg_vmaddr + rel_off as u64, |(addr, _, _)| addr);
             let mut relocated = func.code.clone();
             if let Err(reason) = apply_arm64_relocs(
                 &mut relocated,
@@ -2958,12 +2944,16 @@ fn try_patch_mmap_in_place(
                 &const_data_addrs[t.obj_idx],
                 &new_func_addrs,
                 Some(&mut island_pool),
-                None,
+                fixed.map(|(_, fileoff, _)| (mmap.as_slice(), fileoff)),
             ) {
                 return Ok(Some(PatchOutcome::Fallback(format!(
                     "{}: {reason}",
                     func.name
                 ))));
+            }
+            if let Some((_, fileoff, _)) = fixed {
+                in_place_patches.push(PendingInPlace { fileoff, bytes: relocated });
+                continue;
             }
             island_pool.binary[rel_off..rel_off + relocated.len()].copy_from_slice(&relocated);
             if let Some((old_vmaddr, old_fileoff, old_slot_size)) = t.trampoline_from {
@@ -3117,32 +3107,21 @@ pub fn patch_macho_arm64_with_roots_and_symbol_index(
     symidx_path: Option<&Path>,
     mutate_directly: bool,
 ) -> Result<PatchOutcome, PatchError> {
-    if changed_objects.is_empty() {
-        return Ok(PatchOutcome::Fallback("no changed object files".into()));
-    }
+    patch_inner(binary_path, changed_objects, required_roots, symidx_path, mutate_directly, None)
+}
 
-    let mut parsed_objs = Vec::with_capacity(changed_objects.len());
-    for obj_path in changed_objects {
-        let obj_bytes = match std::fs::read(obj_path) {
-            Ok(b) => b,
-            Err(e) => {
-                return Ok(PatchOutcome::Fallback(format!(
-                    "read {}: {e}",
-                    obj_path.display()
-                )));
-            }
-        };
-        match parse_object_file(&obj_bytes) {
-            Ok(p) => parsed_objs.push(p),
-            Err(reason) => {
-                return Ok(PatchOutcome::Fallback(format!(
-                    "{}: {reason}",
-                    obj_path.display()
-                )));
-            }
-        }
-    }
-
+fn patch_inner(
+    binary_path: &Path,
+    changed_objects: &[&Path],
+    required_roots: &[&str],
+    symidx_path: Option<&Path>,
+    mutate_directly: bool,
+    driver: Option<inputs::Driver<'_>>,
+) -> Result<PatchOutcome, PatchError> {
+    let parsed_objs = match inputs::read_objects(changed_objects, driver) {
+        Ok(objects) => objects,
+        Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+    };
     let alt_roots: Vec<String> = required_roots
         .iter()
         .filter(|r| !r.is_empty() && !r.starts_with('_'))
@@ -3163,6 +3142,10 @@ pub fn patch_macho_arm64_with_roots_and_symbol_index(
     }
     #[cfg(not(unix))]
     let _ = mutate_directly;
+
+    if parsed_objs.iter().any(|obj| obj.unwind.is_some()) {
+        return Ok(PatchOutcome::Fallback("unwind reuse requires a prepared in-place patch".into()));
+    }
 
     let mut binary = std::fs::read(binary_path)
         .map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
@@ -3288,18 +3271,9 @@ pub fn patch_macho_arm64_with_roots_and_symbol_index(
             vec![FxHashMap::default(); parsed_objs.len()];
         let mut const_data_offsets: Vec<FxHashMap<usize, usize>> =
             vec![FxHashMap::default(); parsed_objs.len()];
-        let mut needed_rodata: Vec<bool> = vec![false; parsed_objs.len()];
-        let mut needed_const_data: Vec<bool> = vec![false; parsed_objs.len()];
-        for t in &placed {
-            let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
-            if func.uses_local_rodata {
-                needed_rodata[t.obj_idx] = true;
-            }
-            if func.uses_local_const_data {
-                needed_const_data[t.obj_idx] = true;
-                needed_rodata[t.obj_idx] = true;
-            }
-        }
+        let (needed_rodata, needed_const_data) = inputs::required_data(
+            &parsed_objs, placed.iter().map(|t| (t.obj_idx, t.func_idx)),
+        );
         for (obj_idx, needed) in needed_rodata.iter().enumerate() {
             if *needed {
                 for rsect in &parsed_objs[obj_idx].rodata_sects {
@@ -3833,6 +3807,25 @@ mod tests {
                     .arg(&bin),
             );
             assert_eq!(run_ok(&mut Command::new(&bin)).trim(), "orig-a|orig-b");
+
+            // Exercise the prepared path with *only* indirect references to string data.
+            let prep = dir.join("app.prepared");
+            assert!(prepare_patchable_base(&bin, &prep).unwrap());
+            let len = std::fs::metadata(&prep).unwrap().len();
+            std::fs::write(
+                &helper_c,
+                "static const char* const TABLE[2] = { \"indirect-alpha\", \"indirect-beta\" };\n\
+                 const char* lookup(int idx) { return TABLE[idx & 1]; }\n",
+            ).unwrap();
+            run_ok(Command::new("cc").args(["-O0", minos, "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
+            let obj = parse_object_file(&std::fs::read(&helper_o).unwrap(), None).unwrap();
+            assert!(obj.funcs.iter().all(|f| !f.uses_local_rodata));
+            assert!(obj.funcs.iter().any(|f| f.uses_local_const_data));
+            let outcome = patch_macho_arm64_with_roots(&prep, &[&helper_o], &["lookup"]).unwrap();
+            assert!(matches!(outcome, PatchOutcome::Patched(_)), "{tag}: {outcome:?}");
+            assert_eq!(std::fs::metadata(&prep).unwrap().len(), len);
+            run_ok(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&prep));
+            assert_eq!(run_ok(&mut Command::new(&prep)).trim(), "indirect-alpha|indirect-beta");
 
             std::fs::write(
                 &helper_c,

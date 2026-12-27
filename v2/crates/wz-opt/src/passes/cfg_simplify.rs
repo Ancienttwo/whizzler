@@ -2,6 +2,7 @@
 //! tiny pure diamond-to-`Select` conversion, and safe correlated jump threading
 //! (`06-wz-opt.md` §3.6).
 
+mod single_trip;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     Block, BlockId, CallTarget, ConstData, EhAux, Function, ICmpPred, Inst, InstFlags, InstId,
@@ -281,12 +282,13 @@ impl FunctionPass for CfgSimplifyPass {
                         cfg_dirty = true;
                         cfg_shape_changed = true;
                         flags_dirty = true;
-                        // Re-prune newly orphaned merged blocks and fold chains before heavier passes.
                         round_changed = true;
                         continue;
                     }
 
-                    if collapse_empty_self_loop_latches(func, &mut shared_cfg, &mut dirty_bw) {
+                    if collapse_empty_self_loop_latches(func, &mut shared_cfg, &mut dirty_bw)
+                        || (flags.has_phi && flags.has_ult_branch && single_trip::fold(func, &mut shared_cfg, &mut dirty_bw))
+                    {
                         shared_cfg = None;
                         shared_dom = None;
                         shared_val_uses.invalidate();
@@ -2337,7 +2339,6 @@ fn simplify_trivial_phis(
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
 ) -> bool {
-    // Fast pre-scan: skip CfgInfo + DomTree completely when no block 1..len starts with a Phi.
     let has_any_phi = (1..func.blocks.len()).any(|bi| {
         let first = func.blocks[bi].first_inst;
         first.is_valid() && func.insts[first.index()].op == Opcode::Phi
@@ -2649,7 +2650,6 @@ fn collapse_empty_self_loop_latches(
     dirty_bw: &mut FxHashSet<BlockId>,
 ) -> bool {
     let num_blocks = func.blocks.len();
-    // Fast pre-check: requires at least one empty single-instruction Jump block in 1..len.
     let has_empty_jump = (1..num_blocks).any(|bi| {
         let first = func.blocks[bi].first_inst;
         let last = func.blocks[bi].last_inst;

@@ -1,0 +1,652 @@
+//! Prove nonnegative ranges for arithmetic derived from increasing loop
+//! counters. Signed division and remainder by a positive power of two
+//! can then use a logical shift and a mask, respectively.
+use super::*;
+
+#[path = "index_ranges/descending.rs"]
+mod descending;
+
+#[path = "sparse_scan.rs"]
+pub(super) mod sparse_scan;
+
+#[derive(Clone, Copy)]
+pub(super) struct Interval {
+    pub(super) lo: i128,
+    pub(super) hi: i128,
+}
+
+fn operands(f: &Function, v: ValueId, op: Opcode) -> Option<(ValueId, ValueId)> {
+    let m = f.value_meta(v)?;
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let i = &f.insts[m.def as usize];
+    if i.op != op || i.flags != InstFlags::NONE {
+        return None;
+    }
+    let &[a, b] = f.inst_raw_operands(i) else {
+        return None;
+    };
+    Some((ValueId::new(a), ValueId::new(b)))
+}
+
+pub(super) fn counter(
+    f: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    lp: &crate::analysis::LoopInfo,
+) -> Option<(ValueId, Interval)> {
+    let hdr = lp.header;
+    let &[back] = lp.latches.as_slice() else {
+        return None;
+    };
+    let br = f.insts[f.blocks[hdr.index()].last_inst.index()];
+    let &[c, t, other] = f.inst_raw_operands(&br) else {
+        return None;
+    };
+    let body = BlockId::new(t);
+    if br.op != Opcode::Branch
+        || t == other
+        || body == hdr
+        || body.index() == 0
+        || cfg.preds(body) != [hdr]
+        || !dom.dominates(body, back)
+    {
+        return None;
+    }
+    let c = ValueId::new(c);
+    let (iv, end) = operands(f, c, Opcode::ICmp)?;
+    let pred = ICmpPred::from_u16(f.insts[f.value_meta(c)?.def as usize].aux)?;
+    if !matches!(pred, ICmpPred::Slt | ICmpPred::Ult) {
+        return None;
+    }
+    let (hi, width) = const_int_of(f, end)?;
+    if width > 64 || hi >= sign_bit(width) {
+        return None;
+    }
+    let meta = f.value_meta(iv)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) || f.inst_links[meta.def as usize].block != hdr {
+        return None;
+    }
+    let phi = f.insts[meta.def as usize];
+    if phi.op != Opcode::Phi || f.inst_raw_operands(&phi).len() != 4 {
+        return None;
+    }
+    let (mut lo, mut step) = (None, None);
+    for (p, v) in f.phi_incomings(&phi) {
+        if p == back {
+            step = Some(v);
+        } else {
+            lo = Some(const_int_of(f, v)?.0);
+        }
+    }
+    let lo = lo?;
+    // The exit test itself can observe the inclusive endpoint. A strict
+    // comparison dominates the only backedge, so +1 cannot overflow.
+    if lo > hi || !is_step_plus_one(f, iv, step?) {
+        return None;
+    }
+    Some((
+        iv,
+        Interval {
+            lo: lo as i128,
+            hi: hi as i128,
+        },
+    ))
+}
+
+// Both endpoints of a half-open interval remain in [start, end] when
+// each backedge replaces one of them by mid or mid + 1. The taken edge
+// also implies lo < end. This is enough to prove mid < end even when
+// the comparison driving the choice depends on an arbitrary load.
+fn bisect(
+    f: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    lp: &crate::analysis::LoopInfo,
+) -> Option<(ValueId, ValueId, Interval, BlockId)> {
+    let hdr = lp.header;
+    let &[back] = lp.latches.as_slice() else {
+        return None;
+    };
+    let br = f.insts[f.blocks[hdr.index()].last_inst.index()];
+    let &[c, t, e] = f.inst_raw_operands(&br) else {
+        return None;
+    };
+    let body = BlockId::new(t);
+    if br.op != Opcode::Branch
+        || t == e
+        || body == hdr
+        || body.index() == 0
+        || cfg.preds(body) != [hdr]
+        || !dom.dominates(body, back)
+        || cfg.preds(hdr).len() != 2
+    {
+        return None;
+    }
+    let c = ValueId::new(c);
+    let (lo, hi) = operands(f, c, Opcode::ICmp)?;
+    let pred = ICmpPred::from_u16(f.insts[f.value_meta(c)?.def as usize].aux)?;
+    if !matches!(pred, ICmpPred::Slt | ICmpPred::Ult) || lo == hi {
+        return None;
+    }
+    let parts = |v| {
+        let m = f.value_meta(v)?;
+        if m.flags.contains(ValueFlags::IS_PARAM) || f.inst_links[m.def as usize].block != hdr {
+            return None;
+        }
+        let phi = f.insts[m.def as usize];
+        if phi.op != Opcode::Phi || phi.ops_len != 4 {
+            return None;
+        }
+        let inc = f.phi_incomings(&phi);
+        let (start, w) = const_int_of(f, inc.iter().find(|x| x.0 != back)?.1)?;
+        let upd = inc.iter().find(|x| x.0 == back)?.1;
+        let u = f.value_meta(upd)?;
+        if u.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let select = f.insts[u.def as usize];
+        let &[_, a, b] = f.inst_raw_operands(&select) else {
+            return None;
+        };
+        if select.op != Opcode::Select || select.flags != InstFlags::NONE {
+            return None;
+        }
+        let next = if a == v.raw() {
+            b
+        } else if b == v.raw() {
+            a
+        } else {
+            return None;
+        };
+        Some((start, w, ValueId::new(next)))
+    };
+    let (l, width, next_lo) = parts(lo)?;
+    let (r, _, mid) = parts(hi)?;
+    // At the largest valid interval, lo+hi is bounded by 2*end-1.
+    if !(2..=64).contains(&width)
+        || l >= r
+        || r > sign_bit(width) / 2
+        || !is_step_plus_one(f, mid, next_lo)
+    {
+        return None;
+    }
+    let (sum, two) = operands(f, mid, Opcode::SDiv)?;
+    let pair = operands(f, sum, Opcode::Add)?;
+    if const_int_of(f, two)?.0 != 2 || (pair != (lo, hi) && pair != (hi, lo)) {
+        return None;
+    }
+    Some((
+        lo,
+        hi,
+        Interval {
+            lo: l as i128,
+            hi: r as i128,
+        },
+        body,
+    ))
+}
+
+// A loop that descends to zero from a known nonnegative start cannot
+// borrow or wrap. The header still sees zero on exit.
+fn countdown(
+    f: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    lp: &crate::analysis::LoopInfo,
+) -> Option<(ValueId, BlockId, ValueId, BlockId)> {
+    let hdr = lp.header;
+    let &[back] = lp.latches.as_slice() else {
+        return None;
+    };
+    let term = &f.insts[f.blocks[hdr.index()].last_inst.index()];
+    let &[c, t, e] = f.inst_raw_operands(term) else {
+        return None;
+    };
+    let body = BlockId::new(t);
+    if term.op != Opcode::Branch
+        || t == e
+        || t == 0
+        || hdr == body
+        || cfg.preds(body) != [hdr]
+        || !dom.dominates(body, back)
+    {
+        return None;
+    }
+    let cond = ValueId::new(c);
+    let (iv, zero) = operands(f, cond, Opcode::ICmp)?;
+    if f.insts[f.value_meta(cond)?.def as usize].aux != ICmpPred::Sgt as u16
+        || !matches!(const_int_of(f, zero), Some((0, 32 | 64)))
+    {
+        return None;
+    }
+    let m = f.value_meta(iv)?;
+    if m.flags.contains(ValueFlags::IS_PARAM) || f.inst_links[m.def as usize].block != hdr {
+        return None;
+    }
+    let phi = &f.insts[m.def as usize];
+    if phi.op != Opcode::Phi || phi.ops_len != 4 {
+        return None;
+    }
+    let inc = f.phi_incomings(phi);
+    let step = inc.iter().find(|i| i.0 == back)?.1;
+    let (pre, start) = *inc.iter().find(|i| i.0 != back)?;
+    let (a, b) = operands(f, step, Opcode::Sub)?;
+    if a != iv || !matches!(const_int_of(f, b), Some((1, _))) {
+        return None;
+    }
+    Some((iv, body, start, pre))
+}
+
+struct Ranges<'a> {
+    f: &'a Function,
+    dom: &'a DomTree,
+    counters: FxHashMap<ValueId, (Interval, BlockId, bool)>,
+    cache: FxHashMap<ValueId, Option<Interval>>,
+}
+
+impl Ranges<'_> {
+    fn get(&mut self, v: ValueId, depth: u8, use_bb: BlockId) -> Option<Interval> {
+        // At a use dominated by the strict test's taken edge the counter
+        // excludes the terminating value. Never cache this as a global fact.
+        if let Some(&(mut r, body, down)) = self.counters.get(&v) {
+            if r.hi > r.lo && self.dom.dominates(body, use_bb) {
+                if down {
+                    r.lo += 1;
+                } else {
+                    r.hi -= 1;
+                }
+            }
+            return Some(r);
+        }
+        if let Some(&cached) = self.cache.get(&v) {
+            return cached;
+        }
+        if depth == 0 {
+            return None;
+        }
+        let r = self.infer(v, depth - 1);
+        self.cache.insert(v, r);
+        r
+    }
+
+    fn infer(&mut self, v: ValueId, depth: u8) -> Option<Interval> {
+        let f = self.f;
+        let m = f.value_meta(v)?;
+        let width = m.ty.int_bits()?;
+        if width > 64 {
+            return None;
+        }
+        let max = sign_bit(width) as i128;
+        if let Some((c, _)) = const_int_of(f, v) {
+            let c = crate::passes::util::sign_extend_bits(c, width);
+            return Some(Interval { lo: c, hi: c });
+        }
+        if m.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let inst = &f.insts[m.def as usize];
+        let bb = f.inst_links[m.def as usize].block;
+        if !matches!(
+            inst.op,
+            Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::SDiv
+                | Opcode::SRem
+                | Opcode::Shl
+                | Opcode::And
+        ) {
+            return None;
+        }
+        let (lhs, rhs) = operands(f, v, inst.op)?;
+        // For a positive constant divisor the remainder always lies
+        // in [1-d,d-1], even for an otherwise unknown signed dividend.
+        // The quotient-times-divisor form cannot overflow in this case.
+        let rem = if inst.op == Opcode::SRem {
+            Some(rhs)
+        } else if inst.op == Opcode::Sub
+            && let Some((q, k)) = operands(f, rhs, Opcode::Mul)
+            && operands(f, q, Opcode::SDiv) == Some((lhs, k))
+        {
+            Some(k)
+        } else {
+            None
+        };
+        if let Some(k) = rem {
+            let d = const_int_of(f, k)?.0 as i128;
+            if d <= 0 || d >= max {
+                return None;
+            }
+            let a = self.get(lhs, depth, bb);
+            return Some(Interval {
+                lo: if a.is_some_and(|x| x.lo >= 0) {
+                    0
+                } else {
+                    1 - d
+                },
+                hi: d - 1,
+            });
+        }
+        if inst.op == Opcode::And
+            && let Some((k, _)) = const_int_of(f, rhs)
+            && k < max as u128
+        {
+            return Some(Interval {
+                lo: 0,
+                hi: k as i128,
+            });
+        }
+        let x = self.get(lhs, depth, bb)?;
+        let y = self.get(rhs, depth, bb)?;
+        // At most 64-bit inputs, so every endpoint fits in i128.
+        let (lo, hi) = match inst.op {
+            Opcode::Shl if x.lo >= 0 && y.lo == y.hi && (0..i128::from(width)).contains(&y.lo) => {
+                (x.lo << y.lo, x.hi << y.lo)
+            }
+            Opcode::Add => (x.lo + y.lo, x.hi + y.hi),
+            Opcode::Sub => (x.lo - y.hi, x.hi - y.lo),
+            Opcode::Mul if x.lo >= 0 && y.lo >= 0 => (x.lo * y.lo, x.hi * y.hi),
+            Opcode::SDiv if y.lo == y.hi && y.lo > 0 => (x.lo / y.lo, x.hi / y.lo),
+            _ => return None,
+        };
+        (lo >= -max && hi < max).then_some(Interval { lo, hi })
+    }
+}
+
+pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &LoopForest) -> bool {
+    let descending_changed = descending::simplify(f, cfg, dom, loops);
+    let mut bounds = Vec::new();
+    let mut candidates = vec![];
+    for &bb in cfg.rpo() {
+        for id in f.block_insts(bb) {
+            let inst = &f.insts[id.index()];
+            if inst.op == Opcode::ICmp
+                && inst.aux == ICmpPred::Ult as u16
+                && let Some((lhs, rhs)) = operands(f, inst.result, inst.op)
+                && let Some((limit, width)) = const_int_of(f, rhs)
+                && width <= 64
+                && limit > 0
+                && limit < sign_bit(width)
+            {
+                bounds.push((id, lhs, limit as i128, bb));
+            } else if matches!(inst.op, Opcode::SDiv | Opcode::SRem)
+                && let Some((lhs, rhs)) = operands(f, inst.result, inst.op)
+                && let Some((k, w)) = const_int_of(f, rhs)
+                && w <= 64
+                && k.is_power_of_two()
+                && k > 1
+                && k < sign_bit(w)
+            {
+                candidates.push((id, lhs, k));
+            }
+        }
+    }
+    if candidates.is_empty() && bounds.is_empty() {
+        return descending_changed;
+    }
+    let mut ranges = Ranges {
+        f,
+        dom,
+        counters: FxHashMap::default(),
+        cache: FxHashMap::default(),
+    };
+    for lp in &loops.loops {
+        if let Some((iv, range)) = counter(f, cfg, dom, lp) {
+            let br = &f.insts[f.blocks[lp.header.index()].last_inst.index()];
+            ranges
+                .counters
+                .insert(iv, (range, BlockId::new(f.inst_raw_operands(br)[1]), false));
+        } else if let Some((lo, hi, r, body)) = bisect(f, cfg, dom, lp) {
+            ranges.counters.insert(lo, (r, body, false));
+            ranges.counters.insert(hi, (r, body, true));
+        }
+    }
+    for lp in &loops.loops {
+        if let Some((iv, body, start, pred)) = countdown(f, cfg, dom, lp)
+            && let Some(init) = ranges.get(start, 12, pred)
+            && init.lo >= 0
+        {
+            ranges
+                .counters
+                .insert(iv, (Interval { lo: 0, hi: init.hi }, body, true));
+        }
+    }
+    let proven: Vec<_> = bounds
+        .into_iter()
+        .filter_map(|(id, v, n, bb)| {
+            ranges
+                .get(v, 12, bb)
+                .is_some_and(|r| r.lo >= 0 && r.hi < n)
+                .then_some(id)
+        })
+        .collect();
+    // Signed remainder needs truncation toward zero for negative inputs.
+    // When a quotient is also needed in this block, compute it once.
+    let mut quotients = FxHashMap::default();
+    for (order, &(id, lhs, k)) in candidates.iter().enumerate() {
+        if f.insts[id.index()].op == Opcode::SDiv {
+            quotients
+                .entry((f.inst_links[id.index()].block, lhs, k))
+                .or_insert((order, id));
+        }
+    }
+    let mut rewrites = Vec::new();
+    for (order, (id, lhs, k)) in candidates.into_iter().enumerate() {
+        if ranges
+            .get(lhs, 12, f.inst_links[id.index()].block)
+            .is_some_and(|r| r.lo >= 0)
+        {
+            rewrites.push((id, lhs, k, None));
+        } else if f.insts[id.index()].op == Opcode::SRem {
+            let key = (f.inst_links[id.index()].block, lhs, k);
+            if let Some((div_order, div)) = quotients.get_mut(&key) {
+                let before = order < *div_order;
+                if before {
+                    *div_order = order;
+                }
+                rewrites.push((id, lhs, k, Some((*div, before))));
+            }
+        }
+    }
+    for &id in &proven {
+        let i = &mut f.insts[id.index()];
+        i.op = Opcode::ConstInt;
+        i.ops_start = f.aux_consts.len() as u32;
+        i.aux = 0;
+        i.ops_len = 0;
+        f.aux_consts.push(wz_ir::ConstData::Int(1));
+        f.values[i.result.index()].flags = ValueFlags::CONST;
+    }
+    for &(id, lhs, k, shared) in &rewrites {
+        let ty = f.value_type(lhs).unwrap();
+        let (op, rhs) = if let Some((div, move_earlier)) = shared {
+            let mut quotient = f.insts[div.index()];
+            let q = quotient.result;
+            if move_earlier {
+                // Positive constant divisors >1 cannot trap. Use the
+                // remainder's operands, which already dominate this site.
+                let args = f.inst_raw_operands(&f.insts[id.index()]).to_vec();
+                (quotient.ops_start, quotient.ops_len) = f.push_operands(&args);
+                f.unlink_inst(div);
+                let new = f.insert_inst_before(id, quotient);
+                f.values[q.index()].def = new.raw();
+            }
+            let shift = insert_const_int_before(f, id, ty, u128::from(k.trailing_zeros()));
+            (Opcode::Sub, insert(f, id, Opcode::Shl, ty, q, shift))
+        } else if f.insts[id.index()].op == Opcode::SDiv {
+            (
+                Opcode::LShr,
+                insert_const_int_before(f, id, ty, u128::from(k.trailing_zeros())),
+            )
+        } else {
+            (Opcode::And, insert_const_int_before(f, id, ty, k - 1))
+        };
+        let (ops_start, ops_len) = f.push_operands(&[lhs.raw(), rhs.raw()]);
+        let inst = &mut f.insts[id.index()];
+        inst.op = op;
+        inst.ops_start = ops_start;
+        inst.ops_len = ops_len;
+    }
+    descending_changed || !rewrites.is_empty() || !proven.is_empty()
+}
+
+fn insert(
+    f: &mut Function,
+    before: InstId,
+    op: Opcode,
+    ty: TypeId,
+    x: ValueId,
+    y: ValueId,
+) -> ValueId {
+    let result = f.alloc_value(f.insts.len() as u32, ty, ValueFlags::NONE);
+    let (ops_start, ops_len) = f.push_operands(&[x.raw(), y.raw()]);
+    f.insert_inst_before(
+        before,
+        Inst {
+            op,
+            flags: InstFlags::NONE,
+            aux: 0,
+            result,
+            ops_start,
+            ops_len,
+        },
+    );
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuzz::diff_check_pass;
+    use wz_ir::{CallingConv, InterpConfig, ModuleBuilder};
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn strict_edges_narrow_a_counter_only_inside_the_body() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let i = TypeId::I64;
+        for down in [false, true] {
+            let mut mb = ModuleBuilder::new(target);
+            let id = mb.declare_function("endpoints", vec![], vec![TypeId::I1], CallingConv::Rust);
+            let mut b = mb.build_function(id);
+            let [pre, h, body, end] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(pre);
+            let zero = b.const_int(i, 0);
+            let one = b.const_int(i, 1);
+            let n = b.const_int(i, 32);
+            let bound = b.const_int(i, 64);
+            b.jump(h);
+            b.switch_to_block(h);
+            let (ix, iv) = b.phi(i, &[(pre, if down { n } else { zero })]);
+            let c = if down {
+                b.icmp(ICmpPred::Sgt, iv, zero)
+            } else {
+                b.icmp(ICmpPred::Slt, iv, n)
+            };
+            b.branch(c, body, end);
+            b.switch_to_block(body);
+            let index = if down { b.sub(iv, one) } else { iv };
+            let offset = b.binop(Opcode::Shl, InstFlags::NONE, index, one);
+            let inside = b.icmp(ICmpPred::Ult, offset, bound);
+            let next = if down { index } else { b.add(iv, one) };
+            b.add_phi_incoming(ix, body, next);
+            b.jump(h);
+            b.switch_to_block(end);
+            let index = if down { b.sub(iv, one) } else { iv };
+            let exit_check = b.icmp(ICmpPred::Ult, index, n);
+            b.ret(&[exit_check]);
+            b.finish();
+            let m = mb.finish();
+            let after = diff_check_pass(
+                &m,
+                &RangeInclusiveOptPass,
+                id,
+                &[],
+                OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(id).unwrap();
+            assert_eq!(const_int_of(f, inside), Some((1, 1)));
+            assert_ne!(const_int_of(f, exit_check), Some((1, 1)));
+        }
+    }
+
+    #[test]
+    fn bisection_midpoint_excludes_the_upper_endpoint_only_within_the_loop() {
+        use wz_ir::InterpValue;
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let i = TypeId::I64;
+        for (start, end, delta, divisor, safe) in [
+            (0, 32, 1, 2, true),
+            (13, 31, 1, 2, true),
+            (0, 1 << 62, 1, 2, true),
+            (0, (1 << 62) + 1, 1, 2, false),
+            (0, 32, 2, 2, false),
+            (0, 32, 1, 3, false),
+            (u64::MAX as u128, 32, 1, 2, false),
+        ] {
+            let mut m = ModuleBuilder::new(target);
+            let id = m.declare_function("bisect", vec![i], vec![i], CallingConv::C);
+            let mut b = m.build_function(id);
+            let [entry, h, body, back, out, fail] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let x = b.param(0);
+            let l = b.const_int(i, start);
+            let r = b.const_int(i, end);
+            let step = b.const_int(i, delta);
+            let d = b.const_int(i, divisor);
+            b.jump(h);
+            b.switch_to_block(h);
+            let (a, lo) = b.phi(i, &[(entry, l)]);
+            let (z, hi) = b.phi(i, &[(entry, r)]);
+            let test = b.icmp(ICmpPred::Slt, lo, hi);
+            b.branch(test, body, out);
+            b.switch_to_block(body);
+            let sum = b.add(lo, hi);
+            let mid = b.binop(Opcode::SDiv, InstFlags::NONE, sum, d);
+            let check = b.icmp(ICmpPred::Ult, mid, r);
+            b.branch(check, back, fail);
+            b.switch_to_block(back);
+            let advance = b.add(mid, step);
+            let cmp = b.icmp(ICmpPred::Slt, mid, x);
+            let nl = b.select(cmp, advance, lo);
+            let nh = b.select(cmp, hi, mid);
+            b.add_phi_incoming(a, back, nl);
+            b.add_phi_incoming(z, back, nh);
+            b.jump(h);
+            b.switch_to_block(fail);
+            b.ret(&[r]);
+            b.switch_to_block(out);
+            b.ret(&[lo]);
+            b.finish();
+            let module = m.finish();
+            // Malformed recurrences need not terminate. Only execute the
+            // bounded examples and check rejection structurally otherwise.
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+            let mut after = module.clone();
+            let fun = after.defined_func_mut(id).unwrap();
+            let graph = CfgInfo::compute(fun);
+            let dom = DomTree::compute(fun, &graph);
+            let loops = LoopForest::compute(fun, &graph, &dom);
+            simplify(fun, &graph, &dom, &loops);
+            assert_eq!(const_int_of(fun, check) == Some((1, 1)), safe);
+            wz_ir::verify_module(&after).unwrap();
+            if safe {
+                for key in [-1, 0, 13, 15, 31, 32, i64::MAX] {
+                    diff_check_pass(
+                        &module,
+                        &RangeInclusiveOptPass,
+                        id,
+                        &[InterpValue::i64(key)],
+                        cfg.clone(),
+                        InterpConfig::default(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+}

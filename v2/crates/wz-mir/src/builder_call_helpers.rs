@@ -55,3 +55,43 @@ pub(super) const fn int_ty_for_bits(bits: u32) -> Option<TypeId> {
         _ => None,
     }
 }
+
+impl super::WzBuilder<'_, '_> {
+    /// Broadcast a repeated scalar without a tree of per-lane shifts and ORs.
+    pub(super) fn pack_neon_splat(
+        &mut self,
+        lanes: &[WzValue],
+        elem: TypeId,
+        dst: TypeId,
+    ) -> Option<wz_ir::ValueId> {
+        if self.cx.target.arch != wz_target::Arch::AArch64 || dst != TypeId::I64 {
+            return None;
+        }
+        let vty = match (elem, lanes.len()) {
+            (TypeId::I8, 8) => TypeId::V128_I8,
+            (TypeId::I16, 4) => TypeId::V128_I16,
+            (TypeId::I32, 2) => TypeId::V128_I32,
+            _ => return None,
+        };
+        let first = lanes[0];
+        if !lanes[1..].iter().all(|&x| x == first) {
+            return None;
+        }
+        let scalar = self.ensure_scalar(first, elem);
+        let vec = self.emit_inst(Opcode::VecSplat, vty, &[scalar.raw()], 0, InstFlags::NONE);
+        let bits = self.emit_inst(
+            Opcode::Bitcast,
+            TypeId::V128_I64,
+            &[vec.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        Some(self.emit_inst(
+            Opcode::VecExtractLane,
+            dst,
+            &[bits.raw()],
+            0,
+            InstFlags::NONE,
+        ))
+    }
+}

@@ -41,7 +41,7 @@ pub(crate) fn emit_macho<'a>(
         .map_or(DEFAULT_MACHO_VERSION, pack_macho_version);
     let sdk = options
         .macho_sdk
-        .map_or(DEFAULT_MACHO_VERSION, pack_macho_version);
+        .map_or(0, pack_macho_version);
 
     let sym_hint = module.functions.len()
         + module.function_aliases.len()

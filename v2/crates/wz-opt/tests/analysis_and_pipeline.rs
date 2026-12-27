@@ -10,7 +10,7 @@ use wz_opt::analysis::{
     compute_escape_map, compute_module_effects,
 };
 use wz_opt::passes::util::operand_pool_span;
-use wz_opt::passes::{CfgSimplifyPass, DseAdcePass, SccpPass};
+use wz_opt::passes::{CfgSimplifyPass, DseAdcePass, LoopRotatePass, SccpPass};
 use wz_opt::pipeline::{FunctionAnalysisCache, FunctionPass, PreservedAnalyses};
 use wz_opt::{
     OptLevel, OptPipeline, OptPipelineConfig, TargetCostModel, allow_loop_expansion,
@@ -938,4 +938,106 @@ fn operand_pool_span_handles_empty_inline_and_u16_max_overflow_encoding() {
     let (bs, bl) = operand_pool_span(func, &big_inst);
     assert_eq!((bs, bl), (big_start as usize + 1, big_count));
     assert_eq!(&func.operand_pool[bs..bs + bl], big_words.as_slice());
+}
+
+#[test]
+fn loop_rotate_trampoline_merged_exit_preserves_semantics() {
+    // Models `while i < n && acc <= limit { acc += i; i += 1; } return acc + i;`
+    // with dedicated empty exit trampolines (`exit_hdr -> merge`, `exit_early -> merge`)
+    // and direct + Phi uses of header phis in `merge`.
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "trampoline_exit",
+        vec![TypeId::I64, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Aapcs64,
+    );
+    {
+        let mut b = mb.build_function(fid);
+        let entry = b.create_block();
+        let hdr = b.create_block();
+        let body = b.create_block();
+        let latch = b.create_block();
+        let exit_hdr = b.create_block();
+        let exit_early = b.create_block();
+        let merge = b.create_block();
+
+        b.switch_to_block(entry);
+        let (n, limit) = (b.param(0), b.param(1));
+        let zero = b.const_int(TypeId::I64, 0);
+        let one = b.const_int(TypeId::I64, 1);
+        b.jump(hdr);
+
+        b.switch_to_block(hdr);
+        let (i_phi_iid, i_phi) = b.phi(TypeId::I64, &[]);
+        let (acc_phi_iid, acc_phi) = b.phi(TypeId::I64, &[]);
+        let c_n = b.icmp(ICmpPred::Slt, i_phi, n);
+        b.branch(c_n, body, exit_hdr);
+
+        b.switch_to_block(body);
+        let c_lim = b.icmp(ICmpPred::Sle, acc_phi, limit);
+        b.branch(c_lim, latch, exit_early);
+
+        b.switch_to_block(latch);
+        let acc_next = b.binop(Opcode::Add, InstFlags::NONE, acc_phi, i_phi);
+        let i_next = b.binop(Opcode::Add, InstFlags::NONE, i_phi, one);
+        b.jump(hdr);
+
+        b.switch_to_block(exit_hdr);
+        b.jump(merge);
+
+        b.switch_to_block(exit_early);
+        b.jump(merge);
+
+        b.switch_to_block(merge);
+        // Both an existing Phi referencing `i_phi` on `[exit_hdr, i_phi]` and `[exit_early, i_phi]`
+        // and a direct use of `acc_phi` in `merge`.
+        let (_, merged_i) = b.phi(TypeId::I64, &[(exit_hdr, i_phi), (exit_early, i_phi)]);
+        let sum = b.binop(Opcode::Add, InstFlags::NONE, acc_phi, merged_i);
+        b.ret(&[sum]);
+
+        b.add_phi_incoming(i_phi_iid, entry, zero);
+        b.add_phi_incoming(i_phi_iid, latch, i_next);
+        b.add_phi_incoming(acc_phi_iid, entry, zero);
+        b.add_phi_incoming(acc_phi_iid, latch, acc_next);
+        b.finish();
+    }
+    let m = mb.finish();
+    verify_module(&m).expect("initial IR must verify");
+
+    let i64v = |v: i64| InterpValue::Int { bits: v as u64 as u128, width: 64 };
+    let cases = [
+        vec![i64v(0), i64v(10)],
+        vec![i64v(5), i64v(100)],
+        vec![i64v(20), i64v(5)],
+        vec![i64v(1), i64v(-1)],
+    ];
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    let mut rotated = None;
+    for args in &cases {
+        let after = diff_check_pass(
+            &m,
+            &LoopRotatePass,
+            fid,
+            args,
+            cfg.clone(),
+            InterpConfig::default(),
+        )
+        .expect("LoopRotatePass must preserve trampoline-merged exit semantics");
+        rotated = Some(after);
+    }
+    let rotated = rotated.unwrap();
+    verify_module(&rotated).expect("rotated IR must verify");
+    let func = rotated.defined_func(fid).unwrap();
+    let cfg_info = CfgInfo::compute(func);
+    let dom = DomTree::compute(func, &cfg_info);
+    let loops = LoopForest::compute(func, &cfg_info, &dom);
+    assert_eq!(loops.loops.len(), 1);
+    let latch_bb = loops.loops[0].latches[0];
+    assert_eq!(
+        func.insts[func.blocks[latch_bb.index()].last_inst.index()].op,
+        Opcode::Branch,
+        "rotated loop latch must be bottom-tested Branch"
+    );
 }

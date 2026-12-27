@@ -1,5 +1,9 @@
 //! Pass manager (`OptPipeline`), target cost model, [`PreservedAnalyses`],
 //! [`AnalysisCache`], and centralized `-Os`/`-Oz` expansion oracle.
+#[path = "fp_loops.rs"]
+mod fp_loops;
+#[path = "allocation_region.rs"]
+mod allocation_region;
 
 use std::cmp::Reverse;
 use std::fmt;
@@ -1053,6 +1057,7 @@ impl OptPipeline {
             ],
         );
         if level == OptLevel::Aggressive {
+            pipe.add_module_pass(allocation_region::AllocationRegion);
             pipe.add_module_then_cleanup(
                 HotFastPathSplitPass,
                 vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1082,10 +1087,7 @@ impl OptPipeline {
             ],
         );
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_module_then_cleanup(
-                OnceLockCsePass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_module_then_cleanup(OnceLockCsePass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         }
         if level == OptLevel::Aggressive {
             pipe.add_module_then_cleanup(
@@ -1151,6 +1153,7 @@ impl OptPipeline {
         );
         pipe.add_function_pass(DseAdcePass);
         if level == OptLevel::Aggressive {
+            pipe.add_module_pass(allocation_region::AllocationRegion);
             pipe.add_module_then_cleanup(
                 ConstSpecializePass,
                 vec![
@@ -1199,11 +1202,12 @@ impl OptPipeline {
             ColdSlotPromotePass, DseAdcePass, FastTailDispatchPass, FillMemsetPass,
             FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
             LicmPass, LoopRotatePass, MergeColdPanicsPass, MultiversionX86Pass, NarrowCopiesPass,
-            NarrowLoopArrayPass, OnceLockCsePass, PrefixScanPass, ReassocPass, ScanUnrollPass,
-            SccpPass, SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
-            StrLenSwitchPass, SwitchBitTestPass, SwitchLutPass, TailRecPass,
-            TinyConstLoopUnrollPass,
+            NarrowLoopArrayPass, OnceLockCsePass, PrefixScanPass, RangeInclusiveOptPass, ReassocPass,
+            ScanUnrollPass, SccpPass, SimdLoopVecPass, SinkColdDefsPass, SmallConstLoopUnrollPass,
+            SroaMem2RegPass, StackColoringPass, StrLenSwitchPass, SwitchBitTestPass,
+            SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
         };
+        use crate::passes::range_inclusive::LoopBceVersionPass;
 
         if level == OptLevel::Aggressive {
             pipe.add_function_then_cleanup(
@@ -1220,10 +1224,7 @@ impl OptPipeline {
             pipe.add_function_pass(TailRecPass);
         }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_module_then_cleanup(
-                OnceLockCsePass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_module_then_cleanup(OnceLockCsePass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         }
         // Main function optimization loop + Tier C specs (loop passes check allow_loop_expansion)
         pipe.add_function_pass(ReassocPass);
@@ -1264,19 +1265,21 @@ impl OptPipeline {
         pipe.add_function_pass(ByteReductionsPass);
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(
+                RangeInclusiveOptPass,
+                vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass)],
+            );
+            pipe.add_function_then_cleanup(
                 TinyConstLoopUnrollPass,
-                vec![
-                    Box::new(CfgSimplifyPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass),
-                    Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
-                ],
+                vec![Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(SccpPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             if level == OptLevel::Aggressive {
+                pipe.add_function_then_cleanup(
+                    SmallConstLoopUnrollPass,
+                    vec![Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(SccpPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+                );
                 pipe.add_module_then_cleanup(
                     FuseProducerConsumerPass,
-                    vec![
-                        Box::new(CfgSimplifyPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass),
-                        Box::new(GvnPass), Box::new(DseAdcePass),
-                    ],
+                    vec![Box::new(CfgSimplifyPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(DseAdcePass)],
                 );
             }
             if target.arch == Arch::X86_64 {
@@ -1288,34 +1291,12 @@ impl OptPipeline {
             );
         }
         pipe.add_function_pass(ScanUnrollPass);
-        // Lower remaining unvectorized byte switches BEFORE LoopRotatePass and run
-        // LICM/InstCombine/GVN on modified functions so generated bitmasks (e.g.
-        // whitespace 0x800013) hoist out of loops even when LoopRotate does not fire.
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_function_then_cleanup(
-                SwitchBitTestPass,
-                vec![
-                    Box::new(LicmPass),
-                    Box::new(InstCombinePass),
-                    Box::new(GvnPass),
-                ],
-            );
+            pipe.add_function_then_cleanup(SwitchBitTestPass, vec![Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass)]);
+            pipe.add_function_then_cleanup(LoopBceVersionPass, vec![Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(DseAdcePass)]);
+            pipe.add_function_then_cleanup(LoopRotatePass, vec![Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass)]);
         } else {
             pipe.add_function_pass(SwitchBitTestPass);
-        }
-        // Rotate remaining unvectorized top-tested scalar loops AFTER SIMD vectorizers
-        // (PrefixScan, FillMemset, ByteReductions, ScanUnroll) so top-tested SIMD shapes
-        // stay intact while scalar loops still get bottom-tested backedges and LICM/GVN.
-        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_function_then_cleanup(
-                LoopRotatePass,
-                vec![
-                    Box::new(CfgSimplifyPass),
-                    Box::new(LicmPass),
-                    Box::new(InstCombinePass),
-                    Box::new(GvnPass),
-                ],
-            );
         }
         pipe.add_function_pass(CfgSimplifyPass);
         pipe.add_function_pass(DseAdcePass);
@@ -1357,8 +1338,16 @@ impl OptPipeline {
                 vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
         }
-        // Release size & pre-backend late passes (collapse late-nounwind Invokes before SwitchLut/ICF).
-        if matches!(level, OptLevel::Default | OptLevel::Aggressive) { pipe.add_module_pass(FastTailDispatchPass); }
+        if level == OptLevel::Aggressive && target.arch == Arch::AArch64 {
+            pipe.add_function_then_cleanup(
+                fp_loops::FpLoops,
+                vec![Box::new(LoopRotatePass), Box::new(CfgSimplifyPass), Box::new(GvnPass), Box::new(DseAdcePass)],
+            );
+        }
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_module_pass(FastTailDispatchPass);
+        }
+        // Collapse newly nounwind invokes before merging drop glue.
         pipe.add_module_pass(InvokeToCallPass);
         pipe.add_module_then_cleanup(
             SwitchLutPass,

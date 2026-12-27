@@ -296,7 +296,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(REPROBE, "off", "Always run rustc probes fresh"),
     knob(TIMINGS_LOG, "unset", "Append TSV timing rows to this file"),
     knob(KIT_REPO, "the official repository", "owner/repo that kit upgrade downloads from"),
-    knob(LIVE_DEBOUNCE, "150ms", "Wait this long after a change before live rebuilds"),
+    knob(LIVE_DEBOUNCE, "150ms", "Wait after a change before rebuilding (3ms by default for hot reload)"),
 ];
 
 #[cfg(test)]

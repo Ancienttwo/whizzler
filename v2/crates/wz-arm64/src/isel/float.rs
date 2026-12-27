@@ -41,7 +41,84 @@ pub(crate) fn fcmp_single_cond(pred: FCmpPred) -> Option<Cond> {
     })
 }
 
+/// Returns the predicate equivalent to `pred` with swapped operands (`a < b` <=> `b > a`).
+#[inline]
+pub(crate) fn swap_fcmp_pred(pred: FCmpPred) -> FCmpPred {
+    use FCmpPred::*;
+    match pred {
+        Olt => Ogt,
+        Ogt => Olt,
+        Ole => Oge,
+        Oge => Ole,
+        Ult => Ugt,
+        Ugt => Ult,
+        Ule => Uge,
+        Uge => Ule,
+        other => other,
+    }
+}
+
+/// For a normal power of two with a normal reciprocal the two exact
+/// real operations have the same result before rounding, even when it
+/// underflows or overflows. Keep subnormal constants out for FPCR.FZ.
+fn exact_reciprocal(size: FpSize, bits: u64) -> Option<u64> {
+    let (fraction, bias, sign) = match size {
+        FpSize::D => (52, 1023, 1u64 << 63),
+        FpSize::S => (23, 127, 1u64 << 31),
+        FpSize::H => return None,
+    };
+    let exponent = (bits & !sign) >> fraction;
+    if bits & ((1u64 << fraction) - 1) != 0 || !(1..2 * bias).contains(&exponent) {
+        return None;
+    }
+    Some((bits & sign) | ((2 * bias - exponent) << fraction))
+}
+
+/// Returns `true` iff `(size, bits)` is IEEE-754 `+0.0` or `-0.0` (both compare equal in `fcmp #0.0`).
+#[inline]
+pub(crate) fn is_fp_zero(size: FpSize, bits: u64) -> bool {
+    match size {
+        FpSize::H => (bits & 0x7fff) == 0,
+        FpSize::S => (bits & 0x7fff_ffff) == 0,
+        FpSize::D => (bits & 0x7fff_ffff_ffff_ffff) == 0,
+    }
+}
+
+/// Returns `true` iff `(size, bits)` is exact IEEE-754 `+2.0` (`2.0 * x == x + x` bit-for-bit).
+#[inline]
+pub(crate) fn is_fp_two(size: FpSize, bits: u64) -> bool {
+    match size {
+        FpSize::H => bits == 0x4000,
+        FpSize::S => bits == 0x4000_0000,
+        FpSize::D => bits == 0x4000_0000_0000_0000,
+    }
+}
+
 impl Lower<'_> {
+    /// Returns `(FpSize, raw_bits)` if IR value `v` is a scalar float constant (`ConstFloat`/`ConstZero`).
+    pub(crate) fn ir_const_float_bits(&self, v: ValueId) -> Option<(FpSize, u64)> {
+        let sz = fp_size(self.ty(v)).ok()?;
+        let def = self.def_inst(v)?;
+        match def.op {
+            Opcode::ConstFloat => {
+                if let Some(wz_ir::ConstData::Float(bits)) =
+                    self.f.aux_consts.get(def.ops_start as usize)
+                {
+                    let mask = match sz {
+                        FpSize::H => 0xffff,
+                        FpSize::S => 0xffff_ffff,
+                        FpSize::D => u64::MAX,
+                    };
+                    Some((sz, (*bits as u64) & mask))
+                } else {
+                    None
+                }
+            }
+            Opcode::ConstZero | Opcode::ConstUndef | Opcode::ConstPoison => Some((sz, 0)),
+            _ => None,
+        }
+    }
+
     fn fcvt_scalar(&mut self, from: FpSize, to: FpSize, rn: wz_regalloc::VReg) -> wz_regalloc::VReg {
         let d = self.new_f();
         self.real(|o| A64Inst::FpCvt {
@@ -59,18 +136,43 @@ impl Lower<'_> {
         a: ValueId,
         b: ValueId,
     ) -> Result<Cond, CodegenError> {
-        let cond = fcmp_single_cond(pred)
-            .ok_or_else(|| CodegenError::new("wz-arm64: non-single-cond fcmp".into()))?;
         let orig_size = fp_size(self.ty(a))?;
-        let mut ra = self.reg(a)?;
-        let mut rb = self.reg(b)?;
+        let b_zero = self
+            .ir_const_float_bits(b)
+            .is_some_and(|(s, bits)| is_fp_zero(s, bits));
+        let a_zero = !b_zero
+            && self
+                .ir_const_float_bits(a)
+                .is_some_and(|(s, bits)| is_fp_zero(s, bits));
+        let (eff_pred, lhs_v, cmp_zero) = if b_zero {
+            (pred, a, true)
+        } else if a_zero {
+            (swap_fcmp_pred(pred), b, true)
+        } else {
+            (pred, a, false)
+        };
+        let cond = fcmp_single_cond(eff_pred)
+            .ok_or_else(|| CodegenError::new("wz-arm64: non-single-cond fcmp".into()))?;
+        let mut ra = self.reg(lhs_v)?;
         let size = if orig_size == FpSize::H {
             ra = self.fcvt_scalar(FpSize::H, FpSize::S, ra);
-            rb = self.fcvt_scalar(FpSize::H, FpSize::S, rb);
             FpSize::S
         } else {
             orig_size
         };
+        if cmp_zero {
+            self.real(|o| A64Inst::FpCmp {
+                size,
+                signaling: false,
+                rn: o.uv(ra),
+                rm: None,
+            });
+            return Ok(cond);
+        }
+        let mut rb = self.reg(b)?;
+        if orig_size == FpSize::H {
+            rb = self.fcvt_scalar(FpSize::H, FpSize::S, rb);
+        }
         self.real(|o| A64Inst::FpCmp {
             size,
             signaling: false,
@@ -84,8 +186,50 @@ impl Lower<'_> {
             return self.lower_vec_fbinop(op, a, b, res);
         }
         let orig_size = fp_size(self.ty(a))?;
+        // IEEE-754 bit-exact strength reduction: `2.0 * x == x + x` (all values & rounding modes).
+        if op == Opcode::FMul {
+            let a_two = self
+                .ir_const_float_bits(a)
+                .is_some_and(|(s, bits)| is_fp_two(s, bits));
+            let b_two = !a_two
+                && self
+                    .ir_const_float_bits(b)
+                    .is_some_and(|(s, bits)| is_fp_two(s, bits));
+            if a_two || b_two {
+                let x = if a_two { b } else { a };
+                let mut rx = self.reg(x)?;
+                let size = if orig_size == FpSize::H {
+                    rx = self.fcvt_scalar(FpSize::H, FpSize::S, rx);
+                    FpSize::S
+                } else {
+                    orig_size
+                };
+                let d = self.new_f();
+                self.real(|o| A64Inst::FpBinary {
+                    op: FpBinOp::Fadd,
+                    size,
+                    rd: o.dv(d),
+                    rn: o.uv(rx),
+                    rm: o.uv(rx),
+                });
+                let d = if orig_size == FpSize::H {
+                    self.fcvt_scalar(FpSize::S, FpSize::H, d)
+                } else {
+                    d
+                };
+                self.set1(res, d);
+                return Ok(());
+            }
+        }
         let mut ra = self.reg(a)?;
-        let mut rb = self.reg(b)?;
+        let (op, mut rb) = if op == Opcode::FDiv
+            && let Some((size, bits)) = self.ir_const_float_bits(b)
+            && let Some(inverse) = exact_reciprocal(size, bits)
+        {
+            (Opcode::FMul, self.fconst(size, inverse))
+        } else {
+            (op, self.reg(b)?)
+        };
         if orig_size == FpSize::H && op == Opcode::FCopySign {
             let ga = self.new_g();
             let gb = self.new_g();
@@ -291,21 +435,46 @@ impl Lower<'_> {
             return self.lower_vec_fcmp(pred, a, b, res);
         }
         let orig_size = fp_size(self.ty(a))?;
-        let mut ra = self.reg(a)?;
-        let mut rb = self.reg(b)?;
+        let b_zero = self
+            .ir_const_float_bits(b)
+            .is_some_and(|(s, bits)| is_fp_zero(s, bits));
+        let a_zero = !b_zero
+            && self
+                .ir_const_float_bits(a)
+                .is_some_and(|(s, bits)| is_fp_zero(s, bits));
+        let (eff_pred, lhs_v, cmp_zero) = if b_zero {
+            (pred, a, true)
+        } else if a_zero {
+            (swap_fcmp_pred(pred), b, true)
+        } else {
+            (pred, a, false)
+        };
+        let mut ra = self.reg(lhs_v)?;
         let size = if orig_size == FpSize::H {
             ra = self.fcvt_scalar(FpSize::H, FpSize::S, ra);
-            rb = self.fcvt_scalar(FpSize::H, FpSize::S, rb);
             FpSize::S
         } else {
             orig_size
         };
-        self.real(|o| A64Inst::FpCmp {
-            size,
-            signaling: false,
-            rn: o.uv(ra),
-            rm: Some(o.uv(rb)),
-        });
+        if cmp_zero {
+            self.real(|o| A64Inst::FpCmp {
+                size,
+                signaling: false,
+                rn: o.uv(ra),
+                rm: None,
+            });
+        } else {
+            let mut rb = self.reg(b)?;
+            if orig_size == FpSize::H {
+                rb = self.fcvt_scalar(FpSize::H, FpSize::S, rb);
+            }
+            self.real(|o| A64Inst::FpCmp {
+                size,
+                signaling: false,
+                rn: o.uv(ra),
+                rm: Some(o.uv(rb)),
+            });
+        }
         // After fcmp: unordered => NZCV = 0011.
         let two = |l: &mut Self, c1: Cond, c2: Cond| {
             let x = l.cset(c1);
@@ -314,7 +483,7 @@ impl Lower<'_> {
             l.real(|o| A64Inst::logic(LogicOp::Orr, Size::W, o.dg(d), o.ug(x), o.ug(y)));
             d
         };
-        let d = match pred {
+        let d = match eff_pred {
             FCmpPred::Oeq => self.cset(Cond::Eq),
             FCmpPred::One => two(self, Cond::Mi, Cond::Gt),
             FCmpPred::Olt => self.cset(Cond::Mi),
@@ -525,6 +694,44 @@ mod tests {
     use crate::enc::{A64Inst, BitfieldOp, FpSize, Size, SymRef};
     use crate::isel::{Lowered, ModuleInfo, lower_function_with_opt};
     use crate::vcode::MKind;
+
+    #[test]
+    fn exact_divisors_require_a_normal_binary_scale_and_inverse() {
+        use super::exact_reciprocal;
+        assert_eq!(exact_reciprocal(FpSize::H, 0x4000), None);
+        for sign in [0, 1u64 << 63] {
+            for exp in 0..=2047 {
+                let bits = sign | (exp << 52);
+                let inverse = exact_reciprocal(FpSize::D, bits);
+                assert_eq!(inverse.is_some(), (1..2046).contains(&exp));
+                assert_eq!(exact_reciprocal(FpSize::D, bits | 1), None);
+                if let Some(y) = inverse {
+                    let d = f64::from_bits(bits);
+                    let r = f64::from_bits(y);
+                    assert_eq!(d * r, 1.0);
+                    for x in [0., -0., f64::from_bits(1), f64::MIN_POSITIVE, -1.125, f64::MAX, f64::INFINITY] {
+                        assert_eq!((x / d).to_bits(), (x * r).to_bits());
+                    }
+                }
+            }
+        }
+        for sign in [0, 1u32 << 31] {
+            for exp in 0..=255 {
+                let bits = sign | (exp << 23);
+                let inverse = exact_reciprocal(FpSize::S, u64::from(bits));
+                assert_eq!(inverse.is_some(), (1..254).contains(&exp));
+                assert_eq!(exact_reciprocal(FpSize::S, u64::from(bits | 1)), None);
+                if let Some(y) = inverse {
+                    let d = f32::from_bits(bits);
+                    let r = f32::from_bits(y as u32);
+                    assert_eq!(d * r, 1.0);
+                    for x in [0., -0., f32::from_bits(1), f32::MIN_POSITIVE, -1.125, f32::MAX, f32::INFINITY] {
+                        assert_eq!((x / d).to_bits(), (x * r).to_bits());
+                    }
+                }
+            }
+        }
+    }
 
     fn lower_sitofp(src: TypeId, dst: TypeId) -> Lowered {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();

@@ -14,6 +14,62 @@
 | `doc`, `rustdoc`, `fix`, `package`, `publish` | Depot and parallel frontend (`rustdoc` HTML is not cached). |
 | All other Cargo commands (`clean`, `fmt`, `tree`, `metadata`, `cargo-*`) | Passed to `cargo` unchanged. |
 
+### Switching between checks and tests
+
+With the native backend installed and bundled Cargo 1.91 or newer, ordinary
+host `check` and `clippy` commands in the dev profile keep intermediate files
+under `<target-dir>/.whizzler-check`. This costs some disk space and keeps
+build scripts and procedural macros warm when you switch to `build` or `test`.
+Cargo still tracks source, environment and compiler changes. A full
+`whizzler clean` removes both sets of files. A package-only clean can leave
+the separate check files behind.
+
+Whizzler respects a configured `build.build-dir`. It also leaves the layout
+to Cargo for explicit targets, configuration includes, `--config`, separately
+pinned Cargo binaries and `--uncached`.
+
+### Fast edits
+
+On Unix with the pinned nightly, plain dev `whizzler check --lib` and
+`whizzler clippy --lib` record a successful Cargo run. You can also select
+a package with `-p`. For one Rust source edit in a single local library,
+Whizzler runs that library's compiler or Clippy again in a private directory.
+It can reuse the downstream checks if the compiler metadata matches, apart
+from the crate and source hashes. For a changed integer constant it also
+requires the compiler to verify a local comparison inside a private function
+and checks that replacing just the literal restores the original file hash.
+
+Some insertions also qualify. For example, a change from `n + 1` to
+`n + 11` can shift byte positions throughout the metadata. Whizzler checks
+that removing the insertion restores the exact source hash. In a separate
+compiler process it puts the extra width after the original statement as
+spaces. Rust must confirm that the edit is inside a private function's
+local initializer. Whizzler compares that reference with the real check
+or Clippy output. It never writes the reference over your source file.
+
+The fast path prints the saved downstream diagnostics. It leaves Cargo's
+metadata and fingerprints at their last full build. Commands requesting
+machine-readable artifacts, verbose output, fixes or other targets go through
+Cargo. A new diagnostic in the edited library, a changed input graph, an
+unsupported compiler or an edit that fails verification also sends the
+command through Cargo. The first full check and the private incremental compiler
+cache cost extra time and disk space.
+
+Set `WHIZZLER_HOTEDIT_EXPLAIN=1` to see the library Whizzler verified or
+the reason it returned to Cargo. Set `WHIZZLER_HOTEDIT_OFF=1` to disable
+the analysis shortcut and executable patches.
+
+`whizzler build` and `whizzler test --no-run` can patch a previously built
+unoptimized executable or test harness directly.
+Plain `whizzler test` still runs through Cargo and can reuse compiled changes
+while building the test executable.
+
+On Apple Silicon, a function with panic cleanup can stay at its original
+address when the compiler identifies one changed body and the patcher verifies
+its size, stack frame, exception handler and cleanup table. If that proof
+fails, Whizzler rebuilds normally. A successful direct patch prints
+`Fast-patched`.
+
 ### Build Flags
 
 whizzler removes these before `cargo` runs. They are recognized anywhere before `--`, and each value can be written `--flag value` or `--flag=value`. Every other argument is forwarded to Cargo unchanged, in order. Put `+toolchain` first to pick a rustup toolchain (`whizzler +nightly build`).
@@ -84,7 +140,150 @@ Upgrading from an older whizzler: the new binary never reads or deletes the prev
 - `whizzler kit deploy [--plugin FILE]... [--whizzlerd FILE] [--toolchain NAME]`: installs `whizzler`, `whizzlerd-v2`, and the backend plugin under `$WHIZZLER_HOME` (repeat `--plugin` for several toolchains), writes toolchain markers, halts stale workers and warns if `bin/` is not on `PATH`. Files are staged and swapped in atomically.
 - `whizzler kit upgrade [stable|nightly|TAG] [--preview] [--force]`: downloads a release, verifies it against `SHA256SUMS.txt`, installs every toolchain the release lists through rustup, then atomically installs `whizzler`, `whizzlerd-v2` and the backend plugins and halts running workers. Without a release it follows the installed channel. `--preview` only reports what would be installed; `--force` reinstalls the same release. `WHIZZLER_KIT_REPO` selects another GitHub `owner/repo`.
 - `whizzler checkup [--format text|json]`: checks `PATH`, host, toolchain, plugin presence/trust/match, version skew, `whizzlerd-v2`, socket directory, linker, C/C++ cache, the pin book, a leftover `config.toml`, and a depot write probe with a filesystem check (exits `1` on any failure). It never changes cached data; the write probe creates and deletes one file in the depot's staging area.
-- `whizzler live [--debounce DURATION] [--no-restart] [RUN-ARGS...] [-- APP-ARGS...]`: works like `cargo run` with the same arguments, then reruns it after each saved change settles (`--debounce` or `WHIZZLER_LIVE_DEBOUNCE`, default `150ms`), so fast edit applies whenever it can, and restarts the program. `--no-restart` only rebuilds. It polls the workspace member directories, `Cargo.toml` and `Cargo.lock` every 200 ms, skipping `target/` and `.git/`. Running processes are restarted, not patched in place. Unix only.
+- `whizzler live` works like `cargo run` on Unix. By default it polls the workspace members, `Cargo.toml` and `Cargo.lock` every 200 ms, skipping `target/` and `.git/`. After a save settles it rebuilds using fast edit when possible and restarts the program. `--no-restart` only rebuilds. `--debounce` overrides `WHIZZLER_LIVE_DEBOUNCE`, with defaults of 150 ms for rebuilds and 3 ms for hot reload.
+
+### Native development with `whizzler live --native`
+
+Run `whizzler live --native` in a trusted Cargo project on macOS or Linux.
+Select one binary with `-p PACKAGE` and `--bin NAME` when needed. The command
+also accepts `--offline`, `--debounce` (150 ms by default) and app arguments
+after `--`. For example, `whizzler live --native -p editor --bin editor -- notes.txt`
+opens the document once. Save a compatible Rust edit and trigger the action
+again in the same app. Startup code and already rendered views don't rerun.
+
+Whizzler uses Cargo and the selected Rust toolchain to prepare a private
+development build. It inserts dispatch code into the binary and reachable
+local libraries. The original project needs no dependency, annotation,
+configuration, or registration call. Its sources, manifest, lockfile and
+build directory stay in place. Each candidate goes through Cargo checking
+and a separate native library build. The driver rechecks the workspace
+before activation. The running process switches the entire set of function
+entries together. The normal build and release profiles have no live runtime.
+
+| Edit or action | Behavior |
+| --- | --- |
+| Change the body of a supported free function | Calls through its original entry, including a saved function pointer, pick up the implementation on the next invocation. A closure saved in the app keeps its captures. |
+| Edit several local crates or add a private helper used by an edited body | All replacements must compile and load together. A later edit to a dependency also rebuilds prior replacements that use it. |
+| Suspend a task, save and resume on another thread | An instrumented async function keeps the generation from its first poll through completion or cancellation. Fresh tasks see the new code. Synchronous calls nested inside an instrumented call share its version. |
+| Break compilation, change a signature or layout, or depend on unavailable host state | Whizzler reports the rejection. The app continues using the last accepted code. Repair the edit to continue, or undo to restore the launch version. Restart manually for structural changes. |
+
+**Current limits**
+
+- The supported boundary is an ordinary safe, non-generic Rust function
+  with named parameters and an explicit, owned return type. Values can be
+  numbers, booleans, characters, strings, vectors, options, results, unit
+  and tuples up to four elements. Shared inputs such as `&str`, `&[T]` and
+  `&T` are copied by value. Pointer identity and spare capacity of those
+  copies are outside the contract. Mutable references and application
+  objects stay in the host. Replacement futures must be `Send`.
+- The replacement must compile with the standard library and extracted
+  local functions. Discovery follows ordinary `mod` declarations. The
+  entry point, methods, generic or macro-generated functions, conditionally
+  declared items, external libraries and data declarations aren't reloadable
+  entries. Imports or calls that require those definitions can prevent an
+  isolated build. Host statics are never cloned into replacement code.
+- Only a prepared function or task pins a version. Separate top-level calls
+  can see different saves. A long-lived instrumented task can hold an older
+  version indefinitely. Calls made inside a native replacement stay with
+  that image. A saved callback in the host works through the original entry.
+- This mode expects ordinary workspace-local sources, up to 128 MiB and
+  65,536 entries, without symlinks or special files. It skips Git metadata
+  and the root `target` directory. Changes to other inputs, including
+  work files written by the app inside the workspace, may require a restart.
+  Build scripts and compile-time paths see a temporary copy. Native reload
+  needs a host build with unwinding enabled.
+- Native code runs with the app's privileges. Passing the build checks
+  cannot prevent logic errors, panics, aborts or side effects in the new
+  code. There is no process restart, state migration or rollback of those
+  effects. To protect pending work the host keeps loaded images until
+  exit. After 128 batches or 512 MiB of library files, further loads
+  require a manual restart. A partially loaded batch counts toward the limit.
+
+The [native integration test](../crates/whizzler-cargo-driver/tests/native_live.rs)
+creates a two-package workspace with a [plain Rust binary](../crates/whizzler-cargo-driver/tests/native_live/notebook.rs).
+It verifies that the process ID, string allocation and counters survive
+reload, invalid edits, recovery and undo. It saves a callback, wakes a
+pending task on another thread, and checks that cancellation releases
+its saved waker. A second test holds a build open while another save
+arrives and verifies that the superseded code never reaches the callback.
+Run both with
+`cargo test --locked -p whizzler-conductor --test native_live -- --nocapture`.
+
+### In-process hot reload
+
+The native app keeps its process ID, windows, connections and state. Run one hot mode from the host package directory. `--bin` selects a binary and `--` forwards app arguments. Start the app through Whizzler once per session. Calls already in progress finish with their original code. Subsequent calls can use the updated logic.
+
+| Flag | Watched code | Example |
+|---|---|---|
+| `--hot-file PATH` | One standalone Rust source file | [Keyboard shortcut lookup](../bench/workloads/live-shortcuts/src/keys.rs) |
+| `--hot-file PATH --hot-fn NAME` | One self-contained function body in a file that can also contain native code | `--hot-file src/keys.rs --hot-fn shortcut` |
+| `--hot-crate DIR` | Rust files under a local library's `src/`, with its entry point in `src/lib.rs` | [Multi-file panel](../bench/workloads/live-panel/panel/src/lib.rs) |
+| `--hot` | Marked scalar functions in `src/hot.rs` | [Counter](../bench/workloads/live-counter) |
+
+#### Try a file or crate without adding a dependency
+
+The file and crate modes require the `wasm32-unknown-unknown` Rust standard library. Whizzler checks the selected toolchain, then stable Rust. If needed, install the target with `rustup target add --toolchain stable wasm32-unknown-unknown`. The [shortcuts demo](../bench/workloads/live-shortcuts) is an ordinary Rust package.
+
+```sh
+cd bench/workloads/live-shortcuts
+whizzler live --hot-file src/keys.rs
+```
+
+Change `Some(42)` in `src/keys.rs` and save. The displayed shortcut changes while the counter continues. To work across the whole library, start a session with `whizzler live --hot-crate .`. Edits to `src/lib.rs` and its helper `src/keys.rs` can then take effect together.
+
+For a package without a `whizzler-live` dependency, Whizzler inserts a call into a private dev copy of the selected source and adds a runtime dependency to a private manifest. It builds into a temporary target directory and removes the temporary files on normal exit. The original files and lockfile stay in place. This costs an initial build and requires the runtime dependencies to be available to Cargo. The host and selected package must be in the same Cargo workspace. Select the host package or a direct local dependency, with source under `src/`. Packages relying on paths outside that workspace or custom build layouts may need the explicit integration below.
+
+The automatic adapter chooses a top-level `render` function or the only compatible function. It accepts one named `&str` and returns `String`, `bool`, a fixed-width integer through 64 bits, or `Option` of one of those boolean or integer types. Keep its Rust signature fixed. Other functions inside the module can use their own structs, collections, algorithms and signatures. The running host must call the selected function again to observe the change. For a view, the host still owns redraws.
+
+In file mode, `--hot-fn NAME` isolates the named function. Its body must compile with the standard library alone. Imports, native bindings and other functions in the file stay in the host. Changing anything outside the body requires a restart. In crate mode, `--hot-fn NAME` chooses a function in `src/lib.rs` and the rest of the library remains editable. Omit `--hot-fn` for the explicit integration below.
+
+#### What can run in a reloadable library
+
+Whizzler compiles a portable Rust module to WebAssembly and evaluates it in the host process using Wasmi. The module can exchange text, including JSON. State that must survive edits belongs in the host. Keep native windows, system calls, filesystem access, sockets, background jobs and ownership of native handles there. Each new module starts with fresh guest memory. The runtime allows no host imports and limits each call to 4 MiB of input and output apiece, 64 MiB of guest memory and a 50-million-unit execution budget. A bad compilation or incompatible interface leaves the previous version active. A runtime failure rolls back to the most recent version that returned successfully, with native code as fallback.
+
+File mode compiles the single file independently. Crate mode supports WebAssembly-compatible dependencies with the library's default features. It can reuse compiled registry libraries within a session. More complex dependencies and build scripts go through Cargo. Restart after host, manifest, asset, feature or dependency changes. The timings for a reload exclude the initial dev build.
+
+#### Explicit integration and output validation
+
+The [panel example](../bench/workloads/live-panel) adds `whizzler-live = { path = "/path/to/whizzler/crates/whizzler-live", features = ["modules"] }` to the host's dependencies. This mode gives the host control over how to validate output. Its [renderer](../bench/workloads/live-panel/panel/src/cards.rs) sorts and formats a list of cards.
+
+```rust
+static PANEL: whizzler_live::LiveModule =
+    whizzler_live::live_module!("panel", panel::render);
+let view = PANEL.render(&state_as_text);
+```
+
+Use `PANEL.render_checked(&state_as_text, decode)` when invalid output should roll back the change. The decoder returns `Some(value)` on success and `None` on rejection. The selected library exposes `pub fn render(input: &str) -> String`. The path in the macro is relative to the host package directory and must match the selected file or crate. Regular runs use the native renderer.
+
+#### Marked scalar functions
+
+`whizzler live --hot` runs a native dev application once. The first call to a marked function connects the app to the driver over a private Unix socket. Saving `src/hot.rs` compiles just that file with the matching Whizzler backend. The app checks the resulting intermediate representation and switches all functions together. A call already in progress finishes with its original code. The caller keeps its variables, open connections and process ID.
+
+The [counter example](../bench/workloads/live-counter) works with a driver and backend built from this checkout.
+
+```sh
+cd bench/workloads/live-counter
+whizzler live --hot
+```
+
+Change `n + 1` to `n + 10` in [src/hot.rs](../bench/workloads/live-counter/src/hot.rs). The process ID stays fixed and the counter advances while the computed value changes. Ctrl-C stops the session and its app.
+
+For your own app, add `whizzler-live = { path = "/path/to/whizzler/crates/whizzler-live" }` under `[dependencies]` in `Cargo.toml`. Declare `mod hot;` in `src/main.rs` and call `hot::step(counter)` from the running loop. Put all reloadable functions in one block in `src/hot.rs`.
+
+```rust
+whizzler_live::hot! {
+    pub fn step(n: i64) -> i64 { n + 1 }
+}
+```
+
+- Run from the package directory on a supported Unix host with a matching backend and dev debug assertions enabled. `--bin` selects a binary and `--` forwards application arguments.
+- Use short, self-contained Rust functions with primitive integer types through 64 bits, `usize`, `isize`, `bool`, `f32` or `f64`. Keep persistent state and side effects in the host. The edited module compiles in isolation using the package's Rust edition and `core`. It has no access to the rest of your application, Cargo features or external libraries.
+- The driver only watches `src/hot.rs`. Restart manually for host, dependency, visibility or signature changes. A failed compile or incompatible module leaves the current version active. A trap, a checked arithmetic failure or an execution limit rolls the module back one version, with the original native functions as fallback. Restoring the original file selects the native functions again.
+- Edited functions run in Whizzler’s interpreter with a limit of 100,000 instructions and 64 call frames per invocation. This favors quick iteration on small functions. Ordinary builds run native code and builds without debug assertions omit dispatch.
+
+#### Benchmark
+
+From the repository root, `python3 bench/live_reload.py --compare --modules --automatic --large` measures saves through the first changed output on temporary copies of the examples. It checks process identity, state continuity, rejection, rollback and clean source trees. It exercises a selected function next to Unix-only code and edits 1,024 generated lookup rules across eight Rust files with and without the explicit integration. The timed edits exclude startup.
 
 ---
 

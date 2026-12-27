@@ -836,21 +836,16 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
         }
     }
 
-    // Analyze `StackSlot` locality / escape safety, live-in values, and rematerializable values.
     let (live_in, remat_vals, r_local_slots) = analyze_live_in_and_slots(
-        func,
-        pre,
-        &region_blocks,
-        &in_region,
-        pred_max_loop_depth,
-        &exit_mode,
+        func, pre, &region_blocks, &in_region, pred_max_loop_depth, &exit_mode,
     )?;
-
-    if live_in.len() > MAX_LIVE_IN {
+    if live_in.len() > MAX_LIVE_IN { return None; }
+    // Keep inlinable helpers from heuristically escaping `&Struct` params into `no_inline` splits.
+    if !cold_class.is_cold && pre.caller_live_insts <= 1200
+        && live_in.iter().any(|&v| func.value_meta(v).is_some_and(|m| m.flags.contains(ValueFlags::IS_PARAM) && m.ty == TypeId::PTR))
+    {
         return None;
     }
-
-    // Score prefers higher net instruction savings and explicitly cold regions.
     let score = net_saved.saturating_mul(4) + cold_class.bonus;
 
     Some(SplitPlan {
@@ -1441,19 +1436,17 @@ fn analyze_live_in_and_slots(
                         reject_slot = true;
                         return;
                     }
-                    // Protect SROA/HeapOpt-promotable `NoEscape` shared slots (`size <= 64` with
-                    // only constant offsets outside `R`). Allow non-SROA-promotable shared slots
-                    // (`size > 64` or already accessed via dynamic `PtrOffset` outside `R`, such
-                    // as small dynamically-indexed scratch arrays) as `live_in` pointers into
-                    // `caller`'s still-live stack frame.
-                    if pre.escape_info.escapes[si] == EscapeKind::NoEscape {
-                        let non_sroa_promotable = func.slots[si].size > 64
-                            || pre.slot_dyn_offset_blocks[si]
+                    // Protect SROA/HeapOpt-promotable shared `NoEscape` slots (and loop-touched
+                    // `ArgEscape` slots that post-split `InlinePass` can promote to `NoEscape`).
+                    let protect_escape = pre.escape_info.escapes[si] == EscapeKind::NoEscape
+                        || (pre.escape_info.escapes[si] == EscapeKind::ArgEscape
+                            && pre.slot_touch_blocks[si]
                                 .iter()
-                                .any(|&bb| !in_region[bb.index()]);
-                        if !non_sroa_promotable {
-                            reject_slot = true;
-                        }
+                                .any(|&bb| !in_region[bb.index()] && pre.loops.loop_depth(bb) > 0));
+                    if protect_escape {
+                        let non_sroa = func.slots[si].size > 64
+                            || pre.slot_dyn_offset_blocks[si].iter().any(|&bb| !in_region[bb.index()]);
+                        if !non_sroa { reject_slot = true; }
                     }
                 }
             });

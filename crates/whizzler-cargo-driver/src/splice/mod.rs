@@ -382,7 +382,9 @@ fn splice_link(voice: &Voice, real: &Path, raw: &[OsString], line: &LinkLine, ou
     }
     let strays = !reworked.is_empty();
     let objects: Vec<PathBuf> = now.deltas.iter().map(|(_, obj, _)| obj.clone()).chain(reworked).collect();
-    match graft(&dir, output, &objects, &roots) {
+    let require_unwind = knob_on(names::GEN_EH) || knob_on(crate::hotedit::SPLICE_HARNESS_ENV)
+        || links_rust_test_crate(line);
+    match graft(&dir, output, &objects, &roots, require_unwind) {
         GraftVerdict::Patched { image, roots } => {
             if let Err(e) = crate::chores::deploy::swap_into_place(&image, output) {
                 let _ = std::fs::remove_file(&image);

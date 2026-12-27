@@ -238,6 +238,7 @@ impl Scratch {
             let k = k.to_string_lossy();
             if k.starts_with("WHIZZLER") || k.starts_with("__WHIZZLER")
                 || k.starts_with("CARGO_PROFILE_DEV_")
+                || k.starts_with("CARGO_PROFILE_TEST_")
             {
                 cmd.env_remove(k.as_ref());
             }
@@ -250,6 +251,7 @@ impl Scratch {
             "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_TARGET_DIR",
             "CARGO_BUILD_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
             "CARGO_BUILD_RUSTC_WRAPPER",
             "CARGO_INCREMENTAL",
             "CARGO_BUILD_INCREMENTAL",
@@ -885,4 +887,309 @@ fn x86_64_patches_leaf_edits_and_recovers_after_fallback() {
     fs::write(snapshot, "invalid executable").unwrap();
     edit(&lib, "3456", "3456 /* comment only */");
     check("3456 9876", false, true);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn harness_patch_preserves_drop_on_return_and_unwind() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname='cleanup-gate'\nversion='0.1.0'\nedition='2021'\n[workspace]\n").unwrap();
+    let source = ws.join("src/lib.rs");
+    fs::write(&source, r#"
+use std::sync::atomic::{AtomicUsize, Ordering};
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+#[allow(dead_code)]
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) { DROPS.fetch_add(1, Ordering::SeqCst); }
+}
+#[inline(never)]
+fn edited(n: u32) -> u32 {
+    let _guard = Guard;
+    if n == 0 { panic!("cleanup"); }
+    n + 5
+}
+#[test]
+fn cleanup_after_edit() {
+    assert_eq!(edited(1), std::env::var("EXPECTED").unwrap().parse::<u32>().unwrap());
+    assert!(std::panic::catch_unwind(|| edited(0)).is_err());
+    assert_eq!(DROPS.load(Ordering::SeqCst), std::env::var("NUM_DROPS").unwrap().parse::<usize>().unwrap());
+}
+"#).unwrap();
+    install(&scratch, &tools);
+    let build = || {
+        let out = scratch.command(&scratch.home().join("bin/whizzler"))
+            .args(["test", "--lib", "--no-run"])
+            .env("WHIZZLER_HOTEDIT_SYNC", "1")
+            .env("WHIZZLER_HOTEDIT_EXPLAIN", "1")
+            .current_dir(&ws).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        text(&out)
+    };
+    let cold = build();
+    let harness = cold.lines().find_map(|line| {
+        line.contains("Executable unittests").then(|| line.rsplit_once(" (")?.1.strip_suffix(')'))?
+    }).unwrap_or_else(|| panic!("missing harness:\n{cold}"));
+    let harness = ws.join(harness);
+    let run = |expected: &str, drops: &str| {
+        let sig = Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&harness).output().unwrap();
+        assert!(sig.status.success(), "{}", text(&sig));
+        let out = Command::new(&harness).env("EXPECTED", expected).env("NUM_DROPS", drops).output().unwrap();
+        assert!(out.status.success() && text(&out).contains("1 passed"), "{}", text(&out));
+    };
+    run("6", "2");
+    edit(&source, "n + 5", "n + 6");
+    let patched = build();
+    assert!(patched.contains("Fast-patched "), "{}", patched);
+    run("7", "2");
+    // Adding a new panic site must never reuse the original cleanup record.
+    edit(&source, "n + 6", "if n == 4 { panic!(\"new site\"); }\n    n + 7");
+    let changed = build();
+    assert!(!changed.contains("Fast-patched "), "{}", changed);
+    run("8", "2");
+    // The absence of a new cleanup table is not proof that the old one is safe.
+    edit(&source, "let _guard = Guard;", "let _guard = ();");
+    let removed = build();
+    assert!(!removed.contains("Fast-patched "), "{}", removed);
+    run("8", "0");
+    // An ordinary frame must still propagate a panic to catch_unwind.
+    edit(&source, "n + 7", "n + 8");
+    let plain = build();
+    assert!(plain.contains("Fast-patched "), "{}", plain);
+    run("9", "0");
+    edit(&source, "let _guard = ();", "let _guard = Guard;");
+    let restored = build();
+    assert!(!restored.contains("Fast-patched "), "{}", restored);
+    run("9", "2");
+}
+
+#[test]
+fn mixed_dev_commands_keep_host_state_and_observe_real_invalidations() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname='check-gate'\nversion='0.1.0'\nedition='2021'\n[workspace]\n").unwrap();
+    fs::write(ws.join("build.rs"), r#"
+fn main() {
+    println!("cargo:rerun-if-env-changed=GATE_INPUT");
+    println!("cargo:rustc-env=GATE_VALUE={}", std::env::var("GATE_INPUT").unwrap());
+}
+"#).unwrap();
+    let source = ws.join("src/lib.rs");
+    fs::write(&source, r#"
+pub fn value() -> &'static str { env!("GATE_VALUE") }
+#[test] fn observes_build_script() {
+    assert_eq!(value(), std::env::var("GATE_INPUT").unwrap());
+}
+"#).unwrap();
+    install(&scratch, &tools);
+    let run = |verb: &str, input: &str, valid: bool| {
+        let out = scratch.command(&scratch.home().join("bin").join(format!("whizzler{EXE}")))
+            .args([verb, "--lib", "--message-format=json"])
+            .env("GATE_INPUT", input)
+            .current_dir(&ws).output().unwrap();
+        let log = text(&out);
+        assert_eq!(out.status.success(), valid, "{log}");
+        if !valid {
+            assert!(log.contains("mismatched types"), "{log}");
+            return Vec::new();
+        }
+        if verb == "test" {
+            assert!(log.contains("1 passed"), "{log}");
+        }
+        let mut rebuilt = Vec::new();
+        let mut found = false;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if msg["reason"] == "compiler-artifact" {
+                found = true;
+                if msg["fresh"] == false {
+                    rebuilt.push(msg["target"]["name"].as_str().unwrap().to_string());
+                }
+            }
+        }
+        assert!(found, "missing Cargo artifacts:\n{log}");
+        rebuilt
+    };
+    assert!(!run("check", "one", true).is_empty());
+    assert!(!run("test", "one", true).is_empty());
+    assert!(run("c", "one", true).is_empty());
+    assert!(run("test", "one", true).is_empty());
+    assert_eq!(run("check", "two", true), ["check_gate"]);
+    assert_eq!(run("test", "two", true), ["check_gate"]);
+    edit(&source, "env!(\"GATE_VALUE\")", "42");
+    run("check", "two", false);
+    edit(&source, "42", "env!(\"GATE_VALUE\")");
+    assert_eq!(run("check", "two", true), ["check_gate"]);
+    assert!(run("check", "two", true).is_empty());
+}
+
+/// Only the changed library may be rechecked when its consumers still see
+/// identical compiler metadata. A later build must see every changed body.
+#[test]
+#[cfg(unix)]
+fn analysis_cutoff_keeps_diagnostics_and_refreshes_transitive_dependencies() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nresolver='2'\nmembers=['leaf','bridge','client']\n").unwrap();
+    for (name, dep) in [("leaf", ""), ("bridge", "leaf"), ("client", "bridge")] {
+        let dir = ws.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n");
+        if !dep.is_empty() {
+            manifest.push_str(&format!("[dependencies]\n{dep}={{path='../{dep}'}}\n"));
+        }
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    }
+    let leaf = ws.join("leaf/src/lib.rs");
+    fs::write(&leaf, r#"
+pub const WIDTH: usize = 12;
+pub fn amount() -> usize { private(10) }
+fn private(n: usize) -> usize {
+    const LIMIT: usize = 11;
+    if n < LIMIT { 4 } else { 7 }
+}
+#[inline(always)] pub fn inline_fn() -> usize { 2 }
+pub fn generic<T>() -> usize { 3 }
+"#).unwrap();
+    fs::write(ws.join("bridge/src/lib.rs"), "pub use leaf::*;\n").unwrap();
+    fs::write(ws.join("client/src/lib.rs"), r#"
+pub fn width() -> [u8; 12] { [0; bridge::WIDTH] }
+pub fn answer() -> usize { bridge::amount() + bridge::inline_fn() + bridge::generic::<u32>() }
+fn unused_downstream() {}
+#[test] fn live() {
+    assert_eq!(answer(), std::env::var("WANT_RESULT").unwrap().parse::<usize>().unwrap());
+}
+"#).unwrap();
+    install(&scratch, &tools);
+    // Keep the initial command shape stable. Cargo would otherwise
+    // create a new lockfile during the first check.
+    let lock = scratch.command(&scratch.home().join("bin").join(format!("whizzler{EXE}")))
+        .arg("generate-lockfile").current_dir(&ws).output().unwrap();
+    assert!(lock.status.success(), "{}", text(&lock));
+    let run = |verb: &str, want: usize, valid: bool| {
+        let out = scratch.command(&scratch.home().join("bin").join(format!("whizzler{EXE}")))
+            .args([verb, "-p", "client", "--lib"])
+            .env("WHIZZLER_HOTEDIT_EXPLAIN", "1")
+            .env("WANT_RESULT", want.to_string())
+            .current_dir(&ws).output().unwrap();
+        let log = text(&out);
+        assert_eq!(out.status.success(), valid, "{log}");
+        if valid {
+            assert_eq!(log.matches("function `unused_downstream` is never used").count(), 1, "{log}");
+            if verb == "test" {
+                assert!(log.contains("1 passed"), "{log}");
+            }
+        } else {
+            assert!(log.contains("mismatched types"), "{log}");
+        }
+        log
+    };
+    for verb in ["check", "clippy", "test"] {
+        run(verb, 9, true);
+    }
+    // Scope recognition is tied to the pinned compiler's metadata format.
+    let pinned = Command::new("rustc").arg("-vV").output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("8eb778d04"));
+    for (index, (old, new, want)) in [
+        ("LIMIT: usize = 11", "LIMIT: usize = 10", 12),
+        ("LIMIT: usize = 10", "LIMIT: usize = 11", 9),
+        ("{ 4 }", "{ 5 }", 10),
+        // Two changed expressions relative to the Cargo baseline must
+        // fail the single-literal proof even if only one changed this time.
+        ("LIMIT: usize = 11", "LIMIT: usize = 10", 12),
+        ("{ 2 }", "{ 6 }", 16),
+        ("{ 3 }", "{ 4 }", 17),
+    ].into_iter().enumerate() {
+        edit(&leaf, old, new);
+        for verb in ["check", "clippy"] {
+            let log = run(verb, want, true);
+            if pinned && matches!(index, 0 | 2) {
+                assert!(log.contains("analysis: verified leaf,"), "{verb} {want}: {log}");
+            } else if index == 3 {
+                assert!(!log.contains("analysis: verified leaf,"), "{log}");
+            }
+        }
+        run("test", want, true);
+    }
+    for (old, new) in [("WIDTH: usize = 12", "WIDTH: usize = 13"), ("{ 7 }", "{ false }")] {
+        let previous = fs::metadata(&leaf).unwrap().modified().unwrap();
+        edit(&leaf, old, new);
+        if old.len() == new.len() {
+            fs::File::options().write(true).open(&leaf).unwrap().set_modified(previous).unwrap();
+        }
+        for verb in ["check", "clippy"] {
+            run(verb, 17, false);
+        }
+        edit(&leaf, new, old);
+        for verb in ["check", "clippy", "test"] {
+            run(verb, 17, true);
+        }
+    }
+}
+
+/// The first edit often changes byte positions throughout the metadata.
+/// The old tokens can be checked at the new line widths only after the
+/// compiler proves that the edit is inside a private initializer.
+#[test]
+#[cfg(unix)]
+fn analysis_verifies_growing_initializers_and_rejects_unsafe_edits() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname='width-probe'\nversion='0.1.0'\nedition='2021'\n[workspace]\n").unwrap();
+    let source = ws.join("src/lib.rs");
+    let initial = r#"pub fn create(n: usize) -> String { helper(n) }
+fn helper(n: usize) -> String {
+    let mut out = String::with_capacity(n + 1);
+    out.push('x');
+    out
+}
+pub fn public(n: usize) -> String {
+    let mut out = String::with_capacity(n + 2);
+    out.push('y');
+    out
+}
+"#;
+    fs::write(&source, initial).unwrap();
+    install(&scratch, &tools);
+    let binary = scratch.home().join("bin").join(format!("whizzler{EXE}"));
+    let lock = scratch.command(&binary).arg("generate-lockfile").current_dir(&ws).output().unwrap();
+    assert!(lock.status.success(), "{}", text(&lock));
+    let pinned = Command::new("rustc").arg("-vV").output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("8eb778d04"));
+    let verify = |input: &str, hit: bool, ok: bool| {
+        fs::write(&source, input).unwrap();
+        for verb in ["check", "clippy"] {
+            let out = scratch.command(&binary).args([verb, "--locked", "--lib"])
+                .env("WHIZZLER_HOTEDIT_EXPLAIN", "1").current_dir(&ws).output().unwrap();
+            let log = text(&out);
+            assert_eq!(out.status.success(), ok, "{verb}: {log}");
+            if pinned {
+                assert_eq!(log.contains("analysis: verified width_probe,"), hit, "{verb}: {log}");
+                if hit {
+                    assert!(log.contains("comparing compiler reference"), "{log}");
+                }
+            }
+            if !ok {
+                assert!(log.contains("cannot add") || log.contains("mismatched types"), "{log}");
+            }
+            assert_eq!(fs::read_to_string(&source).unwrap(), input);
+        }
+    };
+    verify(initial, false, true);
+    for value in ["11", "16", "1 + 2"] {
+        verify(&initial.replace("n + 1", &format!("n + {value}")), true, true);
+    }
+    let changed = initial.replace("n + 2", "n + 22");
+    verify(&changed, false, true);
+    verify(&changed.replace("n + 1", "n + 11").replace("'y'", "'z'"), false, true);
+    verify(&changed.replace("n + 1", "n + false"), false, false);
 }

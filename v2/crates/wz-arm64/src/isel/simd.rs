@@ -208,7 +208,7 @@ impl Lower<'_> {
         d
     }
 
-    fn vbin(&mut self, op: VecBinOp, arr: VArr, a: VReg, b: VReg) -> VReg {
+    pub(super) fn vbin(&mut self, op: VecBinOp, arr: VArr, a: VReg, b: VReg) -> VReg {
         let d = self.new_f();
         self.real(|o| A64Inst::vec(op, arr, o.dv(d), o.uv(a), o.uv(b)));
         d
@@ -312,7 +312,7 @@ impl Lower<'_> {
     }
 
     /// `bsl`: returns `(mask & t) | (~mask & f)` using a `Tied` destination on `mask`.
-    fn vbsl(&mut self, mask: VReg, t: VReg, f: VReg) -> VReg {
+    pub(super) fn vbsl(&mut self, mask: VReg, t: VReg, f: VReg) -> VReg {
         let d = self.new_f();
         let mut o = OpList::default();
         let km = o.raw(Operand::Use(mask, Constraint::AnyReg));
@@ -1118,24 +1118,24 @@ impl Lower<'_> {
                 }
             }
         }
+        if matches!(op, Opcode::Or | Opcode::And)
+            && self.try_lower_vec_bsl_or_bic(op, a, b, res, chunks)?
+        {
+            return Ok(());
+        }
         let ras = self.regs(a)?;
         let rbs = self.regs(b)?;
         let mut out = Vec::with_capacity(chunks);
         for c in 0..chunks {
-            let ra = ras[c];
-            let rb = rbs[c];
+            let (ra, rb) = (ras[c], rbs[c]);
             let r = match op {
                 Opcode::Add => self.vbin(VecBinOp::Add, arr, ra, rb),
                 Opcode::Sub => self.vbin(VecBinOp::Sub, arr, ra, rb),
                 Opcode::Mul => {
                     if arr == VArr::D2 {
-                        // NEON lacks `mul.2d`; multiply each 64-bit lane in GPRs.
-                        let a0 = self.vumov(ElemSize::D, ra, 0);
-                        let a1 = self.vumov(ElemSize::D, ra, 1);
-                        let b0 = self.vumov(ElemSize::D, rb, 0);
-                        let b1 = self.vumov(ElemSize::D, rb, 1);
-                        let p0 = self.new_g();
-                        let p1 = self.new_g();
+                        let (a0, a1) = (self.vumov(ElemSize::D, ra, 0), self.vumov(ElemSize::D, ra, 1));
+                        let (b0, b1) = (self.vumov(ElemSize::D, rb, 0), self.vumov(ElemSize::D, rb, 1));
+                        let (p0, p1) = (self.new_g(), self.new_g());
                         self.real(|o| A64Inst::mul(Size::X, o.dg(p0), o.ug(a0), o.ug(b0)));
                         self.real(|o| A64Inst::mul(Size::X, o.dg(p1), o.ug(a1), o.ug(b1)));
                         self.pack_i64_pair_to_v128(p0, p1)

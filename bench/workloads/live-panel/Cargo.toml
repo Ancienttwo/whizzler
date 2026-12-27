@@ -1,0 +1,12 @@
+[workspace]
+members = ["panel"]
+
+[package]
+name = "live-panel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+whizzler-live = { path = "../../../crates/whizzler-live", features = ["modules"] }
+panel = { path = "panel" }

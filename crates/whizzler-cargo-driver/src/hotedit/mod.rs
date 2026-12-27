@@ -9,6 +9,8 @@
 //! each executable with every pending delta, so each patch carries all changes since
 //! the base. Any doubt means Cargo builds normally.
 
+pub(crate) mod analysis;
+mod diagnostics;
 pub mod leaf;
 pub mod modweb;
 pub mod recipe;
@@ -27,6 +29,7 @@ use crate::pool::berth::inode_stamp;
 use crate::pool::wire::CrewOrder;
 use crate::pool::{CrewJob, crew_env, run_job};
 use crate::rustcwrap::invocation::{RustcLine, drop_incremental, read_rustc_line};
+use diagnostics::DeltaSink;
 use modweb::{ModuleWeb, NotDiffable};
 use crate::seams::{BuildPlan, ClockLog, ClockRow, CompileAsk, Ctx, DiagSink, HotOutcome, PoolVerdict, RunDirLayout, UnitFacts};
 use crate::splice::image::{self, SpliceTicket, GraftVerdict, ImageDir, ImageLinks, drop_sidecars, graft, pending_delta, publish_copy, sidecar};
@@ -217,7 +220,12 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
                     || (unit.line.emits.iter().any(|e| e == "metadata")
                         && !unit.artifact.with_extension("rmeta").is_file()
                         && !sidecar(&unit.artifact, "whizzler-base-rmeta").is_file()));
-            if missing_base_copy || baseline_inputs_moved(&unit.artifact, ask.args, ask.env) {
+            // A refused patch can rebuild a dependency with a different
+            // rustc crate hash. A delta of a dependent would restore its old
+            // rmeta and leave the consumer with incompatible crate versions.
+            if ask.env.text(names::DELTA) == Some("refresh")
+                || missing_base_copy || baseline_inputs_moved(&unit.artifact, ask.args, ask.env)
+            {
                 // The plugin compares code with the baseline's; an input that is not a
                 // source file (an `env!` value, a build script's `--cfg`) can change
                 // constants and items without any edited file, a restored baseline may
@@ -278,6 +286,12 @@ pub fn note_unit(facts: &UnitFacts<'_>) {
 fn baseline_inputs_moved(artifact: &Path, args: &[String], env: &ConductorEnv) -> bool {
     let started = crate::session::epoch_micros();
     let Some(recipe) = Recipe::read(&recipe_path(artifact)) else { return false };
+    if read_rustc_line(args.to_vec())
+        .and_then(|line| recipe::extern_stamps(&line, &recipe.cwd))
+        .is_none_or(|stamps| stamps != recipe.extern_stamps)
+    {
+        return true;
+    }
     let moved_now = match recipe_changed_and_check(&recipe, args, env) {
         Err(()) => true,
         Ok(changed) => !changed.is_empty() && splice_skip_matches(artifact, &changed),
@@ -509,6 +523,11 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
         abi_stamp,
         env_deps,
         macro_hashes,
+        metadata_copy: (!unit.exe && unit.artifact.with_extension("rmeta").is_file()).then(|| (
+            inode_stamp(&unit.artifact.with_extension("rmeta")),
+            inode_stamp(&sidecar(&unit.artifact, "whizzler-base-rmeta")),
+        )),
+        extern_stamps: if unit.exe { Default::default() } else { recipe::extern_stamps(&unit.line, facts.cwd)? },
     };
     recipe.write().ok()?;
     clear_splice_skip(&unit.artifact);
@@ -537,16 +556,26 @@ fn copy_baseline_outputs(rlib: &Path, depinfo: Option<&Path>) -> Option<()> {
 /// Returns `true` when all expected `.rlib`/`.rmeta` outputs exist on disk afterward;
 /// returns `false` (and drops the stale baseline) if a required output could not be
 /// restored, so the caller can fall back to a clean full compile.
-pub fn settle_delta_hit(artifact: &Path, args: &[String]) -> bool {
+pub fn settle_delta_hit(artifact: &Path, args: &[String], _env: &ConductorEnv) -> bool {
     if artifact.extension().is_none_or(|e| e != "rlib") {
         return true;
+    }
+    // Avoid sending a known-unpatchable rlib to the linker. Recompile this
+    // unit immediately, before Cargo starts the downstream compiler jobs.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if knob_in(_env, names::GEN_EH)
+        && let Some((obj, roots)) = image::pending_delta(artifact, None)
+        && !matches!(roots.as_slice(), [root] if wz_patcher::arm64_macho::has_driver_unwind_record(&obj, root))
+    {
+        forget_baseline(artifact, false);
+        return false;
     }
     let emits_metadata = read_rustc_line(args.to_vec())
         .is_some_and(|line| line.emits.iter().any(|e| e == "metadata"));
     let stamp_time = std::fs::metadata(image::delta_sidecars(artifact).object)
         .and_then(|m| m.modified())
         .unwrap_or_else(|_| SystemTime::now());
-    let original = Recipe::read(&recipe_path(artifact)).map(|r| r.rlib_stamp);
+    let original = Recipe::read(&recipe_path(artifact));
     for (suffix, dest) in [("whizzler-base-rlib", artifact.to_path_buf()), ("whizzler-base-rmeta", artifact.with_extension("rmeta"))] {
         let base = sidecar(artifact, suffix);
         if dest.exists() || !base.is_file() {
@@ -559,10 +588,16 @@ pub fn settle_delta_hit(artifact: &Path, args: &[String]) -> bool {
             .and_then(|()| crate::chores::deploy::swap_into_place(&twin, &dest));
         if placed.is_err() {
             let _ = std::fs::remove_file(&twin);
-        } else if dest == artifact
-            && let Some(original) = &original
-        {
-            image::note_restored(artifact, original);
+        } else if let Some(recipe) = &original {
+            // Cargo cleared the output directory. Restoring those same
+            // bytes must not invalidate every transitive consumer.
+            if dest == artifact {
+                image::note_restored(artifact, &recipe.rlib_stamp);
+            } else if let Some((stamp, copy)) = &recipe.metadata_copy
+                && copy != "missing" && inode_stamp(&base) == *copy
+            {
+                image::note_restored(&dest, stamp);
+            }
         }
     }
     let rlib_ok = artifact.is_file();
@@ -1062,6 +1097,13 @@ fn gather_state_with(
     precomputed_env_names: Option<&std::collections::BTreeSet<String>>,
 ) -> Option<HotState> {
     use whizzler_depot::UnitRole;
+    // Direct builds don't have Cargo's renderer. Let Cargo replay a previous
+    // warning on unchanged builds rather than turning it into a silent success.
+    if !matches!(plan.subcommand.as_str(), "check" | "clippy")
+        && memchr::memmem::find(listing, b"\"reason\":\"compiler-message\"").is_some()
+    {
+        return None;
+    }
     let tree_top = plan.env.present_value(names::TREE_TOP).map(PathBuf::from)?;
     let handed = plan.env.pairs();
     let frozen = whizzler_depot::frozen_roots(&handed);
@@ -2051,7 +2093,7 @@ fn apply(
             // Clean up any partial deltas written by earlier crates in this attempt and
             // plant a skip sentinel so Cargo's `try_in_cargo_exe_splice` does not pay
             // for a second doomed delta compile + graft on these exact sources.
-            for done_idx in compiled_indices {
+            for done_idx in compiled_indices.into_iter().chain([idx]) {
                 let delta = image::delta_sidecars(&dirty[done_idx].recipe.rlib);
                 let _ = std::fs::remove_file(delta.object);
                 let _ = std::fs::remove_file(delta.roots);
@@ -2083,7 +2125,9 @@ fn apply(
             roots.extend(r);
         }
         let verdict = match route {
-            PatchRoute::Splice => graft(&ImageDir::of(&bin.output), &bin.output, &objects, &roots),
+            PatchRoute::Splice => graft(
+                &ImageDir::of(&bin.output), &bin.output, &objects, &roots, requires_unwind(bin, &plan.env),
+            ),
             PatchRoute::Leaf => leaf::graft_leaf(bin, &objects, &roots),
         };
         let image = match verdict {
@@ -2141,6 +2185,10 @@ fn apply(
         ctx.voice.status_pair(lines::status_fast_patched(bin, total_ms, compile_ms, patch_ms, roots_total));
     }
     HotOutcome::Patched
+}
+
+fn requires_unwind(bin: &SpliceTicket, env: &ConductorEnv) -> bool {
+    knob_in(env, names::GEN_EH) || bin.target.as_deref().is_some_and(|t| t.starts_with(HARNESS_TARGET_PREFIX))
 }
 
 /// A recorded executable still describes what is published and linked.
@@ -2208,82 +2256,6 @@ fn publish_twin(published: &Path, dest: &Path) -> std::io::Result<()> {
 
 fn shown(ctx: &Ctx, path: &Path) -> String {
     path.strip_prefix(&ctx.cwd).unwrap_or(path).display().to_string()
-}
-
-/// Collects the compile's diagnostics; non-error warnings, notes, and internal
-/// `[whizzler*]` / `[wz-*]` trace lines never falsely abort a splice, while compiler
-/// errors and unexpected malformed stderr still fail closed.
-struct DeltaSink {
-    diagnostics: usize,
-    last_trace: Option<String>,
-    artifact_lines: Vec<Vec<u8>>,
-    echo_trace: bool,
-}
-
-impl DiagSink for DeltaSink {
-    fn stderr_line(&mut self, line: &[u8]) {
-        let text = String::from_utf8_lossy(line);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if trimmed.starts_with("[whizzler-delta]") {
-            self.last_trace = Some(trimmed.trim_start_matches("[whizzler-delta]").trim().to_string());
-            if self.echo_trace {
-                eprintln!("{trimmed}");
-            }
-            return;
-        }
-        if trimmed.starts_with("[whizzler") || trimmed.starts_with("[wz-") {
-            if self.echo_trace {
-                eprintln!("{trimmed}");
-            }
-            return;
-        }
-        if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            let msg_type = obj.get("$message_type").and_then(serde_json::Value::as_str);
-            if msg_type == Some("artifact") {
-                self.artifact_lines.push(line.to_vec());
-                return;
-            }
-            if msg_type == Some("future_incompat") {
-                return;
-            }
-            if matches!(msg_type, None | Some("unused_extern"))
-                && obj.get("unused_extern_names").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty)
-            {
-                return;
-            }
-            if msg_type == Some("diagnostic") {
-                let non_error = matches!(
-                    obj.get("level").and_then(serde_json::Value::as_str),
-                    Some("warning" | "note" | "help" | "failure-note")
-                );
-                if !non_error {
-                    self.diagnostics += 1;
-                }
-                return;
-            }
-            if !self.echo_trace {
-                self.diagnostics += 1;
-            }
-            return;
-        }
-        let plain_non_error = trimmed.starts_with("warning:")
-            || trimmed.starts_with("note:")
-            || trimmed.starts_with("help:");
-        if plain_non_error {
-            return;
-        }
-        let plain_error = trimmed.starts_with("error:") || trimmed.starts_with("error[");
-        if plain_error || !self.echo_trace {
-            self.diagnostics += 1;
-        } else if self.echo_trace {
-            eprintln!("{trimmed}");
-        }
-    }
-
-    fn stdout_bytes(&mut self, _bytes: &[u8]) {}
 }
 
 /// Updates an existing parallel `-Zthreads=<N>` (`N > 1`) flag in a recorded recipe's
@@ -2366,7 +2338,7 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
     };
     // rustc rewrites the dep-info before analysis; keep Cargo's copy as it was.
     let kept_depinfo = r.depinfo.as_ref().and_then(|d| std::fs::read(d).ok().map(|bytes| (d.clone(), bytes)));
-    let mut sink = DeltaSink { diagnostics: 0, last_trace: None, artifact_lines: Vec::new(), echo_trace: true };
+    let mut sink = DeltaSink::new(true);
     if ctx.knobs.pool_off {
         return Err("the compile pool is off".to_string());
     }
@@ -2377,6 +2349,9 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
         let _ = whizzler_depot::swap_in_owner_note(&path, &bytes);
     }
     match outcome {
+        // Direct edits bypass Cargo's renderer and its diagnostic cache. Let
+        // Cargo render the actual messages once, with the requested format.
+        Ok(_) if !sink.messages.is_empty() => Err(format!("{} has diagnostics to show", r.krate)),
         Ok(reply) if reply.exit_code == 0 && reply.delta_hit && sink.diagnostics == 0 => Ok(()),
         Ok(_) if sink.diagnostics > 0 => Err(format!("{} reported diagnostics", r.krate)),
         Ok(_) => Err(sink.last_trace.unwrap_or_else(|| format!("{} did not compile as a delta", r.krate))),
@@ -2823,12 +2798,7 @@ pub fn try_in_cargo_exe_splice(
             order,
         };
 
-        let mut delta_sink = DeltaSink {
-            diagnostics: 0,
-            last_trace: None,
-            artifact_lines: Vec::new(),
-            echo_trace: knob_in(ask.env, "WHIZZLER_DELTA_TRACE"),
-        };
+        let mut delta_sink = DeltaSink::new(knob_in(ask.env, "WHIZZLER_DELTA_TRACE"));
         let outcome = run_job(&job, &mut delta_sink);
         let Ok(reply) = outcome else {
             trace_exe_splice(ask, "pool run_job unavailable");
@@ -2852,7 +2822,8 @@ pub fn try_in_cargo_exe_splice(
             objects.push(exe_obj);
             roots.extend(exe_roots);
         }
-        let mut lines = delta_sink.artifact_lines;
+        let mut lines = delta_sink.messages;
+        lines.extend(delta_sink.artifact_lines);
         if args_request_json_artifacts(ask.args) {
             let has_link = lines.iter().any(|l| {
                 std::str::from_utf8(l).is_ok_and(|s| s.contains("\"emit\":\"link\""))
@@ -2868,7 +2839,9 @@ pub fn try_in_cargo_exe_splice(
         (reply.compile_ms, lines)
     };
 
-    let image = match graft(&ImageDir::of(&ready.bin.output), &ready.bin.output, &objects, &roots) {
+    let image = match graft(
+        &ImageDir::of(&ready.bin.output), &ready.bin.output, &objects, &roots, requires_unwind(&ready.bin, ask.env),
+    ) {
         GraftVerdict::Patched { image, .. } => image,
         GraftVerdict::Refused(why) => {
             trace_exe_splice(ask, &format!("graft refused: {why}"));

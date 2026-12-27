@@ -5,6 +5,31 @@ use wz_ir::{
     InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
+/// Test two byte ranges for disjointness using distances in both
+/// directions. Works with tagged AArch64 data pointers and does not
+/// construct either (potentially overflowing) end pointer.
+pub(crate) fn aarch64_ranges_disjoint(
+    b: &mut wz_ir::FunctionBuilder<'_>,
+    src: ValueId,
+    dst: ValueId,
+    src_size: ValueId,
+    dst_size: ValueId,
+) -> ValueId {
+    let a = b.cast(Opcode::PtrToInt, src, TypeId::I64);
+    let d = b.cast(Opcode::PtrToInt, dst, TypeId::I64);
+    // The high byte of a data pointer can be a tag on AArch64. Comparing
+    // the tag as part of the address could hide overlapping views. Reduce
+    // distances modulo the untagged address space before comparing them.
+    let mask = b.const_int(TypeId::I64, (1_u128 << 56) - 1);
+    let da = b.sub(d, a);
+    let ad = b.sub(a, d);
+    let da = b.binop(Opcode::And, InstFlags::NONE, da, mask);
+    let ad = b.binop(Opcode::And, InstFlags::NONE, ad, mask);
+    let below = b.icmp(wz_ir::ICmpPred::Uge, da, src_size);
+    let above = b.icmp(wz_ir::ICmpPred::Uge, ad, dst_size);
+    b.binop(Opcode::And, InstFlags::NONE, below, above)
+}
+
 /// Invokes `f` for every [`ValueId`] operand read by `inst` (excluding `BlockId`,
 /// `SlotId`, `ConstId`, `GlobalRef`, and non-value auxiliary indices) without allocating.
 #[inline]

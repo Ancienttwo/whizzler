@@ -1383,7 +1383,7 @@ impl Lower<'_> {
         Ok(pred_cond(tm.pred))
     }
 
-    fn match_shift_operand(&self, bb: BlockId, v: ValueId, bits: u8) -> Option<(ValueId, Shift, u8)> {
+    fn match_shift_operand(&self, bb: BlockId, v: ValueId, bits: u8, logical: bool) -> Option<(ValueId, Shift, u8)> {
         if !self.is_single_use_in_block(v, bb) {
             return None;
         }
@@ -1392,6 +1392,7 @@ impl Lower<'_> {
             Opcode::Shl => Shift::Lsl,
             Opcode::LShr => Shift::Lsr,
             Opcode::AShr => Shift::Asr,
+            Opcode::Rotl | Opcode::Rotr if logical => Shift::Ror,
             _ => return None,
         };
         let ops = self.f.inst_raw_operands(def);
@@ -1406,7 +1407,8 @@ impl Lower<'_> {
         if k_raw == 0 || k_raw >= u128::from(bits) {
             return None;
         }
-        Some((src, shift, k_raw as u8))
+        let k = k_raw as u8;
+        Some((src, shift, if def.op == Opcode::Rotl { bits - k } else { k }))
     }
 
     /// Matches `ICmp(pred, lhs, Shl/LShr/AShr(y, k))` (or commuted LHS via `swap_pred`)
@@ -1426,7 +1428,7 @@ impl Lower<'_> {
             return None;
         }
         if !self.is_fused(a)
-            && let Some((src, shift, amount)) = self.match_shift_operand(bb, b, bits)
+            && let Some((src, shift, amount)) = self.match_shift_operand(bb, b, bits, false)
         {
             return Some(ShiftedIcmpMatch {
                 pred,
@@ -1439,7 +1441,7 @@ impl Lower<'_> {
             });
         }
         if !self.is_fused(b)
-            && let Some((src, shift, amount)) = self.match_shift_operand(bb, a, bits)
+            && let Some((src, shift, amount)) = self.match_shift_operand(bb, a, bits, false)
         {
             return Some(ShiftedIcmpMatch {
                 pred: swap_pred(pred),
@@ -1721,14 +1723,12 @@ impl Lower<'_> {
         }
     }
 
-    /// Emits flags for a `Select` condition (fused compare or `tst rc, #1`).
+    /// Emits flags for a `Select` condition (fused compare, live NZCV, or `tst rc, #1`).
     pub(crate) fn select_cond_flags(&mut self, c: ValueId) -> Result<Cond, CodegenError> {
         if self.is_fused(c) {
             return self.emit_fused_cond_flags(c);
         }
-        let rc = self.reg(c)?;
-        self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, o.ug(rc), 1).unwrap());
-        Ok(Cond::Ne)
+        self.reuse_or_test_cond(c)
     }
 
     /// Matches single-use same-block `Add(Mul(m1, m2), acc)` / `Add(acc, Mul(m1, m2))`
@@ -1808,7 +1808,7 @@ impl Lower<'_> {
     }
 
     /// Matches single-use same-block `Add`/`Sub`/`And`/`Or`/`Xor` with a constant-shift
-    /// (`Shl`/`LShr`/`AShr`) operand for 32-bit and 64-bit scalar integers.
+    /// operand on 32/64-bit integers. Only logical instructions accept rotates.
     pub(crate) fn match_shifted_alu(
         &self,
         bb: BlockId,
@@ -1831,16 +1831,14 @@ impl Lower<'_> {
             if self.is_fused(other) || self.ir_const_int(other).is_some_and(|c| c != 0) {
                 return None;
             }
-            if self.uses.get(sh_v.index()).copied().unwrap_or(0) != 1 || !self.in_block(sh_v, bb) {
-                return None;
-            }
+            let logical = matches!(op, Opcode::And | Opcode::Or | Opcode::Xor);
+            let (src, shift, amt) = self.match_shift_operand(bb, sh_v, bits, logical)?;
             let def = self.def_inst(sh_v)?;
             if matches!(def.op, Opcode::LShr | Opcode::AShr)
                 && self.match_bitfield_op(bb, def).is_some()
             {
                 return None;
             }
-            let (src, shift, amt) = self.match_shift_operand(bb, sh_v, bits)?;
             Some((sh_v, other, src, shift, amt))
         };
         if let Some(m) = try_shift(b, a) {

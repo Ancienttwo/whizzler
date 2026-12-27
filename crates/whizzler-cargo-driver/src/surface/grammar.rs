@@ -395,23 +395,53 @@ pub const POOL_SHUTDOWN: VerbSheet = VerbSheet {
 };
 
 pub const LIVE: VerbSheet = VerbSheet {
-    usage: &["[+toolchain] live [--debounce <DURATION>] [--no-restart] [<RUN-ARGS>...] [-- <APP-ARGS>...]"],
+    usage: &[
+        "[+toolchain] live [--debounce <DURATION>] [--no-restart | --hot] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
+        "[+toolchain] live --native [-p <PACKAGE>] [--bin <NAME>] [--offline] [-- <APP-ARGS>...]",
+        "[+toolchain] live --hot-file <FILE> [OPTIONS] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
+        "[+toolchain] live --hot-crate <DIR> [OPTIONS] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
+    ],
     flags: &[
         SurfaceSwitch {
             long: "--debounce",
             short: None,
             value: Some(("DURATION", SwitchOperand::Duration)),
-            help: "Wait this long after the last change before rebuilding (default 150ms, or WHIZZLER_LIVE_DEBOUNCE)",
+            help: "Wait after the last change (default 150ms, 3ms for hot reload, or WHIZZLER_LIVE_DEBOUNCE)",
         },
         SurfaceSwitch { long: "--no-restart", short: None, value: None, help: "Rebuild only and never run the app" },
+        SurfaceSwitch {
+            long: "--native", short: None, value: None,
+            help: "Reload compatible Rust functions in the running app (development only, macOS/Linux)",
+        },
+        SurfaceSwitch {
+            long: "--hot",
+            short: None,
+            value: None,
+            help: "Reload whizzler_live::hot! functions in src/hot.rs in the running dev process",
+        },
+        SurfaceSwitch {
+            long: "--hot-file", short: None, value: Some(("FILE", SwitchOperand::Free)),
+            help: "Reload a standalone Rust file or a single self-contained function with --hot-fn",
+        },
+        SurfaceSwitch {
+            long: "--hot-crate", short: None, value: Some(("DIR", SwitchOperand::Free)),
+            help: "Reload a portable local Rust library and its source modules in the running app",
+        },
+        SurfaceSwitch {
+            long: "--hot-fn", short: None, value: Some(("NAME", SwitchOperand::Free)),
+            help: "Isolate a function body in file mode or choose the entry point in crate mode",
+        },
     ],
     tail: Tail::RunArgs,
     ..command(
         &["live"],
-        "Run the app, then rebuild, fast-patch and restart it on every change (Unix).",
-        "Works like cargo run with the same arguments. On each saved change it tries a fast edit, falls back to a \
-         normal build, and restarts the process. The pool is prewarmed between edits. There is no in-process live \
-         patching.",
+        "Run the app and watch for changes (Unix).",
+        "By default each save triggers a rebuild and restart. --native prepares a private development build \
+         and loads compatible function bodies from trusted local crates as native libraries. Unsupported \
+         edits leave the current app running. Run hot modes from the host package directory. \
+         --hot-file and --hot-crate use a temporary dev build and the wasm32-unknown-unknown Rust target. \
+         Choose a function taking &str and returning String, bool or a supported integer or option. \
+         Whizzler selects render or the only compatible function by default. Restart for host changes.",
     )
 };
 

@@ -14,13 +14,14 @@ use crate::passes::util::{
     for_each_inst_value_use, insert_const_int_before, mask_bits, remove_phi_incoming,
     rename_phi_pred, unlink_inst_clean,
 };
-use crate::pipeline::{
-    FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
-};
+use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Converts self-recursive tail & accumulator patterns into loops, and marks
 /// remaining eligible tail calls as [`Opcode::TailCall`].
 pub struct TailRecPass;
+
+#[path = "recursive_leaves.rs"]
+mod recursive_leaves;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum AccOp {
@@ -75,6 +76,7 @@ enum RecSiteKind {
 
 struct RecSite {
     call_id: InstId,
+    merge_bb: Option<BlockId>,
     kind: RecSiteKind,
 }
 
@@ -130,7 +132,10 @@ impl FunctionPass for TailRecPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let cfg_changed = has_self_call && convert_self_recursion_to_loop(func);
+        let cfg_changed = has_self_call
+            && (convert_self_recursion_to_loop(func)
+                || (_cfg.level == wz_target::OptLevel::Aggressive
+                    && recursive_leaves::expand(func)));
         let (marked_tail, tail_cfg_changed) = if has_tail_call_candidate {
             mark_tail_calls(func, module, analyses.func_sigs())
         } else {
@@ -183,7 +188,7 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
     let mut has_other_tail_call = false;
 
     for &bb in cfg.rpo() {
-        if let Some(site) = detect_self_rec_site(func, bb, ret_ty, &use_counts) {
+        if let Some(site) = detect_self_rec_site(func, bb, &cfg, ret_ty, &use_counts) {
             sites.push(site);
             continue;
         }
@@ -252,7 +257,12 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
     let jump_iid = append_jump(func, entry_bb, loop_hdr);
     let acc_init_val = if let (Some(op), Some(ty)) = (acc_op, ret_ty) {
         let bits = ty.int_bits().unwrap_or(64);
-        Some(insert_const_int_before(func, jump_iid, ty, op.identity(bits)))
+        Some(insert_const_int_before(
+            func,
+            jump_iid,
+            ty,
+            op.identity(bits),
+        ))
     } else {
         None
     };
@@ -278,6 +288,8 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
     // Rewrite each recursive site into a backedge Jump(loop_hdr).
     let mut backedges: Vec<(BlockId, Vec<ValueId>, Option<ValueId>)> =
         Vec::with_capacity(sites.len());
+    let mut touched_merges: Vec<BlockId> = Vec::new();
+    let mut dead_ret_vals: FxHashSet<ValueId> = FxHashSet::default();
 
     for site in sites {
         let actual_bb = func.inst_links[site.call_id.index()].block;
@@ -286,6 +298,11 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
             .iter()
             .map(|&w| ValueId::new(w))
             .collect();
+
+        let call_res = func.insts[site.call_id.index()].result;
+        if call_res.is_valid() {
+            dead_ret_vals.insert(call_res);
+        }
 
         let new_acc = match site.kind {
             RecSiteKind::DirectTail { ret_id } => {
@@ -301,9 +318,12 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
                 expr_op_idx,
                 ret_id,
             } => {
-                let expr = ValueId::new(
-                    func.inst_raw_operands(&func.insts[op_id.index()])[expr_op_idx],
-                );
+                let op_res = func.insts[op_id.index()].result;
+                if op_res.is_valid() {
+                    dead_ret_vals.insert(op_res);
+                }
+                let expr =
+                    ValueId::new(func.inst_raw_operands(&func.insts[op_id.index()])[expr_op_idx]);
                 let (_, acc_vid) = acc_phi.unwrap();
                 let ty = ret_ty.unwrap();
                 let updated = emit_acc_op_before(func, site.call_id, op, ty, acc_vid, expr);
@@ -319,9 +339,12 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
                 expr_cmp_idx,
                 ret_id,
             } => {
-                let expr = ValueId::new(
-                    func.inst_raw_operands(&func.insts[cmp_id.index()])[expr_cmp_idx],
-                );
+                let sel_res = func.insts[sel_id.index()].result;
+                if sel_res.is_valid() {
+                    dead_ret_vals.insert(sel_res);
+                }
+                let expr =
+                    ValueId::new(func.inst_raw_operands(&func.insts[cmp_id.index()])[expr_cmp_idx]);
                 let (_, acc_vid) = acc_phi.unwrap();
                 let ty = ret_ty.unwrap();
                 let updated = emit_acc_op_before(func, site.call_id, op, ty, acc_vid, expr);
@@ -333,8 +356,50 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
             }
         };
 
+        if let Some(m_bb) = site.merge_bb {
+            remove_phi_incoming(func, m_bb, actual_bb);
+            if !touched_merges.contains(&m_bb) {
+                touched_merges.push(m_bb);
+            }
+        }
+
         append_jump(func, actual_bb, loop_hdr);
         backedges.push((actual_bb, call_args, new_acc));
+    }
+
+    // Disconnect any merge return block whose sole predecessor(s) became recursive backedges.
+    for m_bb in touched_merges {
+        let mut empty_phi = false;
+        let phis: Vec<InstId> = func
+            .block_insts(m_bb)
+            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+            .collect();
+        for &pid in &phis {
+            if func.insts[pid.index()].ops_len == 0 {
+                empty_phi = true;
+            }
+        }
+        let m_ret_id = func.blocks[m_bb.index()].last_inst;
+        let ret_uses_dead = m_ret_id.is_valid()
+            && func.insts[m_ret_id.index()].op == Opcode::Return
+            && func
+                .inst_raw_operands(&func.insts[m_ret_id.index()])
+                .iter()
+                .any(|&w| dead_ret_vals.contains(&ValueId::new(w)));
+        if empty_phi || ret_uses_dead {
+            for pid in phis {
+                unlink_inst_clean(func, pid);
+            }
+            if m_ret_id.is_valid() && func.insts[m_ret_id.index()].op == Opcode::Return {
+                let rslot = &mut func.insts[m_ret_id.index()];
+                rslot.op = Opcode::Unreachable;
+                rslot.flags = InstFlags::NONE;
+                rslot.result = ValueId::INVALID;
+                rslot.ops_start = 0;
+                rslot.ops_len = 0;
+                rslot.aux = 0;
+            }
+        }
     }
 
     // Rewrite every remaining base-case Return to combine with `acc_phi`.
@@ -393,9 +458,94 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
     true
 }
 
+/// If `term` is `Jump(target)` into a return-only merge block (`Phi*`, `LifetimeEnd*`, `Return`)
+/// distinct from `bb`, returns `(target, ret_inst)`.
+fn match_ret_merge_block(func: &Function, bb: BlockId, term: Inst) -> Option<(BlockId, Inst)> {
+    if term.op != Opcode::Jump {
+        return None;
+    }
+    let &raw_target = func.inst_raw_operands(&term).first()?;
+    let target = BlockId::new(raw_target);
+    if target.is_invalid()
+        || target == bb
+        || target.index() >= func.blocks.len()
+        || is_in_eh_region(func, func.blocks[target.index()].region)
+    {
+        return None;
+    }
+    let mut seen_non_phi = false;
+    let mut found_ret: Option<Inst> = None;
+    for m_iid in func.block_insts(target) {
+        if found_ret.is_some() {
+            return None;
+        }
+        let m_inst = func.insts[m_iid.index()];
+        match m_inst.op {
+            Opcode::Phi if !seen_non_phi => {}
+            Opcode::LifetimeEnd => seen_non_phi = true,
+            Opcode::Return => {
+                seen_non_phi = true;
+                found_ret = Some(m_inst);
+            }
+            _ => return None,
+        }
+    }
+    found_ret.map(|r| (target, r))
+}
+
+fn prev_non_lifetime(func: &Function, mut iid: InstId) -> InstId {
+    loop {
+        iid = func.inst_links[iid.index()].prev;
+        if iid.is_invalid() || func.insts[iid.index()].op != Opcode::LifetimeEnd {
+            return iid;
+        }
+    }
+}
+
+/// Checks whether `val` (with `use_counts[val] == 1`) is the sole return value delivered by `bb`
+/// to `ret_inst` (directly, or through `merge_bb`'s returned `Phi`).
+fn val_is_bb_return(
+    func: &Function,
+    cfg: &CfgInfo,
+    bb: BlockId,
+    merge_bb: Option<BlockId>,
+    ret_ops: &[u32],
+    val: ValueId,
+    use_counts: &[u32],
+) -> bool {
+    if !val.is_valid() || ret_ops.len() != 1 || use_counts[val.index()] != 1 {
+        return false;
+    }
+    let ret_val = ValueId::new(ret_ops[0]);
+    let Some(m_bb) = merge_bb else {
+        return ret_val == val;
+    };
+    if ret_val == val {
+        return cfg.preds(m_bb) == [bb];
+    }
+    let mut found_ret_phi_edge = false;
+    let mut phi_uses = 0usize;
+    for m_iid in func.block_insts(m_bb) {
+        let p_inst = func.insts[m_iid.index()];
+        if p_inst.op != Opcode::Phi {
+            break;
+        }
+        func.for_each_phi_incoming(&p_inst, |pred, v| {
+            if v == val {
+                phi_uses += 1;
+                if p_inst.result == ret_val && pred == bb {
+                    found_ret_phi_edge = true;
+                }
+            }
+        });
+    }
+    found_ret_phi_edge && phi_uses == 1
+}
+
 fn detect_self_rec_site(
     func: &Function,
     bb: BlockId,
+    cfg: &CfgInfo,
     ret_ty: Option<TypeId>,
     use_counts: &[u32],
 ) -> Option<RecSite> {
@@ -412,37 +562,42 @@ fn detect_self_rec_site(
     {
         return Some(RecSite {
             call_id: last,
+            merge_bb: None,
             kind: RecSiteKind::DirectTail { ret_id: None },
         });
     }
 
-    if last_inst.op != Opcode::Return {
+    let (merge_bb, ret_inst) = if last_inst.op == Opcode::Return {
+        (None, last_inst)
+    } else if let Some((m_bb, m_ret)) = match_ret_merge_block(func, bb, last_inst) {
+        if m_bb.index() == 0 {
+            return None;
+        }
+        (Some(m_bb), m_ret)
+    } else {
         return None;
-    }
-    let ret_ops = func.inst_raw_operands(&last_inst);
-    let prev1 = func.inst_links[last.index()].prev;
+    };
+    let ret_ops = func.inst_raw_operands(&ret_inst);
+    let prev1 = prev_non_lifetime(func, last);
     if prev1.is_invalid() {
         return None;
     }
     let inst1 = func.insts[prev1.index()];
 
-    // Case A: Direct self-tail-call `Call(self); Return([call_res])` or void `Call(self); Return([])`.
+    // Case A: Direct self-tail-call `Call(self); Return/Jump(merge)`.
     if inst1.op == Opcode::Call
         && is_direct_self_call(func, &inst1)
         && func.inst_raw_operands(&inst1).len() == func.params.len()
     {
-        let matches_ret = match ret_ops {
-            [] => inst1.result.is_invalid(),
-            [r] => {
-                inst1.result.is_valid()
-                    && ValueId::new(*r) == inst1.result
-                    && use_counts[inst1.result.index()] == 1
-            }
-            _ => false,
+        let matches_ret = if ret_ops.is_empty() {
+            inst1.result.is_invalid() || use_counts[inst1.result.index()] == 0
+        } else {
+            val_is_bb_return(func, cfg, bb, merge_bb, ret_ops, inst1.result, use_counts)
         };
         if matches_ret {
             return Some(RecSite {
                 call_id: prev1,
+                merge_bb,
                 kind: RecSiteKind::DirectTail { ret_id: Some(last) },
             });
         }
@@ -450,15 +605,13 @@ fn detect_self_rec_site(
 
     // Accumulator recursion requires a single scalar integer return value.
     let rty = ret_ty?;
-    if !rty.is_int() || ret_ops.len() != 1 {
-        return None;
-    }
-    let ret_val = ValueId::new(ret_ops[0]);
-    if inst1.result != ret_val || use_counts[ret_val.index()] != 1 {
+    if !rty.is_int()
+        || !val_is_bb_return(func, cfg, bb, merge_bb, ret_ops, inst1.result, use_counts)
+    {
         return None;
     }
 
-    // Case B: Binary associative+commutative op `Call(self); Add|Mul|And|Or|Xor; Return`.
+    // Case B: Binary associative+commutative op `Call(self); Add|Mul|And|Or|Xor; Return/Jump(merge)`.
     let bin_acc = match inst1.op {
         Opcode::Add => Some(AccOp::Add),
         Opcode::Mul => Some(AccOp::Mul),
@@ -468,7 +621,7 @@ fn detect_self_rec_site(
         _ => None,
     };
     if let Some(op) = bin_acc {
-        let prev2 = func.inst_links[prev1.index()].prev;
+        let prev2 = prev_non_lifetime(func, prev1);
         if prev2.is_valid() {
             let call_inst = func.insts[prev2.index()];
             if call_inst.op == Opcode::Call
@@ -491,6 +644,7 @@ fn detect_self_rec_site(
                     if let Some(idx) = expr_op_idx {
                         return Some(RecSite {
                             call_id: prev2,
+                            merge_bb,
                             kind: RecSiteKind::BinaryAcc {
                                 op,
                                 op_id: prev1,
@@ -504,13 +658,13 @@ fn detect_self_rec_site(
         }
     }
 
-    // Case C: Min/Max accumulator `Call(self); ICmp; Select; Return`.
+    // Case C: Min/Max accumulator `Call(self); ICmp; Select; Return/Jump(merge)`.
     if inst1.op == Opcode::Select {
         let sel_ops = func.inst_raw_operands(&inst1);
-        let cmp_id = func.inst_links[prev1.index()].prev;
+        let cmp_id = prev_non_lifetime(func, prev1);
         if sel_ops.len() == 3 && cmp_id.is_valid() {
             let cmp_inst = func.insts[cmp_id.index()];
-            let call_id = func.inst_links[cmp_id.index()].prev;
+            let call_id = prev_non_lifetime(func, cmp_id);
             if cmp_inst.op == Opcode::ICmp
                 && cmp_inst.result == ValueId::new(sel_ops[0])
                 && use_counts[cmp_inst.result.index()] == 1
@@ -562,6 +716,7 @@ fn detect_self_rec_site(
                         if let (Some(op), Some(idx)) = (acc_op, expr_cmp_idx) {
                             return Some(RecSite {
                                 call_id,
+                                merge_bb,
                                 kind: RecSiteKind::MinMaxAcc {
                                     op,
                                     cmp_id,
@@ -752,8 +907,11 @@ fn mark_tail_calls(
         let callee_sig = if callee_id == func.id {
             Some(&func.sig)
         } else if let Some(sigs) = func_sigs {
-            sigs.get(&callee_id)
-                .or_else(|| module.and_then(|m| m.extern_func(callee_id)).map(|ef| &ef.sig))
+            sigs.get(&callee_id).or_else(|| {
+                module
+                    .and_then(|m| m.extern_func(callee_id))
+                    .map(|ef| &ef.sig)
+            })
         } else {
             module.and_then(|m| m.func_signature(callee_id))
         };
@@ -783,7 +941,10 @@ fn mark_tail_calls(
             else {
                 continue;
             };
-            if func.inst_raw_operands(&call_inst).get(callee_sret_idx).copied()
+            if func
+                .inst_raw_operands(&call_inst)
+                .get(callee_sret_idx)
+                .copied()
                 != func.params.get(caller_sret_idx).map(|v| v.raw())
             {
                 continue;
@@ -872,35 +1033,16 @@ fn mark_tail_calls(
             func.sig.returns.is_empty()
                 && (call_inst.result.is_invalid() || use_counts[call_inst.result.index()] == 0)
         } else if ret_op_len == 1 {
-            let ret_val = ret_val_opt.unwrap();
-            if !call_inst.result.is_valid() || use_counts[call_inst.result.index()] != 1 {
-                false
-            } else if let Some(m_bb) = merge_bb {
-                if ret_val == call_inst.result {
-                    let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
-                    cfg.preds(m_bb) == [bb]
-                } else {
-                    let mut found_ret_phi_edge = false;
-                    let mut phi_uses_of_call_res = 0usize;
-                    for m_iid in func.block_insts(m_bb) {
-                        let p_inst = func.insts[m_iid.index()];
-                        if p_inst.op != Opcode::Phi {
-                            break;
-                        }
-                        func.for_each_phi_incoming(&p_inst, |pred, val| {
-                            if val == call_inst.result {
-                                phi_uses_of_call_res += 1;
-                                if p_inst.result == ret_val && pred == bb {
-                                    found_ret_phi_edge = true;
-                                }
-                            }
-                        });
-                    }
-                    found_ret_phi_edge && phi_uses_of_call_res == 1
-                }
-            } else {
-                ret_val == call_inst.result
-            }
+            let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
+            val_is_bb_return(
+                func,
+                cfg,
+                bb,
+                merge_bb,
+                func.inst_raw_operands(&ret_inst),
+                call_inst.result,
+                &use_counts,
+            )
         } else {
             false
         };
@@ -983,20 +1125,19 @@ fn collect_slot_escaping_blocks(func: &Function, escapes: &[EscapeKind]) -> FxHa
                 }
                 let ops = func.inst_raw_operands(&inst);
                 let forwards = match inst.op {
-                    Opcode::PtrOffset | Opcode::Bitcast => {
-                        ops.first().is_some_and(|&w| derived.contains(&ValueId::new(w)))
-                    }
+                    Opcode::PtrOffset | Opcode::Bitcast => ops
+                        .first()
+                        .is_some_and(|&w| derived.contains(&ValueId::new(w))),
                     Opcode::Select => {
                         ops.len() >= 3
                             && (derived.contains(&ValueId::new(ops[1]))
                                 || derived.contains(&ValueId::new(ops[2])))
                     }
-                    Opcode::Phi => {
-                        ops.as_chunks::<2>()
-                            .0
-                            .iter()
-                            .any(|pair| derived.contains(&ValueId::new(pair[1])))
-                    }
+                    Opcode::Phi => ops
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .any(|pair| derived.contains(&ValueId::new(pair[1]))),
                     _ => false,
                 };
                 if forwards {
@@ -1338,7 +1479,10 @@ fn replace_all_uses_safe(func: &mut Function, old: ValueId, new_val: ValueId) {
     let old_raw = old.raw();
     let new_raw = new_val.raw();
     let live_insts: Vec<InstId> = (0..func.blocks.len())
-        .flat_map(|bi| func.block_insts(BlockId::from_usize(bi)).collect::<Vec<_>>())
+        .flat_map(|bi| {
+            func.block_insts(BlockId::from_usize(bi))
+                .collect::<Vec<_>>()
+        })
         .collect();
 
     for iid in live_insts {
@@ -1455,732 +1599,5 @@ fn replace_all_uses_safe(func: &mut Function, old: ValueId, new_val: ValueId) {
 }
 
 #[cfg(test)]
-mod tests {
-    use wz_ir::{
-        ICmpPred, InstFlags, InterpConfig, InterpValue, ModuleBuilder, TargetSpec, TypeId,
-        verify_module,
-    };
-    use wz_target::OptLevel;
-
-    use super::*;
-    use crate::fuzz::{diff_check_module, diff_check_pass};
-
-    #[test]
-    fn tail_rec_converts_factorial_accumulator_recursion_to_loop_dropping_nsw() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fact = mb.declare_function(
-            "fact",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fact);
-            let n = fb.param(0);
-            let b0 = fb.create_block();
-            let base = fb.create_block();
-            let rec = fb.create_block();
-
-            fb.switch_to_block(b0);
-            let one = fb.const_int(TypeId::I64, 1);
-            let cond = fb.icmp(ICmpPred::Sle, n, one);
-            fb.branch(cond, base, rec);
-
-            fb.switch_to_block(base);
-            fb.ret(&[one]);
-
-            fb.switch_to_block(rec);
-            let nm1 = fb.binop(Opcode::Sub, InstFlags::NSW, n, one);
-            let sub_res = fb.call(fact, &[nm1], TypeId::I64, None, None).unwrap();
-            let prod = fb.binop(Opcode::Mul, InstFlags::NSW, n, sub_res);
-            fb.ret(&[prod]);
-            fb.finish();
-        }
-        let module = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        for n in [0i64, 1, 5, 10] {
-            let after = diff_check_pass(
-                &module,
-                &TailRecPass,
-                fact,
-                &[InterpValue::i64(n)],
-                cfg.clone(),
-                InterpConfig::default(),
-            )
-            .unwrap();
-            let f_after = after.defined_func(fact).unwrap();
-            let calls: usize = (0..f_after.blocks.len())
-                .flat_map(|bi| f_after.block_insts(BlockId::from_usize(bi)))
-                .filter(|&iid| {
-                    matches!(
-                        f_after.insts[iid.index()].op,
-                        Opcode::Call | Opcode::TailCall
-                    )
-                })
-                .count();
-            assert_eq!(calls, 0, "recursive call should become a loop");
-            // Verify NSW flag was dropped on reassociated Mul ops!
-            for bi in 0..f_after.blocks.len() {
-                for iid in f_after.block_insts(BlockId::from_usize(bi)) {
-                    let inst = f_after.insts[iid.index()];
-                    if inst.op == Opcode::Mul {
-                        assert_eq!(inst.flags, InstFlags::NONE);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn tail_rec_marks_non_escaping_tail_call_and_rejects_escaping_slot() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let callee = mb.declare_function(
-            "callee",
-            vec![TypeId::PTR],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(callee);
-            let p = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let v = fb.load(p, TypeId::I64, 8);
-            fb.ret(&[v]);
-            fb.finish();
-        }
-
-        // Eligible tail call: forwards incoming pointer parameter, no local slot escapes.
-        let good = mb.declare_function(
-            "good_tail",
-            vec![TypeId::PTR],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(good);
-            let p = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let r = fb.call(callee, &[p], TypeId::I64, None, None).unwrap();
-            fb.ret(&[r]);
-            fb.finish();
-        }
-
-        // Ineligible tail call: passes local stack-slot address to callee!
-        let bad = mb.declare_function(
-            "bad_tail",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(bad);
-            let x = fb.param(0);
-            let slot = fb.create_slot(8, 8);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let p = fb.addr_of_slot(slot);
-            fb.store(p, x, 8);
-            let r = fb.call(callee, &[p], TypeId::I64, None, None).unwrap();
-            fb.ret(&[r]);
-            fb.finish();
-        }
-
-        let before = mb.finish();
-        verify_module(&before).unwrap();
-
-        let mut after = before.clone();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        for fid in [good, bad] {
-            let mut fcache = FunctionAnalysisCache::new();
-            let snapshot = after.clone();
-            let func = after.defined_func_mut(fid).unwrap();
-            TailRecPass
-                .run(func, Some(&snapshot), &cfg, &mut fcache)
-                .unwrap();
-        }
-        verify_module(&after).unwrap();
-
-        diff_check_module(
-            &before,
-            &after,
-            bad,
-            &[InterpValue::i64(99)],
-            InterpConfig::default(),
-        )
-        .unwrap();
-
-        let good_fn = after.defined_func(good).unwrap();
-        let good_last = good_fn.insts[good_fn.blocks[0].last_inst.index()].op;
-        assert_eq!(good_last, Opcode::TailCall);
-
-        let bad_fn = after.defined_func(bad).unwrap();
-        let bad_last = bad_fn.insts[bad_fn.blocks[0].last_inst.index()].op;
-        assert_eq!(bad_last, Opcode::Return, "escaping stack slot must block TailCall");
-    }
-
-    #[test]
-    fn marks_tail_call_when_slot_only_escapes_in_unreachable_cold_panic_block() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-
-        let panic_fn = mb.declare_extern(
-            "cold_panic",
-            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
-        );
-        let fast_callee = mb.declare_function(
-            "fast_callee",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fast_callee);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let r = fb.binop(Opcode::Add, InstFlags::NONE, x, c1);
-            fb.ret(&[r]);
-            fb.finish();
-        }
-
-        // Entry hoists AddrOfSlot(panic_slot), branches:
-        // - cold block escapes &panic_slot to `cold_panic` and traps
-        // - hot block tail-calls `fast_callee(x)`
-        let caller = mb.declare_function(
-            "caller_with_cold_panic_slot",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(caller);
-            let x = fb.param(0);
-            let panic_slot = fb.create_slot(8, 8);
-            let b_entry = fb.create_block();
-            let b_cold = fb.create_block();
-            let b_hot = fb.create_block();
-
-            fb.switch_to_block(b_entry);
-            let p = fb.addr_of_slot(panic_slot);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let is_neg = fb.icmp(ICmpPred::Slt, x, zero);
-            fb.branch(is_neg, b_cold, b_hot);
-
-            fb.switch_to_block(b_cold);
-            fb.store(p, x, 8);
-            fb.call(panic_fn, &[p], TypeId::VOID, None, None);
-            fb.unreachable();
-
-            fb.switch_to_block(b_hot);
-            let res = fb.call(fast_callee, &[x], TypeId::I64, None, None).unwrap();
-            fb.ret(&[res]);
-            fb.finish();
-        }
-
-        let before = mb.finish();
-        verify_module(&before).unwrap();
-
-        let mut after = before.clone();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        {
-            let mut fcache = FunctionAnalysisCache::new();
-            let snapshot = after.clone();
-            let func = after.defined_func_mut(caller).unwrap();
-            TailRecPass
-                .run(func, Some(&snapshot), &cfg, &mut fcache)
-                .unwrap();
-        }
-        verify_module(&after).unwrap();
-
-        diff_check_module(
-            &before,
-            &after,
-            caller,
-            &[InterpValue::i64(41)],
-            InterpConfig::default(),
-        )
-        .unwrap();
-
-        let caller_fn = after.defined_func(caller).unwrap();
-        let hot_last = caller_fn.insts[caller_fn.blocks[2].last_inst.index()].op;
-        assert_eq!(
-            hot_last,
-            Opcode::TailCall,
-            "hot tail call must be marked when slot only escapes in cold panic block"
-        );
-    }
-
-    #[test]
-    fn marks_tail_call_past_trailing_lifetime_ends() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let callee = mb.declare_function(
-            "callee",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(callee);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let c2 = fb.const_int(TypeId::I64, 2);
-            let r = fb.add(x, c2);
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        let caller = mb.declare_function(
-            "caller_with_lifetime_end",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(caller);
-            let x = fb.param(0);
-            let s0 = fb.create_slot(8, 8);
-            let s1 = fb.create_slot(8, 8);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            fb.lifetime_start(s0);
-            fb.lifetime_start(s1);
-            let r = fb.call(callee, &[x], TypeId::I64, None, None).unwrap();
-            fb.lifetime_end(s0);
-            fb.lifetime_end(s1);
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        let before = mb.finish();
-        verify_module(&before).unwrap();
-
-        let mut after = before.clone();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let snap = after.clone();
-        let mut fcache = FunctionAnalysisCache::new();
-        TailRecPass
-            .run(after.defined_func_mut(caller).unwrap(), Some(&snap), &cfg, &mut fcache)
-            .unwrap();
-        verify_module(&after).unwrap();
-
-        diff_check_module(
-            &before,
-            &after,
-            caller,
-            &[InterpValue::i64(40)],
-            InterpConfig::default(),
-        )
-        .unwrap();
-
-        let f = after.defined_func(caller).unwrap();
-        assert_eq!(f.insts[f.blocks[0].last_inst.index()].op, Opcode::TailCall);
-        assert!(
-            !f.block_insts(BlockId::new(0))
-                .any(|iid| f.insts[iid.index()].op == Opcode::LifetimeEnd),
-            "trailing LifetimeEnd instructions must be removed when converting to TailCall"
-        );
-    }
-
-    #[test]
-    fn marks_non_eh_tail_call_in_function_with_unrelated_invoke_and_rejects_reaching_escape() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let pers = mb.declare_extern(
-            "__gxx_personality_v0",
-            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
-        );
-        let may_throw = mb.declare_extern(
-            "may_throw",
-            Signature::new(vec![], vec![], CallingConv::Rust),
-        );
-        let cleanup_fn = mb.declare_extern(
-            "cleanup_fn",
-            Signature::new(vec![], vec![], CallingConv::Rust),
-        );
-        let callee = mb.declare_function(
-            "callee_void_sret",
-            vec![TypeId::PTR, TypeId::I64],
-            vec![],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(callee);
-            let out = fb.param(0);
-            let x = fb.param(1);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            fb.store(out, x, 8);
-            fb.ret(&[]);
-            fb.finish();
-        }
-
-        let make_caller = |mb: &mut ModuleBuilder, name: &str, escape_before_tail: bool| {
-            let mut meta = wz_ir::FunctionMeta::new(target.features);
-            meta.personality = Some(pers);
-            let fid = mb.declare_function_with_meta(
-                name,
-                Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust),
-                meta,
-            );
-            let tail_bb;
-            let lpad_bb;
-            {
-                let mut fb = mb.build_function(fid);
-                let out = fb.param(0);
-                let x = fb.param(1);
-                let local = if escape_before_tail {
-                    Some(fb.create_slot(8, 8))
-                } else {
-                    None
-                };
-                let entry = fb.create_block();
-                let slow_bb = fb.create_block();
-                lpad_bb = fb.create_block();
-                tail_bb = fb.create_block();
-
-                fb.switch_to_block(entry);
-                let z = fb.const_int(TypeId::I64, 0);
-                let is_slow = fb.icmp(ICmpPred::Slt, x, z);
-                fb.branch(is_slow, slow_bb, tail_bb);
-
-                fb.switch_to_block(slow_bb);
-                fb.invoke(may_throw, &[], TypeId::VOID, tail_bb, lpad_bb, None, None);
-
-                fb.switch_to_block(lpad_bb);
-                let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
-                let (_, lp) = fb.landingpad(lpad_ty, pers, true, vec![]);
-                let _ = fb.call(cleanup_fn, &[], TypeId::VOID, None, None);
-                fb.resume(lp);
-
-                fb.switch_to_block(tail_bb);
-                let dst = if let Some(slot) = local {
-                    let p = fb.addr_of_slot(slot);
-                    fb.store(p, x, 8);
-                    p
-                } else {
-                    out
-                };
-                let _ = fb.call(callee, &[dst, x], TypeId::VOID, None, None);
-                fb.ret(&[]);
-                fb.finish();
-            }
-            (fid, tail_bb, lpad_bb)
-        };
-
-        let (ok_fid, ok_tail, _ok_lpad) = make_caller(&mut mb, "eh_other_path_ok", false);
-        let (bad_fid, bad_tail, _bad_lpad) = make_caller(&mut mb, "eh_other_path_esc_bad", true);
-
-        let mut module = mb.finish();
-        verify_module(&module).unwrap();
-
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        for fid in [ok_fid, bad_fid] {
-            let snap = module.clone();
-            let mut fcache = FunctionAnalysisCache::new();
-            TailRecPass
-                .run(module.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut fcache)
-                .unwrap();
-        }
-        verify_module(&module).unwrap();
-
-        let ok_fn = module.defined_func(ok_fid).unwrap();
-        assert_eq!(
-            ok_fn.insts[ok_fn.blocks[ok_tail.index()].last_inst.index()].op,
-            Opcode::TailCall,
-            "non-EH Call; Return in function with unrelated Invoke must become TailCall"
-        );
-        let bad_fn = module.defined_func(bad_fid).unwrap();
-        assert_eq!(
-            bad_fn.insts[bad_fn.blocks[bad_tail.index()].last_inst.index()].op,
-            Opcode::Return,
-            "escaping local slot reaching tail call must block TailCall even without EH"
-        );
-    }
-
-    #[test]
-    fn marks_sibling_tail_call_through_phi_merge_return_block() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let callee_a = mb.declare_function(
-            "callee_a",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(callee_a);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let c10 = fb.const_int(TypeId::I64, 10);
-            let r = fb.add(x, c10);
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        let callee_b = mb.declare_function(
-            "callee_b",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(callee_b);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let c20 = fb.const_int(TypeId::I64, 20);
-            let r = fb.add(x, c20);
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        let caller = mb.declare_function(
-            "dispatch_merge",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let (arm_a, arm_b, merge_bb);
-        {
-            let mut fb = mb.build_function(caller);
-            let x = fb.param(0);
-            let entry = fb.create_block();
-            arm_a = fb.create_block();
-            arm_b = fb.create_block();
-            merge_bb = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let cond = fb.icmp(ICmpPred::Eq, x, zero);
-            fb.branch(cond, arm_a, arm_b);
-
-            fb.switch_to_block(arm_a);
-            let ra = fb.call(callee_a, &[x], TypeId::I64, None, None).unwrap();
-            fb.jump(merge_bb);
-
-            fb.switch_to_block(arm_b);
-            let rb = fb.call(callee_b, &[x], TypeId::I64, None, None).unwrap();
-            fb.jump(merge_bb);
-
-            fb.switch_to_block(merge_bb);
-            let (_, rv) = fb.phi(TypeId::I64, &[(arm_a, ra), (arm_b, rb)]);
-            fb.ret(&[rv]);
-            fb.finish();
-        }
-
-        // Mixed case: one arm calls, the other computes a value directly; Phi retains 1 edge.
-        let mixed = mb.declare_function(
-            "dispatch_mixed",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let (mixed_call, mixed_val, mixed_merge);
-        {
-            let mut fb = mb.build_function(mixed);
-            let x = fb.param(0);
-            let entry = fb.create_block();
-            mixed_call = fb.create_block();
-            mixed_val = fb.create_block();
-            mixed_merge = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let cond = fb.icmp(ICmpPred::Eq, x, zero);
-            fb.branch(cond, mixed_call, mixed_val);
-
-            fb.switch_to_block(mixed_call);
-            let rc = fb.call(callee_a, &[x], TypeId::I64, None, None).unwrap();
-            fb.jump(mixed_merge);
-
-            fb.switch_to_block(mixed_val);
-            let c3 = fb.const_int(TypeId::I64, 3);
-            let rv_local = fb.add(x, c3);
-            fb.jump(mixed_merge);
-
-            fb.switch_to_block(mixed_merge);
-            let (_, rv) = fb.phi(TypeId::I64, &[(mixed_call, rc), (mixed_val, rv_local)]);
-            fb.ret(&[rv]);
-            fb.finish();
-        }
-
-        // Negative case: call result also feeds a second Phi in merge_bb (must NOT convert).
-        let neg = mb.declare_function(
-            "dispatch_multi_phi_use",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let (neg_call, neg_merge);
-        {
-            let mut fb = mb.build_function(neg);
-            let x = fb.param(0);
-            let entry = fb.create_block();
-            neg_call = fb.create_block();
-            let neg_other = fb.create_block();
-            neg_merge = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let cond = fb.icmp(ICmpPred::Eq, x, zero);
-            fb.branch(cond, neg_call, neg_other);
-
-            fb.switch_to_block(neg_call);
-            let rc = fb.call(callee_a, &[x], TypeId::I64, None, None).unwrap();
-            fb.jump(neg_merge);
-
-            fb.switch_to_block(neg_other);
-            fb.jump(neg_merge);
-
-            fb.switch_to_block(neg_merge);
-            let (_, rv1) = fb.phi(TypeId::I64, &[(neg_call, rc), (neg_other, x)]);
-            let (_, _rv2) = fb.phi(TypeId::I64, &[(neg_call, rc), (neg_other, zero)]);
-            fb.ret(&[rv1]);
-            fb.finish();
-        }
-
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
-        pipe.add_function_pass(TailRecPass);
-
-        for fid in [caller, mixed, neg] {
-            for input in [0i64, 7i64] {
-                let after = crate::fuzz::diff_check_pipeline(
-                    &module,
-                    &pipe,
-                    fid,
-                    &[InterpValue::i64(input)],
-                    InterpConfig::default(),
-                )
-                .expect("tail call through Phi merge must preserve semantics");
-                verify_module(&after).unwrap();
-
-                let f = after.defined_func(fid).unwrap();
-                if fid == caller {
-                    assert_eq!(f.insts[f.blocks[arm_a.index()].last_inst.index()].op, Opcode::TailCall);
-                    assert_eq!(f.insts[f.blocks[arm_b.index()].last_inst.index()].op, Opcode::TailCall);
-                    let phi = f.insts[f.blocks[merge_bb.index()].first_inst.index()];
-                    assert_eq!(phi.op, Opcode::Phi);
-                    assert_eq!(f.inst_raw_operands(&phi).len(), 0);
-                } else if fid == mixed {
-                    assert_eq!(
-                        f.insts[f.blocks[mixed_call.index()].last_inst.index()].op,
-                        Opcode::TailCall
-                    );
-                    let phi = f.insts[f.blocks[mixed_merge.index()].first_inst.index()];
-                    assert_eq!(phi.op, Opcode::Phi);
-                    assert_eq!(f.inst_raw_operands(&phi).len(), 2);
-                } else {
-                    assert_eq!(
-                        f.insts[f.blocks[neg_call.index()].last_inst.index()].op,
-                        Opcode::Jump
-                    );
-                    let phi = f.insts[f.blocks[neg_merge.index()].first_inst.index()];
-                    assert_eq!(phi.op, Opcode::Phi);
-                    assert_eq!(f.inst_raw_operands(&phi).len(), 4);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn tail_rec_fast_skips_when_no_self_or_tail_call_candidate() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let helper = mb.declare_function(
-            "helper",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(helper);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            fb.ret(&[x]);
-            fb.finish();
-        }
-        let caller = mb.declare_function(
-            "non_tail_caller",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(caller);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let r = fb.call(helper, &[x], TypeId::I64, None, None).unwrap();
-            let one = fb.const_int(TypeId::I64, 1);
-            let sum = fb.add(r, one);
-            fb.ret(&[sum]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        let snap = module.clone();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let mut fcache = FunctionAnalysisCache::new();
-        let preserved = TailRecPass
-            .run(module.defined_func_mut(caller).unwrap(), Some(&snap), &cfg, &mut fcache)
-            .unwrap();
-        assert_eq!(preserved, PreservedAnalyses::ALL);
-    }
-
-    #[test]
-    fn mark_tail_calls_fast_skips_mismatched_return_sig() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let helper = mb.declare_function(
-            "ret_i32",
-            vec![TypeId::I64],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(helper);
-            let _x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let z = fb.const_int(TypeId::I32, 0);
-            fb.ret(&[z]);
-            fb.finish();
-        }
-        let caller = mb.declare_function(
-            "ret_i64_caller",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(caller);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let r = fb.call(helper, &[x], TypeId::I32, None, None).unwrap();
-            let w = fb.cast(Opcode::ZExt, r, TypeId::I64);
-            fb.ret(&[w]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        let snap = module.clone();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let mut fcache = FunctionAnalysisCache::new();
-        let preserved = TailRecPass
-            .run(
-                module.defined_func_mut(caller).unwrap(),
-                Some(&snap),
-                &cfg,
-                &mut fcache,
-            )
-            .unwrap();
-        assert_eq!(preserved, PreservedAnalyses::ALL);
-    }
-}
+#[path = "tail_rec_tests.rs"]
+mod tests;

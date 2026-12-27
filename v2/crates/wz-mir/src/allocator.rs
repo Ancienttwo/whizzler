@@ -79,22 +79,10 @@ pub fn codegen_allocator_module(
         if matches!(method.output, AllocatorTy::Never) {
             let _ = fb.call(target_fid, &arg_vals, TypeId::VOID, None, None);
             fb.trap(TrapCode::Abort);
-        } else if returns.is_empty() {
-            let _ = fb.call(target_fid, &arg_vals, TypeId::VOID, None, None);
-            fb.ret(&[]);
-        } else if returns.len() == 1 {
-            let r = fb
-                .call(target_fid, &arg_vals, returns[0], None, None)
-                .expect("non-void allocator call returns value");
-            fb.ret(&[r]);
         } else {
-            let pair_ty = TypeId::pair(returns[0], returns[1]).expect("valid 2-return pair");
-            let pair = fb
-                .call(target_fid, &arg_vals, pair_ty, None, None)
-                .expect("pair allocator call returns value");
-            let r0 = fb.extract_result(pair, 0);
-            let r1 = fb.extract_result(pair, 1);
-            fb.ret(&[r0, r1]);
+            // Emit a direct sibling tail call (`b __rdl_*` / `jmp __rdl_*`) since caller and
+            // callee have identical `CallingConv::C` signatures and zero local stack slots.
+            fb.tail_call(target_fid, &arg_vals, None);
         }
         fb.finish();
     }
