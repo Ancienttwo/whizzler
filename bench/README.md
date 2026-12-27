@@ -4,11 +4,11 @@ Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzle
 
 ## Paired Rust & Blood Runtime Benchmarks
 
-- **[`paired200/`](paired200/)** — **200 standalone Rust & Blood workloads**, each in its own self-contained folder (`bench/paired200/<case>/`) with `main.rs`, `package.blood`, `src/<case>.blood`, and `README.md` (100 Suite A + 100 Suite B, 80/20 tuning/validation split per suite, zero CSV files).
+- **[`paired200/`](paired200/)** — **200 standalone Rust & Blood workloads**, each in its own folder (`bench/paired200/<name>/`) with `main.rs`, `package.blood`, `src/<name>.blood`, and measured timings rendered directly in [`bench/paired200/README.md`](paired200/README.md) (`49.36 ms` Whizzler vs `66.68 ms` Rust/LLVM and `71.80 ms` Blood; `195/200` faster than Rust, `200/200` faster than Blood).
   ```sh
   python3 bench/paired200 --list
   python3 bench/paired200 --case mandelbrot --trials 6
-  python3 bench/paired200 --verify-only --split all
+  python3 bench/paired200 --verify-only
   ```
 - **[`mandelbrot/`](mandelbrot/)** — 180-frame 4,096× Mandelbrot zoom comparing Rust + Whizzler, Rust + LLVM, and Blood, with an independent C++ checksum verifier.
 - **[`hex_pair/`](hex_pair/)** & `hex*.py` — Matched Rust vs. Blood Hex CLI and desktop release size/runtime comparisons (`hex.py`, `hex_size.py`, `hex_tract.py`, `test_hex_size.py`).

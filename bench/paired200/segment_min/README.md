@@ -1,18 +1,14 @@
 # Segment Min
 
-Self-contained paired Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with Whizzler and stock LLVM) against the equivalent Blood program in [src/segment_min.blood](src/segment_min.blood).
+Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with stock LLVM and Whizzler) against the equivalent Blood program in [src/segment_min.blood](src/segment_min.blood).
 
-| Field | Value |
-| --- | --- |
-| Suite | Suite B (case #2) |
-| Category | Data Structures |
-| Split | `tuning` |
-| Inputs | `[seed] [repeat]` (defaults: `17 1`) |
-| Output | `<checksum> <elapsed_ns>` |
+| Name | Rust time | Blood time | Whizzler time |
+| --- | ---: | ---: | ---: |
+| `segment_min` | 443.5 µs | 432.7 µs | **384.3 µs** |
 
-## Run with the suite harness
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Data Structures**.
 
-From the repository root:
+## Run with the suite runner
 
 ```sh
 python3 bench/paired200 --case segment_min --trials 6
@@ -21,7 +17,7 @@ python3 bench/paired200 --case segment_min --seed 1 17 42 --repeat 8 --trials 6
 
 ## Build and run standalone
 
-Both programs accept an optional starting seed and repeat count (`17` and `1` by default) and print a deterministic 32-bit checksum followed by single-threaded CPU nanoseconds:
+Both programs accept `[seed] [repeat]` (`17 1` by default) and print `<checksum> <elapsed_ns>`:
 
 ```sh
 # Rust + Whizzler (strict, no LLVM fallback)

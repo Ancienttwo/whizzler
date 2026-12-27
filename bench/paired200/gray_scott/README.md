@@ -1,18 +1,14 @@
 # Gray Scott
 
-Self-contained paired Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with Whizzler and stock LLVM) against the equivalent Blood program in [src/gray_scott.blood](src/gray_scott.blood).
+Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with stock LLVM and Whizzler) against the equivalent Blood program in [src/gray_scott.blood](src/gray_scott.blood).
 
-| Field | Value |
-| --- | --- |
-| Suite | Suite A (case #97) |
-| Category | Image Processing & Terrain |
-| Split | `validation` |
-| Inputs | `[seed] [repeat]` (defaults: `17 1`) |
-| Output | `<checksum> <elapsed_ns>` |
+| Name | Rust time | Blood time | Whizzler time |
+| --- | ---: | ---: | ---: |
+| `gray_scott` | 406.3 µs | 348.9 µs | **288.0 µs** |
 
-## Run with the suite harness
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Image Processing & Terrain**.
 
-From the repository root:
+## Run with the suite runner
 
 ```sh
 python3 bench/paired200 --case gray_scott --trials 6
@@ -21,7 +17,7 @@ python3 bench/paired200 --case gray_scott --seed 1 17 42 --repeat 8 --trials 6
 
 ## Build and run standalone
 
-Both programs accept an optional starting seed and repeat count (`17` and `1` by default) and print a deterministic 32-bit checksum followed by single-threaded CPU nanoseconds:
+Both programs accept `[seed] [repeat]` (`17 1` by default) and print `<checksum> <elapsed_ns>`:
 
 ```sh
 # Rust + Whizzler (strict, no LLVM fallback)

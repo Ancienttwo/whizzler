@@ -1,20 +1,16 @@
 # Sparse Matvec
 
-Self-contained paired Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with Whizzler and stock LLVM) against the equivalent Blood program in [src/sparse_matvec.blood](src/sparse_matvec.blood).
+Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with stock LLVM and Whizzler) against the equivalent Blood program in [src/sparse_matvec.blood](src/sparse_matvec.blood).
 
 Compressed sparse row product with variable row lengths.
 
-| Field | Value |
-| --- | --- |
-| Suite | Suite B (case #81) |
-| Category | Numerical Methods |
-| Split | `tuning` |
-| Inputs | `[seed] [repeat]` (defaults: `17 1`) |
-| Output | `<checksum> <elapsed_ns>` |
+| Name | Rust time | Blood time | Whizzler time |
+| --- | ---: | ---: | ---: |
+| `sparse_matvec` | 277.9 µs | 276.8 µs | **147.0 µs** |
 
-## Run with the suite harness
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Numerical Methods**.
 
-From the repository root:
+## Run with the suite runner
 
 ```sh
 python3 bench/paired200 --case sparse_matvec --trials 6
@@ -23,7 +19,7 @@ python3 bench/paired200 --case sparse_matvec --seed 1 17 42 --repeat 8 --trials 
 
 ## Build and run standalone
 
-Both programs accept an optional starting seed and repeat count (`17` and `1` by default) and print a deterministic 32-bit checksum followed by single-threaded CPU nanoseconds:
+Both programs accept `[seed] [repeat]` (`17 1` by default) and print `<checksum> <elapsed_ns>`:
 
 ```sh
 # Rust + Whizzler (strict, no LLVM fallback)

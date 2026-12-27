@@ -2,7 +2,19 @@ name: ARM64 assembler conformance
 
 on:
   push:
+    paths:
+      - 'v2/crates/wz-arm64/**'
+      - 'v2/crates/wz-mir/**'
+      - 'v2/crates/wz-core/**'
+      - 'bench/asm_conformance/**'
+      - '.github/workflows/asm-conformance.yml'
   pull_request:
+    paths:
+      - 'v2/crates/wz-arm64/**'
+      - 'v2/crates/wz-mir/**'
+      - 'v2/crates/wz-core/**'
+      - 'bench/asm_conformance/**'
+      - '.github/workflows/asm-conformance.yml'
   workflow_dispatch:
   schedule:
     - cron: '23 1 * * *'

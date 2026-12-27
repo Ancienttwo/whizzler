@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, verify, and time standalone Rust (Whizzler & LLVM) and Blood benchmarks in bench/paired200/."""
+"""Build, verify, and time standalone Rust (LLVM & Whizzler) and Blood benchmarks in bench/paired200/."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,11 +14,10 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 MANIFEST_PATH = HERE / "manifest.json"
-DEFAULT_ENGINES = ("whizzler", "llvm", "blood")
 ENGINE_LABELS = {
-    "whizzler": "Rust + Whizzler",
-    "llvm": "Rust + LLVM",
+    "llvm": "Rust (LLVM)",
     "blood": "Blood",
+    "whizzler": "Whizzler",
 }
 
 
@@ -26,20 +25,19 @@ def load_manifest():
     return json.loads(MANIFEST_PATH.read_text())
 
 
-def select_cases(manifest, suite="all", split="tuning", case=None):
+def select_cases(manifest, case=None, category=None):
     if case is not None:
         by_name = {e["name"]: e for e in manifest}
         if case not in by_name:
-            raise SystemExit(f"Unknown case {case!r}. Run --list to see all 200 cases.")
+            raise SystemExit(f"Unknown case {case!r}. Run --list to see all 200 benchmarks.")
         return [by_name[case]]
-    selected = []
-    for entry in manifest:
-        if suite != "all" and entry["suite"].lower() != suite.lower():
-            continue
-        if split != "all" and entry["split"] != split:
-            continue
-        selected.append(entry)
-    return selected
+    if category is not None:
+        needle = category.lower()
+        selected = [e for e in manifest if needle in e["category"].lower()]
+        if not selected:
+            raise SystemExit(f"No benchmarks matched category {category!r}.")
+        return selected
+    return list(manifest)
 
 
 def find_rustc():
@@ -106,20 +104,6 @@ def build_case(case_name, engines, work_root, tool_cfg):
     case_work.mkdir(parents=True, exist_ok=True)
     binaries = {}
 
-    if "whizzler" in engines:
-        out_bin = case_work / "whizzler"
-        cmd = [
-            tool_cfg["rustc"],
-            "--edition=2024",
-            "-Copt-level=3",
-            f"-Zcodegen-backend={tool_cfg['plugin']}",
-            str(src_dir / "main.rs"),
-            "-o",
-            str(out_bin),
-        ]
-        run_build(cmd, cwd=case_work, env=tool_cfg["whizzler_env"])
-        binaries["whizzler"] = out_bin
-
     if "llvm" in engines:
         out_bin = case_work / "llvm"
         cmd = [
@@ -149,6 +133,20 @@ def build_case(case_name, engines, work_root, tool_cfg):
         run_build(cmd, cwd=case_work, env=tool_cfg["base_env"])
         binaries["blood"] = out_bin
 
+    if "whizzler" in engines:
+        out_bin = case_work / "whizzler"
+        cmd = [
+            tool_cfg["rustc"],
+            "--edition=2024",
+            "-Copt-level=3",
+            f"-Zcodegen-backend={tool_cfg['plugin']}",
+            str(src_dir / "main.rs"),
+            "-o",
+            str(out_bin),
+        ]
+        run_build(cmd, cwd=case_work, env=tool_cfg["whizzler_env"])
+        binaries["whizzler"] = out_bin
+
     return binaries
 
 
@@ -164,8 +162,7 @@ def prepare_tools(engines):
     base_env = os.environ.copy()
     cfg = {"base_env": base_env}
     if "whizzler" in engines or "llvm" in engines:
-        rustc = find_rustc()
-        cfg["rustc"] = rustc
+        cfg["rustc"] = find_rustc()
     if "whizzler" in engines:
         plugin = find_whizzler_plugin()
         cfg["plugin"] = plugin
@@ -192,45 +189,34 @@ def prepare_tools(engines):
 
 def main():
     parser = argparse.ArgumentParser(description="Run standalone paired200 Rust & Blood benchmarks.")
-    parser.add_argument("--list", action="store_true", help="List matching cases and exit.")
-    parser.add_argument("--case", help="Run a single case by folder name (e.g. mandelbrot, sandpile).")
-    parser.add_argument("--suite", choices=("A", "B", "all"), default="all", help="Filter by suite.")
-    parser.add_argument(
-        "--split",
-        choices=("tuning", "validation", "all"),
-        default=None,
-        help="Filter by split (default: all for --list, tuning for timing).",
-    )
+    parser.add_argument("--list", action="store_true", help="List all benchmarks and exit.")
+    parser.add_argument("--case", help="Run a single benchmark by folder name (e.g. mandelbrot).")
+    parser.add_argument("--category", help="Filter benchmarks by category name substring.")
     parser.add_argument(
         "--engines",
-        default="whizzler,llvm,blood",
-        help="Comma-separated engines to compare (whizzler,llvm,blood).",
+        default="llvm,blood,whizzler",
+        help="Comma-separated engines to compare (llvm,blood,whizzler).",
     )
     parser.add_argument("--seed", nargs="+", type=int, default=[17], help="Starting seed(s).")
     parser.add_argument("--repeat", type=int, default=1, help="Consecutive seeds per timed call.")
-    parser.add_argument("--trials", type=int, default=4, help="Alternating trials per seed.")
+    parser.add_argument("--trials", type=int, default=6, help="Alternating trials per seed.")
     parser.add_argument("--verify-only", action="store_true", help="Build and check checksum parity only.")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel build jobs.")
     args = parser.parse_args()
 
     manifest = load_manifest()
-    if args.list:
-        split = args.split or "all"
-        cases = select_cases(manifest, suite=args.suite, split=split, case=args.case)
-        for e in cases:
-            print(f"{e['suite']}{e['suite_id']:03d}  {e['split']:10s}  {e['name']:24s}  {e['category']}")
-        return
+    cases = select_cases(manifest, case=args.case, category=args.category)
 
-    split = args.split or ("all" if args.verify_only else "tuning")
-    if args.case is None and split == "all" and not args.verify_only:
-        raise SystemExit("Timing both tuning and validation together is disabled; pass --split tuning, --split validation, or --verify-only.")
+    if args.list:
+        for e in cases:
+            print(f"{e['id']:3d}  {e['name']:24s}  {e['category']}")
+        return
 
     engines = tuple(e.strip() for e in args.engines.split(",") if e.strip())
     for e in engines:
         if e not in ENGINE_LABELS:
             raise SystemExit(f"Unknown engine {e!r}; choose from {', '.join(ENGINE_LABELS)}.")
 
-    cases = select_cases(manifest, suite=args.suite, split=split, case=args.case)
     tool_cfg = prepare_tools(engines)
 
     with tempfile.TemporaryDirectory(prefix="wz-paired200-") as tmp:
@@ -245,7 +231,7 @@ def main():
                 name = futs[fut]
                 built[name] = fut.result()
 
-        header = f"{'case':24s} {'seed':>5s} {'checksum':>12s} " + " ".join(
+        header = f"{'name':24s} {'seed':>5s} {'checksum':>12s} " + " ".join(
             f"{e + '_us':>12s}" for e in engines
         )
         print(header)
@@ -270,7 +256,6 @@ def main():
                     )
                     print(row, flush=True)
                 else:
-                    # Warmup + checksum check
                     expected = None
                     for eng in engines:
                         chk, _ = run_binary(bins[eng], seed, args.repeat)

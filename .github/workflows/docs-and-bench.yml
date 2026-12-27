@@ -1,0 +1,46 @@
+name: Docs & Bench Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.md'
+      - 'docs/**'
+      - 'bench/paired200/**'
+      - 'bench/mandelbrot/**'
+      - 'bench/baselines.json'
+      - '.github/workflows/docs-and-bench.yml'
+  pull_request:
+    paths:
+      - '**.md'
+      - 'docs/**'
+      - 'bench/paired200/**'
+      - 'bench/mandelbrot/**'
+      - 'bench/baselines.json'
+      - '.github/workflows/docs-and-bench.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-docs-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  docs-and-bench:
+    name: Docs & Bench Sanity
+    runs-on: [self-hosted, Linux, X64, whizzler]
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify docs freshness against baselines
+        run: python3 scripts/bench_gate.py --check-docs
+
+      - name: Verify paired200 standalone structure and README links
+        run: python3 -B -m unittest bench/paired200/test_runner.py
+
+      - name: Verify Mandelbrot recorded checksums
+        run: python3 bench/mandelbrot
