@@ -259,9 +259,23 @@ fn append_val_inst(
 }
 
 fn append_const_int(func: &mut Function, bb: BlockId, ty: TypeId, val: u128) -> ValueId {
-    let aux = func.aux_consts.len() as u16;
+    let cidx = func.aux_consts.len() as u32;
     func.aux_consts.push(ConstData::Int(val));
-    append_val_inst(func, bb, Opcode::ConstInt, ty, &[], aux, ValueFlags::CONST)
+    let est = func.insts.len() as u32;
+    let vid = func.alloc_value(est, ty, ValueFlags::CONST);
+    let iid = func.append_inst(
+        bb,
+        Inst {
+            op: Opcode::ConstInt,
+            flags: InstFlags::NONE,
+            result: vid,
+            ops_start: cidx,
+            ops_len: 0,
+            aux: 0,
+        },
+    );
+    func.values[vid.index()].def = iid.raw();
+    vid
 }
 
 fn append_jump(func: &mut Function, bb: BlockId, dst: BlockId) {
@@ -836,6 +850,9 @@ mod tests {
             panic!("expected int len");
         };
         let n = bits as usize;
+        if n == 0 {
+            return Ok(ExternAction::Return(vec![InterpValue::i32(0)]));
+        }
         let b1 = mem.read_alloc_bytes(p1.alloc.unwrap()).unwrap();
         let b2 = mem.read_alloc_bytes(p2.alloc.unwrap()).unwrap();
         let o1 = p1.offset as usize;
@@ -870,6 +887,9 @@ mod tests {
             let mut fb = mb.build_function(fid);
             let bb = fb.create_block();
             fb.switch_to_block(bb);
+            // Seed a non-zero constant at aux_consts[0] so ConstInt must index
+            // aux_consts via ops_start (not aux=0 -> aux_consts[0]).
+            let _seed = fb.const_int(TypeId::I64, 16);
             let (a, b, n) = (fb.param(0), fb.param(1), fb.param(2));
             let r = fb
                 .call(memcmp_fn, &[a, b, n], TypeId::I32, None, None)
@@ -915,13 +935,33 @@ mod tests {
                 cases.push((b_ext, a_ext));
             }
             for (buf1, buf2) in cases {
-                let run_one = |m: &Module| -> i32 {
+                let run_one = |m: &Module, is_opt: bool| -> i32 {
                     let mut interp = Interpreter::new(m, InterpConfig::default());
-                    interp.register_extern("memcmp", memcmp_host);
-                    let pad1 = if buf1.is_empty() { vec![0u8] } else { buf1.clone() };
-                    let pad2 = if buf2.is_empty() { vec![0u8] } else { buf2.clone() };
-                    let p1 = interp.memory_mut().alloc_external(&pad1, 1, false);
-                    let p2 = interp.memory_mut().alloc_external(&pad2, 1, false);
+                    if is_opt {
+                        interp.register_extern("memcmp", |mem, args| {
+                            if let InterpValue::Int { bits, .. } = args[2] {
+                                assert!(
+                                    bits > 16,
+                                    "inline memcmp path must handle len={bits} without extern call"
+                                );
+                            }
+                            memcmp_host(mem, args)
+                        });
+                    } else {
+                        interp.register_extern("memcmp", memcmp_host);
+                    }
+                    let (p1, p2) = if buf1.is_empty() {
+                        // Dangling non-null address (0x1): len == 0 must not dereference.
+                        (
+                            wz_ir::Pointer { alloc: None, offset: 1 },
+                            wz_ir::Pointer { alloc: None, offset: 1 },
+                        )
+                    } else {
+                        (
+                            interp.memory_mut().alloc_external(&buf1, 1, false),
+                            interp.memory_mut().alloc_external(&buf2, 1, false),
+                        )
+                    };
                     let out = interp
                         .run(
                             fid,
@@ -940,8 +980,8 @@ mod tests {
                         other => panic!("unexpected status: {other:?}"),
                     }
                 };
-                let r_orig = run_one(&orig);
-                let r_opt = run_one(&opt);
+                let r_orig = run_one(&orig, false);
+                let r_opt = run_one(&opt, true);
                 assert_eq!(
                     sign(r_orig),
                     sign(r_opt),
