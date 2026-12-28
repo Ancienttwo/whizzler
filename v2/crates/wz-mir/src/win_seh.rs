@@ -23,36 +23,63 @@ use crate::repr::WzDebugLoc;
 /// executes inside an enclosing `CleanupPad` (e.g. a `Drop::drop` cleanup path)
 /// or an enclosing `CatchPad` (e.g. a nested `catch_unwind`), propagating across
 /// intermediate control-flow blocks and sequential `CatchRet` continuations.
+/// Returns the active enclosing MSVC SEH funclet token for a direct/indirect IR
+/// call emitted in `target_bb` (e.g. intrinsic libcalls like `sin`/`pow`/`memcmp`
+/// inside a `Drop::drop` `CleanupPad` or `CatchPad`). Returns `None` on non-MSVC
+/// targets in O(1) without scanning blocks.
+#[inline]
+pub(crate) fn active_call_funclet(
+    is_like_msvc: bool,
+    func: &Function,
+    target_bb: BlockId,
+) -> Option<ValueId> {
+    if is_like_msvc {
+        resolve_active_funclet(func, target_bb)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn resolve_active_funclet(func: &Function, target_bb: BlockId) -> Option<ValueId> {
     let num_blocks = func.blocks.len();
     if target_bb.is_invalid() || target_bb.index() >= num_blocks {
         return None;
     }
 
+    // Fast path: `target_bb` itself starts with a `CleanupPad` or `CatchPad`.
+    if let Some(fi_id) = func
+        .block_insts(target_bb)
+        .find(|&id| func.insts[id.index()].op != Opcode::Phi)
+    {
+        let fi = func.insts[fi_id.index()];
+        if matches!(fi.op, Opcode::CleanupPad | Opcode::CatchPad) {
+            return Some(fi.result);
+        }
+    }
+
+    // Allocation-free scan: bail out immediately for functions with no SEH funclets.
+    let has_any_pad = (0..num_blocks).any(|bi| {
+        func.block_insts(BlockId::from_usize(bi))
+            .find(|&id| func.insts[id.index()].op != Opcode::Phi)
+            .is_some_and(|iid| {
+                matches!(
+                    func.insts[iid.index()].op,
+                    Opcode::CleanupPad | Opcode::CatchPad
+                )
+            })
+    });
+    if !has_any_pad {
+        return None;
+    }
+
     let mut first_non_phi: Vec<Option<InstId>> = vec![None; num_blocks];
-    let mut has_any_pad = false;
     for (bi, slot) in first_non_phi.iter_mut().enumerate() {
         let bb = BlockId::from_usize(bi);
         if let Some(iid) = func
             .block_insts(bb)
             .find(|&id| func.insts[id.index()].op != Opcode::Phi)
         {
-            let op = func.insts[iid.index()].op;
-            if matches!(op, Opcode::CleanupPad | Opcode::CatchPad) {
-                has_any_pad = true;
-            }
             *slot = Some(iid);
-        }
-    }
-    if !has_any_pad {
-        return None;
-    }
-
-    // Fast path: `target_bb` itself starts with a `CleanupPad` or `CatchPad`.
-    if let Some(fi_id) = first_non_phi[target_bb.index()] {
-        let fi = func.insts[fi_id.index()];
-        if matches!(fi.op, Opcode::CleanupPad | Opcode::CatchPad) {
-            return Some(fi.result);
         }
     }
 
@@ -863,7 +890,12 @@ mod tests {
             0,
         );
 
-        // Emit inner `catch_unwind` directly inside `outer_cp_bb`.
+        // Emit inner `catch_unwind` directly inside `outer_cp_bb` and verify `active_call_funclet`.
+        {
+            let f = st.module.defined_func(fid).unwrap();
+            assert_eq!(active_call_funclet(true, f, outer_cp_bb), Some(outer_cp_tok));
+            assert_eq!(active_call_funclet(false, f, outer_cp_bb), None);
+        }
         let (inner_merge_bb, _inner_res) = emit_msvc_catch_unwind_in_state(
             &mut st,
             fid,
@@ -909,5 +941,125 @@ mod tests {
             .map(|i| f.aux_calls[i.aux as usize].funclet)
             .collect();
         assert_eq!(inner_try_funclets, vec![Some(outer_cp_tok)]);
+    }
+
+    #[test]
+    fn active_call_funclet_populates_direct_and_indirect_calls_inside_cleanup_and_catch_pads() {
+        let (mut st, fid, may_panic_fid, start_bb, (_try_fn, _data, catch_fn)) =
+            setup_seh_test_func("intrinsic_calls_in_eh_pads");
+        let memcmp_sig = Signature::new(
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I32],
+            CallingConv::Win64,
+        );
+        let memcmp_fid = st.module.declare_extern_func("memcmp", memcmp_sig);
+        let indirect_sig = Signature::new(vec![], vec![], CallingConv::Win64);
+
+        let ok_bb = st.append_block(fid);
+        let cleanup_pad_bb = st.append_block(fid);
+        let cleanup_body_bb = st.append_block(fid);
+
+        // Root scope returns None regardless of `is_like_msvc`.
+        {
+            let f = st.module.defined_func(fid).unwrap();
+            assert_eq!(active_call_funclet(true, f, start_bb), None);
+            assert_eq!(active_call_funclet(false, f, start_bb), None);
+        }
+
+        let outer_invoke_aux = {
+            let f = st.module.defined_func_mut(fid).unwrap();
+            let idx = f.aux_calls.len() as u16;
+            f.aux_calls.push(CallData {
+                target: CallTarget::Direct(may_panic_fid),
+                fixed_arg_count: None,
+                funclet: None,
+            });
+            idx
+        };
+        append_void_inst(
+            &mut st,
+            fid,
+            start_bb,
+            None,
+            Opcode::Invoke,
+            &[ok_bb.raw(), cleanup_pad_bb.raw()],
+            outer_invoke_aux,
+        );
+        let zero = st.materialize_hoisted_const(fid, HoistedConstKey::Int(TypeId::I32, 0));
+        append_void_inst(&mut st, fid, ok_bb, None, Opcode::Return, &[zero.raw()], 0);
+
+        let cleanup_tok = append_val_inst(
+            &mut st,
+            fid,
+            cleanup_pad_bb,
+            None,
+            Opcode::CleanupPad,
+            TypeId::TOKEN,
+            &[],
+            0,
+        );
+        append_void_inst(
+            &mut st,
+            fid,
+            cleanup_pad_bb,
+            None,
+            Opcode::Jump,
+            &[cleanup_body_bb.raw()],
+            0,
+        );
+
+        // Direct call (e.g. `memcmp` / `sin`) + indirect call inside cleanup continuation block.
+        let null_ptr = st.materialize_hoisted_const(fid, HoistedConstKey::Zero(TypeId::PTR));
+        let len_64 = st.materialize_hoisted_const(fid, HoistedConstKey::Int(TypeId::I64, 64));
+        let (direct_aux, indirect_aux) = {
+            let f = st.module.defined_func_mut(fid).unwrap();
+            assert_eq!(active_call_funclet(false, f, cleanup_body_bb), None);
+            let tok = active_call_funclet(true, f, cleanup_body_bb);
+            assert_eq!(tok, Some(cleanup_tok));
+            let d_aux = f.aux_calls.len() as u16;
+            f.aux_calls.push(CallData {
+                target: CallTarget::Direct(memcmp_fid),
+                fixed_arg_count: None,
+                funclet: tok,
+            });
+            let i_aux = f.aux_calls.len() as u16;
+            f.aux_calls.push(CallData {
+                target: CallTarget::Indirect(indirect_sig),
+                fixed_arg_count: None,
+                funclet: tok,
+            });
+            (d_aux, i_aux)
+        };
+        let _cmp = append_val_inst(
+            &mut st,
+            fid,
+            cleanup_body_bb,
+            None,
+            Opcode::Call,
+            TypeId::I32,
+            &[null_ptr.raw(), null_ptr.raw(), len_64.raw()],
+            direct_aux,
+        );
+        append_void_inst(
+            &mut st,
+            fid,
+            cleanup_body_bb,
+            None,
+            Opcode::IndirectCall,
+            &[catch_fn.raw()],
+            indirect_aux,
+        );
+        append_void_inst(
+            &mut st,
+            fid,
+            cleanup_body_bb,
+            None,
+            Opcode::CleanupRet,
+            &[cleanup_tok.raw()],
+            0,
+        );
+
+        let wz = st.into_wz_module();
+        verify_module(&wz.ir).expect("direct & indirect calls inside CleanupPad must verify");
     }
 }

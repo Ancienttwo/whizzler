@@ -40,7 +40,7 @@ pub fn compact_encoding(layout: &FrameLayout) -> u32 {
         }
         return UNWIND_ARM64_MODE_DWARF;
     }
-    if layout.shrink_wrap.is_some() {
+    if layout.shrink_wrap.is_some() || layout.has_extra_csrs() {
         return UNWIND_ARM64_MODE_DWARF;
     }
     let mut enc = UNWIND_ARM64_MODE_FRAME;
@@ -95,6 +95,7 @@ pub struct ShrinkWrapOffsets {
 pub(crate) fn uses_parallel_frame(layout: &FrameLayout) -> bool {
     layout.os != Os::Windows
         && !layout.frameless
+        && !layout.has_extra_csrs()
         && (!layout.gpr_pairs.is_empty() || !layout.fpr_pairs.is_empty())
         && 16 + layout.csr_size <= 504
 }
@@ -109,6 +110,7 @@ pub(crate) fn uses_parallel_frame(layout: &FrameLayout) -> bool {
 pub(crate) fn uses_unified_single_sp_frame(layout: &FrameLayout, os: Os) -> bool {
     os != Os::Windows
         && !layout.frameless
+        && !layout.has_extra_csrs()
         && layout.realign == 0
         && !layout.needs_probe()
         && (layout.locals_size > 0 || layout.csr_size > 0)
@@ -158,32 +160,59 @@ fn push_framed_prolog_cfi(ops: &mut Vec<CfiOp>, layout: &FrameLayout) {
         ops.push(CfiOp::AdvanceLoc(4));
         ops.push(CfiOp::DefCfaRegister(DW_FP));
     }
-    // Callee-saved pairs: first register of pair k at fp - 8 - 16k, second at fp - 16 - 16k;
-    // relative to CFA (= fp + 16): -24 - 16k and -32 - 16k.
-    let mut k = 0i64;
+    // Callee-saved saves below `fp` (CFA = fp + 16; fp/lr occupy [CFA - 16, CFA)).
+    let mut cfa_off = -16i64;
     for &(lo, hi) in &layout.gpr_pairs {
+        cfa_off -= 16;
         ops.push(CfiOp::AdvanceLoc(4));
         ops.push(CfiOp::Offset {
             reg: u16::from(lo),
-            offset: -24 - 16 * k,
+            offset: cfa_off + 8,
         });
         ops.push(CfiOp::Offset {
             reg: u16::from(hi),
-            offset: -32 - 16 * k,
+            offset: cfa_off,
         });
-        k += 1;
+    }
+    if let Some(r) = layout.gpr_single {
+        cfa_off -= 16;
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::Offset {
+            reg: u16::from(r),
+            offset: cfa_off,
+        });
     }
     for &(lo, hi) in &layout.fpr_pairs {
+        cfa_off -= 16;
         ops.push(CfiOp::AdvanceLoc(4));
         ops.push(CfiOp::Offset {
             reg: 64 + u16::from(lo),
-            offset: -24 - 16 * k,
+            offset: cfa_off + 8,
         });
         ops.push(CfiOp::Offset {
             reg: 64 + u16::from(hi),
-            offset: -32 - 16 * k,
+            offset: cfa_off,
         });
-        k += 1;
+    }
+    for &(lo, hi) in &layout.qpr_pairs {
+        cfa_off -= 32;
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::Offset {
+            reg: 64 + u16::from(lo),
+            offset: cfa_off + 16,
+        });
+        ops.push(CfiOp::Offset {
+            reg: 64 + u16::from(hi),
+            offset: cfa_off,
+        });
+    }
+    if let Some(r) = layout.qpr_single {
+        cfa_off -= 16;
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::Offset {
+            reg: 64 + u16::from(r),
+            offset: cfa_off,
+        });
     }
 }
 
@@ -198,9 +227,19 @@ fn push_restore_to_initial_cfi(ops: &mut Vec<CfiOp>, layout: &FrameLayout) {
         ops.push(CfiOp::Restore(u16::from(lo)));
         ops.push(CfiOp::Restore(u16::from(hi)));
     }
+    if let Some(r) = layout.gpr_single {
+        ops.push(CfiOp::Restore(u16::from(r)));
+    }
     for &(lo, hi) in &layout.fpr_pairs {
         ops.push(CfiOp::Restore(64 + u16::from(lo)));
         ops.push(CfiOp::Restore(64 + u16::from(hi)));
+    }
+    for &(lo, hi) in &layout.qpr_pairs {
+        ops.push(CfiOp::Restore(64 + u16::from(lo)));
+        ops.push(CfiOp::Restore(64 + u16::from(hi)));
+    }
+    if let Some(r) = layout.qpr_single {
+        ops.push(CfiOp::Restore(64 + u16::from(r)));
     }
 }
 
@@ -705,13 +744,26 @@ pub fn win_arm64_record(
     if !realign_csr {
         prolog_ops.push(vec![SET_FP]);
     }
-    // 3. Callee-saved GPR pairs: stp x_lo, x_hi, [sp, #-16]!
-    for &(lo, _) in &layout.gpr_pairs {
-        prolog_ops.push(win_arm64_save_regp_x(lo).to_vec());
+    // 3. Callee-saved GPR pairs & optional odd single GPR.
+    for &(lo, hi) in &layout.gpr_pairs {
+        if lo >= 19 && hi == lo + 1 {
+            prolog_ops.push(win_arm64_save_regp_x(lo).to_vec());
+        } else {
+            prolog_ops.push(vec![0x01]); // alloc_s(1): 16-byte SP adjustment
+        }
     }
-    // 4. Callee-saved FPR pairs: stp d_lo, d_hi, [sp, #-16]!
+    if layout.gpr_single.is_some() {
+        prolog_ops.push(vec![0x01]);
+    }
+    // 4. Callee-saved 64-bit FPR pairs & 128-bit QPR saves.
     for &(lo, _) in &layout.fpr_pairs {
         prolog_ops.push(win_arm64_save_fregp_x(lo).to_vec());
+    }
+    for _ in &layout.qpr_pairs {
+        prolog_ops.push(vec![0x02]); // alloc_s(2): 32-byte SP adjustment
+    }
+    if layout.qpr_single.is_some() {
+        prolog_ops.push(vec![0x01]);
     }
     // 4b. add x29, sp, #csr_size (when realign > 0 && csr_size > 0)
     if realign_csr {
@@ -750,13 +802,24 @@ pub fn win_arm64_record(
             unwind_codes.push(ADD_FP);
             unwind_codes.push((layout.csr_size / 8) as u8);
         }
-        // 2. Restore FPR pairs in reverse order.
+        // 2. Restore QPR/FPR saves in reverse order.
+        if layout.qpr_single.is_some() {
+            unwind_codes.push(0x01);
+        }
+        unwind_codes.extend(std::iter::repeat_n(0x02, layout.qpr_pairs.len()));
         for &(lo, _) in layout.fpr_pairs.iter().rev() {
             unwind_codes.extend_from_slice(&win_arm64_save_fregp_x(lo));
         }
-        // 3. Restore GPR pairs in reverse order.
-        for &(lo, _) in layout.gpr_pairs.iter().rev() {
-            unwind_codes.extend_from_slice(&win_arm64_save_regp_x(lo));
+        // 3. Restore GPR saves in reverse order.
+        if layout.gpr_single.is_some() {
+            unwind_codes.push(0x01);
+        }
+        for &(lo, hi) in layout.gpr_pairs.iter().rev() {
+            if lo >= 19 && hi == lo + 1 {
+                unwind_codes.extend_from_slice(&win_arm64_save_regp_x(lo));
+            } else {
+                unwind_codes.push(0x01);
+            }
         }
         // 4. ldp x29, x30, [sp], #16
         unwind_codes.push(SAVE_FPLR_X16);

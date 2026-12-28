@@ -189,6 +189,8 @@ pub struct CoreModule {
     pub dllimport_data: FxHashSet<DataId>,
     pub dllexport_funcs: FxHashSet<FuncId>,
     pub dllexport_data: FxHashSet<DataId>,
+    /// Zero-byte ICF `FuncAlias` symbol names that retain COFF `/EXPORT:` directives.
+    pub dllexport_func_aliases: FxHashSet<String>,
     pub pre_lto_only: bool,
     /// `true` when this module represents a deferred lazy-stub rlib or local module.
     pub is_deferred_lazy: bool,
@@ -211,6 +213,7 @@ impl CoreModule {
             dllimport_data: FxHashSet::default(),
             dllexport_funcs: FxHashSet::default(),
             dllexport_data: FxHashSet::default(),
+            dllexport_func_aliases: FxHashSet::default(),
             pre_lto_only: false,
             is_deferred_lazy: false,
         }
@@ -228,6 +231,7 @@ const WZCM_FLAG_PRE_LTO_ONLY: u16 = 1 << 0;
 const WZCM_FLAG_DEFERRED_LAZY: u16 = 1 << 1;
 const WZCM_FLAG_HAS_DEBUG: u16 = 1 << 2;
 const WZCM_FLAG_HAS_DLL_STORAGE: u16 = 1 << 3;
+const WZCM_FLAG_HAS_DLLEXPORT_ALIASES: u16 = 1 << 4;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -327,6 +331,9 @@ pub fn encode_core_module(m: &CoreModule) -> Result<Vec<u8>, String> {
     if has_dll_storage {
         flags |= WZCM_FLAG_HAS_DLL_STORAGE;
     }
+    if !m.dllexport_func_aliases.is_empty() {
+        flags |= WZCM_FLAG_HAS_DLLEXPORT_ALIASES;
+    }
     put_u16(&mut out, flags);
     put_str(&mut out, &m.name);
 
@@ -393,6 +400,14 @@ pub fn encode_core_module(m: &CoreModule) -> Result<Vec<u8>, String> {
             &mut out,
             m.dllexport_data.iter().map(|id| id.raw()).collect(),
         );
+    }
+    if (flags & WZCM_FLAG_HAS_DLLEXPORT_ALIASES) != 0 {
+        let mut names: Vec<&str> = m.dllexport_func_aliases.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        put_u32(&mut out, names.len() as u32);
+        for name in names {
+            put_str(&mut out, name);
+        }
     }
     Ok(out)
 }
@@ -661,6 +676,18 @@ pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
             )
         };
 
+    let dllexport_func_aliases = if (flags & WZCM_FLAG_HAS_DLLEXPORT_ALIASES) != 0 {
+        let n = r.u32()? as usize;
+        let cap = n.min((r.buf.len() - r.pos) / 4);
+        let mut set = FxHashSet::with_capacity_and_hasher(cap, Default::default());
+        for _ in 0..n {
+            set.insert(r.string()?);
+        }
+        set
+    } else {
+        FxHashSet::default()
+    };
+
     Ok(CoreModule {
         name,
         ir,
@@ -676,6 +703,7 @@ pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
         dllimport_data,
         dllexport_funcs,
         dllexport_data,
+        dllexport_func_aliases,
         pre_lto_only: (flags & WZCM_FLAG_PRE_LTO_ONLY) != 0,
         is_deferred_lazy: (flags & WZCM_FLAG_DEFERRED_LAZY) != 0,
     })

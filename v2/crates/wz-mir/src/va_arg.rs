@@ -1,6 +1,6 @@
 //! Cross-ABI `va_arg` lowering for System V AMD64 (`SysV64`), ARM64 AAPCS64
-//! (`Aapcs64`), Apple ARM64 (`AppleAapcs64`), Microsoft x64/ARM64 (`Win64`),
-//! and WebAssembly (`Wasm32`).
+//! (`Aapcs64`), Apple ARM64 (`AppleAapcs64`), Microsoft x64 (`Win64`),
+//! Microsoft ARM64 (`WinArm64`), and WebAssembly (`Wasm32`).
 //!
 //! Dispatches strictly on the enclosing function's effective calling convention
 //! (so `extern "sysv64"` on Windows and `extern "win64"` on Linux use the exact
@@ -30,9 +30,14 @@ use crate::types::scalar_to_ir;
 /// Effective `va_list` layout selected for a `va_arg` operation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VaListAbi {
-    /// Microsoft x64 / ARM64 Windows: `char*` walking 8-byte slots; arguments
+    /// Microsoft x64 Windows: `char*` walking 8-byte slots; arguments
     /// `> 8` bytes (or non-power-of-two aggregates) are passed indirectly by pointer.
     Win64,
+    /// Microsoft ARM64 Windows (`aarch64-pc-windows-msvc`): `char*` walking contiguous
+    /// 8-byte slots; types `<= 16` bytes (including `i128`, `v128`, and non-pow2 structs)
+    /// are passed directly across 1–2 slots (16-byte aligned when `align >= 16`), while
+    /// composites `> 16` bytes are passed indirectly by pointer.
+    WinArm64,
     /// System V AMD64: 24-byte `struct __va_list_tag`
     /// `{ gp_offset: u32, fp_offset: u32, overflow_arg_area: *mut u8, reg_save_area: *mut u8 }`.
     SysV64,
@@ -59,10 +64,10 @@ pub(crate) fn resolve_va_list_abi(func_cc: CallingConv, target: &TargetSpec) -> 
         CallingConv::SysV64 => VaListAbi::SysV64,
         CallingConv::AppleAapcs64 => VaListAbi::AppleAapcs64,
         CallingConv::Aapcs64 => {
-            // Windows ARM64 uses `Aapcs64` for register passing, but its `va_list`
-            // is Microsoft's `char*` pointer-slot layout.
+            // Windows ARM64 uses Microsoft's `char*` contiguous 8-byte slot layout
+            // (`size <= 16` direct across 1-2 slots, `> 16` indirect pointer).
             if target.os == Os::Windows {
-                VaListAbi::Win64
+                VaListAbi::WinArm64
             } else {
                 VaListAbi::Aapcs64
             }
@@ -72,6 +77,7 @@ pub(crate) fn resolve_va_list_abi(func_cc: CallingConv, target: &TargetSpec) -> 
         // (e.g. a Rust helper function receiving `VaList<'_>` from an `extern "C"` fn).
         _ => match (target.arch, target.os) {
             (Arch::Wasm32, _) | (_, Os::Wasi | Os::Unknown) => VaListAbi::Wasm32,
+            (Arch::AArch64, Os::Windows) => VaListAbi::WinArm64,
             (_, Os::Windows) => VaListAbi::Win64,
             (Arch::AArch64, Os::MacOs) => VaListAbi::AppleAapcs64,
             (Arch::AArch64, _) => VaListAbi::Aapcs64,
@@ -142,12 +148,22 @@ pub(crate) enum Aapcs64Class {
     IndirectPtr,
 }
 
-/// Microsoft x64 / Windows `va_arg` passing classification.
+/// Microsoft x64 Windows `va_arg` passing classification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Win64Class {
     /// Passed directly inside the 8-byte slot (`1`, `2`, `4`, or `8` bytes).
     DirectSlot,
     /// Passed indirectly by pointer stored inside the 8-byte slot (`> 8` B or non-pow2 aggregate).
+    IndirectPtr,
+}
+
+/// Microsoft Windows ARM64 (`aarch64-pc-windows-msvc`) `va_arg` passing classification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WinArm64Class {
+    /// Passed directly across 1–2 contiguous 8-byte slots (`size <= 16`).
+    /// When `align16` is true (`align >= 16`), the `va_list` pointer aligns up to 16 bytes first.
+    DirectSlot { step: u64, align16: bool },
+    /// Composite `> 16` bytes: passed indirectly by an 8-byte pointer stored in the slot.
     IndirectPtr,
 }
 
@@ -762,6 +778,17 @@ pub(crate) fn classify_win64(desc: &VaTypeDesc) -> Win64Class {
     }
 }
 
+/// Classifies a `va_arg` type under Microsoft Windows ARM64 (`WinArm64`).
+pub(crate) fn classify_win_arm64(desc: &VaTypeDesc) -> WinArm64Class {
+    if desc.size > 16 {
+        WinArm64Class::IndirectPtr
+    } else {
+        let step = align_up(desc.size.max(8), 8);
+        let align16 = desc.align >= 16;
+        WinArm64Class::DirectSlot { step, align16 }
+    }
+}
+
 /// Classifies a `va_arg` type under Apple ARM64 (`AppleAapcs64`).
 pub(crate) fn classify_apple_aapcs64(desc: &VaTypeDesc) -> AppleAapcs64Class {
     if desc.size > 16 && detect_aapcs64_hfa_hva(desc).is_none() {
@@ -1186,7 +1213,70 @@ fn emit_aapcs64_va_arg_ptr(
     }
 }
 
-/// Emits pointer-slot `va_arg` for `Win64`, `AppleAapcs64`, `SysV64`, `Aapcs64`, or `Wasm32`,
+/// Minimal IR emission surface shared by [`WzBuilder`] and unit tests for `WinArm64` `va_arg`.
+trait VaIrEmitter {
+    fn emit_val(&mut self, op: Opcode, ty: TypeId, words: &[u32]) -> ValueId;
+    fn emit_void_op(&mut self, op: Opcode, words: &[u32]);
+    fn const_i64(&mut self, val: u64) -> ValueId;
+}
+
+impl VaIrEmitter for WzBuilder<'_, '_> {
+    #[inline]
+    fn emit_val(&mut self, op: Opcode, ty: TypeId, words: &[u32]) -> ValueId {
+        self.emit_inst(op, ty, words, 0, InstFlags::NONE)
+    }
+
+    #[inline]
+    fn emit_void_op(&mut self, op: Opcode, words: &[u32]) {
+        self.emit_void(op, InstFlags::NONE, words, 0);
+    }
+
+    #[inline]
+    fn const_i64(&mut self, val: u64) -> ValueId {
+        self.hoist_const_int(TypeId::I64, val)
+    }
+}
+
+/// Lowers `VaListAbi::WinArm64` (`aarch64-pc-windows-msvc`), returning `(arg_ptr, load_align)`.
+fn emit_win_arm64_va_arg_ptr<E: VaIrEmitter>(
+    em: &mut E,
+    list_ptr: ValueId,
+    desc: &VaTypeDesc,
+) -> (ValueId, Align) {
+    let cur_ptr = em.emit_val(Opcode::Load, TypeId::PTR, &[list_ptr.raw(), 8]);
+    match classify_win_arm64(desc) {
+        WinArm64Class::IndirectPtr => {
+            let off8 = em.const_i64(8);
+            let next_ptr = em.emit_val(Opcode::PtrOffset, TypeId::PTR, &[cur_ptr.raw(), off8.raw()]);
+            em.emit_void_op(Opcode::Store, &[list_ptr.raw(), next_ptr.raw(), 8]);
+            let indirect_ptr = em.emit_val(Opcode::Load, TypeId::PTR, &[cur_ptr.raw(), 8]);
+            let load_align = Align::from_bytes(u64::from(desc.align.max(1))).unwrap_or(Align::EIGHT);
+            (indirect_ptr, load_align)
+        }
+        WinArm64Class::DirectSlot { step, align16 } => {
+            let arg_ptr = if align16 {
+                let cur_int = em.emit_val(Opcode::PtrToInt, TypeId::I64, &[cur_ptr.raw()]);
+                let neg_int = em.emit_val(Opcode::Neg, TypeId::I64, &[cur_int.raw()]);
+                let mask = em.const_i64(15);
+                let delta = em.emit_val(Opcode::And, TypeId::I64, &[neg_int.raw(), mask.raw()]);
+                em.emit_val(Opcode::PtrOffset, TypeId::PTR, &[cur_ptr.raw(), delta.raw()])
+            } else {
+                cur_ptr
+            };
+            let step_c = em.const_i64(step);
+            let next_ptr = em.emit_val(Opcode::PtrOffset, TypeId::PTR, &[arg_ptr.raw(), step_c.raw()]);
+            em.emit_void_op(Opcode::Store, &[list_ptr.raw(), next_ptr.raw(), 8]);
+            let load_align = if align16 {
+                Align::from_bytes(16).unwrap_or(Align::EIGHT)
+            } else {
+                Align::from_bytes(u64::from(desc.align.clamp(1, 8))).unwrap_or(Align::ONE)
+            };
+            (arg_ptr, load_align)
+        }
+    }
+}
+
+/// Emits pointer-slot `va_arg` for `Win64`, `WinArm64`, `AppleAapcs64`, `SysV64`, `Aapcs64`, or `Wasm32`,
 /// returning `(arg_ptr, load_align)` to the argument's memory bytes.
 fn emit_va_arg_ptr(
     bx: &mut WzBuilder<'_, '_>,
@@ -1200,6 +1290,7 @@ fn emit_va_arg_ptr(
     match abi {
         VaListAbi::SysV64 => emit_sysv64_va_arg_ptr(bx, list_ptr, desc),
         VaListAbi::Aapcs64 => emit_aapcs64_va_arg_ptr(bx, list_ptr, desc),
+        VaListAbi::WinArm64 => emit_win_arm64_va_arg_ptr(bx, list_ptr, desc),
         VaListAbi::Win64 => {
             let cur_ptr =
                 bx.emit_inst(Opcode::Load, TypeId::PTR, &[list_ptr.raw(), 8], 0, InstFlags::NONE);
@@ -1392,7 +1483,9 @@ mod tests {
         assert_eq!(resolve_va_list_abi(CallingConv::C, &lin_x64), VaListAbi::SysV64);
         assert_eq!(resolve_va_list_abi(CallingConv::C, &lin_arm), VaListAbi::Aapcs64);
         assert_eq!(resolve_va_list_abi(CallingConv::Aapcs64, &lin_arm), VaListAbi::Aapcs64);
-        assert_eq!(resolve_va_list_abi(CallingConv::Aapcs64, &win_arm), VaListAbi::Win64);
+        assert_eq!(resolve_va_list_abi(CallingConv::Aapcs64, &win_arm), VaListAbi::WinArm64);
+        assert_eq!(resolve_va_list_abi(CallingConv::C, &win_arm), VaListAbi::WinArm64);
+        assert_eq!(resolve_va_list_abi(CallingConv::Rust, &win_arm), VaListAbi::WinArm64);
         assert_eq!(resolve_va_list_abi(CallingConv::AppleAapcs64, &mac_arm), VaListAbi::AppleAapcs64);
         assert_eq!(resolve_va_list_abi(CallingConv::Wasm, &wasm), VaListAbi::Wasm32);
 
@@ -1561,5 +1654,146 @@ mod tests {
         let d7 = va_type_desc_from_wz_type(WzType::Agg(AggTypeId(7)), &aggs, 8);
         assert!(d7.has_unaligned_field);
         assert_eq!(classify_sysv64(&d7), SysV64Class::Memory);
+    }
+
+    #[test]
+    fn classify_and_lower_win_arm64_for_3_8_12_16_and_24_byte_types() {
+        use crate::cx::{HoistedConstKey, ModuleState};
+        use crate::repr::{ParamAbi, RetAbi, WzFnSigDef};
+        use wz_ir::{BlockId, FuncId, FunctionMeta, Inst, InstId, Signature, ValueFlags, verify_module};
+
+        struct StateEmitter<'a> {
+            st: &'a mut ModuleState,
+            func: FuncId,
+            bb: BlockId,
+        }
+        impl VaIrEmitter for StateEmitter<'_> {
+            fn emit_val(&mut self, op: Opcode, ty: TypeId, words: &[u32]) -> ValueId {
+                let f = self.st.module.defined_func_mut(self.func).unwrap();
+                let iid = InstId::from_usize(f.insts.len());
+                let vid = f.alloc_value(iid.raw(), ty, ValueFlags::NONE);
+                let (ops_start, ops_len) = f.push_operands(words);
+                let actual = f.append_inst(
+                    self.bb,
+                    Inst { op, flags: InstFlags::NONE, result: vid, ops_start, ops_len, aux: 0 },
+                );
+                debug_assert_eq!(actual, iid);
+                vid
+            }
+            fn emit_void_op(&mut self, op: Opcode, words: &[u32]) {
+                let f = self.st.module.defined_func_mut(self.func).unwrap();
+                let (ops_start, ops_len) = f.push_operands(words);
+                f.append_inst(
+                    self.bb,
+                    Inst {
+                        op,
+                        flags: InstFlags::NONE,
+                        result: ValueId::INVALID,
+                        ops_start,
+                        ops_len,
+                        aux: 0,
+                    },
+                );
+            }
+            fn const_i64(&mut self, val: u64) -> ValueId {
+                self.st
+                    .materialize_hoisted_const(self.func, HoistedConstKey::Int(TypeId::I64, u128::from(val)))
+            }
+        }
+
+        let aggs = vec![
+            // 0: 3-byte non-pow2 struct -> DirectSlot { step: 8, align16: false }
+            AggTypeDef::Array { elem: WzType::Ir(TypeId::I8), count: 3 },
+            // 1: 12-byte non-pow2 struct -> DirectSlot { step: 16, align16: false }
+            AggTypeDef::Array { elem: WzType::Ir(TypeId::I32), count: 3 },
+            // 2: 16-byte align-8 struct -> DirectSlot { step: 16, align16: false }
+            AggTypeDef::Struct {
+                fields: vec![(0, WzType::Ir(TypeId::I64)), (8, WzType::Ir(TypeId::F64))],
+                size: 16,
+                align: 8,
+                packed: false,
+            },
+            // 3: 16-byte align-16 struct -> DirectSlot { step: 16, align16: true }
+            AggTypeDef::Struct {
+                fields: vec![(0, WzType::Ir(TypeId::I128))],
+                size: 16,
+                align: 16,
+                packed: false,
+            },
+            // 4: 24-byte struct -> IndirectPtr
+            AggTypeDef::Array { elem: WzType::Ir(TypeId::I64), count: 3 },
+        ];
+
+        let d3 = va_type_desc_from_wz_type(WzType::Agg(AggTypeId(0)), &aggs, 8);
+        let d8 = va_type_desc_from_wz_type(WzType::Ir(TypeId::I64), &aggs, 8);
+        let d12 = va_type_desc_from_wz_type(WzType::Agg(AggTypeId(1)), &aggs, 8);
+        let d16_a8 = va_type_desc_from_wz_type(WzType::Agg(AggTypeId(2)), &aggs, 8);
+        let d16_a16 = va_type_desc_from_wz_type(WzType::Agg(AggTypeId(3)), &aggs, 8);
+        let d_i128 = va_type_desc_from_wz_type(WzType::Ir(TypeId::I128), &aggs, 8);
+        let d_v128 = va_type_desc_from_wz_type(WzType::Ir(TypeId::V128_F32), &aggs, 8);
+        let d24 = va_type_desc_from_wz_type(WzType::Agg(AggTypeId(4)), &aggs, 8);
+
+        assert_eq!(classify_win_arm64(&d3), WinArm64Class::DirectSlot { step: 8, align16: false });
+        assert_eq!(classify_win_arm64(&d8), WinArm64Class::DirectSlot { step: 8, align16: false });
+        assert_eq!(classify_win_arm64(&d12), WinArm64Class::DirectSlot { step: 16, align16: false });
+        assert_eq!(classify_win_arm64(&d16_a8), WinArm64Class::DirectSlot { step: 16, align16: false });
+        assert_eq!(classify_win_arm64(&d16_a16), WinArm64Class::DirectSlot { step: 16, align16: true });
+        assert_eq!(classify_win_arm64(&d_i128), WinArm64Class::DirectSlot { step: 16, align16: true });
+        assert_eq!(classify_win_arm64(&d_v128), WinArm64Class::DirectSlot { step: 16, align16: true });
+        assert_eq!(classify_win_arm64(&d24), WinArm64Class::IndirectPtr);
+
+        // Verify IR lowering produces valid, verifier-clean IR with expected load/align/step shapes.
+        let target = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
+        let cases: &[(&str, &VaTypeDesc, usize, bool, u64)] = &[
+            ("win_arm64_3b", &d3, 1, false, 1),
+            ("win_arm64_8b", &d8, 1, false, 8),
+            ("win_arm64_12b", &d12, 1, false, 4),
+            ("win_arm64_16b_a8", &d16_a8, 1, false, 8),
+            ("win_arm64_16b_a16", &d16_a16, 1, true, 16),
+            ("win_arm64_24b_indirect", &d24, 2, false, 8),
+        ];
+        for &(name, desc, expected_loads, expect_align16, expected_align) in cases {
+            let mut st = ModuleState::new(name.to_owned(), target);
+            let sig = Signature::new(vec![TypeId::PTR], vec![TypeId::PTR], CallingConv::Aapcs64);
+            let sig_id = st.intern_fn_sig(WzFnSigDef {
+                ir_sig: sig.clone(),
+                logical_params: vec![(0, 1, WzType::Ir(TypeId::PTR))],
+                param_abis: vec![ParamAbi::Direct {
+                    ir_ty: TypeId::PTR,
+                    zext: false,
+                    sext: false,
+                    nonnull: false,
+                    noalias: false,
+                    readonly: false,
+                }],
+                ret_abi: RetAbi::Direct { ir_ty: TypeId::PTR, zext: false, sext: false },
+                logical_ret_ty: WzType::Ir(TypeId::PTR),
+                fixed_arg_count: None,
+                synthetic_sret: false,
+            });
+            let fid = st
+                .module
+                .define_function(name, sig, Some(FunctionMeta::new(target.features)));
+            st.func_sig_map.insert(fid, sig_id);
+            let bb = st.append_block(fid);
+            let list_ptr = st.module.defined_func(fid).unwrap().params[0];
+            let (arg_ptr, load_align) = {
+                let mut em = StateEmitter { st: &mut st, func: fid, bb };
+                emit_win_arm64_va_arg_ptr(&mut em, list_ptr, desc)
+            };
+            {
+                let mut em = StateEmitter { st: &mut st, func: fid, bb };
+                em.emit_void_op(Opcode::Return, &[arg_ptr.raw()]);
+            }
+            assert_eq!(load_align.bytes(), expected_align, "{name}: load align");
+
+            let wz = st.into_wz_module();
+            verify_module(&wz.ir).unwrap_or_else(|e| panic!("{name}: IR failed verification: {e:?}"));
+            let f = wz.ir.defined_func(fid).unwrap();
+            let loads = f.insts.iter().filter(|i| i.op == Opcode::Load).count();
+            let has_align_and = f.insts.iter().any(|i| i.op == Opcode::And);
+            assert_eq!(loads, expected_loads, "{name}: load count");
+            assert_eq!(has_align_and, expect_align16, "{name}: 16B pointer alignment");
+        }
     }
 }

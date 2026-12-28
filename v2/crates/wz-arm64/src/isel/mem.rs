@@ -806,6 +806,13 @@ impl Lower<'_> {
                         || data.writable
                         || data.section != wz_ir::DataSection::Rodata
                         || !data.relocs.is_empty()
+                        || (self.mi.pic
+                            && self.mi.m.target.object_format() == wz_target::ObjectFormat::Elf
+                            && !matches!(
+                                data.linkage,
+                                wz_ir::Linkage::Internal | wz_ir::Linkage::Private
+                            )
+                            && matches!(data.visibility, wz_ir::Visibility::Default))
                         || matches!(
                             data.linkage,
                             wz_ir::Linkage::WeakAny

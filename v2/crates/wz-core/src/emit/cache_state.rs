@@ -69,13 +69,16 @@ pub fn registered_pipeline() -> (Arc<dyn ModuleOptimizer>, Arc<dyn CodegenEmitte
     (Arc::clone(&guard.optimizer), Arc::clone(&guard.emitter))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LatestPointerStamp {
     dev: u64,
     ino: u64,
     len: u64,
+    #[cfg(unix)]
     modified: Option<std::time::SystemTime>,
+    #[cfg(windows)]
+    last_write_time: u64,
 }
 
 #[cfg(unix)]
@@ -90,12 +93,81 @@ pub(crate) fn read_latest_stamp(dir: &std::path::Path) -> Option<LatestPointerSt
     })
 }
 
+#[cfg(windows)]
+pub(crate) fn read_latest_stamp(dir: &std::path::Path) -> Option<LatestPointerStamp> {
+    use std::ffi::c_void;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let path = dir.join("latest");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_ALL)
+        .open(&path)
+        .ok()?;
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `file.as_raw_handle()` is a live Win32 file handle and `info` is a valid out-pointer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok != 0 {
+        let len = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+        let ino = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+        let last_write_time =
+            (u64::from(info.last_write_time.high) << 32) | u64::from(info.last_write_time.low);
+        return Some(LatestPointerStamp {
+            dev: u64::from(info.volume_serial_number),
+            ino,
+            len,
+            last_write_time,
+        });
+    }
+    let meta = file.metadata().ok()?;
+    Some(LatestPointerStamp {
+        dev: 0,
+        ino: 0,
+        len: meta.len(),
+        last_write_time: meta.last_write_time(),
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct GlobalCacheState {
     cache: Option<Arc<ContentCache>>,
     dir: Option<PathBuf>,
     ram_bytes: usize,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     latest_stamp: Option<Option<LatestPointerStamp>>,
 }
 
@@ -103,7 +175,7 @@ pub(crate) fn global_content_cache() -> &'static RwLock<GlobalCacheState> {
     static CACHE: OnceLock<RwLock<GlobalCacheState>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let dir = parse_cache_dir_from_env();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let latest_stamp = dir.as_deref().map(read_latest_stamp);
         let initial = dir.as_deref().and_then(|d| {
             open_mono_cache_at(d, DEFAULT_RAM_LRU_BYTES).map(Arc::new)
@@ -112,7 +184,7 @@ pub(crate) fn global_content_cache() -> &'static RwLock<GlobalCacheState> {
             cache: initial,
             dir,
             ram_bytes: DEFAULT_RAM_LRU_BYTES,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             latest_stamp,
         })
     })
@@ -151,7 +223,7 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
     let Some(dir) = cache_dir else {
         return;
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut pending_stamp: Option<Option<LatestPointerStamp>> = None;
     let reload_existing = {
         let guard = global_content_cache()
@@ -163,7 +235,7 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
             if c.store_dir().is_none() {
                 return;
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let stamp = read_latest_stamp(dir);
                 if guard.latest_stamp == Some(stamp) {
@@ -178,7 +250,7 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
     };
     if let Some(c) = reload_existing {
         c.reload();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(stamp) = pending_stamp
             && let Ok(mut guard) = global_content_cache().write()
             && guard.dir.as_deref() == Some(dir)
@@ -197,7 +269,7 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
             DEFAULT_RAM_LRU_BYTES
         }
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let stamp = read_latest_stamp(dir);
     let opened = open_mono_cache_at(dir, ram_bytes).map(Arc::new);
     if let Ok(mut guard) = global_content_cache().write()
@@ -206,7 +278,7 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
         guard.dir = Some(dir.to_path_buf());
         guard.ram_bytes = ram_bytes;
         guard.cache = opened;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             guard.latest_stamp = Some(stamp);
         }
@@ -326,7 +398,7 @@ pub fn enable_ram_body_cache(max_bytes: usize) {
         if let Some(ref c) = guard.cache {
             c.set_ram_max_bytes(budget);
         } else if let Some(dir) = parse_cache_dir_from_env() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 guard.latest_stamp = Some(read_latest_stamp(&dir));
             }
@@ -355,12 +427,12 @@ pub fn reset_daemon_state_core() {
         c.clear_ram();
     }
     let disk_cache = {
-        #[cfg_attr(not(unix), allow(unused_mut))]
+        #[cfg_attr(not(any(unix, windows)), allow(unused_mut))]
         let mut guard = global_content_cache()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.dir.is_some() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 guard.latest_stamp = None;
             }
@@ -1169,6 +1241,48 @@ pub(crate) fn object_cache_key_with_kind_inner(
 
     hash_u64(&mut h, module.used_symbols.len() as u64);
     for sym in &module.used_symbols {
+        hash_str(&mut h, sym);
+    }
+
+    let hash_sorted_u32_ids =
+        |h: &mut blake3::Hasher, tag: &[u8], iter: &mut dyn Iterator<Item = u32>| {
+            hash_field(h, tag);
+            let mut ids: Vec<u32> = iter.collect();
+            ids.sort_unstable();
+            hash_u64(h, ids.len() as u64);
+            for id in ids {
+                hash_u32(h, id);
+            }
+        };
+    hash_sorted_u32_ids(
+        &mut h,
+        b"WFC6-OBJ-DLLIMP-FN-v1",
+        &mut module.dllimport_funcs.iter().map(|f| f.raw()),
+    );
+    hash_sorted_u32_ids(
+        &mut h,
+        b"WFC6-OBJ-DLLIMP-DATA-v1",
+        &mut module.dllimport_data.iter().map(|d| d.raw()),
+    );
+    hash_sorted_u32_ids(
+        &mut h,
+        b"WFC6-OBJ-DLLEXP-FN-v1",
+        &mut module.dllexport_funcs.iter().map(|f| f.raw()),
+    );
+    hash_sorted_u32_ids(
+        &mut h,
+        b"WFC6-OBJ-DLLEXP-DATA-v1",
+        &mut module.dllexport_data.iter().map(|d| d.raw()),
+    );
+    hash_field(&mut h, b"WFC6-OBJ-DLLEXP-ALIAS-v1");
+    let mut dllexp_aliases: Vec<&str> = module
+        .dllexport_func_aliases
+        .iter()
+        .map(String::as_str)
+        .collect();
+    dllexp_aliases.sort_unstable();
+    hash_u64(&mut h, dllexp_aliases.len() as u64);
+    for sym in dllexp_aliases {
         hash_str(&mut h, sym);
     }
 

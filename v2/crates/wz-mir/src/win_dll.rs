@@ -31,8 +31,9 @@ pub(crate) fn is_windows_dll_crate(crate_types: &[CrateType]) -> bool {
 ///
 /// Mirrors `rustc_monomorphize::partitioning` + `rustc_codegen_llvm`:
 /// exported symbols in Windows DLL crates (`cdylib`, `dylib`, `proc-macro`)
-/// carry `Linkage::External` and `Visibility::Default`, while non-exported
-/// items, `compiler-builtins`, internal helpers, and `AvailableExternally`
+/// carry externally-visible linkage (`External`, `WeakOdr`, `LinkOnceOdr`, or
+/// `WeakAny`) and `Visibility::Default`, while non-exported items,
+/// `compiler-builtins`, internal helpers, and `AvailableExternally`
 /// declarations stay hidden/non-exported.
 #[inline]
 pub(crate) fn should_dllexport_symbol(
@@ -47,7 +48,10 @@ pub(crate) fn should_dllexport_symbol(
         && is_defined_locally
         && !is_compiler_builtins
         && is_windows_dll_crate(crate_types)
-        && linkage == Linkage::External
+        && matches!(
+            linkage,
+            Linkage::External | Linkage::WeakOdr | Linkage::LinkOnceOdr | Linkage::WeakAny
+        )
         && visibility == Visibility::Default
 }
 
@@ -396,6 +400,71 @@ mod tests {
             Linkage::External,
             Visibility::Default,
             false,
+        ));
+    }
+
+    #[test]
+    fn dllexport_policy_exports_weak_and_odr_symbols_with_default_visibility() {
+        let win_msvc = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let win_arm = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
+        let lin_x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+
+        for target in [&win_msvc, &win_arm] {
+            for linkage in [Linkage::WeakOdr, Linkage::LinkOnceOdr, Linkage::WeakAny] {
+                assert!(
+                    should_dllexport_symbol(
+                        target,
+                        &[CrateType::Dylib],
+                        false,
+                        linkage,
+                        Visibility::Default,
+                        true,
+                    ),
+                    "{linkage:?} with Default visibility must be dllexported in Windows dylib"
+                );
+                assert!(
+                    !should_dllexport_symbol(
+                        target,
+                        &[CrateType::Dylib],
+                        false,
+                        linkage,
+                        Visibility::Hidden,
+                        true,
+                    ),
+                    "{linkage:?} with Hidden visibility must not be dllexported"
+                );
+            }
+        }
+
+        // Non-exported linkage classes remain excluded even with Default visibility.
+        for linkage in [
+            Linkage::Internal,
+            Linkage::Private,
+            Linkage::LinkOnceAny,
+            Linkage::Common,
+            Linkage::AvailableExternally,
+        ] {
+            assert!(
+                !should_dllexport_symbol(
+                    &win_msvc,
+                    &[CrateType::Dylib],
+                    false,
+                    linkage,
+                    Visibility::Default,
+                    true,
+                ),
+                "{linkage:?} must not be dllexported"
+            );
+        }
+
+        // Non-Windows targets never dllexport weak/ODR symbols.
+        assert!(!should_dllexport_symbol(
+            &lin_x64,
+            &[CrateType::Dylib],
+            false,
+            Linkage::WeakOdr,
+            Visibility::Default,
+            true,
         ));
     }
 

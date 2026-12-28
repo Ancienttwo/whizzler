@@ -23,11 +23,14 @@
 
 use std::cmp::Reverse;
 
-use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, RematKind};
-use wz_target::Os;
+use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, Operand, PRegSet, RegClass, RematKind};
+use wz_target::{CallingConv, Os};
 
 use crate::isel::Lowered;
-use crate::regs::{CSR_FPR_PAIRS, CSR_GPR_PAIRS, is_callee_saved, pv, px};
+use crate::regs::{
+    CSR_FPR_PAIRS, CSR_GPR_PAIRS, callee_saved_reg_set_for_cc, callee_saved_vregs_are_128bit,
+    callee_saved_vregs_for_cc, is_callee_saved, pv, px,
+};
 use crate::vcode::{MBase, MBlock, MKind, VCode};
 
 /// Threshold at which the prologue probes the stack (Darwin / Windows / Linux).
@@ -52,8 +55,14 @@ pub struct FrameLayout {
     pub os: Os,
     /// Saved GPR pairs `(lo, hi)` (e.g. `(19, 20)`), in compact-unwind order.
     pub gpr_pairs: Vec<(u8, u8)>,
-    /// Saved FP pairs `(lo, hi)` (e.g. `(8, 9)`), in compact-unwind order.
+    /// Optional odd saved GPR (e.g. `x15` for `PreserveMost`/`Cold`/`PreserveAll`), 16B slot.
+    pub gpr_single: Option<u8>,
+    /// Saved 64-bit FP pairs `(lo, hi)` (e.g. `(8, 9)`), in compact-unwind order.
     pub fpr_pairs: Vec<(u8, u8)>,
+    /// Saved 128-bit vector pairs `(lo, hi)` (`q` regs for `Cold`/`PreserveAll`), 32B per pair.
+    pub qpr_pairs: Vec<(u8, u8)>,
+    /// Optional odd saved 128-bit vector register (`q` reg for `PreserveAll`), 16B slot.
+    pub qpr_single: Option<u8>,
     /// Bytes of callee-saved registers below `x29`.
     pub csr_size: u32,
     /// `sp`-relative offset of every frame object.
@@ -75,7 +84,10 @@ impl Default for FrameLayout {
         Self {
             os: Os::MacOs,
             gpr_pairs: Vec::new(),
+            gpr_single: None,
             fpr_pairs: Vec::new(),
+            qpr_pairs: Vec::new(),
+            qpr_single: None,
             csr_size: 0,
             obj_offsets: Vec::new(),
             spill_base: 0,
@@ -108,11 +120,35 @@ impl FrameLayout {
         opt_level: wz_target::OptLevel,
         is_cold: bool,
     ) -> Self {
+        Self::compute_with_opt_cold_and_cc(
+            l,
+            alloc,
+            os,
+            opt_level,
+            is_cold,
+            CallingConv::C,
+            PRegSet::empty(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_opt_cold_and_cc(
+        l: &Lowered,
+        alloc: &AllocOutput,
+        os: Os,
+        opt_level: wz_target::OptLevel,
+        is_cold: bool,
+        cc: CallingConv,
+        ret_regs: PRegSet,
+    ) -> Self {
         if l.is_naked {
             return FrameLayout {
                 os,
                 gpr_pairs: Vec::new(),
+                gpr_single: None,
                 fpr_pairs: Vec::new(),
+                qpr_pairs: Vec::new(),
+                qpr_single: None,
                 csr_size: 0,
                 obj_offsets: vec![0; l.frame_objs.len()],
                 spill_base: 0,
@@ -122,18 +158,6 @@ impl FrameLayout {
                 shrink_wrap: None,
             };
         }
-        let cs = alloc.clobbered_callee_saved;
-        let gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
-            .iter()
-            .copied()
-            .filter(|&(a, b)| cs.contains(px(a)) || cs.contains(px(b)))
-            .collect();
-        let fpr_pairs: Vec<(u8, u8)> = CSR_FPR_PAIRS
-            .iter()
-            .copied()
-            .filter(|&(a, b)| cs.contains(pv(a)) || cs.contains(pv(b)))
-            .collect();
-        let csr_size = 16 * (gpr_pairs.len() + fpr_pairs.len()) as u32;
 
         // Only allocate frame space for frame objects actually referenced by the lowered
         // VCode (IR stack slots promoted away by mem2reg leave zero references and need no space).
@@ -191,19 +215,104 @@ impl FrameLayout {
             .next_multiple_of(16);
         let realign = if max_align > 16 { max_align } else { 0 };
 
+        let abi_cs = callee_saved_reg_set_for_cc(cc);
+        let mut cs = alloc.clobbered_callee_saved;
+        let is_extended_cc = matches!(
+            cc,
+            CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll
+        );
+        if is_extended_cc {
+            for op in &l.vcode.ops {
+                if let Operand::CallClobberSet(mask) = *op {
+                    cs = cs.union(mask.intersection(abi_cs));
+                }
+            }
+            if abi_cs.contains(pv(31))
+                && (l.has_calls
+                    || l.has_inline_asm
+                    || l.vcode
+                        .classes
+                        .iter()
+                        .any(|c| matches!(c, RegClass::Vec128)))
+            {
+                cs.insert(pv(31));
+            }
+            if locals_size.saturating_add(u64::from(realign)) >= PROBE_THRESHOLD {
+                if os == Os::MacOs && abi_cs.contains(px(9)) {
+                    cs.insert(px(9));
+                } else if os == Os::Windows && abi_cs.contains(px(15)) {
+                    cs.insert(px(15));
+                }
+            }
+            for p in ret_regs.iter() {
+                cs.remove(p);
+            }
+        }
+
+        let mut gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
+            .iter()
+            .copied()
+            .filter(|&(a, b)| cs.contains(px(a)) || cs.contains(px(b)))
+            .collect();
+        let mut gpr_single = None;
+        if is_extended_cc {
+            let extra: Vec<u8> = (9..=15u8)
+                .filter(|&r| abi_cs.contains(px(r)) && cs.contains(px(r)))
+                .collect();
+            let (chunks, rem) = extra.as_chunks::<2>();
+            gpr_single = rem.first().copied();
+            for &[a, b] in chunks {
+                gpr_pairs.push((a, b));
+            }
+        }
+
+        let (fpr_pairs, qpr_pairs, qpr_single) = if callee_saved_vregs_are_128bit(cc) {
+            let saved_q: Vec<u8> = callee_saved_vregs_for_cc(cc)
+                .iter()
+                .copied()
+                .filter(|&v| cs.contains(pv(v)))
+                .collect();
+            let (chunks, rem) = saved_q.as_chunks::<2>();
+            let single = rem.first().copied();
+            let mut pairs = Vec::with_capacity(chunks.len());
+            for &[a, b] in chunks {
+                pairs.push((a, b));
+            }
+            (Vec::new(), pairs, single)
+        } else {
+            let pairs = CSR_FPR_PAIRS
+                .iter()
+                .copied()
+                .filter(|&(a, b)| cs.contains(pv(a)) || cs.contains(pv(b)))
+                .collect();
+            (pairs, Vec::new(), None)
+        };
+
+        let csr_size = (16 * gpr_pairs.len()
+            + 16 * usize::from(gpr_single.is_some())
+            + 16 * fpr_pairs.len()
+            + 32 * qpr_pairs.len()
+            + 16 * usize::from(qpr_single.is_some())) as u32;
+
         let frameless = !l.has_calls
             && !l.has_inline_asm
             && !l.force_fp
             && l.landing_pads.is_empty()
             && gpr_pairs.is_empty()
+            && gpr_single.is_none()
             && fpr_pairs.is_empty()
+            && qpr_pairs.is_empty()
+            && qpr_single.is_none()
             && realign == 0
             && locals_size <= FRAMELESS_MAX_LOCALS;
 
         let mut layout = FrameLayout {
             os,
             gpr_pairs,
+            gpr_single,
             fpr_pairs,
+            qpr_pairs,
+            qpr_single,
             csr_size,
             obj_offsets,
             spill_base,
@@ -215,6 +324,7 @@ impl FrameLayout {
 
         if !matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less)
             && !is_cold
+            && !is_extended_cc
             && !layout.frameless
             && layout.csr_size >= 32
             && os != Os::Windows
@@ -227,6 +337,15 @@ impl FrameLayout {
         }
 
         layout
+    }
+
+    /// Returns `true` when this layout saves non-standard CSRs (`x9..=x15`, odd single GPR,
+    /// or 128-bit `q` registers) outside Apple compact-unwind / parallel-frame encodings.
+    pub fn has_extra_csrs(&self) -> bool {
+        self.gpr_single.is_some()
+            || !self.qpr_pairs.is_empty()
+            || self.qpr_single.is_some()
+            || self.gpr_pairs.iter().any(|&(lo, hi)| lo < 19 || hi != lo + 1)
     }
 
     /// Total frame size below the caller's `sp` (frame record + saves + locals).
@@ -265,6 +384,7 @@ impl FrameLayout {
     pub fn can_pop_csr_via_sp_post_index(&self) -> bool {
         self.os != Os::Windows
             && !self.frameless
+            && !self.has_extra_csrs()
             && self.csr_size > 0
             && self.csr_size <= 16
             && self.locals_size == 0
@@ -279,6 +399,7 @@ impl FrameLayout {
     pub fn can_restore_fp_via_sp_offset(&self) -> bool {
         self.os != Os::Windows
             && !self.frameless
+            && !self.has_extra_csrs()
             && self.realign == 0
             && !self.needs_probe()
             && (self.locals_size > 0 || self.csr_size > 0)

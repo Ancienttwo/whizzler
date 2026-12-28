@@ -783,11 +783,11 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
         let mut st = self.cx.state.borrow_mut();
         let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let funclet =
+            crate::win_seh::active_call_funclet(self.cx.tcx.sess.target.is_like_msvc, func, bb);
         let aux = func.aux_calls.len() as u16;
         func.aux_calls.push(CallData {
-            target: CallTarget::Direct(callee),
-            fixed_arg_count,
-            funclet: None,
+            target: CallTarget::Direct(callee), fixed_arg_count, funclet,
         });
         let (ops_start, ops_len) = func.push_operands(words.as_slice());
         if res_ty.is_void() {
@@ -839,11 +839,11 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
         let mut st = self.cx.state.borrow_mut();
         let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let funclet =
+            crate::win_seh::active_call_funclet(self.cx.tcx.sess.target.is_like_msvc, func, bb);
         let aux = func.aux_calls.len() as u16;
         func.aux_calls.push(CallData {
-            target: CallTarget::Indirect(sig),
-            fixed_arg_count,
-            funclet: None,
+            target: CallTarget::Indirect(sig), fixed_arg_count, funclet,
         });
         let (ops_start, ops_len) = func.push_operands(words.as_slice());
         if res_ty.is_void() {

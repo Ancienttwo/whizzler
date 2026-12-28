@@ -161,6 +161,7 @@ pub enum AsmStep {
     StoreExclusive { release: bool, size: MemSize, rs: AsmGpr, rt: AsmGpr, rn: AsmGpr },
     Branch { cond: Option<Cond>, label_slot: u32 },
     BranchSym(SymRef),
+    CallSym(SymRef),
     Adr { rd: AsmGpr, label_slot: u32 },
     Ret(AsmGpr),
     Br(AsmGpr),

@@ -213,6 +213,7 @@ pub(super) fn emit_scalar_inst(
         MKind::LockCmpXchg16B { addr } => emit_lock_cmpxchg16b(asm, ctx, inst, *addr),
         MKind::LockStore16B { addr } => emit_lock_store16b(asm, ctx, inst, *addr),
         MKind::LockRmw128 { op, addr } => emit_lock_rmw128(asm, ctx, inst, *op, *addr),
+        MKind::Atomic128MinMaxLibcall { op, order, load_sym, cas_sym } => emit_atomic128_minmax_libcall(asm, ctx, inst, *op, *order, *load_sym, *cas_sym),
         MKind::Fence { order } => {
             if *order == AtomicOrder::SeqCst {
                 asm.mfence();
@@ -3532,8 +3533,7 @@ fn emit_cpuid_xgetbv_probe(
 
 #[path = "atomic128.rs"]
 mod atomic128;
-use atomic128::{emit_lock_cmpxchg16b, emit_lock_rmw128, emit_lock_store16b};
-
+use atomic128::{emit_atomic128_minmax_libcall, emit_lock_cmpxchg16b, emit_lock_rmw128, emit_lock_store16b};
 #[path = "inline_asm.rs"]
 mod inline_asm;
 use inline_asm::emit_inline_asm;

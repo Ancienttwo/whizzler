@@ -14,11 +14,11 @@ use crate::emit::artifacts::{
     CoreArtifactPaths, CoreTargetMachine, acquire_codegen_lease, acquire_opt_lease,
     emit_module_artifacts_core,
 };
-use crate::emit::{ObjectArtifactKind, WzLtoMode, demote_available_externally_in_place};
+use crate::emit::{ObjectArtifactKind, WzLtoMode, demote_available_externally_for_module};
 use crate::lto::rlib_scan::{add_standard_runtime_roots, scan_rlib_archive};
 use crate::lto::{
     LtoInputModule, WzThinData, effective_partition_opt_level, expand_root_name_variants,
-    gc_dead_module_items, import_thin_functions, internalize_thin_module_with_keep,
+    gc_dead_module_items, import_thin_functions_with_dll, internalize_thin_module_with_keep,
     merge_lto_modules, select_reachable_modules,
 };
 use crate::module::{CoreDebugUnitInfo, CoreModule};
@@ -78,6 +78,19 @@ impl CoreThinSession {
                     (name, cm)
                 }
             };
+            for &fid in &cm.dllexport_funcs {
+                if let Some(f) = cm.ir.defined_func(fid) {
+                    exported.insert(f.name.clone());
+                }
+            }
+            for alias_name in &cm.dllexport_func_aliases {
+                exported.insert(alias_name.clone());
+            }
+            for &did in &cm.dllexport_data {
+                if let Some(d) = cm.ir.data_objects.get(did.index()) {
+                    exported.insert(d.name.clone());
+                }
+            }
             let summary =
                 ModuleSymbolSummary::from_ir_with_used(&name, &cm.ir, &cm.used_symbols);
             summaries.push(summary);
@@ -112,6 +125,19 @@ impl CoreThinSession {
                             );
                             let mut cm = CoreModule::from_ir(name.clone(), im.ir);
                             im.meta.apply_to(&mut cm);
+                            for &fid in &cm.dllexport_funcs {
+                                if let Some(f) = cm.ir.defined_func(fid) {
+                                    exported.insert(f.name.clone());
+                                }
+                            }
+                            for alias_name in &cm.dllexport_func_aliases {
+                                exported.insert(alias_name.clone());
+                            }
+                            for &did in &cm.dllexport_data {
+                                if let Some(d) = cm.ir.data_objects.get(did.index()) {
+                                    exported.insert(d.name.clone());
+                                }
+                            }
                             summaries.push(summary);
                             module_names.push(name);
                             modules.push(cm);
@@ -234,11 +260,24 @@ impl CoreThinSession {
         if let Some(plan) = self.data.import_plans.get(idx)
             && !plan.is_empty()
         {
-            import_thin_functions(&mut ir, &mut meta.extern_data, idx, plan, |src_idx| {
-                self.modules
-                    .get(src_idx)
-                    .map(|live| (&live.ir, &live.extern_data))
-            });
+            import_thin_functions_with_dll(
+                &mut ir,
+                &mut meta.extern_data,
+                &mut meta.dllimport_funcs,
+                &mut meta.dllimport_data,
+                idx,
+                plan,
+                |src_idx| {
+                    self.modules.get(src_idx).map(|live| {
+                        (
+                            &live.ir,
+                            &live.extern_data,
+                            &live.dllimport_funcs,
+                            &live.dllimport_data,
+                        )
+                    })
+                },
+            );
         }
 
         let mut wz_mod = CoreModule::from_ir(name, ir);
@@ -263,7 +302,7 @@ impl CoreThinSession {
         opt_res?;
 
         if eff_thin_opt != OptLevel::None {
-            demote_available_externally_in_place(&mut wz_mod.ir);
+            demote_available_externally_for_module(&mut wz_mod);
             let mut post_meta = WzModuleMeta::from_module(&wz_mod);
             gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, None);
             post_meta.apply_to(&mut wz_mod);
@@ -377,6 +416,21 @@ pub fn run_fat_lto_core(
             }
         }
     }
+    for im in &lto_inputs {
+        for &fid in &im.meta.dllexport_funcs {
+            if let Some(f) = im.ir.defined_func(fid) {
+                exported.insert(f.name.clone());
+            }
+        }
+        for alias_name in &im.meta.dllexport_func_aliases {
+            exported.insert(alias_name.clone());
+        }
+        for &did in &im.meta.dllexport_data {
+            if let Some(d) = im.ir.data_objects.get(did.index()) {
+                exported.insert(d.name.clone());
+            }
+        }
+    }
     expand_root_name_variants(&mut exported);
 
     let (merged_ir, merged_meta) = if lto_inputs.is_empty() {
@@ -403,7 +457,7 @@ pub fn run_fat_lto_core(
     drop(opt_lease);
     opt_res?;
 
-    demote_available_externally_in_place(&mut merged_mod.ir);
+    demote_available_externally_for_module(&mut merged_mod);
     let mut post_meta = WzModuleMeta::from_module(&merged_mod);
     gc_dead_module_items(&mut merged_mod.ir, &mut post_meta, Some(&exported));
     post_meta.apply_to(&mut merged_mod);

@@ -57,6 +57,10 @@ use super::*;
 /// `FuncId` indices in `module.func_index` are preserved in place so no IR operands
 /// or data relocations need to be rewritten.
 pub(crate) fn demote_available_externally_funcs_in_place(module: &mut IrModule) {
+    let _ = demote_available_externally_funcs_with_remap(module);
+}
+
+fn demote_available_externally_funcs_with_remap(module: &mut IrModule) -> Option<Vec<FuncId>> {
     let has_avail_fn = module
         .functions
         .iter()
@@ -70,7 +74,7 @@ pub(crate) fn demote_available_externally_funcs_in_place(module: &mut IrModule) 
         .iter()
         .any(|f| f.name.starts_with(crate::lto::THIN_CLONED_FN_PREFIX));
     if !has_avail_fn && !has_avail_alias && !has_thin_clones {
-        return;
+        return None;
     }
 
     if has_avail_fn || has_avail_alias {
@@ -109,15 +113,90 @@ pub(crate) fn demote_available_externally_funcs_in_place(module: &mut IrModule) 
             .retain(|a| a.linkage != IrLinkage::AvailableExternally);
     }
     if has_thin_clones {
-        crate::lto::gc_unreachable_thin_clones(module);
+        crate::lto::gc_unreachable_thin_clones_with_remap(module)
+    } else {
+        None
     }
 }
 
-/// Demotes all `AvailableExternally` functions, aliases, and `.rodata` `DataObject`s
-/// into external declarations in place and GCs any unreachable ThinLTO helper clones
-/// so zero duplicate definitions are ever emitted into the output object file.
-pub(crate) fn demote_available_externally_in_place(module: &mut IrModule) {
-    demote_available_externally_funcs_in_place(module);
+fn remap_func_meta_tables(
+    f_map: &[FuncId],
+    fn_link_sections: &mut FxHashMap<FuncId, String>,
+    fn_aligns: &mut FxHashMap<FuncId, u32>,
+    dllimport_funcs: &mut FxHashSet<FuncId>,
+    dllexport_funcs: &mut FxHashSet<FuncId>,
+) {
+    let map_fid = |fid: FuncId| -> Option<FuncId> {
+        f_map.get(fid.index()).copied().filter(|nf| nf.is_valid())
+    };
+    if !fn_link_sections.is_empty() {
+        let old = std::mem::take(fn_link_sections);
+        for (fid, sec) in old {
+            if let Some(nf) = map_fid(fid) {
+                fn_link_sections.insert(nf, sec);
+            }
+        }
+    }
+    if !fn_aligns.is_empty() {
+        let old = std::mem::take(fn_aligns);
+        for (fid, align) in old {
+            if let Some(nf) = map_fid(fid) {
+                fn_aligns.insert(nf, align);
+            }
+        }
+    }
+    if !dllimport_funcs.is_empty() {
+        let old = std::mem::take(dllimport_funcs);
+        for fid in old {
+            if let Some(nf) = map_fid(fid) {
+                dllimport_funcs.insert(nf);
+            }
+        }
+    }
+    if !dllexport_funcs.is_empty() {
+        let old = std::mem::take(dllexport_funcs);
+        for fid in old {
+            if let Some(nf) = map_fid(fid) {
+                dllexport_funcs.insert(nf);
+            }
+        }
+    }
+}
+
+pub(crate) fn demote_available_externally_funcs_for_module(module: &mut WzModule) {
+    if let Some(f_map) = demote_available_externally_funcs_with_remap(&mut module.ir) {
+        remap_func_meta_tables(
+            &f_map,
+            &mut module.fn_link_sections,
+            &mut module.fn_aligns,
+            &mut module.dllimport_funcs,
+            &mut module.dllexport_funcs,
+        );
+    }
+}
+
+pub(crate) fn demote_available_externally_for_module(module: &mut WzModule) {
+    demote_available_externally_funcs_for_module(module);
+    demote_available_externally_data_in_place(&mut module.ir);
+}
+
+pub(crate) fn demote_available_externally_for_ir_meta(
+    ir: &mut IrModule,
+    meta: &mut crate::pre_lto::WzModuleMeta,
+) {
+    if let Some(f_map) = demote_available_externally_funcs_with_remap(ir) {
+        remap_func_meta_tables(
+            &f_map,
+            &mut meta.fn_link_sections,
+            &mut meta.fn_aligns,
+            &mut meta.dllimport_funcs,
+            &mut meta.dllexport_funcs,
+        );
+    }
+    demote_available_externally_data_in_place(ir);
+}
+
+fn demote_available_externally_data_in_place(module: &mut IrModule) {
     for d in &mut module.data_objects {
         if d.linkage == IrLinkage::AvailableExternally
             && !matches!(
@@ -130,6 +209,14 @@ pub(crate) fn demote_available_externally_in_place(module: &mut IrModule) {
             d.linkage = IrLinkage::External;
         }
     }
+}
+
+/// Demotes all `AvailableExternally` functions, aliases, and `.rodata` `DataObject`s
+/// into external declarations in place and GCs any unreachable ThinLTO helper clones
+/// so zero duplicate definitions are ever emitted into the output object file.
+pub(crate) fn demote_available_externally_in_place(module: &mut IrModule) {
+    demote_available_externally_funcs_in_place(module);
+    demote_available_externally_data_in_place(module);
 }
 
 /// Read-only check matching `crate::lto::gc_unreachable_thin_clones` so
@@ -347,6 +434,7 @@ pub(crate) struct WzLinkMeta<'a> {
     pub(crate) dllimport_data: &'a FxHashSet<DataId>,
     pub(crate) dllexport_funcs: &'a FxHashSet<FuncId>,
     pub(crate) dllexport_data: &'a FxHashSet<DataId>,
+    pub(crate) dllexport_func_aliases: &'a FxHashSet<String>,
 }
 
 impl<'a> WzLinkMeta<'a> {
@@ -361,6 +449,7 @@ impl<'a> WzLinkMeta<'a> {
             dllimport_data: &module.dllimport_data,
             dllexport_funcs: &module.dllexport_funcs,
             dllexport_data: &module.dllexport_data,
+            dllexport_func_aliases: &module.dllexport_func_aliases,
         }
     }
 }
@@ -853,6 +942,12 @@ pub(crate) fn build_object_module_with_meta(
         );
         let (linkage, visibility) =
             map_defined_linkage_visibility(alias.linkage, alias.visibility);
+        if used_set.contains(alias.name.as_str()) {
+            obj.retained_symbols.push(id);
+        }
+        if wz_meta.is_some_and(|m| m.dllexport_func_aliases.contains(&alias.name)) {
+            obj.dllexport_symbols.push(id);
+        }
         obj.function_aliases.push(ObjSymbolAlias {
             symbol: SymbolDecl {
                 id,

@@ -57,6 +57,8 @@ pub mod types;
 pub(crate) mod va_arg;
 pub(crate) mod vendor_intrinsics;
 pub(crate) mod win_dll;
+#[cfg(windows)]
+pub mod win_fs;
 pub(crate) mod win_seh;
 
 use rustc_codegen_ssa::traits::CodegenBackend;

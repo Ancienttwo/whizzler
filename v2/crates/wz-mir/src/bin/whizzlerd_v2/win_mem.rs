@@ -35,11 +35,14 @@ struct ProcessMemoryCounters {
 unsafe extern "system" {
     fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapCompact(h_heap: *mut c_void, dw_flags: u32) -> usize;
     fn K32GetProcessMemoryInfo(
         process: *mut c_void,
         counters: *mut ProcessMemoryCounters,
         cb: u32,
     ) -> i32;
+    fn K32EmptyWorkingSet(h_process: *mut c_void) -> i32;
 }
 
 /// Returns total physical host RAM in bytes via `GlobalMemoryStatusEx`.
@@ -71,6 +74,20 @@ pub(super) fn current_rss_bytes() -> Option<u64> {
     }
 }
 
+/// Compacts the default Windows process heap (`HeapCompact`) and trims unused resident
+/// working-set pages (`K32EmptyWorkingSet`) so daemon RSS drops between compiles.
+pub(super) fn release_windows_memory() {
+    // SAFETY: `GetProcessHeap()` returns the current process's default heap handle (or null).
+    let heap = unsafe { GetProcessHeap() };
+    if !heap.is_null() {
+        // SAFETY: `heap` is the live default process heap and `0` uses default locking.
+        let _ = unsafe { HeapCompact(heap, 0) };
+    }
+    // SAFETY: `GetCurrentProcess()` returns the current-process pseudo-handle with
+    // query/quota access required by `K32EmptyWorkingSet`.
+    let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +108,15 @@ mod tests {
     fn total_host_ram_bytes_reports_positive_ram() {
         let ram = total_host_ram_bytes().expect("GlobalMemoryStatusEx must return Some on Windows");
         assert!(ram > 0, "expected positive physical RAM, got {ram}");
+    }
+
+    #[test]
+    fn release_windows_memory_compacts_heap_and_trims_working_set_safely() {
+        let scratch = vec![0xA5u8; 4 * 1024 * 1024];
+        std::hint::black_box(&scratch);
+        drop(scratch);
+        release_windows_memory();
+        let rss = current_rss_bytes().expect("RSS must remain queryable after memory release");
+        assert!(rss > 0);
     }
 }

@@ -82,6 +82,12 @@ pub(super) fn collect_pinned_func_names<'a>(
         for &fid in meta.fn_link_sections.keys() {
             pin_fid(ir, fid, &mut pinned);
         }
+        for &fid in &meta.dllexport_funcs {
+            pin_fid(ir, fid, &mut pinned);
+        }
+        for name in &meta.dllexport_func_aliases {
+            pinned.insert(name.clone());
+        }
         for d in &ir.data_objects {
             if d.name.starts_with("__wz_vtable_")
                 && is_local_linkage(d.linkage)
@@ -460,6 +466,7 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
                     || alias_ids.contains(&did)
                     || used_set.contains(d.name.as_str())
                     || meta.data_link_sections.contains_key(&did)
+                    || meta.dllexport_data.contains(&did)
                     || !name_ok
                     || (has_global_asm
                         && ir.global_asm.iter().any(|asm| asm.contains(d.name.as_str())))
@@ -766,6 +773,7 @@ pub(super) fn dedup_rust_locals_inner(
                         || f.blocks.is_empty()
                         || used_set.contains(f.name.as_str())
                         || m.meta.fn_link_sections.contains_key(&f.id)
+                        || m.meta.dllexport_funcs.contains(&f.id)
                         || mod_alias_fn_targets[m_idx].contains(&f.id)
                         || (has_global_asm
                             && m.ir
@@ -1209,7 +1217,10 @@ pub(super) fn disambiguate_internal_symbols_inner(inputs: &mut [LtoInputModule],
                 let old = std::mem::take(&mut a.name);
                 let new_name = make_unique(&old, m_idx, 'a', ai, &mut reserved_names);
                 if used_set.contains(&old) {
-                    renamed_used.insert(old, new_name.clone());
+                    renamed_used.insert(old.clone(), new_name.clone());
+                }
+                if m.meta.dllexport_func_aliases.remove(&old) {
+                    m.meta.dllexport_func_aliases.insert(new_name.clone());
                 }
                 a.name = new_name;
             }

@@ -1111,7 +1111,6 @@ impl Emitter<'_> {
                 return 0;
             }
         } else {
-            let win_pair_order = self.layout.os == Os::Windows;
             let win_realign_csr = self.layout.os == Os::Windows
                 && self.layout.realign > 0
                 && self.layout.csr_size > 0;
@@ -1126,37 +1125,7 @@ impl Emitter<'_> {
             if !win_realign_csr {
                 a.emit(A64Inst::mov(Size::X, Gpr::FP, Gpr::SP));
             }
-            for &(lo, hi) in &self.layout.gpr_pairs {
-                let (rt, rt2) = if win_pair_order {
-                    (Gpr::new(lo), Gpr::new(hi))
-                } else {
-                    (Gpr::new(hi), Gpr::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePair {
-                    op: PairOp::StpX,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PreIndex,
-                    offset: -16,
-                });
-            }
-            for &(lo, hi) in &self.layout.fpr_pairs {
-                let (rt, rt2) = if win_pair_order {
-                    (VReg::new(lo), VReg::new(hi))
-                } else {
-                    (VReg::new(hi), VReg::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePairFp {
-                    load: false,
-                    size: FpMemSize::D,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PreIndex,
-                    offset: -16,
-                });
-            }
+            crate::emit_frame::emit_classic_csr_saves(a, self.layout);
             if win_realign_csr {
                 // Establish `x29 = sp + csr_size` (pointing at `[caller_x29, x30]`) after CSR pushes
                 // so Windows `.xdata` `ADD_FP` restores `sp = x29 - csr_size` before popping CSRs.
@@ -1329,7 +1298,6 @@ impl Emitter<'_> {
                 }
             }
         } else {
-            let win_pair_order = self.layout.os == Os::Windows;
             if csr == 0 {
                 if !self.layout.can_elide_epilogue_mov_sp_fp() || self.has_inline_asm {
                     a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
@@ -1337,37 +1305,7 @@ impl Emitter<'_> {
             } else {
                 a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::FP, csr as u16));
             }
-            for &(lo, hi) in self.layout.fpr_pairs.iter().rev() {
-                let (rt, rt2) = if win_pair_order {
-                    (VReg::new(lo), VReg::new(hi))
-                } else {
-                    (VReg::new(hi), VReg::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePairFp {
-                    load: true,
-                    size: FpMemSize::D,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PostIndex,
-                    offset: 16,
-                });
-            }
-            for &(lo, hi) in self.layout.gpr_pairs.iter().rev() {
-                let (rt, rt2) = if win_pair_order {
-                    (Gpr::new(lo), Gpr::new(hi))
-                } else {
-                    (Gpr::new(hi), Gpr::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePair {
-                    op: PairOp::LdpX,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PostIndex,
-                    offset: 16,
-                });
-            }
+            crate::emit_frame::emit_classic_csr_restores(a, self.layout);
             a.emit(A64Inst::LoadStorePair {
                 op: PairOp::LdpX,
                 rt: Gpr::FP,
@@ -4715,6 +4653,10 @@ impl Emitter<'_> {
                     self.a.bind(asm_labels[slot as usize]);
                 }
                 AsmStep::BranchSym(sym) => self.a.b_sym(sym, 0),
+                AsmStep::CallSym(sym) => {
+                    self.record_non_invoke_call();
+                    self.a.bl_sym(sym, 0);
+                }
                 AsmStep::Branch { cond, label_slot } => {
                     let target = asm_labels[label_slot as usize];
                     match cond {

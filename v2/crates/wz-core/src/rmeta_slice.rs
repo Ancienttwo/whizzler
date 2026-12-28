@@ -63,11 +63,28 @@ fn looks_like_object_file(bytes: &[u8]) -> bool {
     if bytes.len() >= 20 && is_coff_machine(read_u16_le(bytes, 0).unwrap_or(0)) {
         return true;
     }
+    if is_coff_bigobj(bytes) {
+        return true;
+    }
     bytes.len() >= 64 && bytes.starts_with(b"MZ")
 }
 
+/// Microsoft PE/COFF BigObj class UUID `{D1BAA1C7-BAEE-4BA9-AF20-FAF66AA4DCB8}` in wire byte order.
+const COFF_BIGOBJ_UUID: [u8; 16] = [
+    0xC7, 0xA1, 0xBA, 0xD1, 0xEE, 0xBA, 0xA9, 0x4B, 0xAF, 0x20, 0xFA, 0xF6, 0x6A, 0xA4, 0xDC, 0xB8,
+];
+
 fn is_coff_machine(machine: u16) -> bool {
     matches!(machine, 0x8664 | 0xAA64 | 0x014C | 0x01C4)
+}
+
+fn is_coff_bigobj(bytes: &[u8]) -> bool {
+    bytes.len() >= 56
+        && read_u16_le(bytes, 0) == Some(0x0000)
+        && read_u16_le(bytes, 2) == Some(0xFFFF)
+        && read_u16_le(bytes, 4).is_some_and(|v| v >= 2)
+        && is_coff_machine(read_u16_le(bytes, 6).unwrap_or(0))
+        && bytes.get(12..28) == Some(COFF_BIGOBJ_UUID.as_slice())
 }
 
 /// Pure-Rust zero-copy `ar` archive member lookup supporting standard, BSD `#1/N`,
@@ -175,12 +192,44 @@ pub fn find_object_section<'a>(bytes: &'a [u8], section_name: &str) -> Result<&'
             return find_coff_section_at(bytes, pe_sig_end, section_name, true);
         }
     }
+    if is_coff_bigobj(bytes) {
+        return find_coff_bigobj_section(bytes, section_name);
+    }
     if bytes.len() >= 20 && is_coff_machine(read_u16_le(bytes, 0).unwrap_or(0)) {
         return find_coff_section_at(bytes, 0, section_name, false);
     }
     Err(format!(
         "unsupported object header for section `{section_name}`"
     ))
+}
+
+fn find_coff_bigobj_section<'a>(bytes: &'a [u8], section_name: &str) -> Result<&'a [u8], String> {
+    const BIGOBJ_HDR_LEN: usize = 56;
+    const BIGOBJ_SYM_LEN: usize = 20;
+
+    let hdr = bytes
+        .get(0..BIGOBJ_HDR_LEN)
+        .ok_or("truncated COFF BigObj file header")?;
+    let num_sections = u32_to_usize(
+        read_u32_le(hdr, 44).ok_or("truncated COFF BigObj NumberOfSections")?,
+        "COFF BigObj NumberOfSections",
+    )?;
+    let symtab_off = u32_to_usize(
+        read_u32_le(hdr, 48).ok_or("truncated COFF BigObj PointerToSymbolTable")?,
+        "COFF BigObj PointerToSymbolTable",
+    )?;
+    let num_syms = u32_to_usize(
+        read_u32_le(hdr, 52).ok_or("truncated COFF BigObj NumberOfSymbols")?,
+        "COFF BigObj NumberOfSymbols",
+    )?;
+    let strtab_off = if symtab_off != 0 {
+        num_syms
+            .checked_mul(BIGOBJ_SYM_LEN)
+            .and_then(|sz| symtab_off.checked_add(sz))
+    } else {
+        None
+    };
+    find_coff_section_table(bytes, BIGOBJ_HDR_LEN, num_sections, strtab_off, section_name, false)
 }
 
 fn find_coff_section_at<'a>(
@@ -190,7 +239,6 @@ fn find_coff_section_at<'a>(
     is_pe_image: bool,
 ) -> Result<&'a [u8], String> {
     const COFF_HDR_LEN: usize = 20;
-    const COFF_SHDR_LEN: usize = 40;
 
     let hdr_end = coff_off
         .checked_add(COFF_HDR_LEN)
@@ -220,6 +268,48 @@ fn find_coff_section_at<'a>(
     } else {
         None
     };
+    find_coff_section_table(bytes, sh_start, num_sections, strtab_off, section_name, is_pe_image)
+}
+
+fn parse_coff_strtab_offset(raw_name: &[u8]) -> Option<usize> {
+    if raw_name.len() == 8 && raw_name[0] == b'/' && raw_name[1] == b'/' {
+        let mut off: u64 = 0;
+        for &b in &raw_name[2..8] {
+            let digit = match b {
+                b'A'..=b'Z' => u64::from(b - b'A'),
+                b'a'..=b'z' => u64::from(b - b'a' + 26),
+                b'0'..=b'9' => u64::from(b - b'0' + 52),
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            off = off.checked_mul(64)?.checked_add(digit)?;
+        }
+        usize::try_from(off).ok()
+    } else if raw_name.first() == Some(&b'/') {
+        std::str::from_utf8(trim_nulls(&raw_name[1..]))
+            .ok()?
+            .parse::<usize>()
+            .ok()
+    } else {
+        None
+    }
+}
+
+fn find_coff_section_table<'a>(
+    bytes: &'a [u8],
+    sh_start: usize,
+    num_sections: usize,
+    strtab_off: Option<usize>,
+    section_name: &str,
+    is_pe_image: bool,
+) -> Result<&'a [u8], String> {
+    const COFF_SHDR_LEN: usize = 40;
+
+    let max_sections = bytes.len().saturating_sub(sh_start) / COFF_SHDR_LEN;
+    if num_sections > max_sections {
+        return Err("COFF section header table out of bounds".to_string());
+    }
 
     for i in 0..num_sections {
         let sh_off = i
@@ -234,8 +324,7 @@ fn find_coff_section_at<'a>(
             .ok_or("COFF section header out of bounds")?;
         let raw_name = &sh[0..8];
         let resolved = if raw_name[0] == b'/' {
-            let off_str = std::str::from_utf8(trim_nulls(&raw_name[1..])).unwrap_or("");
-            if let (Ok(off), Some(base)) = (off_str.parse::<usize>(), strtab_off) {
+            if let (Some(off), Some(base)) = (parse_coff_strtab_offset(raw_name), strtab_off) {
                 if let Some(rest) = base.checked_add(off).and_then(|p| bytes.get(p..)) {
                     let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
                     &rest[..nul]

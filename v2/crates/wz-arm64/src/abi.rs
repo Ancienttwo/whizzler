@@ -107,6 +107,7 @@ pub fn check_cc(cc: CallingConv) -> Result<(), CodegenError> {
         | CallingConv::Fast
         | CallingConv::Tail
         | CallingConv::PreserveMost
+        | CallingConv::PreserveAll
         | CallingConv::Naked => Ok(()),
         other => Err(CodegenError::unsupported(&format!("calling convention {}", other.as_str()))),
     }

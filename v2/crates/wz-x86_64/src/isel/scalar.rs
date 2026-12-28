@@ -559,16 +559,15 @@ fn lower_extract_result(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codege
                 .push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
         }
         ValRep::Triple(lo, hi, flag) => {
-            if idx == 0 {
+            if ctx.val_ty(pair_val).multi_elements().is_some() {
+                let (src, dst) = (match idx { 0 => lo, 1 => hi, _ => flag }, ctx.val_reg(inst.result)?);
+                ctx.vcode.push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
+            } else if idx == 0 {
                 let (dlo, dhi) = ctx.val_pair(inst.result)?;
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(lo), def_any(dlo)]);
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(hi), def_any(dhi)]);
+                ctx.vcode.push_inst(MKind::Copy, &[use_any(lo), def_any(dlo)]);
+                ctx.vcode.push_inst(MKind::Copy, &[use_any(hi), def_any(dhi)]);
             } else {
-                let dst = ctx.val_reg(inst.result)?;
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(flag), def_any(dst)]);
+                let dst = ctx.val_reg(inst.result)?; ctx.vcode.push_inst(MKind::Copy, &[use_any(flag), def_any(dst)]);
             }
         }
         other => {

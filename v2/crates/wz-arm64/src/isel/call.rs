@@ -187,10 +187,19 @@ impl Lower<'_> {
         // True sibling tail call (`b sym` / `br x9` after epilogue teardown) when the
         // callee uses no outgoing stack arguments or byval temporaries and returns the
         // exact same signature/extension as the caller.
+        let caller_cc = self.f.sig.calling_conv;
+        let same_csr_abi = crate::regs::callee_saved_reg_set_for_cc(caller_cc)
+            == crate::regs::callee_saved_reg_set_for_cc(sig.calling_conv)
+            && crate::regs::callee_saved_vregs_are_128bit(caller_cc)
+                == crate::regs::callee_saved_vregs_are_128bit(sig.calling_conv);
+        let indirect_ok = matches!(tgt, CallTarget::Direct(_))
+            || !crate::regs::callee_saved_gprs_for_cc(caller_cc).contains(&9);
         let can_sibling_tail_call = inst.op == Opcode::TailCall
             && plan.stack_size == 0
             && !has_byval
             && !matches!(self.f.meta.calling_conv, wz_target::CallingConv::Naked)
+            && same_csr_abi
+            && indirect_ok
             && self.f.sig.returns == sig.returns
             && (0..sig.returns.len()).all(|k| self.f.sig.ret_attr(k).ext == sig.ret_attr(k).ext);
         if can_sibling_tail_call {
@@ -230,7 +239,12 @@ impl Lower<'_> {
         for (v, p) in reg_uses {
             o.raw(use_fixed(v, p));
         }
-        let clobbers = self.call_clobber_set();
+        let mut clobbers = self.call_clobber_set_for_cc(sig.calling_conv);
+        for regs in &rets {
+            for &p in regs {
+                clobbers.insert(p);
+            }
+        }
 
         if is_invoke {
             if self.mi.m.target.object_format() == wz_target::ObjectFormat::Coff {

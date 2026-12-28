@@ -22,6 +22,7 @@ pub mod cfg;
 mod emit;
 mod emit_copy;
 mod emit_copy_small;
+mod emit_frame;
 mod emit_probe;
 pub mod enc;
 pub mod frame;
@@ -1026,10 +1027,20 @@ pub fn compile_module_to_jit_bundle(
 }
 
 fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    static MACOS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
-    static LINUX: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
-    static WINDOWS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
-    let slot = match os {
+    cached_prepared_env_for_cc(os, wz_target::CallingConv::C)
+}
+
+fn cached_prepared_env_for_cc(
+    os: Os,
+    cc: wz_target::CallingConv,
+) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
+    static MACOS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    let os_slots = match os {
         Os::MacOs => &MACOS,
         Os::Linux => &LINUX,
         Os::Windows => &WINDOWS,
@@ -1037,8 +1048,16 @@ fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, Code
             return Err(CodegenError::unsupported("Wasm OS in wz-arm64"));
         }
     };
-    match slot.get_or_init(|| {
-        wz_regalloc::PreparedEnv::new(regs::env_for_os(os)).map_err(|e| e.to_string())
+    let (cc_idx, canon_cc) = match cc {
+        wz_target::CallingConv::PreserveMost | wz_target::CallingConv::Cold => {
+            (1, wz_target::CallingConv::PreserveMost)
+        }
+        wz_target::CallingConv::PreserveAll => (2, wz_target::CallingConv::PreserveAll),
+        _ => (0, wz_target::CallingConv::C),
+    };
+    match os_slots[cc_idx].get_or_init(|| {
+        wz_regalloc::PreparedEnv::new(regs::env_for_os_and_cc(os, canon_cc))
+            .map_err(|e| e.to_string())
     }) {
         Ok(env) => Ok(env),
         Err(msg) => Err(CodegenError::new(format!(
@@ -1407,14 +1426,34 @@ fn compile_one(
         verify: ctx.verify_regalloc,
         validate_input: ctx.verify_regalloc,
     };
-    wz_regalloc::allocate_into_prepared_with_scratch(&lowered.vcode, env, &opts, o0_scratch, alloc)
+    let func_env = if matches!(
+        f.sig.calling_conv,
+        wz_target::CallingConv::PreserveMost
+            | wz_target::CallingConv::Cold
+            | wz_target::CallingConv::PreserveAll
+    ) {
+        cached_prepared_env_for_cc(os, f.sig.calling_conv)?
+    } else {
+        env
+    };
+    wz_regalloc::allocate_into_prepared_with_scratch(&lowered.vcode, func_env, &opts, o0_scratch, alloc)
         .map_err(|e| CodegenError::new(format!("wz-arm64: register allocation failed: {e}")))?;
-    let layout = frame::FrameLayout::compute_with_opt_and_cold(
+    let mut ret_regs = wz_regalloc::PRegSet::empty();
+    if let Ok(planned) = abi::plan_rets(&f.sig.returns) {
+        for regs in planned {
+            for p in regs {
+                ret_regs.insert(p);
+            }
+        }
+    }
+    let layout = frame::FrameLayout::compute_with_opt_cold_and_cc(
         &lowered,
         alloc,
         os,
         opt_level,
         f.meta.cold,
+        f.sig.calling_conv,
+        ret_regs,
     );
     let emitted = emit::emit_function_with_opt_syms_and_scratch(
         mi,

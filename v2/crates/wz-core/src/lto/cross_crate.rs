@@ -7,11 +7,11 @@ use std::sync::Mutex;
 
 use rustc_hash::FxHashSet;
 use wz_ir::{DataId, Linkage as IrLinkage, Module as IrModule};
-use wz_target::{OptLevel, Os};
+use wz_target::OptLevel;
 
-use crate::emit::artifacts::CoreTargetMachine;
+use crate::emit::artifacts::{CoreTargetMachine, run_opt_preserving_fn_meta_fields};
 use crate::emit::{
-    WzLtoMode, demote_available_externally_funcs_in_place, demote_available_externally_in_place,
+    WzLtoMode, demote_available_externally_for_module, demote_available_externally_funcs_for_module,
 };
 use crate::lto::parallel_emit::{
     EmittedPartition, emit_partitions_parallel, should_use_whole_module_fat_lto,
@@ -287,6 +287,21 @@ fn materialize_with_selection(
             }
         }
     }
+    for im in &lto_inputs {
+        for &fid in &im.meta.dllexport_funcs {
+            if let Some(f) = im.ir.defined_func(fid) {
+                external_roots.insert(f.name.clone());
+            }
+        }
+        for alias_name in &im.meta.dllexport_func_aliases {
+            external_roots.insert(alias_name.clone());
+        }
+        for &did in &im.meta.dllexport_data {
+            if let Some(d) = im.ir.data_objects.get(did.index()) {
+                external_roots.insert(d.name.clone());
+            }
+        }
+    }
 
     let mut n_native_undefs = 0usize;
     let mut pending_rlib_members: Vec<(String, PendingWzirMember)> = Vec::new();
@@ -526,14 +541,22 @@ fn materialize_with_selection(
             // Optimize giant modules with full intra-module parallelism so a single huge
             // CGU never stalls idle cores behind a 1-thread straggler tail.
             for (orig_i, mut im) in large_mods {
-                opt_ref
-                    .optimize_pre_lto_with_threads(&mut im.ir, level, None, max_threads)
-                    .map_err(|e| {
-                        format!(
-                            "LTO pre-canonicalization failed for `{}`: {e}",
-                            im.meta.module_name
-                        )
-                    })?;
+                run_opt_preserving_fn_meta_fields(
+                    &mut im.ir,
+                    &im.meta.used_symbols,
+                    &mut im.meta.fn_link_sections,
+                    &mut im.meta.fn_aligns,
+                    &mut im.meta.dllimport_funcs,
+                    &mut im.meta.dllexport_funcs,
+                    &mut im.meta.dllexport_func_aliases,
+                    |ir| opt_ref.optimize_pre_lto_with_threads(ir, level, None, max_threads),
+                )
+                .map_err(|e| {
+                    format!(
+                        "LTO pre-canonicalization failed for `{}`: {e}",
+                        im.meta.module_name
+                    )
+                })?;
                 im.meta.pre_lto_optimized = true;
                 gc_dead_module_items(&mut im.ir, &mut im.meta, None);
                 already_done.push((orig_i, im));
@@ -557,9 +580,16 @@ fn materialize_with_selection(
                             let Some((orig_i, mut im)) = next else {
                                 break;
                             };
-                            if let Err(e) =
-                                opt_ref.optimize_pre_lto_with_threads(&mut im.ir, level, None, 1)
-                            {
+                            if let Err(e) = run_opt_preserving_fn_meta_fields(
+                                &mut im.ir,
+                                &im.meta.used_symbols,
+                                &mut im.meta.fn_link_sections,
+                                &mut im.meta.fn_aligns,
+                                &mut im.meta.dllimport_funcs,
+                                &mut im.meta.dllexport_funcs,
+                                &mut im.meta.dllexport_func_aliases,
+                                |ir| opt_ref.optimize_pre_lto_with_threads(ir, level, None, 1),
+                            ) {
                                 let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                                 if g.is_none() {
                                     *g = Some(format!(
@@ -636,7 +666,7 @@ fn materialize_with_selection(
         let fat_threads = num_cpus.clamp(1, 16);
         tm.optimize_module_post_lto_early_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
             .map_err(|e| format!("FatLTO early optimization failed: {e}"))?;
-        demote_available_externally_funcs_in_place(&mut wz_mod.ir);
+        demote_available_externally_funcs_for_module(&mut wz_mod);
         let mut mid_meta = WzModuleMeta::take_from_module(&mut wz_mod);
         gc_dead_module_items(&mut wz_mod.ir, &mut mid_meta, Some(&external_roots));
         // Refresh `unnamed_addr` after `early` opt removes dead vtable/address-taking refs
@@ -657,7 +687,7 @@ fn materialize_with_selection(
         gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, Some(&external_roots));
         post_meta.apply_to(&mut wz_mod);
 
-        demote_available_externally_in_place(&mut wz_mod.ir);
+        demote_available_externally_for_module(&mut wz_mod);
         if let Some(ref pub_exp) = public_exe_exports {
             let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
             hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
@@ -672,8 +702,9 @@ fn materialize_with_selection(
         // Large reachable graph under Fat (codegen-units=1), Auto, or Thin: cross-crate
         // partitioned ThinLTO in parallel! Explicit `Fat` + `codegen-units = 1` scales
         // coarse fat partitions up to `num_cpus.clamp(4, 12)` to saturate all cores,
-        // then merges post-late partitions on Mach-O/ELF for whole-program ICF/outlining/
-        // codegen; Auto/Thin over-partitions (~2x cores) with largest-first work-stealing.
+        // then merges post-late partitions (including Windows via COFF BigObj) for
+        // whole-program ICF/outlining/codegen; Auto/Thin over-partitions (~2x cores)
+        // with largest-first work-stealing.
         let target_parts = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
             (total_live_funcs / 1200).clamp(2, num_cpus.clamp(4, 12))
         } else {
@@ -681,7 +712,6 @@ fn materialize_with_selection(
         };
         let merge_post_late = mode == WzLtoMode::Fat
             && tm.codegen_units == 1
-            && !matches!(tm.target.os, Os::Windows)
             && total_live_funcs <= 40_000;
         let t_part = std::time::Instant::now();
         let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;

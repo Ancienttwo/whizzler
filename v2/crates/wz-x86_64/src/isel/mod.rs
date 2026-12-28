@@ -33,29 +33,13 @@ use crate::vcode::{
 };
 
 /// Standard runtime helper names potentially referenced by instruction selection or frame emission.
-const RUNTIME_HELPERS: [&str; 22] = [
-    "memcpy",
-    "memmove",
-    "memset",
-    "fmodf",
-    "fmod",
-    "roundf",
-    "round",
-    "floorf",
-    "floor",
-    "ceilf",
-    "ceil",
-    "truncf",
-    "trunc",
-    "rintf",
-    "rint",
-    "fmaf",
-    "fma",
-    "__chkstk",
-    "__CxxFrameHandler3",
-    "_Unwind_Resume",
-    "_tls_index",
-    "__tls_get_addr",
+const RUNTIME_HELPERS: [&str; 32] = [
+    "memcpy", "memmove", "memset", "fmodf", "fmod", "roundf", "round", "floorf",
+    "floor", "ceilf", "ceil", "truncf", "trunc", "rintf", "rint", "fmaf",
+    "fma", "__chkstk", "__CxxFrameHandler3", "_Unwind_Resume", "_tls_index", "__tls_get_addr",
+    "__atomic_load_16", "__atomic_store_16", "__atomic_exchange_16", "__atomic_compare_exchange_16",
+    "__atomic_fetch_add_16", "__atomic_fetch_sub_16", "__atomic_fetch_and_16", "__atomic_fetch_or_16",
+    "__atomic_fetch_xor_16", "__atomic_fetch_nand_16",
 ];
 
 /// Descriptor for a compiler runtime helper symbol (`memcpy`, `memmove`, `memset`,
@@ -379,6 +363,9 @@ pub(crate) fn lower_function_with_cfg(
     cfg: MachCfg,
     seh: Option<SehLowerMode>,
 ) -> Result<LoweredFunc, CodegenError> {
+    if func.sig.variadic {
+        return Err(CodegenError::unsupported("definition of a variadic function").in_function(&func.name));
+    }
     let features = match func.meta.target_features {
         CpuFeatures::X86_64(f) => f,
         CpuFeatures::AArch64(_) | CpuFeatures::Wasm32(_) => {
@@ -558,6 +545,14 @@ fn alloc_type_rep(
         let v0 = vcode.new_vreg(single_reg_class(a, features)?);
         let v1 = vcode.new_vreg(single_reg_class(b, features)?);
         return Ok(ValRep::Pair(v0, v1));
+    }
+    if let Some((elem, count)) = ty.multi_elements() {
+        let c = single_reg_class(elem, features)?;
+        match count {
+            2 => return Ok(ValRep::Pair(vcode.new_vreg(c), vcode.new_vreg(c))),
+            3 => return Ok(ValRep::Triple(vcode.new_vreg(c), vcode.new_vreg(c), vcode.new_vreg(c))),
+            _ => {}
+        }
     }
     let class = single_reg_class(ty, features)?;
     Ok(ValRep::Single(vcode.new_vreg(class)))
@@ -1278,10 +1273,10 @@ impl<'a> LowerCtx<'a> {
                         vec![(v0, TypeId::I64), (v1, TypeId::I64)]
                     }
                 }
-                ValRep::Triple(v0, v1, v2) => {
-                    let t1 = pty.pair_elements().map_or(TypeId::I64, |(_, b)| b);
-                    vec![(v0, TypeId::I64), (v1, TypeId::I64), (v2, t1)]
-                }
+                ValRep::Triple(v0, v1, v2) => match pty.multi_elements() {
+                    Some((elem, _)) => vec![(v0, elem), (v1, elem), (v2, elem)],
+                    None => vec![(v0, TypeId::I64), (v1, TypeId::I64), (v2, pty.pair_elements().map_or(TypeId::I64, |(_, b)| b))],
+                },
             };
 
             for (&loc, (vreg, part_ty)) in slot.locs.iter().zip(vregs) {
@@ -2734,10 +2729,11 @@ impl<'a> LowerCtx<'a> {
                                 push_ret(v1, regs[1]);
                             }
                         }
-                        ValRep::Triple(..) => {
-                            return Err(CodegenError::unsupported(
-                                "triple-register call return",
-                            ));
+                        ValRep::Triple(v0, v1, v2) => {
+                            if regs.len() < 3 {
+                                return Err(CodegenError::unsupported("triple-register call return"));
+                            }
+                            push_ret(v0, regs[0]); push_ret(v1, regs[1]); push_ret(v2, regs[2]);
                         }
                     }
                 }

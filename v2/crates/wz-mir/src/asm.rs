@@ -49,7 +49,29 @@ fn scalar_const_to_i128(scalar: Scalar, ty: Ty<'_>) -> i128 {
     }
 }
 
-fn render_template(template: &[InlineAsmTemplatePiece]) -> String {
+fn discarded_out_type_for_constraint(constraint: &str) -> TypeId {
+    let trimmed = constraint.trim();
+    let class_name = trimmed
+        .find('(')
+        .and_then(|open| trimmed.strip_suffix(')').map(|s| &s[open + 1..]))
+        .unwrap_or(trimmed)
+        .trim();
+    match class_name {
+        "xmm_reg" | "vreg" | "vreg_low16" | "qreg" => TypeId::V128_I64,
+        "ymm_reg" => TypeId::V256_I64,
+        "zmm_reg" => TypeId::V512_I64,
+        "kreg" | "kreg0" => TypeId::I16,
+        "dreg" | "dreg_low16" | "dreg_low8" | "x87_reg" => TypeId::F64,
+        "sreg" | "sreg_low16" => TypeId::F32,
+        "preg" => TypeId::I64,
+        _ => TypeId::I64,
+    }
+}
+
+fn render_template_remapped(
+    template: &[InlineAsmTemplatePiece],
+    operand_map: &[Option<usize>],
+) -> String {
     let mut out = String::new();
     for piece in template {
         match piece {
@@ -59,10 +81,15 @@ fn render_template(template: &[InlineAsmTemplatePiece]) -> String {
                 modifier,
                 span: _,
             } => {
+                let mapped_idx = operand_map
+                    .get(*operand_idx)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(*operand_idx);
                 if let Some(m) = modifier {
-                    let _ = write!(out, "${{{operand_idx}:{m}}}");
+                    let _ = write!(out, "${{{mapped_idx}:{m}}}");
                 } else {
-                    let _ = write!(out, "${{{operand_idx}}}");
+                    let _ = write!(out, "${{{mapped_idx}}}");
                 }
             }
         }
@@ -223,10 +250,10 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         _catch_funclet: Option<(WzBasicBlock, Option<&WzFunclet>)>,
     ) {
         let diag_span = line_spans.first().copied().unwrap_or(self.cur_span);
-        let template_str = render_template(template);
         let asm_opts = lower_asm_options(options);
 
         let mut ir_operands = Vec::with_capacity(operands.len());
+        let mut operand_map: Vec<Option<usize>> = Vec::with_capacity(operands.len());
         let mut clobbers = Vec::new();
         let mut out_places: Vec<(
             Option<rustc_codegen_ssa::mir::place::PlaceRef<'tcx, WzValue>>,
@@ -251,6 +278,7 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         OperandValue::Pair(a, _) => self.ensure_scalar(a, ir_ty),
                         OperandValue::ZeroSized => self.hoist_const_int(ir_ty, 0),
                     };
+                    operand_map.push(Some(ir_operands.len()));
                     ir_operands.push(AsmOperandKind::In {
                         constraint,
                         value: val,
@@ -263,6 +291,7 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                             WzType::Ir(t) if t.is_memory_type() => t,
                             _ => TypeId::I64,
                         };
+                        operand_map.push(Some(ir_operands.len()));
                         if *late {
                             ir_operands.push(AsmOperandKind::LateOut {
                                 constraint,
@@ -276,11 +305,14 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         }
                         out_places.push((Some(*p), ir_ty));
                     } else if matches!(reg, InlineAsmRegOrRegClass::Reg(_)) {
+                        operand_map.push(None);
                         clobbers.push(constraint);
                     } else {
-                        // Discarded register-class output (`out(reg) _`): keep both template
-                        // operand indices and result extraction indices synchronized.
-                        let ir_ty = TypeId::I64;
+                        // Discarded register-class output (`out(reg|xmm_reg|ymm_reg|...) _`):
+                        // pick a register-class-matching IR type and keep template operand
+                        // indices and result extraction indices synchronized.
+                        let ir_ty = discarded_out_type_for_constraint(&constraint);
+                        operand_map.push(Some(ir_operands.len()));
                         if *late {
                             ir_operands.push(AsmOperandKind::LateOut {
                                 constraint,
@@ -315,6 +347,7 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         OperandValue::Pair(a, _) => self.ensure_scalar(a, ir_ty),
                         OperandValue::ZeroSized => self.hoist_const_int(ir_ty, 0),
                     };
+                    operand_map.push(Some(ir_operands.len()));
                     if *late {
                         ir_operands.push(AsmOperandKind::InLateOut {
                             constraint,
@@ -332,17 +365,23 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     // so output extraction indices stay 1-to-1 with `AsmData::operands`.
                     out_places.push((*out_place, ir_ty));
                 }
-                InlineAsmOperandRef::Const { value, ty } => match value {
-                    Scalar::Ptr(ptr, _) => {
-                        let (prov, _offset) = ptr.prov_and_relative_offset();
-                        let gref = self.cx().resolve_alloc_id(prov.alloc_id());
-                        ir_operands.push(AsmOperandKind::Sym(gref));
+                InlineAsmOperandRef::Const { value, ty } => {
+                    operand_map.push(Some(ir_operands.len()));
+                    match value {
+                        Scalar::Ptr(ptr, _) => {
+                            let (prov, _offset) = ptr.prov_and_relative_offset();
+                            let gref = self.cx().resolve_alloc_id(prov.alloc_id());
+                            ir_operands.push(AsmOperandKind::Sym(gref));
+                        }
+                        Scalar::Int(_) => {
+                            ir_operands.push(AsmOperandKind::Const(scalar_const_to_i128(
+                                *value, *ty,
+                            )));
+                        }
                     }
-                    Scalar::Int(_) => {
-                        ir_operands.push(AsmOperandKind::Const(scalar_const_to_i128(*value, *ty)));
-                    }
-                },
+                }
                 InlineAsmOperandRef::SymThreadLocalStatic { def_id } => {
+                    operand_map.push(Some(ir_operands.len()));
                     let static_val = self.get_static(*def_id);
                     if let Some(gref) = self.cx().try_global_ref_of(static_val) {
                         ir_operands.push(AsmOperandKind::Sym(gref));
@@ -363,6 +402,8 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 }
             }
         }
+
+        let template_str = render_template_remapped(template, &operand_map);
 
         if self.try_lower_rodata_table_asm(&template_str, &ir_operands, &clobbers, &out_places) {
             if options.contains(InlineAsmOptions::NORETURN) {
@@ -1061,11 +1102,41 @@ fn parse_rodata_table_asm(
                 };
                 bytes.resize(bytes.len().checked_add(count)?, fill);
             }
+            ".rva" => {
+                let mut saw_item = false;
+                for raw_item in rest.split(',') {
+                    let item = raw_item.trim();
+                    if item.is_empty() || parse_int_expr(item, ir_operands).is_some() {
+                        return None;
+                    }
+                    saw_item = true;
+                    let off = u32::try_from(bytes.len()).ok()?;
+                    let reloc = parse_reloc_expr(
+                        item,
+                        off,
+                        stmt_idx,
+                        DataRelocKind::ImgRel32,
+                        ir_operands,
+                    )?;
+                    pending_relocs.push(reloc);
+                    bytes.extend_from_slice(&[0u8; 4]);
+                }
+                if !saw_item {
+                    return None;
+                }
+            }
             ".byte" | ".short" | ".word" | ".2byte" | ".hword" | ".long" | ".4byte" | ".int"
             | ".quad" | ".8byte" => {
                 let width: usize = match dir_lower.as_str() {
                     ".byte" => 1,
-                    ".short" | ".word" | ".2byte" | ".hword" => 2,
+                    ".short" | ".2byte" | ".hword" => 2,
+                    ".word" => {
+                        if arch == Arch::AArch64 {
+                            4
+                        } else {
+                            2
+                        }
+                    }
                     ".long" | ".4byte" | ".int" => 4,
                     ".quad" | ".8byte" => 8,
                     _ => unreachable!(),
@@ -1543,5 +1614,158 @@ leaq 2b(%rip), ${0}";
             "ret",
         );
         assert_eq!(arm_block, "ret");
+    }
+
+    #[test]
+    fn render_template_remaps_indices_across_discarded_fixed_reg_clobbers() {
+        use rustc_span::DUMMY_SP;
+
+        // Simulates:
+        //   asm!("mov {2:e}, {1:e}\nadd {2}, {4}",
+        //        out("rax") _,       // orig 0 -> None (clobber)
+        //        in(reg) src,        // orig 1 -> ir 0
+        //        out(reg) dst,       // orig 2 -> ir 1
+        //        out("rcx") _,       // orig 3 -> None (clobber)
+        //        const 7)            // orig 4 -> ir 2
+        let template = vec![
+            InlineAsmTemplatePiece::String("mov ".into()),
+            InlineAsmTemplatePiece::Placeholder {
+                operand_idx: 2,
+                modifier: Some('e'),
+                span: DUMMY_SP,
+            },
+            InlineAsmTemplatePiece::String(", ".into()),
+            InlineAsmTemplatePiece::Placeholder {
+                operand_idx: 1,
+                modifier: Some('e'),
+                span: DUMMY_SP,
+            },
+            InlineAsmTemplatePiece::String("\nadd ".into()),
+            InlineAsmTemplatePiece::Placeholder {
+                operand_idx: 2,
+                modifier: None,
+                span: DUMMY_SP,
+            },
+            InlineAsmTemplatePiece::String(", ".into()),
+            InlineAsmTemplatePiece::Placeholder {
+                operand_idx: 4,
+                modifier: None,
+                span: DUMMY_SP,
+            },
+        ];
+        let map = [None, Some(0), Some(1), None, Some(2)];
+        assert_eq!(
+            render_template_remapped(&template, &map),
+            "mov ${1:e}, ${0:e}\nadd ${1}, ${2}"
+        );
+    }
+
+    #[test]
+    fn discarded_out_type_matches_vector_and_predicate_register_classes() {
+        assert_eq!(discarded_out_type_for_constraint("X86(reg)"), TypeId::I64);
+        assert_eq!(discarded_out_type_for_constraint("X86(reg_abcd)"), TypeId::I64);
+        assert_eq!(discarded_out_type_for_constraint("X86(xmm_reg)"), TypeId::V128_I64);
+        assert_eq!(discarded_out_type_for_constraint("X86(ymm_reg)"), TypeId::V256_I64);
+        assert_eq!(discarded_out_type_for_constraint("X86(zmm_reg)"), TypeId::V512_I64);
+        assert_eq!(discarded_out_type_for_constraint("X86(kreg)"), TypeId::I16);
+        assert_eq!(discarded_out_type_for_constraint("X86(kreg0)"), TypeId::I16);
+        assert_eq!(discarded_out_type_for_constraint("AArch64(reg)"), TypeId::I64);
+        assert_eq!(discarded_out_type_for_constraint("AArch64(vreg)"), TypeId::V128_I64);
+        assert_eq!(discarded_out_type_for_constraint("AArch64(vreg_low16)"), TypeId::V128_I64);
+        assert_eq!(discarded_out_type_for_constraint("Arm(qreg)"), TypeId::V128_I64);
+        assert_eq!(discarded_out_type_for_constraint("AArch64(preg)"), TypeId::I64);
+    }
+
+    #[test]
+    fn parse_rodata_table_word_width_is_4b_on_aarch64_and_2b_on_x86_64() {
+        let arm_ops = vec![AsmOperandKind::Out {
+            constraint: "AArch64(reg)".to_owned(),
+            ty: TypeId::PTR,
+        }];
+        let arm_tpl = "\
+adr ${0}, 2f
+.pushsection .rdata,\"dr\"
+.p2align 2
+2:
+.word 0x11223344
+.hword 0x5566
+.short 0x7788
+.word target_fn@IMGREL
+.popsection";
+        let arm = parse_rodata_table_asm(arm_tpl, &arm_ops, &[], Arch::AArch64)
+            .expect("AArch64 .word must be 4 bytes and support @IMGREL");
+        assert_eq!(arm.bytes.len(), 12);
+        assert_eq!(&arm.bytes[0..4], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&arm.bytes[4..6], &0x5566u16.to_le_bytes());
+        assert_eq!(&arm.bytes[6..8], &0x7788u16.to_le_bytes());
+        assert_eq!(arm.relocs.len(), 1);
+        assert_eq!(arm.relocs[0].offset, 8);
+        assert_eq!(arm.relocs[0].kind, DataRelocKind::ImgRel32);
+
+        let x86_ops = vec![AsmOperandKind::Out {
+            constraint: "X86(reg)".to_owned(),
+            ty: TypeId::PTR,
+        }];
+        let x86_tpl = "\
+lea ${0}, [rip + 2f]
+.pushsection .rdata,\"dr\"
+2:
+.word 0x1234, 0x5678
+.popsection";
+        let x86 = parse_rodata_table_asm(x86_tpl, &x86_ops, &[], Arch::X86_64)
+            .expect("x86-64 .word must stay 2 bytes");
+        assert_eq!(x86.bytes, [0x34, 0x12, 0x78, 0x56]);
+
+        // x86-64 2-byte `.word` must reject 4-byte `@IMGREL` relocations.
+        let bad_x86 = "lea ${0}, [rip + 2f]\n.pushsection .rdata,\"dr\"\n2:\n.word target_fn@IMGREL\n.popsection";
+        assert!(parse_rodata_table_asm(bad_x86, &x86_ops, &[], Arch::X86_64).is_none());
+    }
+
+    #[test]
+    fn parse_rodata_table_supports_coff_rva_directive() {
+        let ops = vec![
+            AsmOperandKind::Out {
+                constraint: "X86(reg)".to_owned(),
+                ty: TypeId::PTR,
+            },
+            AsmOperandKind::Sym(GlobalRef::Func(FuncId::new(7))),
+        ];
+        let template = "\
+lea ${0}, [rip + 2f]
+.pushsection .rdata,\"dr\"
+.p2align 2
+2:
+.rva exception_cleanup, 3f
+3:
+.rva ${1} + 4
+.popsection";
+        let parsed = parse_rodata_table_asm(template, &ops, &[], Arch::X86_64)
+            .expect("COFF .rva directive must parse");
+        assert_eq!(parsed.bytes.len(), 12);
+        assert_eq!(parsed.relocs.len(), 3);
+        assert_eq!(parsed.relocs[0].offset, 0);
+        assert_eq!(parsed.relocs[0].kind, DataRelocKind::ImgRel32);
+        assert!(matches!(
+            parsed.relocs[0].target,
+            ParsedTableRelocTarget::SymbolName(ref s) if s == "exception_cleanup"
+        ));
+        assert_eq!(parsed.relocs[1].offset, 4);
+        assert_eq!(parsed.relocs[1].kind, DataRelocKind::ImgRel32);
+        assert_eq!(parsed.relocs[1].addend, 8);
+        assert!(matches!(
+            parsed.relocs[1].target,
+            ParsedTableRelocTarget::SelfData
+        ));
+        assert_eq!(parsed.relocs[2].offset, 8);
+        assert_eq!(parsed.relocs[2].kind, DataRelocKind::ImgRel32);
+        assert_eq!(parsed.relocs[2].addend, 4);
+        assert!(matches!(
+            parsed.relocs[2].target,
+            ParsedTableRelocTarget::Global(GlobalRef::Func(f)) if f == FuncId::new(7)
+        ));
+
+        // Bare integer literal `.rva 0` must be rejected rather than treated as a symbol.
+        let bad_rva = "lea ${0}, [rip + 2f]\n.pushsection .rdata,\"dr\"\n2:\n.rva 0\n.popsection";
+        assert!(parse_rodata_table_asm(bad_rva, &ops, &[], Arch::X86_64).is_none());
     }
 }

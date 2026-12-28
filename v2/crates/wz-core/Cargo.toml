@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 blake3 = { workspace = true }
+object = { workspace = true }
 rustc-hash = { workspace = true }
 serde_json = { workspace = true }
 wz-arm64 = { path = "../wz-arm64" }

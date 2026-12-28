@@ -217,8 +217,12 @@ pub(super) fn lower_call_args(
             }
             ValRep::Triple(_, _, _) => {
                 let (a, b, c) = ctx.val_triple(v)?;
-                let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
-                vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
+                if let Some((elem, _)) = ty.multi_elements() {
+                    vec![(a, elem), (b, elem), (c, elem)]
+                } else {
+                    let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
+                    vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
+                }
             }
         };
 
@@ -372,8 +376,12 @@ impl LowerCtx<'_> {
                     }
                     ValRep::Triple(_, _, _) => {
                         let (a, b, c) = self.val_triple(v)?;
-                        let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
-                        vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
+                        if let Some((elem, _)) = ty.multi_elements() {
+                            vec![(a, elem), (b, elem), (c, elem)]
+                        } else {
+                            let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
+                            vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
+                        }
                     }
                 };
                 for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {

@@ -62,6 +62,7 @@ pub fn gc_dead_module_items(
     for (fi, f) in ir.functions.iter().enumerate() {
         let keep = f.meta.linkage != Linkage::AvailableExternally
             && (is_rooted(&f.name)
+                || meta.dllexport_funcs.contains(&f.id)
                 || (exact_roots.is_none() && !is_local_linkage(f.meta.linkage))
                 || meta
                     .fn_link_sections
@@ -73,7 +74,9 @@ pub fn gc_dead_module_items(
     }
     for (ai, a) in ir.aliases.iter().enumerate() {
         let keep = a.linkage != Linkage::AvailableExternally
-            && (is_rooted(&a.name) || (exact_roots.is_none() && !is_local_linkage(a.linkage)));
+            && (is_rooted(&a.name)
+                || meta.dllexport_func_aliases.contains(&a.name)
+                || (exact_roots.is_none() && !is_local_linkage(a.linkage)));
         if keep && live_aliases.insert(ai) {
             queue.push_back(ReachItem::FnAlias(0, ai));
         }
@@ -88,6 +91,7 @@ pub fn gc_dead_module_items(
         }
         let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
         let keep = is_rooted(&d.name)
+            || meta.dllexport_data.contains(&did)
             || (exact_roots.is_none() && !is_local_linkage(eff_link))
             || matches!(
                 d.section,
@@ -465,6 +469,7 @@ pub fn gc_and_reinternalize_partitions(
                 }
                 if root_name_variants(&f.name)
                     .any(|v| exp_roots.contains(v) || used_set.contains(v))
+                    || meta.dllexport_funcs.contains(&f.id)
                     || meta.fn_link_sections.contains_key(&f.id)
                     || in_global_asm(&f.name)
                     || fn_alias_target_ids[pi].contains(&f.id)
@@ -493,6 +498,7 @@ pub fn gc_and_reinternalize_partitions(
                 }
                 if root_name_variants(&d.name)
                     .any(|v| exp_roots.contains(v) || used_set.contains(v))
+                    || meta.dllexport_data.contains(&did)
                     || matches!(
                         d.section,
                         DataSection::InitArray | DataSection::PgoCnt | DataSection::PgoMeta
@@ -774,6 +780,8 @@ pub(super) fn compact_single_module(
     let mut new_externs: Vec<wz_ir::ExternFunc> = Vec::new();
     let mut new_fn_secs: FxHashMap<FuncId, String> = FxHashMap::default();
     let mut new_fn_aligns: FxHashMap<FuncId, u32> = FxHashMap::default();
+    let mut new_dllimport_funcs: FxHashSet<FuncId> = FxHashSet::default();
+    let mut new_dllexport_funcs: FxHashSet<FuncId> = FxHashSet::default();
     let mut old_funcs: Vec<Option<Function>> =
         std::mem::take(&mut ir.functions).into_iter().map(Some).collect();
     let mut old_exts: Vec<Option<wz_ir::ExternFunc>> =
@@ -794,6 +802,9 @@ pub(super) fn compact_single_module(
                     if let Some(align) = meta.fn_aligns.remove(&old_fid) {
                         new_fn_aligns.insert(new_fid, align);
                     }
+                    if meta.dllexport_funcs.remove(&old_fid) {
+                        new_dllexport_funcs.insert(new_fid);
+                    }
                     let mut f = func;
                     f.id = new_fid;
                     new_functions.push(f);
@@ -802,6 +813,9 @@ pub(super) fn compact_single_module(
                     let new_fid = FuncId::from_usize(new_func_index.len());
                     let new_ei = new_externs.len() as u32;
                     f_map[old_idx] = new_fid;
+                    if meta.dllimport_funcs.remove(&old_fid) {
+                        new_dllimport_funcs.insert(new_fid);
+                    }
                     new_externs.push(wz_ir::ExternFunc {
                         id: new_fid,
                         name: func.name,
@@ -818,6 +832,9 @@ pub(super) fn compact_single_module(
                     let new_fid = FuncId::from_usize(new_func_index.len());
                     let new_ei = new_externs.len() as u32;
                     f_map[old_idx] = new_fid;
+                    if meta.dllimport_funcs.remove(&old_fid) {
+                        new_dllimport_funcs.insert(new_fid);
+                    }
                     let mut e = ext;
                     e.id = new_fid;
                     new_externs.push(e);
@@ -833,6 +850,8 @@ pub(super) fn compact_single_module(
     let mut new_data: Vec<DataObject> = Vec::with_capacity(owned_data.len() + ref_extern_data.len());
     let mut new_extern_data: FxHashSet<DataId> = FxHashSet::default();
     let mut new_data_secs: FxHashMap<DataId, String> = FxHashMap::default();
+    let mut new_dllimport_data: FxHashSet<DataId> = FxHashSet::default();
+    let mut new_dllexport_data: FxHashSet<DataId> = FxHashSet::default();
     let old_data = std::mem::take(&mut ir.data_objects);
 
     for (di, mut d) in old_data.into_iter().enumerate() {
@@ -847,6 +866,9 @@ pub(super) fn compact_single_module(
             }
             if let Some(sec) = meta.data_link_sections.remove(&old_did) {
                 new_data_secs.insert(new_did, sec);
+            }
+            if meta.dllexport_data.remove(&old_did) {
+                new_dllexport_data.insert(new_did);
             }
             new_data.push(d);
         } else if ref_extern_data.contains(&di) {
@@ -868,6 +890,9 @@ pub(super) fn compact_single_module(
                 d.relocs.clear();
             }
             new_extern_data.insert(new_did);
+            if meta.dllimport_data.remove(&old_did) {
+                new_dllimport_data.insert(new_did);
+            }
             new_data.push(d);
         }
     }
@@ -926,12 +951,19 @@ pub(super) fn compact_single_module(
             surviving.insert(d.name.as_str());
         }
     }
+    let surviving_aliases: FxHashSet<&str> = ir.aliases.iter().map(|a| a.name.as_str()).collect();
+    meta.dllexport_func_aliases
+        .retain(|s| surviving_aliases.contains(s.as_str()));
     meta.used_symbols.retain(|s| surviving.contains(s.as_str()));
     meta.extern_data = new_extern_data;
     meta.fn_link_sections = new_fn_secs;
     meta.data_link_sections = new_data_secs;
     meta.fn_aligns = new_fn_aligns;
     meta.data_aliases = new_data_aliases;
+    meta.dllimport_funcs = new_dllimport_funcs;
+    meta.dllimport_data = new_dllimport_data;
+    meta.dllexport_funcs = new_dllexport_funcs;
+    meta.dllexport_data = new_dllexport_data;
     let _ = &mut owned_fns;
 }
 

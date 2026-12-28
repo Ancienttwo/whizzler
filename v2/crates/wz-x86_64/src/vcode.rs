@@ -731,6 +731,14 @@ pub enum MKind {
     LockStore16B { addr: VAddr },
     /// Atomic 128-bit RMW via `lock cmpxchg16b [addr]` CAS retry loop (returns old value in `rdx:rax`).
     LockRmw128 { op: AtomicRmwOp, addr: VAddr },
+    /// Non-`cx16` baseline Linux 128-bit atomic `Min`/`Max`/`UMin`/`UMax` CAS loop calling
+    /// `__atomic_load_16` and `__atomic_compare_exchange_16` via `[rsp+0..48]` outgoing scratch.
+    Atomic128MinMaxLibcall {
+        op: AtomicRmwOp,
+        order: AtomicOrder,
+        load_sym: SymRef,
+        cas_sym: SymRef,
+    },
     /// Memory barrier (`mfence` for `SeqCst`; compiler barrier for weaker x86-64 TSO orderings).
     Fence { order: AtomicOrder },
     /// Non-trapping hardware cache prefetch (`rw_loc = rw | (locality << 1)`).
@@ -989,6 +997,7 @@ impl MKind {
                 | Self::InvokeDirect { .. }
                 | Self::InvokeIndirect { .. }
                 | Self::InlineCopyDyn { .. }
+                | Self::Atomic128MinMaxLibcall { .. }
                 | Self::TlsAddr {
                     model: TlsModel::MachoTlv | TlsModel::ElfGd { .. },
                     ..

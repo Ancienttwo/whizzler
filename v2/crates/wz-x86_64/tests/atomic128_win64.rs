@@ -290,15 +290,24 @@ fn cx16_feature_gating_on_linux_vs_windows_and_macos() {
         Kind::Rmw(AtomicRmwOp::Max),
     ];
 
-    // 1. Linux baseline (`cx16 == false`): all 128-bit atomics must fail closed.
+    // 1. Linux baseline (`cx16 == false`): all 128-bit atomics lower to `__atomic_*_16` libcalls
+    //    without emitting `lock cmpxchg16b`.
     let linux_v1 = target_with_features("x86_64-unknown-linux-gnu", X86_64Features::baseline());
     for kind in kinds {
         let ir = build_kind(linux_v1, kind);
-        let err = try_compile_module(&ir)
-            .unwrap_err_or_panic(kind, "Linux baseline without cx16 must fail closed");
+        let compiled = try_compile_module(&ir)
+            .unwrap_or_else(|e| panic!("Linux baseline !cx16 must lower {kind:?} via libcall: {e}"));
         assert!(
-            err.message.contains("cx16"),
-            "expected cx16 diagnostic for {kind:?}, got: {err}"
+            !contains_lock_cmpxchg16b(&compiled.functions[0].bytes),
+            "Linux baseline !cx16 must not emit cmpxchg16b for {kind:?}"
+        );
+        assert!(
+            compiled
+                .helper_externs
+                .iter()
+                .any(|h| h.name.starts_with("__atomic_") && h.name.ends_with("_16")),
+            "expected __atomic_*_16 helper extern for {kind:?}, got {:?}",
+            compiled.helper_externs
         );
     }
 
@@ -325,19 +334,6 @@ fn cx16_feature_gating_on_linux_vs_windows_and_macos() {
             let compiled = try_compile_module(&ir)
                 .unwrap_or_else(|e| panic!("{triple} baseline must compile {kind:?}: {e}"));
             assert!(contains_lock_cmpxchg16b(&compiled.functions[0].bytes));
-        }
-    }
-}
-
-trait UnwrapErrOrPanic<T, E> {
-    fn unwrap_err_or_panic(self, ctx: impl std::fmt::Debug, msg: &str) -> E;
-}
-
-impl<T, E> UnwrapErrOrPanic<T, E> for Result<T, E> {
-    fn unwrap_err_or_panic(self, ctx: impl std::fmt::Debug, msg: &str) -> E {
-        match self {
-            Err(e) => e,
-            Ok(_) => panic!("{msg} ({ctx:?})"),
         }
     }
 }

@@ -217,3 +217,93 @@ pub(super) fn emit_lock_rmw128(
     asm.jcc_label(Cc::Ne, retry);
     Ok(())
 }
+
+/// Maps `AtomicOrder` to GCC/C11 `__ATOMIC_*` memory-order constants.
+#[inline]
+const fn gcc_memorder(order: AtomicOrder) -> i32 {
+    match order {
+        AtomicOrder::Relaxed => 0,
+        AtomicOrder::Acquire => 2,
+        AtomicOrder::Release => 3,
+        AtomicOrder::AcqRel => 4,
+        AtomicOrder::SeqCst => 5,
+    }
+}
+
+/// Emits a non-`cx16` baseline Linux 128-bit atomic `Min`/`Max`/`UMin`/`UMax` CAS loop
+/// using `__atomic_load_16` + `__atomic_compare_exchange_16` and `[rsp + 0..48]` outgoing scratch:
+/// - `[rsp + 0..16]`: `expected` buffer (updated in-place by `__atomic_compare_exchange_16`)
+/// - `[rsp + 16..24]`: `ptr` (`rdi` on entry)
+/// - `[rsp + 24..32]`: `vlo` (`rsi` on entry)
+/// - `[rsp + 32..40]`: `vhi` (`rdx` on entry)
+///
+/// Returns the winning old 128-bit value in `rdx:rax`.
+pub(super) fn emit_atomic128_minmax_libcall(
+    asm: &mut Assembler,
+    ctx: &EmitCtx<'_>,
+    inst: Inst,
+    op: AtomicRmwOp,
+    order: AtomicOrder,
+    load_sym: SymRef,
+    cas_sym: SymRef,
+) -> Result<(), CodegenError> {
+    emit_call_vzeroupper_if_needed(asm, ctx, inst);
+    let cc = match op {
+        AtomicRmwOp::Max => Cc::L,
+        AtomicRmwOp::Min => Cc::Ge,
+        AtomicRmwOp::UMax => Cc::B,
+        AtomicRmwOp::UMin => Cc::Ae,
+        _ => {
+            return Err(CodegenError::unsupported(
+                "non-minmax op in Atomic128MinMaxLibcall",
+            ));
+        }
+    };
+    let succ = gcc_memorder(order);
+    let fail = gcc_memorder(match order {
+        AtomicOrder::Release => AtomicOrder::Relaxed,
+        AtomicOrder::AcqRel => AtomicOrder::Acquire,
+        other => other,
+    });
+
+    // Save inputs across helper calls in `[rsp + 16..40]`.
+    asm.mov_mr(GprSize::B64, Mem::base(Gpr::Rsp, 16), Gpr::Rdi)?;
+    asm.mov_mr(GprSize::B64, Mem::base(Gpr::Rsp, 24), Gpr::Rsi)?;
+    asm.mov_mr(GprSize::B64, Mem::base(Gpr::Rsp, 32), Gpr::Rdx)?;
+
+    // Initial snapshot: `old = __atomic_load_16(ptr, __ATOMIC_RELAXED)`.
+    asm.mov_ri32(GprSize::B32, Gpr::Rsi, 0);
+    asm.call_sym(load_sym);
+    asm.mov_mr(GprSize::B64, Mem::base(Gpr::Rsp, 0), Gpr::Rax)?;
+    asm.mov_mr(GprSize::B64, Mem::base(Gpr::Rsp, 8), Gpr::Rdx)?;
+
+    let retry = asm.create_label();
+    asm.bind_label(retry);
+    asm.mov_rm(GprSize::B64, Gpr::Rax, Mem::base(Gpr::Rsp, 0))?;
+    asm.mov_rm(GprSize::B64, Gpr::Rdx, Mem::base(Gpr::Rsp, 8))?;
+    asm.mov_rm(GprSize::B64, Gpr::R10, Mem::base(Gpr::Rsp, 24))?;
+    asm.mov_rm(GprSize::B64, Gpr::R11, Mem::base(Gpr::Rsp, 32))?;
+
+    // Compare `old (rdx:rax) - val (r11:r10)` and pick desired into `(rcx:rdx)`.
+    asm.alu_rr(EncAluOp::Cmp, GprSize::B64, Gpr::Rax, Gpr::R10)?;
+    asm.mov_rr(GprSize::B64, Gpr::Rcx, Gpr::Rdx)?;
+    asm.alu_rr(EncAluOp::Sbb, GprSize::B64, Gpr::Rcx, Gpr::R11)?;
+    asm.mov_rr(GprSize::B64, Gpr::Rcx, Gpr::Rdx)?;
+    asm.mov_rr(GprSize::B64, Gpr::Rdx, Gpr::Rax)?;
+    asm.cmovcc(cc, GprSize::B64, Gpr::Rdx, GprRm::Reg(Gpr::R10))?;
+    asm.cmovcc(cc, GprSize::B64, Gpr::Rcx, GprRm::Reg(Gpr::R11))?;
+
+    // `__atomic_compare_exchange_16(ptr, &expected, desired, succ, fail)`.
+    asm.mov_rm(GprSize::B64, Gpr::Rdi, Mem::base(Gpr::Rsp, 16))?;
+    asm.mov_rr(GprSize::B64, Gpr::Rsi, Gpr::Rsp)?;
+    asm.mov_ri32(GprSize::B32, Gpr::R8, succ);
+    asm.mov_ri32(GprSize::B32, Gpr::R9, fail);
+    asm.call_sym(cas_sym);
+    asm.test_rr(GprSize::B8, Gpr::Rax, Gpr::Rax)?;
+    asm.jcc_label(Cc::E, retry);
+
+    // Return the winning old 128-bit value from `[rsp + 0..16]` in `rdx:rax`.
+    asm.mov_rm(GprSize::B64, Gpr::Rax, Mem::base(Gpr::Rsp, 0))?;
+    asm.mov_rm(GprSize::B64, Gpr::Rdx, Mem::base(Gpr::Rsp, 8))?;
+    Ok(())
+}

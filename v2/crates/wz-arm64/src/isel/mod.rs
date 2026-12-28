@@ -3758,54 +3758,39 @@ impl<'a> Lower<'a> {
     fn resolve_non_tls_global(&self, is_func: bool, raw: u32) -> Result<Option<(SymRef, bool)>, CodegenError> {
         let m = self.mi.m;
         let fmt = m.target.object_format();
+        let elf_pic = fmt == ObjectFormat::Elf && self.mi.pic;
+        let is_interp = |l: wz_ir::Linkage, v: wz_ir::Visibility| {
+            !matches!(l, wz_ir::Linkage::Internal | wz_ir::Linkage::Private)
+                && matches!(v, wz_ir::Visibility::Default)
+        };
         if is_func {
             let fid = wz_ir::FuncId::new(raw);
-            let sym = *self
-                .mi
-                .func_syms
-                .get(fid.index())
+            let sym = *self.mi.func_syms.get(fid.index())
                 .ok_or_else(|| CodegenError::new("wz-arm64: bad function id".into()))?;
-            let defined = matches!(m.func_index.get(fid.index()), Some(FuncEntry::Defined(_)));
-            Ok(Some((sym, !defined && fmt != ObjectFormat::Coff)))
+            let got = match m.func_index.get(fid.index()) {
+                Some(FuncEntry::Defined(fi)) => elf_pic
+                    && m.functions.get(*fi as usize).is_none_or(|f| is_interp(f.meta.linkage, f.meta.visibility)),
+                _ => fmt != ObjectFormat::Coff,
+            };
+            Ok(Some((sym, got)))
         } else {
             let idx = raw as usize;
-            let d = m
-                .data_objects
-                .get(idx)
+            let d = m.data_objects.get(idx)
                 .ok_or_else(|| CodegenError::new("wz-arm64: bad data id".into()))?;
             if d.section == DataSection::Tls {
                 return Ok(None);
             }
-            let sym = self.mi.data_syms[idx];
-            Ok(Some((sym, self.mi.data_is_extern(idx) && fmt != ObjectFormat::Coff)))
+            let got = fmt != ObjectFormat::Coff
+                && (self.mi.data_is_extern(idx) || (elf_pic && is_interp(d.linkage, d.visibility)));
+            Ok(Some((self.mi.data_syms[idx], got)))
         }
     }
 
     fn global_addr(&mut self, is_func: bool, raw: u32) -> Result<VReg, CodegenError> {
-        let m = self.mi.m;
-        let fmt = m.target.object_format();
-        let (sym, got) = if is_func {
-            let fid = wz_ir::FuncId::new(raw);
-            let sym = *self
-                .mi
-                .func_syms
-                .get(fid.index())
-                .ok_or_else(|| CodegenError::new("wz-arm64: bad function id".into()))?;
-            let defined = matches!(m.func_index.get(fid.index()), Some(FuncEntry::Defined(_)));
-            (sym, !defined && fmt != ObjectFormat::Coff)
-        } else {
-            let idx = raw as usize;
-            let d = m
-                .data_objects
-                .get(idx)
-                .ok_or_else(|| CodegenError::new("wz-arm64: bad data id".into()))?;
-            let sym = self.mi.data_syms[idx];
-            if d.section == DataSection::Tls {
-                return self.lower_tls_addr(idx, sym);
-            }
-            (sym, self.mi.data_is_extern(idx) && fmt != ObjectFormat::Coff)
-        };
-        Ok(self.sym_addr(sym, 0, got))
+        match self.resolve_non_tls_global(is_func, raw)? {
+            Some((sym, got)) => Ok(self.sym_addr(sym, 0, got)),
+            None => self.lower_tls_addr(raw as usize, self.mi.data_syms[raw as usize]),
+        }
     }
 
     pub(crate) fn sym_addr(&mut self, sym: SymRef, addend: i64, got: bool) -> VReg {
@@ -3823,8 +3808,13 @@ impl<'a> Lower<'a> {
 
     /// Registers clobbered by an ordinary call in this function.
     pub(crate) fn call_clobber_set(&self) -> wz_regalloc::PRegSet {
-        let mut c = crate::regs::call_clobbers_for_os(self.mi.m.target.os);
-        if self.has_v128 {
+        self.call_clobber_set_for_cc(wz_target::CallingConv::C)
+    }
+
+    /// Registers clobbered by a call with `cc` in this function.
+    pub(crate) fn call_clobber_set_for_cc(&self, cc: wz_target::CallingConv) -> wz_regalloc::PRegSet {
+        let mut c = crate::regs::caller_clobbers_for_os_and_cc(self.mi.m.target.os, cc);
+        if self.has_v128 && !crate::regs::callee_saved_vregs_are_128bit(cc) {
             for n in 8..=15 {
                 c.insert(crate::regs::pv(n));
             }

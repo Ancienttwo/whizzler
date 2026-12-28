@@ -61,9 +61,6 @@ const UWOP_SAVE_XMM128: u8 = 8;
 const UWOP_SAVE_XMM128_FAR: u8 = 9;
 const UWOP_PUSH_MACHFRAME: u8 = 10;
 
-// Windows ARM64 `.xdata` end opcode used for 4-byte padding.
-const ARM64_UNWIND_END: u8 = 0xe4;
-
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum ComdatGroupKey {
     Explicit(String),
@@ -1597,22 +1594,8 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
                     None
                 };
 
-                let (epilog_in_header, epilog_scopes, raw_codes) = match packed_or_xdata {
-                    WinArm64UnwindData::Extended {
-                        epilog_in_header,
-                        epilog_scopes,
-                        unwind_codes,
-                    } => (*epilog_in_header, epilog_scopes.as_slice(), unwind_codes.as_slice()),
-                    WinArm64UnwindData::Packed(_) => (true, &[][..], &[ARM64_UNWIND_END][..]),
-                };
-
-                let mut padded_codes = raw_codes.to_vec();
-                if padded_codes.is_empty() {
-                    padded_codes.push(ARM64_UNWIND_END);
-                }
-                while !padded_codes.len().is_multiple_of(4) {
-                    padded_codes.push(ARM64_UNWIND_END);
-                }
+                let (epilog_in_header, epilog_scopes, padded_codes) =
+                    crate::coff_arm64_unwind::resolve_win_arm64_xdata(packed_or_xdata)?;
                 let code_words = u32::try_from(padded_codes.len() / 4).map_err(|_| {
                     ObjectError::EmitError("WinArm64 unwind code_words overflow".into())
                 })?;
