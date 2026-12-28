@@ -16,6 +16,7 @@ pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
 mod call;
+mod f128;
 mod fconst_hoist;
 mod float;
 mod int;
@@ -27,6 +28,8 @@ mod simd_bsl;
 mod hoist;
 mod mem_small;
 mod simd_lane;
+pub(crate) mod sve;
+mod variadic;
 
 pub(crate) use simd::match_vec_movi_bytes;
 
@@ -54,6 +57,7 @@ use crate::{CodegenError, FxHashMap, ModuleCtx};
 pub struct FrameObj {
     pub size: u32,
     pub align: u32,
+    pub scalable: bool,
 }
 
 /// A lowered function ready for register allocation.
@@ -107,49 +111,27 @@ pub struct Helper {
 /// Runtime helpers the backend may call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelperId {
-    Memcpy = 0,
-    Memmove,
-    Memset,
-    Chkstk,
-    Muloti4,
-    Divti3,
-    Udivti3,
-    Modti3,
-    Umodti3,
-    Fmod,
-    Fmodf,
-    Floattidf,
-    Floatuntidf,
-    Floattisf,
-    Floatuntisf,
-    Fixdfti,
-    Fixunsdfti,
-    Fixsfti,
-    Fixunssfti,
-    UnwindResume,
+    Memcpy = 0, Memmove, Memset, Chkstk, Muloti4, Divti3, Udivti3, Modti3, Umodti3,
+    Fmod, Fmodf, Floattidf, Floatuntidf, Floattisf, Floatuntisf, Fixdfti, Fixunsdfti,
+    Fixsfti, Fixunssfti, UnwindResume, TlsIndex,
+    Addtf3, Subtf3, Multf3, Divtf3, Fmodf128, Fminf128, Fmaxf128,
+    Sqrtf128, Ceilf128, Floorf128, Truncf128, Roundf128, Fmaf128,
+    Eqtf2, Netf2, Lttf2, Letf2, Gttf2, Getf2, Unordtf2,
+    Fixtfsi, Fixtfdi, Fixtfti, Fixunstfsi, Fixunstfdi, Fixunstfti,
+    Floatsitf, Floatditf, Floattitf, Floatunsitf, Floatunditf, Floatuntitf,
+    Extendhftf2, Extendsftf2, Extenddftf2, Trunctfhf2, Trunctfsf2, Trunctfdf2,
 }
 
-const HELPER_NAMES: [&str; 20] = [
-    "memcpy",
-    "memmove",
-    "memset",
-    "__chkstk_darwin",
-    "__muloti4",
-    "__divti3",
-    "__udivti3",
-    "__modti3",
-    "__umodti3",
-    "fmod",
-    "fmodf",
-    "__floattidf",
-    "__floatuntidf",
-    "__floattisf",
-    "__floatuntisf",
-    "__fixdfti",
-    "__fixunsdfti",
-    "__fixsfti",
-    "__fixunssfti",
-    "_Unwind_Resume",
+const HELPER_NAMES: [&str; 59] = [
+    "memcpy", "memmove", "memset", "__chkstk_darwin", "__muloti4", "__divti3", "__udivti3",
+    "__modti3", "__umodti3", "fmod", "fmodf", "__floattidf", "__floatuntidf", "__floattisf",
+    "__floatuntisf", "__fixdfti", "__fixunsdfti", "__fixsfti", "__fixunssfti", "_Unwind_Resume",
+    "_tls_index", "__addtf3", "__subtf3", "__multf3", "__divtf3", "fmodf128", "fminf128",
+    "fmaxf128", "sqrtf128", "ceilf128", "floorf128", "truncf128", "roundf128", "fmaf128",
+    "__eqtf2", "__netf2", "__lttf2", "__letf2", "__gttf2", "__getf2", "__unordtf2",
+    "__fixtfsi", "__fixtfdi", "__fixtfti", "__fixunstfsi", "__fixunstfdi", "__fixunstfti",
+    "__floatsitf", "__floatditf", "__floattitf", "__floatunsitf", "__floatunditf", "__floatuntitf",
+    "__extendhftf2", "__extendsftf2", "__extenddftf2", "__trunctfhf2", "__trunctfsf2", "__trunctfdf2",
 ];
 
 /// Module-wide lowering context.
@@ -159,6 +141,7 @@ pub struct ModuleInfo<'a> {
     pub data_syms: &'a [SymRef],
     pub extern_data: &'a [bool],
     pub pic: bool,
+    pub tls_dynamic: bool,
     pub helpers: Vec<Helper>,
     /// Module-local frameless `__wz_copy_dyn_32` helper symbol when not in JIT/patchable mode.
     pub copy_dyn_32_sym: Option<SymRef>,
@@ -260,6 +243,7 @@ impl<'a> ModuleInfo<'a> {
             data_syms: ctx.data_syms,
             extern_data: ctx.extern_data,
             pic: ctx.pic,
+            tls_dynamic: false,
             helpers,
             copy_dyn_32_sym,
             data_sym_aligns,
@@ -267,11 +251,17 @@ impl<'a> ModuleInfo<'a> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_tls_dynamic(mut self, dynamic: bool) -> Self {
+        self.tls_dynamic = dynamic;
+        self
+    }
+
     pub fn helper(&self, h: HelperId) -> SymRef {
         self.helpers[h as usize].sym
     }
 
-    fn data_is_extern(&self, idx: usize) -> bool {
+    pub(crate) fn data_is_extern(&self, idx: usize) -> bool {
         self.extern_data.get(idx).copied().unwrap_or(false)
     }
 }
@@ -362,6 +352,8 @@ pub(crate) struct Lower<'a> {
     /// Whether 128-bit vector values exist (calls then also clobber `v8..=v15`,
     /// whose upper halves are not preserved by AAPCS64).
     pub has_v128: bool,
+    /// Whether this function uses scalable SVE types, slots, or `Opcode::SveOp`.
+    pub has_sve: bool,
     /// Active backend optimization level.
     pub opt_level: wz_target::OptLevel,
     /// Count of reachable non-cold, non-volatile dynamic `Opcode::Memcpy` sites.
@@ -468,8 +460,9 @@ pub fn lower_function_with_opt_and_scratch(
     scratch: &mut LowerScratch,
 ) -> Result<Lowered, CodegenError> {
     abi::check_cc(f.sig.calling_conv)?;
-    if f.sig.variadic {
-        return Err(CodegenError::unsupported("definition of a variadic function"));
+    let has_sve = sve::function_uses_sve(f);
+    if has_sve {
+        crate::emit_sve::ensure_sve_target_allowed(mi.m.target.os)?;
     }
     let features = match f.meta.target_features {
         CpuFeatures::AArch64(feats) => feats,
@@ -507,6 +500,7 @@ pub fn lower_function_with_opt_and_scratch(
     vc.remat_tables.frame.clear();
     vc.remat_tables.sym.clear();
     vc.vconsts.clear();
+    vc.variadic = None;
     let est_insts = f.insts.len().saturating_mul(2).max(16);
     if vc.insts.capacity() < est_insts {
         vc.insts.reserve(est_insts);
@@ -572,6 +566,7 @@ pub fn lower_function_with_opt_and_scratch(
     frame_objs.extend(f.slots.iter().map(|s| FrameObj {
         size: s.size,
         align: s.align.max(1),
+        scalable: s.scalable,
     }));
     let mut landing_pads = std::mem::take(&mut scratch.landing_pads);
     landing_pads.clear();
@@ -613,6 +608,7 @@ pub fn lower_function_with_opt_and_scratch(
         cur_ir_inst: None,
         multi_results,
         has_v128: false,
+        has_sve,
         opt_level,
         dyn_memcpy_count: 0,
         vec_struct_loads: FxHashMap::default(),
@@ -661,7 +657,7 @@ pub fn lower_function_with_opt_and_scratch(
         .vc
         .insts
         .iter()
-        .any(|vi| matches!(vi.kind, MKind::InlineAsm(_)));
+        .any(|vi| matches!(vi.kind, MKind::InlineAsm(_) | MKind::InlineAsmBr(_)));
     Ok(Lowered {
         vcode: l.vc,
         frame_objs: l.frame_objs,
@@ -671,7 +667,7 @@ pub fn lower_function_with_opt_and_scratch(
         itanium_landing_pads: l.itanium_landing_pads,
         has_calls,
         has_inline_asm,
-        force_fp: false,
+        force_fp: l.f.sig.variadic,
         is_naked: l.f.meta.calling_conv == wz_target::CallingConv::Naked
             || l.f.sig.calling_conv == wz_target::CallingConv::Naked,
     })
@@ -1132,7 +1128,7 @@ impl<'a> Lower<'a> {
                     || self
                         .ir_const_int(ValueId::new(ops[2]))
                         .is_none_or(|n| n > inline_mem_limit));
-                let asm_clobbers_vec = inst.op == Opcode::InlineAsm
+                let asm_clobbers_vec = matches!(inst.op, Opcode::InlineAsm | Opcode::InlineAsmBr)
                     && f.aux_asm
                         .get(inst.aux as usize)
                         .is_none_or(inline_asm_may_clobber_vec);
@@ -1835,7 +1831,7 @@ impl<'a> Lower<'a> {
         let mut reg_off_candidates: Vec<ValueId> = Vec::new();
         let mut non_scalar_mem_use = vec![false; f.values.len()];
         let is_scalar_mem_ty = |t: TypeId| {
-            t != TypeId::I128
+            t != TypeId::I128 && !t.is_scalable()
                 && !matches!(
                     t.vec_info(),
                     Some((wz_ir::VecWidth::V256 | wz_ir::VecWidth::V512, _, _))
@@ -1853,7 +1849,8 @@ impl<'a> Lower<'a> {
                 match inst.op {
                     Opcode::Load if !ops.is_empty() => {
                         let ptr = ValueId::new(ops[0]);
-                        if (inst.result.is_valid() && self.is_fused(inst.result))
+                        if (inst.result.is_valid()
+                            && (self.is_fused(inst.result) || self.ty(inst.result).is_scalable()))
                             || self.vec_struct_loads.contains_key(&iid)
                         {
                             // Fused loads (e.g. `VecSplat(Load)` -> `ld1r [rn]`) and `ld3`/`ld4`
@@ -1888,6 +1885,7 @@ impl<'a> Lower<'a> {
                             self.reg_off_no_same_block_fold[val.index()] = true;
                         }
                         if !is_scalar_mem_ty(self.ty(val)) {
+                            if self.ty(val).is_scalable() { reg_needed[ptr.index()] = true; }
                             non_scalar_mem_use[ptr.index()] = true;
                             if self.in_block(ptr, bb) {
                                 self.reg_off_no_same_block_fold[ptr.index()] = true;
@@ -1922,7 +1920,8 @@ impl<'a> Lower<'a> {
                         }
                     }
                     Opcode::AddrOfSlot => {
-                        if inst.result.is_valid() {
+                        let is_scal = ops.first().and_then(|&s| f.slots.get(s as usize)).is_some_and(|s| s.scalable);
+                        if inst.result.is_valid() && !is_scal {
                             addr_candidates.push(inst.result);
                         }
                     }
@@ -2190,6 +2189,20 @@ impl<'a> Lower<'a> {
         match p {
             Part::Gpr => self.new_g(),
             Part::Fp(_) | Part::Vec => self.new_f(),
+            Part::ScalableVec => self.vc.new_vreg(RegClass::ScalableVec),
+            Part::Predicate => self.vc.new_vreg(RegClass::Predicate),
+        }
+    }
+
+    pub(crate) fn new_vreg_for_preg(&mut self, p: PReg) -> VReg {
+        if crate::regs::is_sve_z(p) {
+            self.vc.new_vreg(RegClass::ScalableVec)
+        } else if crate::regs::is_sve_p(p) {
+            self.vc.new_vreg(RegClass::Predicate)
+        } else if crate::regs::is_vec(p) {
+            self.new_f()
+        } else {
+            self.new_g()
         }
     }
 
@@ -2202,6 +2215,7 @@ impl<'a> Lower<'a> {
             MKind::Call { .. }
                 | MKind::Invoke { .. }
                 | MKind::Tlv { .. }
+                | MKind::TlsElfDesc { .. }
                 | MKind::InlineCopyDyn { .. }
         );
         if is_call {
@@ -2229,6 +2243,10 @@ impl<'a> Lower<'a> {
     /// `dst = src` (same class), marked as a move for coalescing.
     pub(crate) fn mov(&mut self, dst: VReg, src: VReg) {
         let class = self.vc.classes[dst.index()];
+        if matches!(class, RegClass::ScalableVec | RegClass::Predicate) {
+            self.emit_sve_move(dst, src, class);
+            return;
+        }
         let mut o = OpList::default();
         let inst = if class == RegClass::Gpr64 {
             A64Inst::mov(Size::X, o.dg(dst), o.ug(src))
@@ -2296,6 +2314,8 @@ impl<'a> Lower<'a> {
             Part::Gpr => self.iconst(bits),
             Part::Fp(s) => self.fconst(s, bits),
             Part::Vec => self.vzero(),
+            Part::ScalableVec => self.emit_sve_zero(RegClass::ScalableVec),
+            Part::Predicate => self.emit_sve_zero(RegClass::Predicate),
         }
     }
 
@@ -2733,54 +2753,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Entry: incoming arguments.
-    fn lower_entry(&mut self) -> Result<(), CodegenError> {
-        if self.f.meta.calling_conv == wz_target::CallingConv::Naked
-            || self.f.sig.calling_conv == wz_target::CallingConv::Naked
-        {
-            return Ok(());
-        }
-        let f = self.f;
-        let n = f.sig.params.len();
-        let plan = abi::plan_args_for_os(self.mi.m.target.os, &f.sig, &f.sig.params, n)?;
-        let mut o = OpList::default();
-        let mut pending: Vec<(usize, Vec<VReg>)> = Vec::new();
-        let mut stack_loads: Vec<(VReg, u32, u32, Part)> = Vec::new();
-        for (i, locs) in plan.args.iter().enumerate() {
-            let parts = type_parts(f.sig.params[i])?;
-            let mut regs = Vec::new();
-            for (loc, p) in locs.iter().zip(&parts) {
-                let v = self.new_part(*p);
-                match *loc {
-                    abi::ArgLoc::Reg(r) => {
-                        o.raw(def_fixed(v, r));
-                    }
-                    abi::ArgLoc::Stack { off, size } => stack_loads.push((v, off, size, *p)),
-                }
-                regs.push(v);
-            }
-            pending.push((i, regs));
-        }
-        self.emit(MKind::Args, o);
-        for (v, off, size, p) in stack_loads {
-            self.load_in_arg(v, off, size, p);
-        }
-        for (i, regs) in pending {
-            let pv = f.params[i];
-            let ty = f.sig.params[i];
-            let skip_zext = f.sig.param_attr(i).ext == wz_ir::AbiExt::Zext;
-            let regs = match int_bits(ty) {
-                // `AbiExt::Zext` guarantees bits `31..b` are zero, NOT bits `63..32`;
-                // emit `mov wD, wR` (`zext_from(r, 32)`) instead of `and #mask` to
-                // clear bits `63..32` cheaply while upholding 64-bit canonicalization.
-                Some(b) if b < 32 && skip_zext => vec![self.zext_from(regs[0], 32)],
-                Some(b) if b < 64 => vec![self.zext_from(regs[0], b)],
-                _ => regs,
-            };
-            self.set(pv, regs);
-        }
-        Ok(())
-    }
+    // `lower_entry` is implemented in `isel/variadic.rs`.
 
     // ------------------------------------------------------------- instructions
 
@@ -2838,6 +2811,12 @@ impl<'a> Lower<'a> {
             && let Some(plan) = self.vec_struct_stores.get(&iid).cloned()
         {
             return self.lower_vec_struct_store(&plan);
+        }
+        if inst.op == Opcode::VaStart {
+            return self.lower_va_start(inst);
+        }
+        if f128::is_f128_inst(f, inst) {
+            return self.lower_f128_inst(inst);
         }
         match inst.op {
             Opcode::ConstInt => {
@@ -2979,9 +2958,19 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            Opcode::Select => self.lower_select_with_live_flags(v(0), v(1), v(2), res),
+            Opcode::Select => {
+                if self.ty(res).is_scalable() {
+                    self.lower_scalable_select(v(0), v(1), v(2), res)
+                } else {
+                    self.lower_select_with_live_flags(v(0), v(1), v(2), res)
+                }
+            }
             Opcode::Trunc | Opcode::ZExt | Opcode::SExt | Opcode::PtrToInt | Opcode::IntToPtr | Opcode::Bitcast => {
-                self.lower_cast(inst.op, v(0), res)
+                if inst.op == Opcode::Bitcast && (self.ty(v(0)).is_scalable() || self.ty(res).is_scalable()) {
+                    self.lower_scalable_bitcast(v(0), res)
+                } else {
+                    self.lower_cast(inst.op, v(0), res)
+                }
             }
             Opcode::FAdd
             | Opcode::FSub
@@ -3091,6 +3080,8 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Opcode::InlineAsm => self.lower_inline_asm(inst),
+            Opcode::InlineAsmBr => self.lower_inline_asm_br(inst),
+            Opcode::SveOp => self.lower_sve_op(inst),
             Opcode::VecSplat => self.lower_vec_splat(v(0), res),
             Opcode::VecExtractLane => self.lower_vec_extract_lane(v(0), inst.aux, res),
             Opcode::VecInsertLane => self.lower_insert_or_cast_pair(iid, inst),
@@ -3713,7 +3704,7 @@ impl<'a> Lower<'a> {
         let mut out = Vec::with_capacity(uses.len());
         for (r, p) in uses {
             if seen.contains(&r) {
-                let c = if self.vc.classes[r.index()] == RegClass::Gpr64 { self.new_g() } else { self.new_f() };
+                let c = self.vc.new_vreg(self.vc.classes[r.index()]);
                 self.mov(c, r);
                 out.push((c, p));
             } else {
@@ -3740,7 +3731,7 @@ impl<'a> Lower<'a> {
 
     /// New backend frame object.
     pub(crate) fn new_frame_obj(&mut self, size: u32, align: u32) -> u32 {
-        self.frame_objs.push(FrameObj { size, align });
+        self.frame_objs.push(FrameObj { size, align, scalable: false });
         self.frame_objs.len() as u32 - 1
     }
 
@@ -3790,32 +3781,7 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| CodegenError::new("wz-arm64: bad data id".into()))?;
             let sym = self.mi.data_syms[idx];
             if d.section == DataSection::Tls {
-                return match fmt {
-                    ObjectFormat::MachO => {
-                        let x0 = self.new_g();
-                        let mut o = OpList::default();
-                        o.raw(def_fixed(x0, crate::regs::px(0)));
-                        o.clobbers = Some(crate::regs::tlv_clobbers());
-                        self.emit(MKind::Tlv { sym }, o);
-                        let r = self.new_g();
-                        self.mov(r, x0);
-                        Ok(r)
-                    }
-                    ObjectFormat::Elf => {
-                        let r = self.new_g();
-                        let mut o = OpList::default();
-                        o.dg(r);
-                        let is_extern = self.mi.data_is_extern(idx);
-                        if !self.mi.pic && !is_extern {
-                            self.emit(MKind::TlsElfLe { sym }, o);
-                        } else {
-                            self.emit(MKind::TlsElfIe { sym }, o);
-                        }
-                        Ok(r)
-                    }
-                    ObjectFormat::Coff => Err(CodegenError::unsupported("Windows ARM64 TLS")),
-                    ObjectFormat::Wasm => Err(CodegenError::unsupported("Wasm TLS in wz-arm64")),
-                };
+                return self.lower_tls_global(idx, sym);
             }
             (sym, self.mi.data_is_extern(idx) && fmt != ObjectFormat::Coff)
         };
@@ -3837,13 +3803,29 @@ impl<'a> Lower<'a> {
 
     /// Registers clobbered by an ordinary call in this function.
     pub(crate) fn call_clobber_set(&self) -> wz_regalloc::PRegSet {
-        let mut c = crate::regs::call_clobbers_for_os(self.mi.m.target.os);
+        let os = self.mi.m.target.os;
+        let mut c = if self.has_sve {
+            crate::regs::sve_base_pcs_call_clobbers_for_os(os)
+        } else {
+            crate::regs::call_clobbers_for_os(os)
+        };
         if self.has_v128 {
             for n in 8..=15 {
                 c.insert(crate::regs::pv(n));
             }
         }
         c
+    }
+
+    pub(crate) fn call_clobber_set_for_sig(&self, sig: &wz_ir::Signature) -> wz_regalloc::PRegSet {
+        if self.has_sve
+            && (sig.params.iter().any(|t| t.is_scalable())
+                || sig.returns.iter().any(|t| t.is_scalable()))
+        {
+            crate::regs::sve_call_clobbers_for_os(self.mi.m.target.os)
+        } else {
+            self.call_clobber_set()
+        }
     }
 
     pub(crate) fn add_entry_action(&mut self, mb: MBlock, a: EntryAction) {
@@ -3867,7 +3849,7 @@ impl<'a> Lower<'a> {
                     let mut o = OpList::default();
                     let mut results = Vec::new();
                     for &p in rets.iter().flatten() {
-                        let v = if crate::regs::is_vec(p) { self.new_f() } else { self.new_g() };
+                        let v = self.new_vreg_for_preg(p);
                         o.raw(def_fixed(v, p));
                         results.push(v);
                     }
@@ -4470,7 +4452,7 @@ fn for_each_value_operand(f: &Function, inst: &Inst, mut cb: impl FnMut(ValueId)
                 }
             }
         }
-        Opcode::InlineAsm => {
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             if let Some(asm) = f.aux_asm.get(inst.aux as usize) {
                 for op in &asm.operands {
                     match *op {
@@ -4498,8 +4480,7 @@ pub(super) fn inline_asm_may_clobber_vec(asm: &wz_ir::AsmData) -> bool {
     if !asm.options.pure_asm
         || !asm.options.nomem
         || !asm.options.nostack
-        || asm.options.may_unwind
-        || asm.options.noreturn
+        || asm.options.may_unwind || asm.options.noreturn
         || asm.options.att_syntax
         || !asm.clobbers.is_empty()
     {
@@ -4513,6 +4494,7 @@ pub(super) fn inline_asm_may_clobber_vec(asm: &wz_ir::AsmData) -> bool {
             | AsmOperandKind::InOut { constraint, .. }
             | AsmOperandKind::InLateOut { constraint, .. } => constraint.as_str(),
             AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) => continue,
+            AsmOperandKind::Label(_) => return true,
         };
         let owned = cstr.trim().to_ascii_lowercase();
         let norm = owned
@@ -4616,6 +4598,8 @@ fn is_pure(op: Opcode) -> bool {
             | Opcode::AtomicCmpXchg
             | Opcode::Fence
             | Opcode::InlineAsm
+            | Opcode::InlineAsmBr
+            | Opcode::SveOp
             | Opcode::Load
             | Opcode::Jump
             | Opcode::Branch

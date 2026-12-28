@@ -182,6 +182,38 @@ fn far() -> Assembler {
     a
 }
 
+fn link_arm64_c_and_obj(
+    c_path: &std::path::Path,
+    obj_path: &std::path::Path,
+    bin_path: &std::path::Path,
+) -> std::process::Output {
+    let link = |sdkroot: Option<&str>| {
+        let mut cmd = Command::new("cc");
+        cmd.args(["-arch", "arm64"])
+            .arg(c_path)
+            .arg(obj_path)
+            .arg("-o")
+            .arg(bin_path);
+        if let Some(sdk) = sdkroot {
+            cmd.env("SDKROOT", sdk);
+        }
+        cmd.output().expect("invoke cc")
+    };
+    let mut out = link(None);
+    if !out.status.success() {
+        // Some hosts have a CommandLineTools SDK newer than the active
+        // linker understands; retry against the active Xcode SDK.
+        if let Ok(sdk) = Command::new("xcrun")
+            .args(["--sdk", "macosx", "--show-sdk-path"])
+            .output()
+            && sdk.status.success()
+        {
+            out = link(Some(String::from_utf8_lossy(&sdk.stdout).trim()));
+        }
+    }
+    out
+}
+
 #[test]
 fn native_assembled_functions_link_and_run() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
@@ -284,24 +316,7 @@ int main(void) {
     )
     .unwrap();
 
-    let link = |sdkroot: Option<&str>| {
-        let mut cmd = Command::new("cc");
-        cmd.args(["-arch", "arm64"]).arg(&c_path).arg(&obj_path).arg("-o").arg(&bin_path);
-        if let Some(sdk) = sdkroot {
-            cmd.env("SDKROOT", sdk);
-        }
-        cmd.output().expect("invoke cc")
-    };
-    let mut out = link(None);
-    if !out.status.success() {
-        // Some hosts have a CommandLineTools SDK newer than the active
-        // linker understands; retry against the active Xcode SDK.
-        if let Ok(sdk) = Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output()
-            && sdk.status.success()
-        {
-            out = link(Some(String::from_utf8_lossy(&sdk.stdout).trim()));
-        }
-    }
+    let out = link_arm64_c_and_obj(&c_path, &obj_path, &bin_path);
     if !out.status.success() {
         let _ = fs::remove_dir_all(&dir);
         panic!(
@@ -504,14 +519,7 @@ int main(void) {
     )
     .expect("write c");
 
-    let cc_res = Command::new("cc")
-        .args(["-arch", "arm64"])
-        .arg(&src_f)
-        .arg(&obj_f)
-        .arg("-o")
-        .arg(&exe_f)
-        .output()
-        .expect("cc");
+    let cc_res = link_arm64_c_and_obj(&src_f, &obj_f, &exe_f);
     assert!(
         cc_res.status.success(),
         "cc failed: {}",
@@ -671,14 +679,7 @@ int main(void) {
     )
     .expect("write c");
 
-    let cc_res = Command::new("cc")
-        .args(["-arch", "arm64"])
-        .arg(&src_f)
-        .arg(&obj_f)
-        .arg("-o")
-        .arg(&exe_f)
-        .output()
-        .expect("cc");
+    let cc_res = link_arm64_c_and_obj(&src_f, &obj_f, &exe_f);
     assert!(
         cc_res.status.success(),
         "cc failed: {}",

@@ -6,6 +6,15 @@ use rustc_hash::FxHashMap;
 use wz_ir::{Linkage, Visibility};
 use wz_target::WasmFeatures;
 
+use crate::encode_eh::{
+    encode_block_type, encode_eh_op, encode_event_symbol, encode_tag_import, encode_tag_section,
+};
+pub use crate::encode_eh::{
+    CatchClause, EhOp, IMPORT_KIND_TAG, R_WASM_EVENT_INDEX_LEB, R_WASM_TAG_INDEX_LEB, SEC_TAG,
+    SYMTAB_EVENT, TAG_ATTR_EXCEPTION, WASM_SYMBOL_TYPE_EVENT, WasmBlockType, WasmDefinedTag,
+    WasmTagImport,
+};
+use crate::encode_simd::{AtomicOp, SimdOp, encode_atomic_op, encode_simd_op};
 use crate::leb128::{
     write_fixed_sleb32, write_fixed_uleb32, write_sleb128_i32, write_sleb128_i64,
     write_uleb128_u32,
@@ -69,6 +78,7 @@ pub enum ValType {
     F32 = 0x7D,
     F64 = 0x7C,
     V128 = 0x7B,
+    ExnRef = 0x69,
 }
 
 /// Deduplicated WebAssembly function signature `(params) -> (results)`.
@@ -92,6 +102,7 @@ pub enum WasmOp {
     Unreachable,
     Nop,
     BlockEmpty,
+    BlockTyped(WasmBlockType),
     LoopEmpty,
     IfEmpty,
     Else,
@@ -166,7 +177,9 @@ pub enum WasmOp {
     I64Store16(MemArg),
     I64Store32(MemArg),
 
-    // Bulk memory
+    // Core memory size / grow & bulk memory
+    MemorySize,
+    MemoryGrow,
     MemoryCopy,
     MemoryFill,
 
@@ -342,6 +355,15 @@ pub enum WasmOp {
     I64TruncSatF32U,
     I64TruncSatF64S,
     I64TruncSatF64U,
+
+    // Fixed-width & relaxed SIMD128 (0xFD)
+    Simd(SimdOp),
+
+    // Threads / atomics (0xFE)
+    Atomic(AtomicOp),
+
+    // Exception handling (`+exception-handling`: `try_table`, `throw`, `throw_ref`)
+    Eh(EhOp),
 }
 
 /// Relocation entry in `"reloc.CODE"` or `"reloc.DATA"`.
@@ -406,6 +428,11 @@ pub enum WasmSymbol {
         table_idx: u32,
         name: Option<String>,
     },
+    Event {
+        flags: u32,
+        event_idx: u32,
+        name: Option<String>,
+    },
 }
 
 /// Linking v2 init function entry (`WASM_INIT_FUNCS`).
@@ -441,7 +468,9 @@ pub struct WasmObjectBuilder {
     pub import_table: bool,
     pub import_stack_pointer: bool,
     pub func_imports: Vec<WasmFuncImport>,
+    pub tag_imports: Vec<WasmTagImport>,
     pub defined_funcs: Vec<EncodedFunction>,
+    pub defined_tags: Vec<WasmDefinedTag>,
     pub data_segments: Vec<EncodedDataSegment>,
     pub symbols: Vec<WasmSymbol>,
     pub init_funcs: Vec<WasmInitFunc>,
@@ -458,7 +487,9 @@ impl WasmObjectBuilder {
             import_table: false,
             import_stack_pointer: false,
             func_imports: Vec::new(),
+            tag_imports: Vec::new(),
             defined_funcs: Vec::new(),
+            defined_tags: Vec::new(),
             data_segments: Vec::new(),
             symbols: Vec::new(),
             init_funcs: Vec::new(),
@@ -511,15 +542,22 @@ impl WasmObjectBuilder {
             let import_count = 1u32
                 + u32::from(self.import_table)
                 + u32::from(self.import_stack_pointer)
-                + self.func_imports.len() as u32;
+                + self.func_imports.len() as u32
+                + self.tag_imports.len() as u32;
             write_uleb128_u32(&mut sec, import_count);
 
-            // env.__linear_memory (memory min=0)
+            // env.__linear_memory (shared memory when `+atomics`, unshared min=0 otherwise)
             write_wasm_str(&mut sec, "env");
             write_wasm_str(&mut sec, "__linear_memory");
             sec.push(0x02); // memory import
-            sec.push(0x00); // limits: min only
-            write_uleb128_u32(&mut sec, 0);
+            if self.features.atomics {
+                sec.push(0x03); // limits: has_max | shared
+                write_uleb128_u32(&mut sec, 0);
+                write_uleb128_u32(&mut sec, 65536);
+            } else {
+                sec.push(0x00); // limits: min only
+                write_uleb128_u32(&mut sec, 0);
+            }
 
             // env.__indirect_function_table (funcref table min=0)
             if self.import_table {
@@ -548,6 +586,11 @@ impl WasmObjectBuilder {
                 write_uleb128_u32(&mut sec, imp.type_idx);
             }
 
+            // External exception tag imports (kind = 0x04)
+            for tag_imp in &self.tag_imports {
+                encode_tag_import(tag_imp, &mut sec);
+            }
+
             emit_section(&mut out, SEC_IMPORT, &sec);
             section_count += 1;
         }
@@ -560,6 +603,13 @@ impl WasmObjectBuilder {
                 write_uleb128_u32(&mut sec, f.type_idx);
             }
             emit_section(&mut out, SEC_FUNCTION, &sec);
+            section_count += 1;
+        }
+
+        // 3b. Tag section (id = 13; spec order: after Memory(5)/Function(3), before Global(6)/Code(10))
+        if !self.defined_tags.is_empty() {
+            let sec = encode_tag_section(&self.defined_tags);
+            emit_section(&mut out, SEC_TAG, &sec);
             section_count += 1;
         }
 
@@ -748,6 +798,13 @@ impl WasmObjectBuilder {
                                 write_wasm_str(&mut sub, name.as_deref().unwrap_or(""));
                             }
                         }
+                        WasmSymbol::Event {
+                            flags,
+                            event_idx,
+                            name,
+                        } => {
+                            encode_event_symbol(*flags, *event_idx, name.as_deref(), &mut sub);
+                        }
                     }
                 }
                 emit_subsection(&mut linking, WASM_SYMBOL_TABLE, &sub);
@@ -797,6 +854,15 @@ impl WasmObjectBuilder {
             }
             if self.features.tail_call {
                 feats.push("tail-call");
+            }
+            if self.features.relaxed_simd {
+                feats.push("relaxed-simd");
+            }
+            if self.features.atomics {
+                feats.push("atomics");
+            }
+            if self.features.exception_handling {
+                feats.push("exception-handling");
             }
             if !feats.is_empty() {
                 let mut tf = Vec::new();
@@ -891,6 +957,10 @@ fn encode_op(op: &WasmOp, out: &mut Vec<u8>, relocs: &mut Vec<WasmReloc>) {
         WasmOp::BlockEmpty => {
             out.push(0x02);
             out.push(0x40);
+        }
+        WasmOp::BlockTyped(bt) => {
+            out.push(0x02);
+            encode_block_type(bt, out, relocs);
         }
         WasmOp::LoopEmpty => {
             out.push(0x03);
@@ -1134,6 +1204,8 @@ fn encode_op(op: &WasmOp, out: &mut Vec<u8>, relocs: &mut Vec<WasmReloc>) {
             encode_memarg(out, m);
         }
 
+        WasmOp::MemorySize => out.extend_from_slice(&[0x3F, 0x00]),
+        WasmOp::MemoryGrow => out.extend_from_slice(&[0x40, 0x00]),
         WasmOp::MemoryCopy => out.extend_from_slice(&[0xFC, 0x0A, 0x00, 0x00]),
         WasmOp::MemoryFill => out.extend_from_slice(&[0xFC, 0x0B, 0x00]),
 
@@ -1322,6 +1394,10 @@ fn encode_op(op: &WasmOp, out: &mut Vec<u8>, relocs: &mut Vec<WasmReloc>) {
         WasmOp::I64TruncSatF32U => out.extend_from_slice(&[0xFC, 0x05]),
         WasmOp::I64TruncSatF64S => out.extend_from_slice(&[0xFC, 0x06]),
         WasmOp::I64TruncSatF64U => out.extend_from_slice(&[0xFC, 0x07]),
+
+        WasmOp::Simd(ref sop) => encode_simd_op(sop, out),
+        WasmOp::Atomic(ref aop) => encode_atomic_op(aop, out),
+        WasmOp::Eh(ref eop) => encode_eh_op(eop, out, relocs),
     }
 }
 

@@ -15,6 +15,7 @@ use crate::inst::{
     TrapCode, ValueFlags,
 };
 use crate::module::{DataRelocKind, FuncEntry, Module};
+use crate::sve::{SveData, WasmSimdOp};
 use crate::types::TypeId;
 
 /// Renders an entire [`Module`] to canonical textual `wz-ir` syntax.
@@ -144,6 +145,15 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             crc,
             sha2,
             rcpc,
+            sve,
+            sve2,
+            f32mm,
+            f64mm,
+            i8mm,
+            sve2_aes,
+            sve2_sm4,
+            sve2_sha3,
+            sve2_bitperm,
         }) => {
             push("neon", neon);
             push("dotprod", dotprod);
@@ -152,6 +162,15 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             push("crc", crc);
             push("sha2", sha2);
             push("rcpc", rcpc);
+            push("sve", sve);
+            push("sve2", sve2);
+            push("f32mm", f32mm);
+            push("f64mm", f64mm);
+            push("i8mm", i8mm);
+            push("sve2_aes", sve2_aes);
+            push("sve2_sm4", sve2_sm4);
+            push("sve2_sha3", sve2_sha3);
+            push("sve2_bitperm", sve2_bitperm);
         }
         CpuFeatures::X86_64(X86_64Features {
             sse3,
@@ -211,6 +230,9 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             multivalue,
             reference_types,
             tail_call,
+            relaxed_simd,
+            atomics,
+            exception_handling,
         }) => {
             push("simd128", simd128);
             push("bulk_memory", bulk_memory);
@@ -220,6 +242,9 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             push("multivalue", multivalue);
             push("reference_types", reference_types);
             push("tail_call", tail_call);
+            push("relaxed_simd", relaxed_simd);
+            push("atomics", atomics);
+            push("exception_handling", exception_handling);
         }
     }
     w.push(']');
@@ -395,6 +420,10 @@ fn write_module(w: &mut String, module: &Module) -> core::fmt::Result {
                 }
                 w.push(')');
                 write_sig_returns(w, &ext.sig);
+                if let Some(ref import_mod) = ext.import_module {
+                    w.push_str(" import ");
+                    write_escaped_str(w, import_mod);
+                }
                 writeln!(
                     w,
                     " [cc={} linkage={} vis={}]",
@@ -471,6 +500,9 @@ fn write_function(w: &mut String, module: &Module, func: &Function) -> core::fmt
     for (idx, slot) in func.slots.iter().enumerate() {
         let sid = SlotId::from_usize(idx);
         write!(w, "  slot {sid}: size {}, align {}", slot.size, slot.align)?;
+        if slot.scalable {
+            w.push_str(" scalable");
+        }
         if slot.addr_taken || slot.name.is_some() {
             w.push_str(" [");
             let mut first = true;
@@ -1249,6 +1281,66 @@ fn write_inst(w: &mut String, module: &Module, func: &Function, inst: &Inst) -> 
             let loc = (inst.aux >> 1) & 3;
             write!(w, "prefetch.{rw} {}, {loc}", ValueId::new(ops[0]))?;
         }
+        Opcode::MemSize => {
+            write!(w, "mem_size {}", inst.aux)?;
+        }
+        Opcode::MemGrow => {
+            write!(w, "mem_grow {}, {}", ValueId::new(ops[0]), inst.aux)?;
+        }
+        Opcode::AtomicWait => {
+            write!(
+                w,
+                "atomic_wait {}, {}, {}, align {}",
+                ValueId::new(ops[0]),
+                ValueId::new(ops[1]),
+                ValueId::new(ops[2]),
+                ops[3]
+            )?;
+        }
+        Opcode::AtomicNotify => {
+            write!(
+                w,
+                "atomic_notify {}, {}, align {}",
+                ValueId::new(ops[0]),
+                ValueId::new(ops[1]),
+                ops[2]
+            )?;
+        }
+        Opcode::WasmSimd => {
+            let sub = WasmSimdOp::from_u16(inst.aux)
+                .map_or("unknown", WasmSimdOp::as_str);
+            write!(w, "wasm_simd.{sub}")?;
+            for (i, &raw) in ops.iter().enumerate() {
+                if i == 0 {
+                    w.push(' ');
+                } else {
+                    w.push_str(", ");
+                }
+                write!(w, "{}", ValueId::new(raw))?;
+            }
+        }
+        Opcode::SveOp => {
+            if let Some(sve) = func.aux_sve.get(inst.aux as usize) {
+                let pm = SveData::pred_mode_str(sve.pred_mode).unwrap_or("none");
+                write!(
+                    w,
+                    "sve_op(op={}, pred={pm}, flags={}, imm={}) (",
+                    sve.op, sve.flags, sve.imm
+                )?;
+            } else {
+                w.push_str("sve_op(op=0, pred=none, flags=0, imm=0) (");
+            }
+            for (i, &raw) in ops.iter().enumerate() {
+                if i > 0 {
+                    w.push_str(", ");
+                }
+                write!(w, "{}", ValueId::new(raw))?;
+            }
+            w.push(')');
+        }
+        Opcode::VaStart => {
+            write!(w, "va_start {}", ValueId::new(ops[0]))?;
+        }
 
         // Remaining SIMD ops
         Opcode::VecExtractLane => {
@@ -1326,8 +1418,12 @@ fn write_inst(w: &mut String, module: &Module, func: &Function, inst: &Inst) -> 
         }
 
         // Inline Assembly
-        Opcode::InlineAsm => {
-            w.push_str("inline_asm ");
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
+            if inst.op == Opcode::InlineAsmBr {
+                w.push_str("inline_asm_br ");
+            } else {
+                w.push_str("inline_asm ");
+            }
             if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                 write_escaped_str(w, &asm.template);
                 w.push_str(" [operands (");
@@ -1377,6 +1473,9 @@ fn write_inst(w: &mut String, module: &Module, func: &Function, inst: &Inst) -> 
                         AsmOperandKind::Const(v) => {
                             write!(w, "const({v})")?;
                         }
+                        AsmOperandKind::Label(idx) => {
+                            write!(w, "label({idx})")?;
+                        }
                     }
                 }
                 w.push_str("), clobbers (");
@@ -1406,6 +1505,24 @@ fn write_inst(w: &mut String, module: &Module, func: &Function, inst: &Inst) -> 
                 add_opt("att_syntax", asm.options.att_syntax);
                 add_opt("may_unwind", asm.options.may_unwind);
                 w.push_str(")]");
+            }
+            if inst.op == Opcode::InlineAsmBr {
+                let ft = ops.first().copied().map(BlockId::new).unwrap_or(BlockId::INVALID);
+                if ft.is_valid() {
+                    write!(w, " to {ft}")?;
+                } else {
+                    w.push_str(" to noreturn");
+                }
+                if ops.len() > 1 {
+                    w.push_str(" [labels (");
+                    for (i, &raw) in ops[1..].iter().enumerate() {
+                        if i > 0 {
+                            w.push_str(", ");
+                        }
+                        write!(w, "{}", BlockId::new(raw))?;
+                    }
+                    w.push_str(")]");
+                }
             }
         }
     }

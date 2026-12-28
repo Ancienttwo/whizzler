@@ -808,6 +808,7 @@ pub(super) fn compact_single_module(
                         sig: func.sig,
                         linkage: Linkage::External,
                         visibility: func.meta.visibility,
+                        import_module: None,
                     });
                     new_func_index.push(FuncEntry::Extern(new_ei));
                 }

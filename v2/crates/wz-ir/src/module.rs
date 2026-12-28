@@ -202,6 +202,8 @@ pub struct ExternFunc {
     pub linkage: Linkage,
     /// Symbol visibility.
     pub visibility: Visibility,
+    /// Optional WebAssembly / host import module namespace (e.g. `"wasi_snapshot_preview1"`).
+    pub import_module: Option<String>,
 }
 
 /// Zero-byte function symbol alias mapping `name` directly onto `target`
@@ -272,6 +274,7 @@ impl Module {
             sig,
             linkage: Linkage::External,
             visibility: Visibility::Default,
+            import_module: None,
         });
         self.func_index.push(FuncEntry::Extern(ext_idx));
         id

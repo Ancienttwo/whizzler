@@ -2247,13 +2247,12 @@ fn map_coff_reloc(
         }
         (
             Arch::AArch64,
-            RelocKind::Arm64PageOff12LdSt1
-            | RelocKind::Arm64PageOff12LdSt2
-            | RelocKind::Arm64PageOff12LdSt4
-            | RelocKind::Arm64PageOff12LdSt8
-            | RelocKind::Arm64PageOff12LdSt16
-            | RelocKind::CoffArm64PageOffset12L,
+            RelocKind::Arm64PageOff12LdSt1 | RelocKind::Arm64PageOff12LdSt2
+            | RelocKind::Arm64PageOff12LdSt4 | RelocKind::Arm64PageOff12LdSt8
+            | RelocKind::Arm64PageOff12LdSt16 | RelocKind::CoffArm64PageOffset12L,
         ) => (coff::IMAGE_REL_ARM64_PAGEOFFSET_12L, 0),
+        (Arch::AArch64, RelocKind::CoffArm64SecRelHigh12A) => (coff::IMAGE_REL_ARM64_SECREL_HIGH12A, 0),
+        (Arch::AArch64, RelocKind::CoffArm64SecRelLow12A) => (coff::IMAGE_REL_ARM64_SECREL_LOW12A, 0),
 
         _ => {
             return Err(ObjectError::EmitError(format!(

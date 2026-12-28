@@ -530,7 +530,7 @@ impl FnPrecomp {
                 ) {
                     block_substantive[bi] += 1;
                 }
-                if is_eh_opcode(inst.op) || matches!(inst.op, Opcode::TailCall | Opcode::InlineAsm)
+                if is_eh_opcode(inst.op) || matches!(inst.op, Opcode::TailCall | Opcode::InlineAsm | Opcode::InlineAsmBr)
                 {
                     block_has_forbidden[bi] = true;
                 }

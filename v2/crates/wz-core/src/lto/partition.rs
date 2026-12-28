@@ -423,6 +423,7 @@ pub(super) fn split_single_module(
             sig: wz_ir::Signature,
             linkage: Linkage,
             visibility: Visibility,
+            import_module: Option<String>,
         }
         let fn_stubs: Vec<FnStubMeta> = old_func_index
             .iter()
@@ -434,6 +435,7 @@ pub(super) fn split_single_module(
                         sig: f.sig.clone(),
                         linkage: Linkage::External,
                         visibility: f.meta.visibility,
+                        import_module: None,
                     }
                 }
                 FuncEntry::Extern(ei) => {
@@ -443,6 +445,7 @@ pub(super) fn split_single_module(
                         sig: e.sig.clone(),
                         linkage: e.linkage,
                         visibility: e.visibility,
+                        import_module: e.import_module.clone(),
                     }
                 }
             })
@@ -594,6 +597,7 @@ pub(super) fn split_single_module(
                     sig: stub.sig.clone(),
                     linkage: stub.linkage,
                     visibility: stub.visibility,
+                    import_module: stub.import_module.clone(),
                 });
                 sub_ir.func_index.push(FuncEntry::Extern(new_ei));
             }

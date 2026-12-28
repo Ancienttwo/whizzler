@@ -27,8 +27,8 @@ use crate::regs::{SCRATCH_GPR_EMIT, SCRATCH_VEC_IDX, gpr_of, preg_class, vec_reg
 use crate::vcode::{
     AluOp, AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp,
     AsmVecBinOp, AsmVecRegRef, AsmVecTernImmOp, AsmVecTernOp, AsmZeroOp, BitMemOp, Bmi1Op,
-    Bmi2Op, InlineAsmData, MBlock, MKind, ScalarCvtKind, ScalarFpOp, Switch128Data,
-    SwitchJumpTableData, TlsModel, UnaryOp, VAddr, VCode,
+    Bmi2Op, InlineAsmBrData, InlineAsmData, MBlock, MKind, ScalarCvtKind, ScalarFpOp,
+    Switch128Data, SwitchJumpTableData, UnaryOp, VAddr, VCode,
 };
 
 use super::{
@@ -249,7 +249,8 @@ pub(super) fn emit_scalar_inst(
             asm.lea(GprSize::B64, dst, mem)?;
             Ok(())
         }
-        MKind::TlsAddr { sym, model } => emit_tls_addr(asm, ctx, inst, *sym, *model),
+        MKind::TlsAddr { sym, model } => super::variadic::emit_tls_addr(asm, ctx, inst, *sym, *model),
+        MKind::VaStart => super::variadic::emit_va_start(asm, ctx, inst),
 
         // --- Calls & Control-Flow Terminators ---
         MKind::CallDirect { sym, cc: _ } => {
@@ -454,6 +455,7 @@ pub(super) fn emit_scalar_inst(
             Ok(())
         }
         MKind::InlineAsm(data) => emit_inline_asm(asm, ctx, inst, data),
+        MKind::InlineAsmBr(data) => emit_inline_asm_br(asm, ctx, inst, data, next_block),
 
         // --- SIMD variants must have been handled by `emit::simd` ---
         MKind::VecArith { .. }
@@ -534,12 +536,12 @@ fn use_preg(ctx: &EmitCtx<'_>, inst: Inst, n: usize) -> Result<PReg, CodegenErro
     reg_of(ctx.alloc, inst, idx)
 }
 
-fn def_gpr(ctx: &EmitCtx<'_>, inst: Inst, n: usize) -> Result<Gpr, CodegenError> {
+pub(super) fn def_gpr(ctx: &EmitCtx<'_>, inst: Inst, n: usize) -> Result<Gpr, CodegenError> {
     let idx = nth_def_idx(ctx.vcode, inst, n)?;
     gpr_op(ctx.alloc, inst, idx)
 }
 
-fn use_gpr(ctx: &EmitCtx<'_>, inst: Inst, n: usize) -> Result<Gpr, CodegenError> {
+pub(super) fn use_gpr(ctx: &EmitCtx<'_>, inst: Inst, n: usize) -> Result<Gpr, CodegenError> {
     let idx = nth_use_idx(ctx.vcode, inst, n)?;
     gpr_op(ctx.alloc, inst, idx)
 }
@@ -3606,70 +3608,6 @@ fn emit_cpuid_xgetbv_probe(
     Ok(())
 }
 
-// =============================================================================
-// Thread-Local Storage (`TlsAddr`) & Inline Assembly (`InlineAsm`)
-// =============================================================================
-
-fn emit_tls_addr(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    sym: SymRef,
-    model: TlsModel,
-) -> Result<(), CodegenError> {
-    match model {
-        TlsModel::ElfLe => {
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_fs_zero(dst);
-            asm.lea_tls_le(dst, sym, 0);
-            Ok(())
-        }
-        TlsModel::ElfIe => {
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_fs_zero(dst);
-            asm.alu_rm(
-                EncAluOp::Add,
-                GprSize::B64,
-                dst,
-                Mem::rip_sym(sym, SymReloc::TlsIe, 0),
-            )?;
-            Ok(())
-        }
-        TlsModel::MachoTlv => {
-            // Darwin x86-64 TLV protocol: load descriptor into `rdi`, call through `[rdi]`,
-            // result returned in `rax` (which is the fixed def register of this instruction).
-            asm.mov_rm(
-                GprSize::B64,
-                Gpr::Rdi,
-                Mem::rip_sym(sym, SymReloc::TlsTlv, 0),
-            )?;
-            asm.call_mem(Mem::base(Gpr::Rdi, 0))?;
-            Ok(())
-        }
-        TlsModel::CoffWin64 { tls_index } => {
-            // Win64 PE/COFF TLS:
-            //   mov r10d, dword ptr [rip + _tls_index]  (zero-extends to r10)
-            //   mov dst, qword ptr gs:[0x58]            (TEB.ThreadLocalStoragePointer)
-            //   mov dst, qword ptr [dst + r10*8]        (module TLS block base)
-            //   lea dst, [dst + sym@SECREL32]           (offset within .tls)
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_rm(
-                GprSize::B32,
-                SCRATCH_GPR_EMIT,
-                Mem::rip_sym(tls_index, SymReloc::PcRel, 0),
-            )?;
-            asm.mov_gs_disp32(dst, 0x58);
-            asm.mov_rm(
-                GprSize::B64,
-                dst,
-                Mem::base_index(dst, SCRATCH_GPR_EMIT, Scale::S8, 0),
-            )?;
-            asm.lea_coff_secrel(dst, sym, 0);
-            Ok(())
-        }
-    }
-}
-
 #[path = "inline_asm.rs"]
 mod inline_asm;
-use inline_asm::emit_inline_asm;
+use inline_asm::{emit_inline_asm, emit_inline_asm_br};

@@ -86,7 +86,7 @@ pub(crate) fn promote_mixed_cold_call_slots(
     let is_eligible_slot = |s_idx: usize| -> bool {
         func.slots
             .get(s_idx)
-            .is_some_and(|sl| sl.size >= 2 && sl.size <= MAX_MIXED_SLOT_SIZE)
+            .is_some_and(|sl| !sl.scalable && sl.size >= 2 && sl.size <= MAX_MIXED_SLOT_SIZE)
     };
     let mut has_live_eligible_addr = false;
     let mut non_cold_mem_ops = 0u32;
@@ -711,6 +711,7 @@ fn try_promote_mixed_cold_call_slot(
                 align: f.bytes.clamp(1, 8),
                 addr_taken: false,
                 name: None,
+                scalable: false,
             })
         })
         .collect();

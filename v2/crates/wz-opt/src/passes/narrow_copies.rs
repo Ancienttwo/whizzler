@@ -144,7 +144,7 @@ impl FunctionPass for NarrowCopiesPass {
                     | Opcode::Fence => {
                         seen_copy_in_block = false;
                     }
-                    Opcode::InlineAsm
+                    Opcode::InlineAsm | Opcode::InlineAsmBr
                         if classify_inst_effect(func, &inst, None) != EffectKind::Pure =>
                     {
                         seen_copy_in_block = false;

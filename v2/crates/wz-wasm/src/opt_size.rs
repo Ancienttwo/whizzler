@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use wz_ir::{DataObject, DataSection, Linkage};
 use wz_target::OptLevel;
 
-use crate::encode::{ValType, WASM_SEG_FLAG_STRINGS, WASM_SEG_FLAG_TLS, WasmOp};
+use crate::encode::{EhOp, ValType, WASM_SEG_FLAG_STRINGS, WASM_SEG_FLAG_TLS, WasmOp};
 
 /// Maximum jump-table entries permitted for a `Switch` `br_table`.
 const MAX_BR_TABLE_ENTRIES: u64 = 4096;
@@ -88,6 +88,7 @@ fn is_control_flow_op(op: &WasmOp) -> bool {
     matches!(
         op,
         WasmOp::BlockEmpty
+            | WasmOp::BlockTyped(_)
             | WasmOp::LoopEmpty
             | WasmOp::IfEmpty
             | WasmOp::Else
@@ -99,6 +100,7 @@ fn is_control_flow_op(op: &WasmOp) -> bool {
             | WasmOp::ReturnCall { .. }
             | WasmOp::ReturnCallIndirect { .. }
             | WasmOp::Unreachable
+            | WasmOp::Eh(_)
     )
 }
 
@@ -169,7 +171,10 @@ pub fn optimize_function_locals(
     for (idx, op) in ops.iter().enumerate() {
         match op {
             WasmOp::LoopEmpty => cf_stack.push((true, idx)),
-            WasmOp::BlockEmpty | WasmOp::IfEmpty => cf_stack.push((false, idx)),
+            WasmOp::BlockEmpty
+            | WasmOp::BlockTyped(_)
+            | WasmOp::IfEmpty
+            | WasmOp::Eh(EhOp::TryTable { .. }) => cf_stack.push((false, idx)),
             WasmOp::End => {
                 if let Some((is_loop, start)) = cf_stack.pop()
                     && is_loop
@@ -242,7 +247,7 @@ pub fn optimize_function_locals(
         .collect();
     active.sort_by_key(|&li| (first_touch[li], li));
 
-    // Order types canonically (I32, I64, F32, F64, V128) so most-used i32 locals get
+    // Order types canonically (I32, I64, F32, F64, V128, ExnRef) so most-used i32 locals get
     // lowest 1-byte ULEB128 indices (< 128).
     let type_order = [
         ValType::I32,
@@ -250,6 +255,7 @@ pub fn optimize_function_locals(
         ValType::F32,
         ValType::F64,
         ValType::V128,
+        ValType::ExnRef,
     ];
     let mut per_type_color: Vec<(ValType, Vec<usize>)> =
         type_order.iter().map(|&vt| (vt, Vec::new())).collect();
@@ -284,7 +290,7 @@ pub fn optimize_function_locals(
     }
 
     // Flatten colored slots into final compacted `locals` vector.
-    let mut type_base = [0u32; 5];
+    let mut type_base = [0u32; 6];
     let mut new_locals = Vec::new();
     for (ti, (vt, slots)) in per_type_color.iter().enumerate() {
         type_base[ti] = param_count + new_locals.len() as u32;

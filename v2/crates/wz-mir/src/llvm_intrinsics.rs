@@ -12,7 +12,10 @@ use wz_ir::{
 };
 
 use crate::builder::WzBuilder;
-use crate::intrinsics::{emit_copysign, emit_ieee_min_max, emit_libm_call};
+use crate::intrinsics::{
+    emit_copysign, emit_fp_bin_math, emit_fp_fma_math, emit_fp_libm_unary, emit_fp_pow,
+    emit_fp_powi, emit_fp_unary_math, emit_ieee_min_max, fp_bitcast_int_ty,
+};
 use crate::repr::{WzType, WzValue};
 use crate::simd::emit_scalar_saturating;
 
@@ -556,6 +559,22 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         return Some(CommonLlvmResult::Value(WzValue::Zst));
     }
 
+    // ---- Variadic list intrinsics (`llvm.va_start`, `llvm.va_copy`, `llvm.va_end`) ----
+    if matches_llvm_name(sym_name, "llvm.va_start") && ir_args.len() == 1 {
+        let ptr = bx.coerce_ir_value(ir_args[0], TypeId::PTR);
+        bx.emit_void(Opcode::VaStart, InstFlags::NONE, &[ptr.raw()], 0);
+        return Some(CommonLlvmResult::Value(WzValue::Zst));
+    }
+    if matches_llvm_name(sym_name, "llvm.va_copy") && ir_args.len() == 2 {
+        let dst = bx.coerce_ir_value(ir_args[0], TypeId::PTR);
+        let src = bx.coerce_ir_value(ir_args[1], TypeId::PTR);
+        crate::builder::va::emit_va_copy(bx, bx.ssa(dst, TypeId::PTR), bx.ssa(src, TypeId::PTR));
+        return Some(CommonLlvmResult::Value(WzValue::Zst));
+    }
+    if matches_llvm_name(sym_name, "llvm.va_end") && ir_args.len() == 1 {
+        return Some(CommonLlvmResult::Value(WzValue::Zst));
+    }
+
     // ---- No-ops, optimization hints, lifetimes, and invariant markers ----
     if matches_llvm_name(sym_name, "llvm.assume")
         || matches_llvm_name(sym_name, "llvm.donothing")
@@ -779,59 +798,57 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         }
     }
 
-    // ---- Scalar IEEE-754 floating-point math (`F32` / `F64`) ----
-    if matches!(t, TypeId::F32 | TypeId::F64) {
-        let is_f32 = t == TypeId::F32;
+    // ---- Scalar IEEE-754 floating-point math (`F16` / `F32` / `F64` / `F128`) ----
+    if matches!(t, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
         if ir_args.len() == 1 {
             let a = bx.coerce_ir_value(ir_args[0], t);
-            if let Some(op) = if matches_llvm_name(sym_name, "llvm.fabs") {
-                Some(Opcode::FAbs)
-            } else if matches_llvm_name(sym_name, "llvm.sqrt") {
-                Some(Opcode::FSqrt)
+            if matches_llvm_name(sym_name, "llvm.fabs") {
+                let r = bx.emit_inst(Opcode::FAbs, t, &[a.raw()], 0, InstFlags::NONE);
+                return Some(CommonLlvmResult::Value(bx.ssa(r, t)));
+            }
+            if let Some((op, f128_sym)) = if matches_llvm_name(sym_name, "llvm.sqrt") {
+                Some((Opcode::FSqrt, "sqrtf128"))
             } else if matches_llvm_name(sym_name, "llvm.floor") {
-                Some(Opcode::FFloor)
+                Some((Opcode::FFloor, "floorf128"))
             } else if matches_llvm_name(sym_name, "llvm.ceil") {
-                Some(Opcode::FCeil)
+                Some((Opcode::FCeil, "ceilf128"))
             } else if matches_llvm_name(sym_name, "llvm.trunc") {
-                Some(Opcode::FTrunc)
+                Some((Opcode::FTrunc, "truncf128"))
             } else if matches_llvm_name(sym_name, "llvm.round") {
-                Some(Opcode::FRound)
+                Some((Opcode::FRound, "roundf128"))
             } else {
                 None
             } {
-                let r = bx.emit_inst(op, t, &[a.raw()], 0, InstFlags::NONE);
-                return Some(CommonLlvmResult::Value(bx.ssa(r, t)));
+                return Some(CommonLlvmResult::Value(emit_fp_unary_math(
+                    bx, t, a, op, f128_sym,
+                )));
             }
-            let libm_sym = if matches_llvm_name(sym_name, "llvm.roundeven")
+            let libm_syms = if matches_llvm_name(sym_name, "llvm.roundeven")
                 || matches_llvm_name(sym_name, "llvm.rint")
                 || matches_llvm_name(sym_name, "llvm.nearbyint")
             {
-                Some(if is_f32 { "rintf" } else { "rint" })
+                Some(("rintf", "rint", "rintf128"))
             } else if matches_llvm_name(sym_name, "llvm.sin") {
-                Some(if is_f32 { "sinf" } else { "sin" })
+                Some(("sinf", "sin", "sinf128"))
             } else if matches_llvm_name(sym_name, "llvm.cos") {
-                Some(if is_f32 { "cosf" } else { "cos" })
+                Some(("cosf", "cos", "cosf128"))
             } else if matches_llvm_name(sym_name, "llvm.exp") {
-                Some(if is_f32 { "expf" } else { "exp" })
+                Some(("expf", "exp", "expf128"))
             } else if matches_llvm_name(sym_name, "llvm.exp2") {
-                Some(if is_f32 { "exp2f" } else { "exp2" })
+                Some(("exp2f", "exp2", "exp2f128"))
             } else if matches_llvm_name(sym_name, "llvm.log") {
-                Some(if is_f32 { "logf" } else { "log" })
+                Some(("logf", "log", "logf128"))
             } else if matches_llvm_name(sym_name, "llvm.log10") {
-                Some(if is_f32 { "log10f" } else { "log10" })
+                Some(("log10f", "log10", "log10f128"))
             } else if matches_llvm_name(sym_name, "llvm.log2") {
-                Some(if is_f32 { "log2f" } else { "log2" })
+                Some(("log2f", "log2", "log2f128"))
             } else {
                 None
             };
-            if let Some(c_sym) = libm_sym {
-                return Some(CommonLlvmResult::Value(emit_libm_call(
-                    bx,
-                    c_sym,
-                    &[t],
-                    t,
-                    &[a],
-                )));
+            if let Some((s32, s64, s128)) = libm_syms
+                && let Some(v) = emit_fp_libm_unary(bx, t, a, s32, s64, s128)
+            {
+                return Some(CommonLlvmResult::Value(v));
             }
         }
         if ir_args.len() == 2 {
@@ -844,19 +861,29 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
             if matches_llvm_name(sym_name, "llvm.minnum") {
                 let a = bx.coerce_ir_value(ir_args[0], t);
                 let b = bx.coerce_ir_value(ir_args[1], t);
-                let r = bx.emit_inst(Opcode::FMin, t, &[a.raw(), b.raw()], 0, InstFlags::NONE);
-                return Some(CommonLlvmResult::Value(bx.ssa(r, t)));
+                return Some(CommonLlvmResult::Value(emit_fp_bin_math(
+                    bx,
+                    t,
+                    a,
+                    b,
+                    Opcode::FMin,
+                )));
             }
             if matches_llvm_name(sym_name, "llvm.maxnum") {
                 let a = bx.coerce_ir_value(ir_args[0], t);
                 let b = bx.coerce_ir_value(ir_args[1], t);
-                let r = bx.emit_inst(Opcode::FMax, t, &[a.raw(), b.raw()], 0, InstFlags::NONE);
-                return Some(CommonLlvmResult::Value(bx.ssa(r, t)));
+                return Some(CommonLlvmResult::Value(emit_fp_bin_math(
+                    bx,
+                    t,
+                    a,
+                    b,
+                    Opcode::FMax,
+                )));
             }
-            if matches_llvm_name(sym_name, "llvm.minimum")
-                || matches_llvm_name(sym_name, "llvm.maximum")
+            if (matches_llvm_name(sym_name, "llvm.minimum")
+                || matches_llvm_name(sym_name, "llvm.maximum"))
+                && let Some(ity) = fp_bitcast_int_ty(t)
             {
-                let ity = if is_f32 { TypeId::I32 } else { TypeId::I64 };
                 let a = bx.coerce_ir_value(ir_args[0], t);
                 let b = bx.coerce_ir_value(ir_args[1], t);
                 let is_max = matches_llvm_name(sym_name, "llvm.maximum");
@@ -866,26 +893,16 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
             if matches_llvm_name(sym_name, "llvm.pow") {
                 let a = bx.coerce_ir_value(ir_args[0], t);
                 let b = bx.coerce_ir_value(ir_args[1], t);
-                let c_sym = if is_f32 { "powf" } else { "pow" };
-                return Some(CommonLlvmResult::Value(emit_libm_call(
-                    bx,
-                    c_sym,
-                    &[t, t],
-                    t,
-                    &[a, b],
-                )));
+                if let Some(v) = emit_fp_pow(bx, t, a, b) {
+                    return Some(CommonLlvmResult::Value(v));
+                }
             }
             if matches_llvm_name(sym_name, "llvm.powi") {
                 let a = bx.coerce_ir_value(ir_args[0], t);
                 let exp = bx.coerce_ir_value(ir_args[1], TypeId::I32);
-                let c_sym = if is_f32 { "__powisf2" } else { "__powidf2" };
-                return Some(CommonLlvmResult::Value(emit_libm_call(
-                    bx,
-                    c_sym,
-                    &[t, TypeId::I32],
-                    t,
-                    &[a, exp],
-                )));
+                if let Some(v) = emit_fp_powi(bx, t, a, exp) {
+                    return Some(CommonLlvmResult::Value(v));
+                }
             }
         }
         if ir_args.len() == 3
@@ -895,14 +912,7 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
             let a = bx.coerce_ir_value(ir_args[0], t);
             let b = bx.coerce_ir_value(ir_args[1], t);
             let c = bx.coerce_ir_value(ir_args[2], t);
-            let r = bx.emit_inst(
-                Opcode::Fma,
-                t,
-                &[a.raw(), b.raw(), c.raw()],
-                0,
-                InstFlags::NONE,
-            );
-            return Some(CommonLlvmResult::Value(bx.ssa(r, t)));
+            return Some(CommonLlvmResult::Value(emit_fp_fma_math(bx, t, a, b, c)));
         }
     }
 

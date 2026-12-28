@@ -22,6 +22,7 @@ pub mod cfg;
 mod emit;
 mod emit_copy;
 mod emit_copy_small;
+pub mod emit_sve;
 pub mod enc;
 pub mod frame;
 pub mod global_asm;
@@ -997,6 +998,27 @@ fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, Code
     }
 }
 
+fn cached_prepared_sve_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
+    static LINUX: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
+    static WINDOWS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
+    emit_sve::ensure_sve_target_allowed(os)?;
+    let slot = match os {
+        Os::Linux => &LINUX,
+        Os::Windows => &WINDOWS,
+        Os::MacOs | Os::Wasi | Os::Unknown => {
+            return Err(CodegenError::unsupported("non-streaming SVE on this OS"));
+        }
+    };
+    match slot.get_or_init(|| {
+        wz_regalloc::PreparedEnv::new(regs::arm64_sve_env(os)).map_err(|e| e.to_string())
+    }) {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(CodegenError::new(format!(
+            "wz-arm64: invalid SVE regalloc env: {msg}"
+        ))),
+    }
+}
+
 #[inline]
 fn is_extern_nounwind(
     name: &str,
@@ -1233,7 +1255,7 @@ fn compute_nounwind_funcs(
                     ok = false;
                     break;
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if f.aux_asm
                         .get(inst.aux as usize)
                         .is_none_or(|a| a.options.may_unwind)
@@ -1349,6 +1371,13 @@ fn compile_one(
 ) -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
     let os = mi.m.target.os;
     let format = mi.m.target.object_format();
+    let uses_sve = isel::sve::function_uses_sve(f);
+    let active_env = if uses_sve {
+        emit_sve::ensure_sve_target_allowed(os)?;
+        cached_prepared_sve_env(os)?
+    } else {
+        env
+    };
     let lowered = isel::lower_function_with_opt_and_scratch(mi, f, opt_level, lower_scratch)?;
     let is_o0 = matches!(opt_level, OptLevel::None | OptLevel::Less) || ctx.patchable_min_prefix > 0;
     let opts = wz_regalloc::RegallocOptions {
@@ -1357,7 +1386,7 @@ fn compile_one(
         verify: ctx.verify_regalloc,
         validate_input: ctx.verify_regalloc,
     };
-    wz_regalloc::allocate_into_prepared_with_scratch(&lowered.vcode, env, &opts, o0_scratch, alloc)
+    wz_regalloc::allocate_into_prepared_with_scratch(&lowered.vcode, active_env, &opts, o0_scratch, alloc)
         .map_err(|e| CodegenError::new(format!("wz-arm64: register allocation failed: {e}")))?;
     let layout = frame::FrameLayout::compute_with_opt_and_cold(
         &lowered,

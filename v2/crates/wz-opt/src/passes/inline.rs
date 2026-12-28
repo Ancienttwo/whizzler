@@ -289,7 +289,7 @@ fn is_direct_leaf_nounwind(
                 Opcode::CleanupRet if !inst.flags.contains(InstFlags::HAS_UNWIND_DEST) => {
                     return false;
                 }
-                Opcode::InlineAsm
+                Opcode::InlineAsm | Opcode::InlineAsmBr
                     if callee
                         .aux_asm
                         .get(inst.aux as usize)
@@ -431,7 +431,8 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
                     has_itanium_eh = true;
                     has_resume = true;
                 }
-                Opcode::InlineAsm
+                Opcode::VaStart => return fail,
+                Opcode::InlineAsm | Opcode::InlineAsmBr
                     if callee
                         .aux_asm
                         .get(inst.aux as usize)
@@ -2370,12 +2371,7 @@ fn inline_call_site(
         if let Some(ParamKind::ByVal { size, align }) =
             callee.sig.param_attrs.get(idx).map(|a| a.kind)
         {
-            let new_slot = caller.create_slot(wz_ir::StackSlot {
-                size,
-                align,
-                addr_taken: true,
-                name: None,
-            });
+            let new_slot = caller.create_slot(wz_ir::StackSlot { size, align, addr_taken: true, name: None, scalable: false });
             let addr_iid = caller.insts.len() as u32;
             let slot_ptr = caller.alloc_value(addr_iid, TypeId::PTR, ValueFlags::NONE);
             let (a_start, a_len) = caller.push_operands(&[new_slot.raw()]);

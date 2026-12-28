@@ -21,7 +21,7 @@ impl Lower<'_> {
         }
         let mut out = Vec::with_capacity(rets.len());
         for &p in rets {
-            let v = if crate::regs::is_vec(p) { self.new_f() } else { self.new_g() };
+            let v = self.new_vreg_for_preg(p);
             o.raw(def_fixed(v, p));
             out.push(v);
         }
@@ -144,16 +144,52 @@ impl Lower<'_> {
 
         // Stack arguments.
         self.out_args = self.out_args.max(plan.stack_size);
+        let win_varargs = self.mi.m.target.os == wz_target::Os::Windows && sig.variadic;
         let mut reg_uses: Vec<(VReg, PReg)> = Vec::new();
         for (i, locs) in plan.args.iter().enumerate() {
             let parts = type_parts(arg_tys[i])?;
-            let parts = if matches!(locs.as_slice(), [ArgLoc::Reg(_)]) && parts.len() != 1 {
-                vec![Part::Gpr]
-            } else {
-                parts
-            };
+            let (parts, marshalled): (Vec<Part>, Vec<VReg>) =
+                if win_varargs && matches!(parts.as_slice(), [Part::Fp(_)]) {
+                    let g = self.new_g();
+                    let v = arg_regs[i][0];
+                    let (fp_sz, int_sz) = match parts[0] {
+                        Part::Fp(FpSize::H | FpSize::S) => (FpSize::S, crate::enc::Size::W),
+                        _ => (FpSize::D, crate::enc::Size::X),
+                    };
+                    self.real(|o| crate::enc::A64Inst::FmovToGpr {
+                        size: fp_sz,
+                        int_size: int_sz,
+                        rd: o.dg(g),
+                        rn: o.uv(v),
+                    });
+                    (vec![Part::Gpr], vec![g])
+                } else if win_varargs && !parts.is_empty() && parts.iter().all(|p| *p == Part::Vec)
+                {
+                    let mut gprs = Vec::with_capacity(parts.len() * 2);
+                    for &v in &arg_regs[i] {
+                        let lo = self.new_g();
+                        let hi = self.new_g();
+                        self.real(|o| crate::enc::A64Inst::FmovToGpr {
+                            size: FpSize::D,
+                            int_size: crate::enc::Size::X,
+                            rd: o.dg(lo),
+                            rn: o.uv(v),
+                        });
+                        self.real(|o| crate::enc::A64Inst::FmovToGprHigh {
+                            rd: o.dg(hi),
+                            rn: o.uv(v),
+                        });
+                        gprs.push(lo);
+                        gprs.push(hi);
+                    }
+                    (vec![Part::Gpr; gprs.len()], gprs)
+                } else if matches!(locs.as_slice(), [ArgLoc::Reg(_)]) && parts.len() != 1 {
+                    (vec![Part::Gpr], arg_regs[i].clone())
+                } else {
+                    (parts, arg_regs[i].clone())
+                };
             for (k, loc) in locs.iter().enumerate() {
-                let r = arg_regs[i][k];
+                let r = marshalled[k];
                 match *loc {
                     ArgLoc::Reg(p) => reg_uses.push((r, p)),
                     ArgLoc::Stack { off, size } => {
@@ -172,6 +208,9 @@ impl Lower<'_> {
                             (Part::Gpr, 2) => MemOp::Int(LdStOp::Strh),
                             (Part::Gpr, 4) => MemOp::Int(LdStOp::StrW),
                             (Part::Gpr, _) => MemOp::Int(LdStOp::StrX),
+                            (Part::ScalableVec | Part::Predicate, _) => {
+                                return Err(CodegenError::unsupported("scalable SVE stack argument"));
+                            }
                         };
                         let addr = Addr {
                             base: MBase::OutArg,
@@ -230,7 +269,7 @@ impl Lower<'_> {
         for (v, p) in reg_uses {
             o.raw(use_fixed(v, p));
         }
-        let clobbers = self.call_clobber_set();
+        let clobbers = self.call_clobber_set_for_sig(sig);
 
         if is_invoke {
             if self.mi.m.target.object_format() == wz_target::ObjectFormat::Coff {
@@ -268,7 +307,7 @@ impl Lower<'_> {
         let mut results: Vec<VReg> = Vec::new();
         for regs in &rets {
             for &p in regs {
-                let v = if crate::regs::is_vec(p) { self.new_f() } else { self.new_g() };
+                let v = self.new_vreg_for_preg(p);
                 o.raw(def_fixed(v, p));
                 results.push(v);
             }

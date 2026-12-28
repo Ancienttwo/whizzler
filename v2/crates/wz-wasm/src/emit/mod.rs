@@ -1,61 +1,93 @@
 //! Stackified WebAssembly expression emitter, linear memory shadow-stack frame
 //! layout, and full `wz-ir` instruction lowerer for `wasm32`.
 
+mod atomics_mem;
+mod calls;
+mod eh;
 mod fp_mem;
 mod int_ops;
+mod simd128;
+mod simd128_ext;
+mod softfloat;
 mod stackify;
 
-use rustc_hash::FxHashSet;
+use calls::{
+    func_has_variadic_anon_call, func_sret_call_scratch_size, lower_signature, raw_return_types,
+    sig_uses_implicit_sret,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use softfloat::{collect_module_float_helpers, float_helper_spec};
 use stackify::compute_inlineable_values;
 use wz_ir::{
     BlockId, CallTarget, ConstData, DataId, DataRelocKind, FCmpPred, FuncEntry, Function,
     GlobalRef, ICmpPred, Inst, InstFlags, InstId, Linkage, Module, Opcode, TypeId, ValueFlags,
-    ValueId,
+    ValueId, VecWidth,
 };
 use wz_target::{Arch, CpuFeatures, OptLevel, WasmFeatures};
 
 use crate::WasmError;
-use crate::cfg::{CfgLabel, CfgOp, structurize_function};
+use crate::cfg::{CfgLabel, CfgOp, structurize_function_with_eh};
 use crate::encode::{
-    DataSegReloc, EncodedDataSegment, EncodedFunction, R_WASM_MEMORY_ADDR_I32,
+    DataSegReloc, EhOp, EncodedDataSegment, EncodedFunction, R_WASM_MEMORY_ADDR_I32,
     R_WASM_TABLE_INDEX_I32, ValType, WASM_SYM_EXPLICIT_NAME, WASM_SYM_UNDEFINED, WasmFuncImport,
     WasmFuncType, WasmObjectBuilder, WasmOp, WasmSymbol, symbol_flags,
 };
+use crate::encode_simd::SimdOp;
 use crate::opt_size::{optimize_function_locals, plan_data_segments};
 
 /// Maximum recursive inlining depth for single-use stackified expressions.
 const MAX_INLINE_DEPTH: usize = 16;
 
 /// Maps a `wz-ir` `TypeId` to its flattened sequence of WebAssembly value types.
-pub(crate) fn lower_type(ty: TypeId) -> Result<Vec<ValType>, WasmError> {
+pub(crate) fn lower_type(ty: TypeId, features: WasmFeatures) -> Result<Vec<ValType>, WasmError> {
     if ty.is_void() {
         return Ok(Vec::new());
     }
     match ty {
-        TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::PTR => Ok(vec![ValType::I32]),
+        TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::PTR | TypeId::F16 => {
+            Ok(vec![ValType::I32])
+        }
         TypeId::I64 => Ok(vec![ValType::I64]),
-        TypeId::I128 => Ok(vec![ValType::I64, ValType::I64]),
+        TypeId::I128 | TypeId::F128 => Ok(vec![ValType::I64, ValType::I64]),
         TypeId::F32 => Ok(vec![ValType::F32]),
         TypeId::F64 => Ok(vec![ValType::F64]),
-        TypeId::F16 | TypeId::F128 | TypeId::TOKEN => Err(WasmError::Unsupported(format!(
-            "unsupported wasm32 scalar type `{ty}`"
-        ))),
+        TypeId::TOKEN => {
+            if features.exception_handling {
+                Ok(vec![ValType::I32])
+            } else {
+                Err(WasmError::Unsupported(format!(
+                    "unsupported wasm32 scalar type `{ty}`"
+                )))
+            }
+        }
         other => {
             if let Some((a, b)) = other.pair_elements() {
-                let mut v = lower_type(a)?;
-                v.extend(lower_type(b)?);
+                let mut v = lower_type(a, features)?;
+                v.extend(lower_type(b, features)?);
                 Ok(v)
             } else if let Some((elem, count)) = other.multi_elements() {
-                let one = lower_type(elem)?;
+                let one = lower_type(elem, features)?;
                 let mut v = Vec::with_capacity(one.len() * count as usize);
                 for _ in 0..count {
                     v.extend_from_slice(&one);
                 }
                 Ok(v)
             } else if other.is_vec() {
-                Err(WasmError::Unsupported(format!(
-                    "SIMD vector type `{other}` is not yet lowered by wz-wasm"
-                )))
+                if !features.simd128 {
+                    return Err(WasmError::Unsupported(format!(
+                        "SIMD vector type `{other}` requires `+simd128` target feature"
+                    )));
+                }
+                match other.vec_info() {
+                    Some((_, wz_ir::LaneType::F16, _)) => Err(WasmError::Unsupported(format!(
+                        "unsupported wasm32 f16 vector type `{other}`"
+                    ))),
+                    Some((VecWidth::V128, _, _)) => Ok(vec![ValType::V128]),
+                    Some((VecWidth::V256, _, _)) => Ok(vec![ValType::V128, ValType::V128]),
+                    _ => Err(WasmError::Unsupported(format!(
+                        "unsupported wasm32 SIMD vector width `{other}`"
+                    ))),
+                }
             } else {
                 Err(WasmError::InvalidIr(format!("invalid TypeId `{other}`")))
             }
@@ -63,32 +95,24 @@ pub(crate) fn lower_type(ty: TypeId) -> Result<Vec<ValType>, WasmError> {
     }
 }
 
-fn lower_signature(sig: &wz_ir::Signature) -> Result<WasmFuncType, WasmError> {
-    let mut params = Vec::with_capacity(sig.params.len());
-    for &p in &sig.params {
-        params.extend(lower_type(p)?);
-    }
-    let mut results = Vec::with_capacity(sig.returns.len());
-    for &r in &sig.returns {
-        results.extend(lower_type(r)?);
-    }
-    Ok(WasmFuncType { params, results })
-}
-
 /// Module-wide index tables built once before lowering functions.
 pub(super) struct ModuleEnv {
     pub(super) features: WasmFeatures,
     opt_level: OptLevel,
     /// `FuncId.index()` -> Wasm function index (`0..num_externs` imported, then defined).
-    func_wasm_idx: Vec<u32>,
+    pub(super) func_wasm_idx: Vec<u32>,
     /// `FuncId.index()` -> Linking v2 symbol table index.
-    func_sym_idx: Vec<u32>,
+    pub(super) func_sym_idx: Vec<u32>,
     /// `DataId.index()` -> Linking v2 symbol table index.
     data_sym_idx: Vec<u32>,
     /// Linking v2 symbol table index for `env.__stack_pointer` (global 0), if imported.
-    stack_pointer_sym: Option<u32>,
+    pub(super) stack_pointer_sym: Option<u32>,
     /// Linking v2 symbol table index for `env.__indirect_function_table` (table 0), if imported.
-    table_sym: Option<u32>,
+    pub(super) table_sym: Option<u32>,
+    /// Pre-registered `(func_wasm_idx, sym_idx)` for `f128` TF libcalls (`__addtf3`, etc.).
+    pub(super) softfloat_helpers: FxHashMap<&'static str, (u32, u32)>,
+    /// Registered `(tag_idx, tag_sym_idx)` for `__cpp_exception` when EH is used.
+    pub(super) eh_cpp_tag: Option<(u32, u32)>,
 }
 
 /// Compiles an entire `wz_ir::Module` into a relocatable WebAssembly `.o` byte vector.
@@ -115,6 +139,8 @@ pub fn compile_module_impl(
         _ => WasmFeatures::baseline(),
     };
 
+    let needs_eh_tag = eh::scan_module_eh(module, features)?;
+
     // Pre-scan module for stack pointer & indirect function table requirements.
     let mut needs_stack_pointer = false;
     let mut needs_indirect_table = false;
@@ -128,13 +154,16 @@ pub fn compile_module_impl(
     }
 
     for func in &module.functions {
-        if func_needs_stack_frame(func) {
+        if func_needs_stack_frame(module, func, features)?
+            || func_has_variadic_anon_call(module, func)
+            || (features.exception_handling && eh::func_has_invoke(func))
+        {
             needs_stack_pointer = true;
         }
         for inst in &func.insts {
             match inst.op {
                 Opcode::IndirectCall => needs_indirect_table = true,
-                Opcode::TailCall => {
+                Opcode::TailCall | Opcode::Invoke => {
                     if let Some(cd) = func.aux_calls.get(inst.aux as usize)
                         && matches!(cd.target, CallTarget::Indirect(_))
                     {
@@ -147,17 +176,6 @@ pub fn compile_module_impl(
                 Opcode::InlineAsm => {
                     return Err(WasmError::Unsupported(format!(
                         "{}: inline assembly is not supported on wasm32",
-                        func.name
-                    )));
-                }
-                op if op.is_eh_pad()
-                    || matches!(
-                        op,
-                        Opcode::Invoke | Opcode::Resume | Opcode::CatchRet | Opcode::CleanupRet
-                    ) =>
-                {
-                    return Err(WasmError::Unsupported(format!(
-                        "{}: exception-handling opcode `{op}` is not supported on wasm32",
                         func.name
                     )));
                 }
@@ -176,18 +194,23 @@ pub fn compile_module_impl(
 
     // 1. Register imported (external) functions first (Wasm function indices 0..num_externs).
     let mut next_func_idx = 0u32;
+    let mut extern_by_name: FxHashMap<&str, (u32, u32)> = FxHashMap::default();
     for (fid_idx, entry) in module.func_index.iter().enumerate() {
         let FuncEntry::Extern(ext_i) = *entry else {
             continue;
         };
         let ext = &module.extern_funcs[ext_i as usize];
-        let ftype = lower_signature(&ext.sig)?;
+        if ext.name == eh::WZ_WASM_THROW_SYM {
+            // Compiler-internal intrinsic lowered directly to `throw $__cpp_exception`.
+            continue;
+        }
+        let ftype = lower_signature(&ext.sig, features)?;
         let type_idx = builder.intern_type(ftype);
         let wasm_idx = next_func_idx;
         next_func_idx += 1;
 
         builder.func_imports.push(WasmFuncImport {
-            module: "env".to_owned(),
+            module: ext.import_module.as_deref().unwrap_or("env").to_owned(),
             name: ext.name.clone(),
             type_idx,
         });
@@ -201,16 +224,49 @@ pub fn compile_module_impl(
 
         func_wasm_idx[fid_idx] = wasm_idx;
         func_sym_idx[fid_idx] = sym_idx;
+        extern_by_name.insert(ext.name.as_str(), (wasm_idx, sym_idx));
     }
 
-    // 2. Register defined functions (Wasm function indices num_externs..).
+    // 1b. Register any synthesized floating-point libcall imports before defined functions.
+    let defined_names: FxHashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    let mut softfloat_helpers: FxHashMap<&'static str, (u32, u32)> = FxHashMap::default();
+    let mut deferred_defined_helpers: FxHashMap<&str, &'static str> = FxHashMap::default();
+    for helper in collect_module_float_helpers(module) {
+        if let Some(&pair) = extern_by_name.get(helper) {
+            softfloat_helpers.insert(helper, pair);
+        } else if defined_names.contains(helper) {
+            deferred_defined_helpers.insert(helper, helper);
+        } else {
+            let spec = float_helper_spec(helper);
+            let type_idx = builder.intern_type(WasmFuncType {
+                params: spec.params,
+                results: spec.results,
+            });
+            let wasm_idx = next_func_idx;
+            next_func_idx += 1;
+            builder.func_imports.push(WasmFuncImport {
+                module: "env".to_owned(),
+                name: helper.to_owned(),
+                type_idx,
+            });
+            let sym_idx = builder.symbols.len() as u32;
+            builder.symbols.push(WasmSymbol::Function {
+                flags: WASM_SYM_UNDEFINED,
+                func_idx: wasm_idx,
+                name: None,
+            });
+            softfloat_helpers.insert(helper, (wasm_idx, sym_idx));
+        }
+    }
+
+    // 2. Register defined functions (Wasm function indices num_imports..).
     let mut def_type_indices = vec![0u32; module.functions.len()];
     for (fid_idx, entry) in module.func_index.iter().enumerate() {
         let FuncEntry::Defined(def_i) = *entry else {
             continue;
         };
         let func = &module.functions[def_i as usize];
-        let ftype = lower_signature(&func.sig)?;
+        let ftype = lower_signature(&func.sig, features)?;
         let type_idx = builder.intern_type(ftype);
         def_type_indices[def_i as usize] = type_idx;
 
@@ -226,6 +282,9 @@ pub fn compile_module_impl(
 
         func_wasm_idx[fid_idx] = wasm_idx;
         func_sym_idx[fid_idx] = sym_idx;
+        if let Some(&static_name) = deferred_defined_helpers.get(func.name.as_str()) {
+            softfloat_helpers.insert(static_name, (wasm_idx, sym_idx));
+        }
     }
 
     // 3. Register function aliases.
@@ -261,6 +320,12 @@ pub fn compile_module_impl(
             name: None,
         });
         Some(sym_idx)
+    } else {
+        None
+    };
+
+    let eh_cpp_tag = if needs_eh_tag {
+        Some(eh::register_cpp_exception_tag(&mut builder))
     } else {
         None
     };
@@ -371,6 +436,8 @@ pub fn compile_module_impl(
         data_sym_idx,
         stack_pointer_sym,
         table_sym,
+        softfloat_helpers,
+        eh_cpp_tag,
     };
 
     // 6. Lower each defined function in `func_index` order (matching Function section order).
@@ -387,17 +454,24 @@ pub fn compile_module_impl(
     Ok(builder.finish())
 }
 
-fn func_needs_stack_frame(func: &Function) -> bool {
+fn func_needs_stack_frame(
+    module: &Module,
+    func: &Function,
+    features: WasmFeatures,
+) -> Result<bool, WasmError> {
+    if func_sret_call_scratch_size(module, func, features)? > 0 {
+        return Ok(true);
+    }
     if func.slots.is_empty() {
-        return false;
+        return Ok(false);
     }
     let has_addr = func.insts.iter().any(|i| i.op == Opcode::AddrOfSlot);
-    has_addr && func.slots.iter().any(|s| s.size > 0)
+    Ok(has_addr && func.slots.iter().any(|s| s.size > 0))
 }
 
 /// Storage binding for an SSA `ValueId`.
 #[derive(Clone, Debug)]
-enum ValLoc {
+pub(super) enum ValLoc {
     /// Void / unused.
     None,
     /// Single Wasm local index.
@@ -412,21 +486,31 @@ enum ValLoc {
 
 /// Per-function lowering context.
 pub(super) struct FuncEmitter<'a> {
-    module: &'a Module,
+    pub(super) module: &'a Module,
     pub(super) func: &'a Function,
     pub(super) env: &'a ModuleEnv,
-    builder: &'a mut WasmObjectBuilder,
+    pub(super) builder: &'a mut WasmObjectBuilder,
     param_count: u32,
     locals: Vec<ValType>,
-    val_locs: Vec<ValLoc>,
+    pub(super) val_locs: Vec<ValLoc>,
     /// Stack frame size (16-byte aligned; 0 for slotless/leaf functions).
-    frame_size: u32,
+    pub(super) frame_size: u32,
     /// Offset of each `SlotId` relative to `$sp`.
     slot_offsets: Vec<u32>,
     /// Local index holding this function's frame base pointer `$sp` (if `frame_size > 0`).
-    sp_local: Option<u32>,
+    pub(super) sp_local: Option<u32>,
+    /// Implicit leading `i32` sret pointer local (`0`) when `!features.multivalue` demotes returns.
+    sret_param_local: Option<u32>,
+    /// Flattened return `ValType`s when demoted via `sret_param_local`.
+    sret_return_types: Vec<ValType>,
+    /// Offset relative to `$sp` for caller-side `sret` call scratch buffer.
+    pub(super) sret_scratch_offset: Option<u32>,
+    /// Trailing `i32` `va_ptr` parameter local for `sig.variadic` functions.
+    pub(super) va_ptr_param_local: Option<u32>,
     /// Local index holding the irreducible dispatcher `$state` (if needed).
     state_local: Option<u32>,
+    /// Per-function Wasm EH lowering state (`try_table`, `exnref` locals, etc.).
+    eh: eh::EhFuncState,
     /// Scratch locals allocated lazily for multi-use lowering sequences (i128, fmin/fmax, etc.).
     pub(super) ops: Vec<WasmOp>,
     label_stack: Vec<CfgLabel>,
@@ -440,7 +524,7 @@ impl<'a> FuncEmitter<'a> {
     }
 
     fn alloc_value_locals(&mut self, ty: TypeId) -> Result<ValLoc, WasmError> {
-        let vts = lower_type(ty)?;
+        let vts = lower_type(ty, self.env.features)?;
         match vts.as_slice() {
             [] => Ok(ValLoc::None),
             [a] => Ok(ValLoc::One(self.alloc_local(*a))),
@@ -514,7 +598,7 @@ impl<'a> FuncEmitter<'a> {
         }
     }
 
-    fn store_result(&mut self, vid: ValueId) -> Result<(), WasmError> {
+    pub(super) fn store_result(&mut self, vid: ValueId) -> Result<(), WasmError> {
         if vid.is_invalid() {
             return Ok(());
         }
@@ -625,7 +709,7 @@ impl<'a> FuncEmitter<'a> {
         }
     }
 
-    fn emit_epilogue_restore_sp(&mut self) {
+    pub(super) fn emit_epilogue_restore_sp(&mut self) {
         if self.frame_size > 0 {
             let sp_sym = self
                 .env
@@ -675,6 +759,7 @@ impl<'a> FuncEmitter<'a> {
         for &(dst, _) in moves.iter().rev() {
             self.store_result(dst)?;
         }
+        self.emit_eh_phi_moves(pred, succ);
         Ok(())
     }
 
@@ -691,83 +776,6 @@ impl<'a> FuncEmitter<'a> {
                 continue;
             }
             self.emit_inst_stmt(&inst)?;
-        }
-        Ok(())
-    }
-
-    fn emit_return_term(&mut self, bb: BlockId) -> Result<(), WasmError> {
-        let last = self.func.blocks[bb.index()].last_inst;
-        let inst = self.func.insts[last.index()];
-        let ops = self.func.inst_raw_operands(&inst);
-        // Push return values onto stack first, then restore $sp (net-0 stack), then return.
-        for &raw in ops {
-            self.emit_val(ValueId::new(raw), 0)?;
-        }
-        self.emit_epilogue_restore_sp();
-        self.ops.push(WasmOp::Return);
-        Ok(())
-    }
-
-    fn emit_tail_call_term(&mut self, bb: BlockId) -> Result<(), WasmError> {
-        let last = self.func.blocks[bb.index()].last_inst;
-        let inst = self.func.insts[last.index()];
-        let cd = self
-            .func
-            .aux_calls
-            .get(inst.aux as usize)
-            .ok_or_else(|| WasmError::InvalidIr("TailCall missing CallData".into()))?
-            .clone();
-        let raw = self.func.inst_raw_operands(&inst);
-
-        match cd.target {
-            CallTarget::Direct(fid) => {
-                for &a in raw {
-                    self.emit_val(ValueId::new(a), 0)?;
-                }
-                if self.env.features.tail_call && self.frame_size == 0 {
-                    self.ops.push(WasmOp::ReturnCall {
-                        func_idx: self.env.func_wasm_idx[fid.index()],
-                        sym_idx: self.env.func_sym_idx[fid.index()],
-                    });
-                } else {
-                    self.ops.push(WasmOp::Call {
-                        func_idx: self.env.func_wasm_idx[fid.index()],
-                        sym_idx: self.env.func_sym_idx[fid.index()],
-                    });
-                    self.emit_epilogue_restore_sp();
-                    self.ops.push(WasmOp::Return);
-                }
-            }
-            CallTarget::Indirect(sig) => {
-                if raw.is_empty() {
-                    return Err(WasmError::InvalidIr("indirect TailCall missing callee".into()));
-                }
-                let callee = ValueId::new(raw[0]);
-                for &a in &raw[1..] {
-                    self.emit_val(ValueId::new(a), 0)?;
-                }
-                self.emit_val(callee, 0)?;
-                let wtype = lower_signature(&sig)?;
-                let type_idx = self.builder.intern_type(wtype);
-                let table_sym = if self.env.features.reference_types {
-                    self.env.table_sym
-                } else {
-                    None
-                };
-                if self.env.features.tail_call && self.frame_size == 0 {
-                    self.ops.push(WasmOp::ReturnCallIndirect {
-                        type_idx,
-                        table_sym_idx: table_sym,
-                    });
-                } else {
-                    self.ops.push(WasmOp::CallIndirect {
-                        type_idx,
-                        table_sym_idx: table_sym,
-                    });
-                    self.emit_epilogue_restore_sp();
-                    self.ops.push(WasmOp::Return);
-                }
-            }
         }
         Ok(())
     }
@@ -830,16 +838,26 @@ impl<'a> FuncEmitter<'a> {
         // Void instructions: Store, Memcpy, Memmove, Memset, Lifetime*, Call, IndirectCall, AtomicStore, Fence.
         let ops = self.func.inst_raw_operands(inst);
         match inst.op {
-            Opcode::LifetimeStart | Opcode::LifetimeEnd | Opcode::Fence | Opcode::Prefetch => {
+            Opcode::LifetimeStart | Opcode::LifetimeEnd | Opcode::Prefetch => Ok(()),
+            Opcode::Fence => {
+                self.emit_fence(inst);
                 Ok(())
             }
-            Opcode::Store | Opcode::AtomicStore => {
+            Opcode::Store => {
                 let ptr = ValueId::new(ops[0]);
                 let val = ValueId::new(ops[1]);
                 let align = ops.get(2).copied().unwrap_or(1).max(1);
                 let val_ty = self.func.values[val.index()].ty;
                 self.emit_store(ptr, val, val_ty, align)
             }
+            Opcode::AtomicStore => {
+                let ptr = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                let align = ops.get(2).copied().unwrap_or(1).max(1);
+                let val_ty = self.func.values[val.index()].ty;
+                self.emit_atomic_store(ptr, val, val_ty, align)
+            }
+            Opcode::VecMaskedStore => self.emit_vec_masked_store(inst),
             Opcode::Memcpy | Opcode::Memmove => {
                 let dst = ValueId::new(ops[0]);
                 let src = ValueId::new(ops[1]);
@@ -855,6 +873,7 @@ impl<'a> FuncEmitter<'a> {
             }
             Opcode::Call => self.emit_call(inst, 0),
             Opcode::IndirectCall => self.emit_indirect_call(inst, 0),
+            Opcode::VaStart => self.emit_va_start(ValueId::new(ops[0])),
             other => Err(WasmError::Unsupported(format!(
                 "{}: void opcode `{other}` is not supported on wasm32",
                 self.func.name
@@ -919,8 +938,14 @@ impl<'a> FuncEmitter<'a> {
                     ));
                 };
                 match res_ty {
+                    TypeId::F16 => self.ops.push(WasmOp::I32Const((bits & 0xFFFF) as i32)),
                     TypeId::F32 => self.ops.push(WasmOp::F32Const(bits as u32)),
                     TypeId::F64 => self.ops.push(WasmOp::F64Const(bits as u64)),
+                    TypeId::F128 => {
+                        self.ops.push(WasmOp::I64Const((bits as u64) as i64));
+                        self.ops
+                            .push(WasmOp::I64Const(((bits >> 64) as u64) as i64));
+                    }
                     _ => {
                         return Err(WasmError::Unsupported(format!(
                             "ConstFloat of type `{res_ty}`"
@@ -929,16 +954,16 @@ impl<'a> FuncEmitter<'a> {
                 }
                 Ok(())
             }
+            Opcode::ConstVec => self.emit_const_vec(inst, res_ty),
             Opcode::ConstZero | Opcode::ConstUndef | Opcode::ConstPoison => {
-                for vt in lower_type(res_ty)? {
+                for vt in lower_type(res_ty, self.env.features)? {
                     match vt {
                         ValType::I32 => self.ops.push(WasmOp::I32Const(0)),
                         ValType::I64 => self.ops.push(WasmOp::I64Const(0)),
                         ValType::F32 => self.ops.push(WasmOp::F32Const(0)),
                         ValType::F64 => self.ops.push(WasmOp::F64Const(0)),
-                        ValType::V128 => {
-                            return Err(WasmError::Unsupported("V128 zero const".into()));
-                        }
+                        ValType::V128 => self.ops.push(WasmOp::Simd(SimdOp::V128Const([0u8; 16]))),
+                        ValType::ExnRef => unreachable!("IR value cannot have ExnRef type"),
                     }
                 }
                 Ok(())
@@ -948,15 +973,15 @@ impl<'a> FuncEmitter<'a> {
                 let src_ty = self.func.values[src.index()].ty;
                 let elem_idx = inst.aux as usize;
                 let (slot_offset, slot_count) = if let Some((a, b)) = src_ty.pair_elements() {
-                    let a_len = lower_type(a)?.len();
-                    let b_len = lower_type(b)?.len();
+                    let a_len = lower_type(a, self.env.features)?.len();
+                    let b_len = lower_type(b, self.env.features)?.len();
                     if elem_idx == 0 {
                         (0, a_len)
                     } else {
                         (a_len, b_len)
                     }
                 } else if let Some((elem, _)) = src_ty.multi_elements() {
-                    let e_len = lower_type(elem)?.len();
+                    let e_len = lower_type(elem, self.env.features)?.len();
                     (elem_idx * e_len, e_len)
                 } else {
                     return Err(WasmError::InvalidIr(format!(
@@ -984,19 +1009,56 @@ impl<'a> FuncEmitter<'a> {
                 Ok(())
             }
 
-            // --- Calls ---
+            // --- Calls & EH pads ---
             Opcode::Call => self.emit_call(inst, depth),
             Opcode::IndirectCall => self.emit_indirect_call(inst, depth),
+            Opcode::LandingPad => self.emit_landing_pad(inst, res_ty),
+            Opcode::CleanupPad => self.emit_cleanup_pad(inst),
+            Opcode::CatchPad => self.emit_catch_pad(inst),
 
             // --- Integer arithmetic ---
-            Opcode::Add => self.emit_int_binop(inst, res_ty, depth),
-            Opcode::Sub => self.emit_int_binop(inst, res_ty, depth),
-            Opcode::Mul => self.emit_int_binop(inst, res_ty, depth),
-            Opcode::Neg => self.emit_neg(ValueId::new(ops[0]), res_ty, depth),
-            Opcode::SDiv => self.emit_div_rem(inst, res_ty, true, false, depth),
-            Opcode::UDiv => self.emit_div_rem(inst, res_ty, false, false, depth),
-            Opcode::SRem => self.emit_div_rem(inst, res_ty, true, true, depth),
-            Opcode::URem => self.emit_div_rem(inst, res_ty, false, true, depth),
+            Opcode::Add | Opcode::Sub | Opcode::Mul => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_int_binop(inst, res_ty, depth)
+                }
+            }
+            Opcode::Neg => {
+                if res_ty.is_vec() {
+                    self.emit_vec_unop(inst, res_ty)
+                } else {
+                    self.emit_neg(ValueId::new(ops[0]), res_ty, depth)
+                }
+            }
+            Opcode::SDiv => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_div_rem(inst, res_ty, true, false, depth)
+                }
+            }
+            Opcode::UDiv => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_div_rem(inst, res_ty, false, false, depth)
+                }
+            }
+            Opcode::SRem => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_div_rem(inst, res_ty, true, true, depth)
+                }
+            }
+            Opcode::URem => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_div_rem(inst, res_ty, false, true, depth)
+                }
+            }
             Opcode::AddOverflow => {
                 self.emit_overflow_op(inst, res_ty, OverflowKind::Add)
             }
@@ -1010,16 +1072,64 @@ impl<'a> FuncEmitter<'a> {
             Opcode::SubBorrow => self.emit_carry_borrow(inst, res_ty, false),
 
             // --- Bitwise & shifts ---
-            Opcode::And | Opcode::Or | Opcode::Xor => self.emit_bitwise_binop(inst, res_ty, depth),
-            Opcode::Not => self.emit_not(ValueId::new(ops[0]), res_ty, depth),
-            Opcode::Shl => self.emit_shift(inst, res_ty, ShiftKind::Shl, depth),
-            Opcode::LShr => self.emit_shift(inst, res_ty, ShiftKind::LShr, depth),
-            Opcode::AShr => self.emit_shift(inst, res_ty, ShiftKind::AShr, depth),
-            Opcode::Rotl => self.emit_rotate(inst, res_ty, true, depth),
-            Opcode::Rotr => self.emit_rotate(inst, res_ty, false, depth),
+            Opcode::And | Opcode::Or | Opcode::Xor => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_bitwise_binop(inst, res_ty, depth)
+                }
+            }
+            Opcode::Not => {
+                if res_ty.is_vec() {
+                    self.emit_vec_unop(inst, res_ty)
+                } else {
+                    self.emit_not(ValueId::new(ops[0]), res_ty, depth)
+                }
+            }
+            Opcode::Shl => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_shift(inst, res_ty, ShiftKind::Shl, depth)
+                }
+            }
+            Opcode::LShr => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_shift(inst, res_ty, ShiftKind::LShr, depth)
+                }
+            }
+            Opcode::AShr => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_shift(inst, res_ty, ShiftKind::AShr, depth)
+                }
+            }
+            Opcode::Rotl => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_rotate(inst, res_ty, true, depth)
+                }
+            }
+            Opcode::Rotr => {
+                if res_ty.is_vec() {
+                    self.emit_vec_binop(inst, res_ty)
+                } else {
+                    self.emit_rotate(inst, res_ty, false, depth)
+                }
+            }
             Opcode::Clz => self.emit_clz(ValueId::new(ops[0]), res_ty, depth),
             Opcode::Ctz => self.emit_ctz(ValueId::new(ops[0]), res_ty, depth),
-            Opcode::Popcnt => self.emit_popcnt(ValueId::new(ops[0]), res_ty, depth),
+            Opcode::Popcnt => {
+                if res_ty.is_vec() {
+                    self.emit_vec_unop(inst, res_ty)
+                } else {
+                    self.emit_popcnt(ValueId::new(ops[0]), res_ty, depth)
+                }
+            }
             Opcode::Bswap => self.emit_bswap(ValueId::new(ops[0]), res_ty),
             Opcode::BitRev => self.emit_bitrev(ValueId::new(ops[0]), res_ty),
 
@@ -1030,13 +1140,19 @@ impl<'a> FuncEmitter<'a> {
                 let a = ValueId::new(ops[0]);
                 let b = ValueId::new(ops[1]);
                 let op_ty = self.func.values[a.index()].ty;
-                self.emit_icmp(pred, op_ty, a, b, depth)
+                if op_ty.is_vec() {
+                    self.emit_vec_icmp(pred, op_ty, a, b)
+                } else {
+                    self.emit_icmp(pred, op_ty, a, b, depth)
+                }
             }
             Opcode::Select => {
                 let cond = ValueId::new(ops[0]);
                 let tval = ValueId::new(ops[1]);
                 let fval = ValueId::new(ops[2]);
-                if res_ty == TypeId::I128 {
+                if res_ty.is_vec() {
+                    self.emit_vec_scalar_select(cond, tval, fval, res_ty, depth)
+                } else if matches!(res_ty, TypeId::I128 | TypeId::F128) {
                     let (tlo, thi) = self.emit_val_lo_hi(tval)?;
                     let (flo, fhi) = self.emit_val_lo_hi(fval)?;
                     let cl = self.alloc_local(ValType::I32);
@@ -1050,28 +1166,41 @@ impl<'a> FuncEmitter<'a> {
                     self.ops.push(WasmOp::LocalGet(fhi));
                     self.ops.push(WasmOp::LocalGet(cl));
                     self.ops.push(WasmOp::Select);
+                    Ok(())
                 } else {
                     self.emit_val(tval, depth)?;
                     self.emit_val(fval, depth)?;
                     self.emit_int_unsigned(cond, TypeId::I1, depth)?;
                     self.ops.push(WasmOp::Select);
+                    Ok(())
                 }
-                Ok(())
             }
             Opcode::Trunc => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
-                self.emit_trunc(src, src_ty, res_ty, depth)
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    self.emit_vec_cast(Opcode::Trunc, src, src_ty, res_ty)
+                } else {
+                    self.emit_trunc(src, src_ty, res_ty, depth)
+                }
             }
             Opcode::ZExt => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
-                self.emit_zext(src, src_ty, res_ty, depth)
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    self.emit_vec_cast(Opcode::ZExt, src, src_ty, res_ty)
+                } else {
+                    self.emit_zext(src, src_ty, res_ty, depth)
+                }
             }
             Opcode::SExt => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
-                self.emit_sext(src, src_ty, res_ty, depth)
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    self.emit_vec_cast(Opcode::SExt, src, src_ty, res_ty)
+                } else {
+                    self.emit_sext(src, src_ty, res_ty, depth)
+                }
             }
             Opcode::PtrToInt => {
                 let src = ValueId::new(ops[0]);
@@ -1120,10 +1249,17 @@ impl<'a> FuncEmitter<'a> {
             Opcode::Bitcast => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    return self.emit_vec_bitcast(src, src_ty, res_ty, depth);
+                }
                 self.emit_val(src, depth)?;
                 match (src_ty, res_ty) {
                     (a, b) if a == b => {}
                     (TypeId::I32 | TypeId::PTR, TypeId::I32 | TypeId::PTR) => {}
+                    (TypeId::I16, TypeId::F16) | (TypeId::F16, TypeId::I16) => {
+                        self.mask_subword_i32(TypeId::I16);
+                    }
+                    (TypeId::I128, TypeId::F128) | (TypeId::F128, TypeId::I128) => {}
                     (TypeId::I32, TypeId::F32) => self.ops.push(WasmOp::F32ReinterpretI32),
                     (TypeId::F32, TypeId::I32) => self.ops.push(WasmOp::I32ReinterpretF32),
                     (TypeId::I64, TypeId::F64) => self.ops.push(WasmOp::F64ReinterpretI64),
@@ -1139,8 +1275,17 @@ impl<'a> FuncEmitter<'a> {
 
             // --- Floating-point ---
             Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FCopySign => {
+                if res_ty.is_vec() {
+                    return self.emit_vec_binop(inst, res_ty);
+                }
                 let a = ValueId::new(ops[0]);
                 let b = ValueId::new(ops[1]);
+                if res_ty == TypeId::F16 {
+                    return self.emit_f16_binop(inst.op, a, b, depth);
+                }
+                if res_ty == TypeId::F128 {
+                    return self.emit_f128_binop(inst.op, a, b);
+                }
                 self.emit_val(a, depth)?;
                 self.emit_val(b, depth)?;
                 let op = match (res_ty, inst.op) {
@@ -1164,7 +1309,13 @@ impl<'a> FuncEmitter<'a> {
                 self.ops.push(op);
                 Ok(())
             }
+            Opcode::FRem if res_ty == TypeId::F128 => {
+                self.emit_f128_binop(Opcode::FRem, ValueId::new(ops[0]), ValueId::new(ops[1]))
+            }
             Opcode::FMin | Opcode::FMax => {
+                if res_ty.is_vec() {
+                    return self.emit_vec_binop(inst, res_ty);
+                }
                 let a = ValueId::new(ops[0]);
                 let b = ValueId::new(ops[1]);
                 self.emit_fmin_fmax(a, b, res_ty, inst.op == Opcode::FMax)
@@ -1175,7 +1326,16 @@ impl<'a> FuncEmitter<'a> {
             | Opcode::FCeil
             | Opcode::FFloor
             | Opcode::FTrunc => {
+                if res_ty.is_vec() {
+                    return self.emit_vec_unop(inst, res_ty);
+                }
                 let a = ValueId::new(ops[0]);
+                if res_ty == TypeId::F16 {
+                    return self.emit_f16_unop(inst.op, a, depth);
+                }
+                if res_ty == TypeId::F128 {
+                    return self.emit_f128_unop(inst.op, a);
+                }
                 self.emit_val(a, depth)?;
                 let op = match (res_ty, inst.op) {
                     (TypeId::F32, Opcode::FNeg) => WasmOp::F32Neg,
@@ -1200,21 +1360,76 @@ impl<'a> FuncEmitter<'a> {
                 self.ops.push(op);
                 Ok(())
             }
-            Opcode::FRound => self.emit_fround(ValueId::new(ops[0]), res_ty),
+            Opcode::FRound => {
+                if res_ty.is_vec() {
+                    self.emit_vec_unop(inst, res_ty)
+                } else {
+                    self.emit_fround(ValueId::new(ops[0]), res_ty)
+                }
+            }
+            Opcode::Fma => {
+                if res_ty.is_vec() {
+                    self.emit_vec_fma(inst, res_ty)
+                } else if res_ty == TypeId::F16 {
+                    self.emit_f16_fma(
+                        ValueId::new(ops[0]),
+                        ValueId::new(ops[1]),
+                        ValueId::new(ops[2]),
+                        depth,
+                    )
+                } else if res_ty == TypeId::F128 {
+                    self.emit_f128_fma(
+                        ValueId::new(ops[0]),
+                        ValueId::new(ops[1]),
+                        ValueId::new(ops[2]),
+                    )
+                } else {
+                    self.emit_val(ValueId::new(ops[0]), depth)?;
+                    self.emit_val(ValueId::new(ops[1]), depth)?;
+                    self.ops.push(if res_ty == TypeId::F64 {
+                        WasmOp::F64Mul
+                    } else {
+                        WasmOp::F32Mul
+                    });
+                    self.emit_val(ValueId::new(ops[2]), depth)?;
+                    self.ops.push(if res_ty == TypeId::F64 {
+                        WasmOp::F64Add
+                    } else {
+                        WasmOp::F32Add
+                    });
+                    Ok(())
+                }
+            }
             Opcode::FCmp => {
                 let pred = FCmpPred::from_u16(inst.aux)
                     .ok_or_else(|| WasmError::InvalidIr("invalid FCmpPred".into()))?;
                 let a = ValueId::new(ops[0]);
                 let b = ValueId::new(ops[1]);
                 let op_ty = self.func.values[a.index()].ty;
-                self.emit_fcmp(pred, op_ty, a, b)
+                if op_ty.is_vec() {
+                    self.emit_vec_fcmp(pred, op_ty, a, b)
+                } else {
+                    self.emit_fcmp(pred, op_ty, a, b)
+                }
             }
             Opcode::FPTrunc => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
-                if src_ty == TypeId::F64 && res_ty == TypeId::F32 {
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    self.emit_vec_cast(Opcode::FPTrunc, src, src_ty, res_ty)
+                } else if src_ty == TypeId::F128 {
+                    self.emit_fptrunc_from_f128(src, res_ty)
+                } else if src_ty == TypeId::F64 && res_ty == TypeId::F32 {
                     self.emit_val(src, depth)?;
                     self.ops.push(WasmOp::F32DemoteF64);
+                    Ok(())
+                } else if src_ty == TypeId::F32 && res_ty == TypeId::F16 {
+                    self.emit_val(src, depth)?;
+                    self.emit_f32_to_f16();
+                    Ok(())
+                } else if src_ty == TypeId::F64 && res_ty == TypeId::F16 {
+                    self.emit_val(src, depth)?;
+                    self.emit_f64_to_f16();
                     Ok(())
                 } else {
                     Err(WasmError::Unsupported(format!(
@@ -1225,8 +1440,21 @@ impl<'a> FuncEmitter<'a> {
             Opcode::FPExt => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
-                if src_ty == TypeId::F32 && res_ty == TypeId::F64 {
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    self.emit_vec_cast(Opcode::FPExt, src, src_ty, res_ty)
+                } else if res_ty == TypeId::F128 {
+                    self.emit_fpext_to_f128(src, src_ty, depth)
+                } else if src_ty == TypeId::F32 && res_ty == TypeId::F64 {
                     self.emit_val(src, depth)?;
+                    self.ops.push(WasmOp::F64PromoteF32);
+                    Ok(())
+                } else if src_ty == TypeId::F16 && res_ty == TypeId::F32 {
+                    self.emit_val(src, depth)?;
+                    self.emit_f16_to_f32();
+                    Ok(())
+                } else if src_ty == TypeId::F16 && res_ty == TypeId::F64 {
+                    self.emit_val(src, depth)?;
+                    self.emit_f16_to_f32();
                     self.ops.push(WasmOp::F64PromoteF32);
                     Ok(())
                 } else {
@@ -1238,15 +1466,23 @@ impl<'a> FuncEmitter<'a> {
             Opcode::SIToFP | Opcode::UIToFP => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
-                let signed = inst.op == Opcode::SIToFP;
-                self.emit_int_to_fp(src, src_ty, res_ty, signed, depth)
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    self.emit_vec_cast(inst.op, src, src_ty, res_ty)
+                } else {
+                    let signed = inst.op == Opcode::SIToFP;
+                    self.emit_int_to_fp(src, src_ty, res_ty, signed, depth)
+                }
             }
             Opcode::FPToSI | Opcode::FPToUI | Opcode::FPToSISat | Opcode::FPToUISat => {
                 let src = ValueId::new(ops[0]);
                 let src_ty = self.func.values[src.index()].ty;
-                let signed = matches!(inst.op, Opcode::FPToSI | Opcode::FPToSISat);
-                let sat = matches!(inst.op, Opcode::FPToSISat | Opcode::FPToUISat);
-                self.emit_fp_to_int(src, src_ty, res_ty, signed, sat, depth)
+                if src_ty.is_vec() || res_ty.is_vec() {
+                    self.emit_vec_cast(inst.op, src, src_ty, res_ty)
+                } else {
+                    let signed = matches!(inst.op, Opcode::FPToSI | Opcode::FPToSISat);
+                    let sat = matches!(inst.op, Opcode::FPToSISat | Opcode::FPToUISat);
+                    self.emit_fp_to_int(src, src_ty, res_ty, signed, sat, depth)
+                }
             }
 
             // --- Memory & Addressing ---
@@ -1304,13 +1540,57 @@ impl<'a> FuncEmitter<'a> {
                 self.ops.push(WasmOp::I32Add);
                 Ok(())
             }
-            Opcode::Load | Opcode::AtomicLoad => {
+            Opcode::Load => {
                 let ptr = ValueId::new(ops[0]);
                 let align = ops.get(1).copied().unwrap_or(1).max(1);
                 self.emit_load(ptr, res_ty, align, depth)
             }
-            Opcode::AtomicRmw => self.emit_atomic_rmw(inst, res_ty),
-            Opcode::AtomicCmpXchg => self.emit_atomic_cmpxchg(inst, res_ty),
+            Opcode::AtomicLoad => {
+                let ptr = ValueId::new(ops[0]);
+                let align = ops.get(1).copied().unwrap_or(1).max(1);
+                self.emit_atomic_load(ptr, res_ty, align, depth)
+            }
+            Opcode::AtomicRmw => {
+                if self.env.features.atomics {
+                    self.emit_atomic_rmw_threaded(inst, res_ty)
+                } else {
+                    self.emit_atomic_rmw(inst, res_ty)
+                }
+            }
+            Opcode::AtomicCmpXchg => {
+                if self.env.features.atomics {
+                    self.emit_atomic_cmpxchg_threaded(inst, res_ty)
+                } else {
+                    self.emit_atomic_cmpxchg(inst, res_ty)
+                }
+            }
+            Opcode::MemSize => self.emit_mem_size(inst),
+            Opcode::MemGrow => self.emit_mem_grow(inst, depth),
+            Opcode::AtomicWait => self.emit_atomic_wait(inst, depth),
+            Opcode::AtomicNotify => self.emit_atomic_notify(inst, depth),
+
+            // --- SIMD128 & Relaxed SIMD ---
+            Opcode::WasmSimd => self.emit_wasm_simd(inst, res_ty),
+            Opcode::VecSplat => self.emit_vec_splat(inst, res_ty, depth),
+            Opcode::VecExtractLane => self.emit_vec_extract_lane(inst),
+            Opcode::VecInsertLane => self.emit_vec_insert_lane(inst, res_ty),
+            Opcode::VecShuffle => self.emit_vec_shuffle(inst, res_ty),
+            Opcode::VecSwizzle => self.emit_vec_swizzle(inst, res_ty),
+            Opcode::VecSelect => self.emit_vec_select(inst, res_ty),
+            Opcode::VecMovemask => self.emit_vec_movemask(inst, res_ty),
+            Opcode::VecPopcnt => self.emit_vec_unop(inst, res_ty),
+            Opcode::VecAddSatS | Opcode::VecAddSatU | Opcode::VecSubSatS | Opcode::VecSubSatU => {
+                self.emit_vec_binop(inst, res_ty)
+            }
+            Opcode::VecReduceAdd
+            | Opcode::VecReduceMin
+            | Opcode::VecReduceMax
+            | Opcode::VecReduceUMin
+            | Opcode::VecReduceUMax
+            | Opcode::VecReduceAnd
+            | Opcode::VecReduceOr
+            | Opcode::VecReduceXor => self.emit_vec_reduce(inst, res_ty),
+            Opcode::VecMaskedLoad => self.emit_vec_masked_load(inst, res_ty),
 
             other => Err(WasmError::Unsupported(format!(
                 "{}: opcode `{other}` is not supported on wasm32",
@@ -1318,71 +1598,6 @@ impl<'a> FuncEmitter<'a> {
             ))),
         }
     }
-
-    fn emit_call(&mut self, inst: &Inst, depth: usize) -> Result<(), WasmError> {
-        let cd = self
-            .func
-            .aux_calls
-            .get(inst.aux as usize)
-            .ok_or_else(|| WasmError::InvalidIr("Call missing CallData".into()))?
-            .clone();
-        let CallTarget::Direct(fid) = cd.target else {
-            return Err(WasmError::InvalidIr("Call with indirect target".into()));
-        };
-        let raw = self.func.inst_raw_operands(inst);
-        for &a in raw {
-            self.emit_val(ValueId::new(a), depth)?;
-        }
-        let f_idx = fid.index();
-        if f_idx >= self.env.func_wasm_idx.len() {
-            return Err(WasmError::InvalidIr(format!(
-                "Call FuncId({f_idx}) out of bounds"
-            )));
-        }
-        self.ops.push(WasmOp::Call {
-            func_idx: self.env.func_wasm_idx[f_idx],
-            sym_idx: self.env.func_sym_idx[f_idx],
-        });
-        Ok(())
-    }
-
-    fn emit_indirect_call(&mut self, inst: &Inst, depth: usize) -> Result<(), WasmError> {
-        let cd = self
-            .func
-            .aux_calls
-            .get(inst.aux as usize)
-            .ok_or_else(|| WasmError::InvalidIr("IndirectCall missing CallData".into()))?
-            .clone();
-        let CallTarget::Indirect(sig) = cd.target else {
-            return Err(WasmError::InvalidIr(
-                "IndirectCall with direct target".into(),
-            ));
-        };
-        let raw = self.func.inst_raw_operands(inst);
-        if raw.is_empty() {
-            return Err(WasmError::InvalidIr(
-                "IndirectCall missing callee pointer".into(),
-            ));
-        }
-        let callee = ValueId::new(raw[0]);
-        for &a in &raw[1..] {
-            self.emit_val(ValueId::new(a), depth)?;
-        }
-        self.emit_val(callee, depth)?;
-        let wtype = lower_signature(&sig)?;
-        let type_idx = self.builder.intern_type(wtype);
-        let table_sym = if self.env.features.reference_types {
-            self.env.table_sym
-        } else {
-            None
-        };
-        self.ops.push(WasmOp::CallIndirect {
-            type_idx,
-            table_sym_idx: table_sym,
-        });
-        Ok(())
-    }
-
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -1406,12 +1621,15 @@ fn lower_function(
     env: &ModuleEnv,
     builder: &mut WasmObjectBuilder,
 ) -> Result<EncodedFunction, WasmError> {
-    let structured = structurize_function(func, env.opt_level)?;
+    let structured =
+        structurize_function_with_eh(func, env.opt_level, env.features.exception_handling)?;
 
     // Compute 16-byte-aligned shadow stack frame layout (omitted completely for slotless funcs).
     let mut slot_offsets = vec![0u32; func.slots.len()];
     let mut frame_size = 0u32;
-    if func_needs_stack_frame(func) {
+    let sret_scratch_size = func_sret_call_scratch_size(module, func, env.features)?;
+    let mut sret_scratch_offset = None;
+    if func_needs_stack_frame(module, func, env.features)? {
         for (i, slot) in func.slots.iter().enumerate() {
             let align = slot.align.max(1);
             frame_size = (frame_size + align - 1) & !(align - 1);
@@ -1421,14 +1639,28 @@ fn lower_function(
                 .ok_or_else(|| WasmError::InvalidIr(format!("{}: stack frame overflow", func.name)))?;
         }
         frame_size = (frame_size + 15) & !15;
+        if sret_scratch_size > 0 {
+            sret_scratch_offset = Some(frame_size);
+            frame_size = frame_size
+                .checked_add(sret_scratch_size)
+                .ok_or_else(|| WasmError::InvalidIr(format!("{}: stack frame overflow", func.name)))?;
+        }
     }
 
-    // Bind function parameters to Wasm locals 0..param_count.
+    // Check whether `-multivalue` or `f128` return demotes returns to a leading `sret` param.
+    let raw_rets = raw_return_types(&func.sig, env.features)?;
+    let (sret_param_local, sret_return_types, mut next_param_local) =
+        if sig_uses_implicit_sret(&func.sig, &raw_rets, env.features) {
+            (Some(0u32), raw_rets, 1u32)
+        } else {
+            (None, Vec::new(), 0u32)
+        };
+
+    // Bind function parameters to Wasm locals (starting at 1 if sret demoted, else 0).
     let mut val_locs = vec![ValLoc::None; func.values.len()];
-    let mut next_param_local = 0u32;
     for &pvid in &func.params {
         let pty = func.values[pvid.index()].ty;
-        let vts = lower_type(pty)?;
+        let vts = lower_type(pty, env.features)?;
         val_locs[pvid.index()] = match vts.as_slice() {
             [] => ValLoc::None,
             [_] => {
@@ -1453,6 +1685,14 @@ fn lower_function(
         };
     }
 
+    let va_ptr_param_local = if func.sig.variadic {
+        let l = next_param_local;
+        next_param_local += 1;
+        Some(l)
+    } else {
+        None
+    };
+
     let param_count = next_param_local;
 
     let mut fe = FuncEmitter {
@@ -1466,7 +1706,12 @@ fn lower_function(
         frame_size,
         slot_offsets,
         sp_local: None,
+        sret_param_local,
+        sret_return_types,
+        sret_scratch_offset,
+        va_ptr_param_local,
         state_local: None,
+        eh: eh::EhFuncState::default(),
         ops: Vec::with_capacity(structured.ops.len() * 4),
         label_stack: Vec::with_capacity(structured.max_label_depth + 4),
     };
@@ -1477,6 +1722,7 @@ fn lower_function(
     if structured.needs_state_local {
         fe.state_local = Some(fe.alloc_local(ValType::I32));
     }
+    fe.init_eh_state();
 
     // Single-use expression stackification (enabled for -O1/-O2/-O3/-Os/-Oz, off at -O0).
     let inlineable = if env.opt_level != OptLevel::None {
@@ -1497,8 +1743,9 @@ fn lower_function(
         }
     }
 
-    // Emit shadow-stack prologue (if frame_size > 0).
+    // Emit shadow-stack prologue (if frame_size > 0) and EH SP snapshot (if frameless catcher).
     fe.emit_prologue();
+    fe.emit_eh_prologue_save_sp();
 
     // Linearly lower every structured CFG op, maintaining `fe.label_stack`.
     for cfg_op in &structured.ops {
@@ -1613,6 +1860,13 @@ fn lower_function(
             CfgOp::Return(bb) => fe.emit_return_term(*bb)?,
             CfgOp::TailCall(bb) => fe.emit_tail_call_term(*bb)?,
             CfgOp::Trap(_) | CfgOp::Unreachable => fe.ops.push(WasmOp::Unreachable),
+            CfgOp::InvokeCheck { label, bb } => {
+                fe.emit_invoke_check(*bb)?;
+                fe.label_stack.push(*label);
+            }
+            CfgOp::Resume(bb) => fe.emit_resume_term(*bb)?,
+            CfgOp::CleanupRetUnwind(bb) => fe.emit_cleanup_ret_unwind(*bb)?,
+            CfgOp::CatchSwitchRethrow(bb) => fe.emit_catch_switch_rethrow(*bb)?,
         }
     }
 
@@ -1621,7 +1875,7 @@ fn lower_function(
     // Ensure Wasm function body validation succeeds if control could syntactically
     // reach the closing `end` of a non-void function (e.g. after a block/if whose arms
     // all returned/branched).
-    let has_results = !func.sig.returns.is_empty();
+    let has_results = fe.sret_param_local.is_none() && !func.sig.returns.is_empty();
     let ends_unconditional = matches!(
         fe.ops.last(),
         Some(
@@ -1631,6 +1885,7 @@ fn lower_function(
                 | WasmOp::ReturnCallIndirect { .. }
                 | WasmOp::Br(_)
                 | WasmOp::BrTable { .. }
+                | WasmOp::Eh(EhOp::Throw { .. } | EhOp::ThrowRef)
         )
     );
     if has_results && !ends_unconditional {

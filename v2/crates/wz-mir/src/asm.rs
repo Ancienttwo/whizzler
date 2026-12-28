@@ -17,8 +17,8 @@ use rustc_span::Span;
 use rustc_target::asm::InlineAsmRegOrRegClass;
 
 use wz_ir::{
-    AsmData, AsmOperandKind, AsmOptions, DataReloc, DataRelocKind, DataSection, GlobalRef,
-    InstFlags, Linkage, Opcode, TypeId, Visibility,
+    AsmData, AsmOperandKind, AsmOptions, BlockId, DataReloc, DataRelocKind, DataSection, GlobalRef,
+    InstFlags, Linkage, Opcode, TypeId, ValueFlags, Visibility,
 };
 use wz_target::{Arch, Os};
 
@@ -49,7 +49,10 @@ fn scalar_const_to_i128(scalar: Scalar, ty: Ty<'_>) -> i128 {
     }
 }
 
-fn render_template(template: &[InlineAsmTemplatePiece]) -> String {
+fn render_template_mapped(
+    template: &[InlineAsmTemplatePiece],
+    index_map: &[Option<usize>],
+) -> String {
     let mut out = String::new();
     for piece in template {
         match piece {
@@ -59,10 +62,15 @@ fn render_template(template: &[InlineAsmTemplatePiece]) -> String {
                 modifier,
                 span: _,
             } => {
+                let mapped = index_map
+                    .get(*operand_idx)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(*operand_idx);
                 if let Some(m) = modifier {
-                    let _ = write!(out, "${{{operand_idx}:{m}}}");
+                    let _ = write!(out, "${{{mapped}:{m}}}");
                 } else {
-                    let _ = write!(out, "${{{operand_idx}}}");
+                    let _ = write!(out, "${{{mapped}}}");
                 }
             }
         }
@@ -205,11 +213,12 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         _catch_funclet: Option<(WzBasicBlock, Option<&WzFunclet>)>,
     ) {
         let diag_span = line_spans.first().copied().unwrap_or(self.cur_span);
-        let template_str = render_template(template);
-        let asm_opts = lower_asm_options(options);
+        let mut asm_opts = lower_asm_options(options);
 
         let mut ir_operands = Vec::with_capacity(operands.len());
+        let mut operand_index_map: Vec<Option<usize>> = Vec::with_capacity(operands.len());
         let mut clobbers = Vec::new();
+        let mut label_targets: Vec<BlockId> = Vec::new();
         let mut out_places: Vec<(
             Option<rustc_codegen_ssa::mir::place::PlaceRef<'tcx, WzValue>>,
             TypeId,
@@ -233,6 +242,7 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         OperandValue::Pair(a, _) => self.ensure_scalar(a, ir_ty),
                         OperandValue::ZeroSized => self.hoist_const_int(ir_ty, 0),
                     };
+                    operand_index_map.push(Some(ir_operands.len()));
                     ir_operands.push(AsmOperandKind::In {
                         constraint,
                         value: val,
@@ -245,6 +255,7 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                             WzType::Ir(t) if t.is_memory_type() => t,
                             _ => TypeId::I64,
                         };
+                        operand_index_map.push(Some(ir_operands.len()));
                         if *late {
                             ir_operands.push(AsmOperandKind::LateOut {
                                 constraint,
@@ -258,11 +269,13 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         }
                         out_places.push((Some(*p), ir_ty));
                     } else if matches!(reg, InlineAsmRegOrRegClass::Reg(_)) {
+                        operand_index_map.push(None);
                         clobbers.push(constraint);
                     } else {
                         // Discarded register-class output (`out(reg) _`): keep both template
                         // operand indices and result extraction indices synchronized.
                         let ir_ty = TypeId::I64;
+                        operand_index_map.push(Some(ir_operands.len()));
                         if *late {
                             ir_operands.push(AsmOperandKind::LateOut {
                                 constraint,
@@ -297,6 +310,7 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         OperandValue::Pair(a, _) => self.ensure_scalar(a, ir_ty),
                         OperandValue::ZeroSized => self.hoist_const_int(ir_ty, 0),
                     };
+                    operand_index_map.push(Some(ir_operands.len()));
                     if *late {
                         ir_operands.push(AsmOperandKind::InLateOut {
                             constraint,
@@ -314,17 +328,22 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     // so output extraction indices stay 1-to-1 with `AsmData::operands`.
                     out_places.push((*out_place, ir_ty));
                 }
-                InlineAsmOperandRef::Const { value, ty } => match value {
-                    Scalar::Ptr(ptr, _) => {
-                        let (prov, _offset) = ptr.prov_and_relative_offset();
-                        let gref = self.cx().resolve_alloc_id(prov.alloc_id());
-                        ir_operands.push(AsmOperandKind::Sym(gref));
+                InlineAsmOperandRef::Const { value, ty } => {
+                    operand_index_map.push(Some(ir_operands.len()));
+                    match value {
+                        Scalar::Ptr(ptr, _) => {
+                            let (prov, _offset) = ptr.prov_and_relative_offset();
+                            let gref = self.cx().resolve_alloc_id(prov.alloc_id());
+                            ir_operands.push(AsmOperandKind::Sym(gref));
+                        }
+                        Scalar::Int(_) => {
+                            ir_operands
+                                .push(AsmOperandKind::Const(scalar_const_to_i128(*value, *ty)));
+                        }
                     }
-                    Scalar::Int(_) => {
-                        ir_operands.push(AsmOperandKind::Const(scalar_const_to_i128(*value, *ty)));
-                    }
-                },
+                }
                 InlineAsmOperandRef::SymThreadLocalStatic { def_id } => {
+                    operand_index_map.push(Some(ir_operands.len()));
                     let static_val = self.get_static(*def_id);
                     if let Some(gref) = self.cx().try_global_ref_of(static_val) {
                         ir_operands.push(AsmOperandKind::Sym(gref));
@@ -337,20 +356,161 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         ir_operands.push(AsmOperandKind::Sym(GlobalRef::Data(data_id)));
                     }
                 }
-                InlineAsmOperandRef::Label { .. } => {
-                    self.tcx().dcx().span_fatal(
-                        diag_span,
-                        "wz-mir: inline `asm!` `label` operands (asm_goto) are not yet supported in wz-ir",
-                    );
+                InlineAsmOperandRef::Label { label } => {
+                    let label_idx = u16::try_from(label_targets.len()).unwrap_or_else(|_| {
+                        self.tcx().dcx().span_fatal(
+                            diag_span,
+                            "wz-mir: inline `asm!` exceeds u16::MAX label operands",
+                        )
+                    });
+                    label_targets.push(label.block);
+                    operand_index_map.push(Some(ir_operands.len()));
+                    ir_operands.push(AsmOperandKind::Label(label_idx));
                 }
             }
         }
 
-        if self.try_lower_rodata_table_asm(&template_str, &ir_operands, &clobbers, &out_places) {
+        let template_str = render_template_mapped(template, &operand_index_map);
+
+        if label_targets.is_empty()
+            && self.try_lower_rodata_table_asm(&template_str, &ir_operands, &clobbers, &out_places)
+        {
             if options.contains(InlineAsmOptions::NORETURN) {
                 self.unreachable();
             } else if let Some(target) = dest {
                 self.br(target);
+            }
+            return;
+        }
+
+        let res_ty = match out_places.as_slice() {
+            [] => TypeId::VOID,
+            [(_, t)] => *t,
+            [(_, a), (_, b)] => TypeId::pair(*a, *b).unwrap_or(TypeId::TOKEN),
+            _ => TypeId::TOKEN,
+        };
+
+        // `asm_goto` / `asm_goto_with_outputs` -> `Opcode::InlineAsmBr` terminator!
+        if !label_targets.is_empty() {
+            let is_noreturn = options.contains(InlineAsmOptions::NORETURN) || dest.is_none();
+            if is_noreturn {
+                asm_opts.noreturn = true;
+            }
+            let asm_data = AsmData {
+                template: template_str,
+                operands: ir_operands,
+                clobbers,
+                options: asm_opts,
+            };
+
+            let has_stored_outputs = out_places.iter().any(|(p, _)| p.is_some());
+            let mut edge_trampolines: Vec<(BlockId, BlockId)> = Vec::new();
+            let fallthrough_bb = if is_noreturn {
+                BlockId::INVALID
+            } else {
+                let real_ft = dest.expect("non-noreturn asm_goto must have fallthrough block").block;
+                if has_stored_outputs {
+                    let tramp = self.cx.state.borrow_mut().append_block(self.func);
+                    edge_trampolines.push((tramp, real_ft));
+                    tramp
+                } else {
+                    real_ft
+                }
+            };
+
+            let mut eff_labels: Vec<BlockId> = Vec::with_capacity(label_targets.len());
+            for real_lbl in label_targets {
+                if has_stored_outputs {
+                    let tramp = self.cx.state.borrow_mut().append_block(self.func);
+                    edge_trampolines.push((tramp, real_lbl));
+                    eff_labels.push(tramp);
+                } else {
+                    eff_labels.push(real_lbl);
+                }
+            }
+
+            let mut words = Vec::with_capacity(1 + eff_labels.len());
+            words.push(fallthrough_bb.raw());
+            words.extend(eff_labels.iter().map(|b| b.raw()));
+
+            let aux = {
+                let mut st = self.cx.state.borrow_mut();
+                let func = st
+                    .module
+                    .defined_func_mut(self.func)
+                    .expect("inline_asm_br in defined function");
+                let idx = u16::try_from(func.aux_asm.len()).unwrap_or_else(|_| {
+                    self.tcx().dcx().span_fatal(
+                        diag_span,
+                        "wz-mir: function exceeded u16::MAX inline asm entries",
+                    )
+                });
+                func.aux_asm.push(asm_data);
+                idx
+            };
+
+            let result_val = if res_ty.is_void() {
+                self.emit_void(Opcode::InlineAsmBr, InstFlags::NONE, &words, aux);
+                None
+            } else {
+                Some(
+                    self.emit_val(
+                        Opcode::InlineAsmBr,
+                        InstFlags::NONE,
+                        res_ty,
+                        ValueFlags::NONE,
+                        &words,
+                        aux,
+                    )
+                    .1,
+                )
+            };
+
+            if has_stored_outputs {
+                let saved_block = self.block;
+                for (tramp_bb, real_target_bb) in edge_trampolines {
+                    self.block = tramp_bb;
+                    match out_places.as_slice() {
+                        [] => {}
+                        [(place, t)] => {
+                            if let (Some(p), Some(v)) = (place, result_val) {
+                                let ssa_v = self.ssa(v, *t);
+                                OperandValue::Immediate(ssa_v).store(self, *p);
+                            }
+                        }
+                        many => {
+                            if let Some(v) = result_val {
+                                for (idx, (place, t)) in many.iter().enumerate() {
+                                    let out_idx = u16::try_from(idx).unwrap_or_else(|_| {
+                                        self.tcx().dcx().span_fatal(
+                                            diag_span,
+                                            format!(
+                                                "wz-mir: inline `asm!` with {} output operands exceeds u16::MAX",
+                                                many.len()
+                                            ),
+                                        )
+                                    });
+                                    let extracted = self.emit_inst(
+                                        Opcode::ExtractResult,
+                                        *t,
+                                        &[v.raw()],
+                                        out_idx,
+                                        InstFlags::NONE,
+                                    );
+                                    if let Some(p) = place {
+                                        let ssa_v = self.ssa(extracted, *t);
+                                        OperandValue::Immediate(ssa_v).store(self, *p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.br(WzBasicBlock {
+                        func: self.func,
+                        block: real_target_bb,
+                    });
+                }
+                self.block = saved_block;
             }
             return;
         }
@@ -360,13 +520,6 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             operands: ir_operands,
             clobbers,
             options: asm_opts,
-        };
-
-        let res_ty = match out_places.as_slice() {
-            [] => TypeId::VOID,
-            [(_, t)] => *t,
-            [(_, a), (_, b)] => TypeId::pair(*a, *b).unwrap_or(TypeId::TOKEN),
-            _ => TypeId::TOKEN,
         };
 
         let result_val = self.emit_inline_asm(res_ty, asm_data);
@@ -921,7 +1074,8 @@ fn parse_rodata_table_asm(
             AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) => {}
             AsmOperandKind::In { .. }
             | AsmOperandKind::InOut { .. }
-            | AsmOperandKind::InLateOut { .. } => return None,
+            | AsmOperandKind::InLateOut { .. }
+            | AsmOperandKind::Label(_) => return None,
         }
     }
     let out_op_idx = out_op_idx?;

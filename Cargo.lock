@@ -493,10 +493,21 @@ version = "2.0.0"
 dependencies = [
  "object",
  "rustc-hash",
+ "wz-asm",
  "wz-ir",
  "wz-obj",
  "wz-patcher",
  "wz-regalloc",
+ "wz-target",
+]
+
+[[package]]
+name = "wz-asm"
+version = "2.0.0"
+dependencies = [
+ "object",
+ "rustc-hash",
+ "wz-obj",
  "wz-target",
 ]
 
@@ -509,6 +520,7 @@ dependencies = [
  "rustc-hash",
  "serde_json",
  "wz-arm64",
+ "wz-asm",
  "wz-ir",
  "wz-obj",
  "wz-opt",
@@ -595,6 +607,7 @@ version = "2.0.0"
 dependencies = [
  "object",
  "rustc-hash",
+ "wz-asm",
  "wz-ir",
  "wz-obj",
  "wz-opt",

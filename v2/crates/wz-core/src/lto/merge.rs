@@ -604,22 +604,32 @@ pub(super) fn merge_lto_modules_inner(
                 FuncEntry::Extern(ei) => &m.extern_funcs[ei as usize].name,
             };
             let target_id = if let Some(&existing) = merged_funcs_by_name.get(name) {
+                if let FuncEntry::Extern(src_ei) = *entry
+                    && let Some(ref src_mod) = m.extern_funcs[src_ei as usize].import_module
+                    && let Some(FuncEntry::Extern(dst_ei)) =
+                        merged.func_index.get(existing.index()).copied()
+                    && merged.extern_funcs[dst_ei as usize].import_module.is_none()
+                {
+                    merged.extern_funcs[dst_ei as usize].import_module = Some(src_mod.clone());
+                }
                 existing
             } else {
-                let (sig, linkage, visibility) = match *entry {
+                let (sig, linkage, visibility, import_module) = match *entry {
                     FuncEntry::Extern(ei) => {
                         let ext = &m.extern_funcs[ei as usize];
-                        (&ext.sig, ext.linkage, ext.visibility)
+                        (&ext.sig, ext.linkage, ext.visibility, ext.import_module.as_deref())
                     }
                     FuncEntry::Defined(fi) => {
                         let df = &m.functions[fi as usize];
-                        (&df.sig, Linkage::External, df.meta.visibility)
+                        (&df.sig, Linkage::External, df.meta.visibility, None)
                     }
                 };
                 let new_id = merged.declare_extern_func(name.clone(), sig.clone());
                 if let FuncEntry::Extern(new_ei) = merged.func_index[new_id.index()] {
                     merged.extern_funcs[new_ei as usize].linkage = linkage;
                     merged.extern_funcs[new_ei as usize].visibility = visibility;
+                    merged.extern_funcs[new_ei as usize].import_module =
+                        import_module.map(str::to_owned);
                 }
                 merged_funcs_by_name.insert(name.clone(), new_id);
                 new_id

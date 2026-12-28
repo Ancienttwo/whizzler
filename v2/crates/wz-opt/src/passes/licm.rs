@@ -1572,7 +1572,7 @@ fn check_field_promotable(
                     }
                     barriers.insert(iid);
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     let safe_asm = func
                         .aux_asm
                         .get(inst.aux as usize)
@@ -2252,7 +2252,7 @@ fn is_hoist_candidate(func: &Function, inst: &Inst) -> bool {
             | Opcode::IndirectCall
             | Opcode::Invoke
             | Opcode::TailCall
-            | Opcode::InlineAsm
+            | Opcode::InlineAsm | Opcode::InlineAsmBr
             | Opcode::LifetimeStart
             | Opcode::LifetimeEnd
             | Opcode::Fence
@@ -2643,7 +2643,7 @@ fn inst_may_invalidate_deref(
             }
             true
         }
-        Opcode::InlineAsm => !func
+        Opcode::InlineAsm | Opcode::InlineAsmBr => !func
             .aux_asm
             .get(inst.aux as usize)
             .is_some_and(|a| !a.options.may_unwind && !a.options.noreturn && (a.options.nomem || a.options.readonly)),
@@ -3107,18 +3107,16 @@ fn load_is_loop_memory_invariant(
                 | Opcode::AtomicRmw
                 | Opcode::AtomicCmpXchg
                 | Opcode::Fence
-                | Opcode::VecMaskedStore => {
-                    return false;
-                }
+                | Opcode::VecMaskedStore => return false,
+                Opcode::SveOp if func.aux_sve.get(other.aux as usize)
+                    .and_then(|s| s.opcode()).is_none_or(|op| op.writes_mem()) => return false,
                 Opcode::LifetimeStart | Opcode::LifetimeEnd => {
-                    let Some(&slot_raw) = func.inst_raw_operands(&other).first() else {
-                        return false;
-                    };
+                    let Some(&slot_raw) = func.inst_raw_operands(&other).first() else { return false };
                     if !load_disjoint_from_slot(func, escapes, load_ptr, SlotId::new(slot_raw)) {
                         return false;
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     let is_readonly_asm = func
                         .aux_asm
                         .get(other.aux as usize)
@@ -3270,7 +3268,7 @@ fn safe_inst_value_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
                 out.push(ValueId::new(v));
             }
         }
-        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
             for &w in ops.iter().take(2) {
                 out.push(ValueId::new(w));
             }
@@ -3278,7 +3276,7 @@ fn safe_inst_value_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
         Opcode::Memcpy
         | Opcode::Memmove
         | Opcode::Memset
-        | Opcode::AtomicCmpXchg
+        | Opcode::AtomicCmpXchg | Opcode::AtomicWait
         | Opcode::VecMaskedLoad
         | Opcode::VecMaskedStore => {
             for &w in ops.iter().take(3) {
@@ -3314,7 +3312,7 @@ fn safe_inst_value_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
                 out.push(*p);
             }
         }
-        Opcode::InlineAsm => {
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                 for op in &asm.operands {
                     match *op {

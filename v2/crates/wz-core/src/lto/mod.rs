@@ -677,7 +677,7 @@ impl WzThinData {
                                         }
                                     }
                                 }
-                                Opcode::InlineAsm => {
+                                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                                     if let Some(asm) = f.aux_asm.get(inst.aux as usize) {
                                         for op in &asm.operands {
                                             if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {

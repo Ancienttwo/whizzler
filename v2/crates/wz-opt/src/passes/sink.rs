@@ -427,7 +427,7 @@ fn is_call_like_barrier(op: Opcode) -> bool {
             | Opcode::TailCall
             | Opcode::IndirectCall
             | Opcode::Invoke
-            | Opcode::InlineAsm
+            | Opcode::InlineAsm | Opcode::InlineAsmBr
     )
 }
 
@@ -1648,7 +1648,7 @@ fn for_each_safe_inst_use(func: &Function, inst: &Inst, mut f: impl FnMut(ValueI
                 f(ValueId::new(w));
             }
         }
-        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
             for &w in ops.iter().take(2) {
                 f(ValueId::new(w));
             }
@@ -1656,7 +1656,7 @@ fn for_each_safe_inst_use(func: &Function, inst: &Inst, mut f: impl FnMut(ValueI
         Opcode::Memcpy
         | Opcode::Memmove
         | Opcode::Memset
-        | Opcode::AtomicCmpXchg
+        | Opcode::AtomicCmpXchg | Opcode::AtomicWait
         | Opcode::VecMaskedLoad
         | Opcode::VecMaskedStore => {
             for &w in ops.iter().take(3) {
@@ -1678,7 +1678,7 @@ fn for_each_safe_inst_use(func: &Function, inst: &Inst, mut f: impl FnMut(ValueI
                 f(ValueId::new(w));
             }
         }
-        Opcode::InlineAsm => {
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                 for op in &asm.operands {
                     match *op {

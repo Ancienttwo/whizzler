@@ -164,6 +164,33 @@ pub(super) fn encode_cpu_features(w: &mut Writer, f: CpuFeatures) {
             if a.rcpc {
                 bits |= 1 << 6;
             }
+            if a.sve {
+                bits |= 1 << 7;
+            }
+            if a.sve2 {
+                bits |= 1 << 8;
+            }
+            if a.f32mm {
+                bits |= 1 << 9;
+            }
+            if a.f64mm {
+                bits |= 1 << 10;
+            }
+            if a.i8mm {
+                bits |= 1 << 11;
+            }
+            if a.sve2_aes {
+                bits |= 1 << 12;
+            }
+            if a.sve2_sm4 {
+                bits |= 1 << 13;
+            }
+            if a.sve2_sha3 {
+                bits |= 1 << 14;
+            }
+            if a.sve2_bitperm {
+                bits |= 1 << 15;
+            }
             w.u32_le(bits);
         }
         CpuFeatures::X86_64(x) => {
@@ -267,6 +294,15 @@ pub(super) fn encode_cpu_features(w: &mut Writer, f: CpuFeatures) {
             if wm.tail_call {
                 bits |= 1 << 7;
             }
+            if wm.relaxed_simd {
+                bits |= 1 << 8;
+            }
+            if wm.atomics {
+                bits |= 1 << 9;
+            }
+            if wm.exception_handling {
+                bits |= 1 << 10;
+            }
             w.u32_le(bits);
         }
     }
@@ -277,7 +313,7 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
     let bits = r.u32_le()?;
     match tag {
         1 => {
-            if (bits & !0x7F) != 0 {
+            if (bits & !0xFFFF) != 0 {
                 return Err(CodecError::InvalidTag {
                     what: "Arm64Features",
                     raw: bits,
@@ -291,6 +327,15 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
                 crc: (bits & (1 << 4)) != 0,
                 sha2: (bits & (1 << 5)) != 0,
                 rcpc: (bits & (1 << 6)) != 0,
+                sve: (bits & (1 << 7)) != 0,
+                sve2: (bits & (1 << 8)) != 0,
+                f32mm: (bits & (1 << 9)) != 0,
+                f64mm: (bits & (1 << 10)) != 0,
+                i8mm: (bits & (1 << 11)) != 0,
+                sve2_aes: (bits & (1 << 12)) != 0,
+                sve2_sm4: (bits & (1 << 13)) != 0,
+                sve2_sha3: (bits & (1 << 14)) != 0,
+                sve2_bitperm: (bits & (1 << 15)) != 0,
             }))
         }
         2 => {
@@ -327,7 +372,7 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
             }))
         }
         3 => {
-            if (bits & !0xFF) != 0 {
+            if (bits & !0x7FF) != 0 {
                 return Err(CodecError::InvalidTag {
                     what: "WasmFeatures",
                     raw: bits,
@@ -342,6 +387,9 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
                 multivalue: (bits & (1 << 5)) != 0,
                 reference_types: (bits & (1 << 6)) != 0,
                 tail_call: (bits & (1 << 7)) != 0,
+                relaxed_simd: (bits & (1 << 8)) != 0,
+                atomics: (bits & (1 << 9)) != 0,
+                exception_handling: (bits & (1 << 10)) != 0,
             }))
         }
         _ => Err(CodecError::InvalidTag {

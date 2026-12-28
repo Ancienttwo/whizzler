@@ -335,6 +335,15 @@ impl ByteEncoder {
                 self.bool(a.crc);
                 self.bool(a.sha2);
                 self.bool(a.rcpc);
+                self.bool(a.sve);
+                self.bool(a.sve2);
+                self.bool(a.f32mm);
+                self.bool(a.f64mm);
+                self.bool(a.i8mm);
+                self.bool(a.sve2_aes);
+                self.bool(a.sve2_sm4);
+                self.bool(a.sve2_sha3);
+                self.bool(a.sve2_bitperm);
             }
             CpuFeatures::X86_64(x) => {
                 self.u8(1);
@@ -368,6 +377,9 @@ impl ByteEncoder {
                 self.bool(w.multivalue);
                 self.bool(w.reference_types);
                 self.bool(w.tail_call);
+                self.bool(w.relaxed_simd);
+                self.bool(w.atomics);
+                self.bool(w.exception_handling);
             }
         }
     }
@@ -610,7 +622,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
     }
 
     let mut slot_remap: Vec<u32> = vec![u32::MAX; func.slots.len()];
-    let mut canon_slots: Vec<(u32, u32, bool)> = Vec::new();
+    let mut canon_slots: Vec<(u32, u32, bool, bool)> = Vec::new();
     let mut intern_slot = |raw_slot: u32| -> u32 {
         let idx = raw_slot as usize;
         if idx >= slot_remap.len() {
@@ -620,7 +632,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
             let cid = canon_slots.len() as u32;
             slot_remap[idx] = cid;
             let s = &func.slots[idx];
-            canon_slots.push((s.size, s.align, s.addr_taken));
+            canon_slots.push((s.size, s.align, s.addr_taken, s.scalable));
         }
         slot_remap[idx]
     };
@@ -884,7 +896,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                     enc.u32(ops.first().copied().map_or(u32::MAX, map_val));
                     enc.u32(ops.get(1).copied().unwrap_or(0)); // align
                 }
-                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
                     enc.u16(inst.aux);
                     enc.u32(ops.first().copied().map_or(u32::MAX, map_val));
                     enc.u32(ops.get(1).copied().map_or(u32::MAX, map_val));
@@ -894,6 +906,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                 | Opcode::Memmove
                 | Opcode::Memset
                 | Opcode::AtomicCmpXchg
+                | Opcode::AtomicWait
                 | Opcode::VecMaskedLoad
                 | Opcode::VecMaskedStore => {
                     enc.u16(inst.aux);
@@ -911,7 +924,22 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                         enc.u32(0);
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::SveOp => {
+                    if let Some(sve) = func.aux_sve.get(inst.aux as usize) {
+                        enc.u8(1);
+                        enc.u16(sve.op);
+                        enc.u8(sve.pred_mode);
+                        enc.u8(sve.flags);
+                        enc.u32(sve.imm as u32);
+                    } else {
+                        enc.u8(0);
+                    }
+                    enc.u32(ops.len() as u32);
+                    for &w in ops {
+                        enc.u32(map_val(w));
+                    }
+                }
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         enc.str(&asm.template);
                         enc.bool(asm.options.pure_asm);
@@ -979,7 +1007,21 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                                     enc.u8(6);
                                     enc.u128(*c as u128);
                                 }
+                                AsmOperandKind::Label(idx) => {
+                                    enc.u8(7);
+                                    enc.u16(*idx);
+                                }
                             }
+                        }
+                    }
+                    if inst.op == Opcode::InlineAsmBr {
+                        enc.u32(ops.len() as u32);
+                        for (i, &w) in ops.iter().enumerate() {
+                            enc.u32(if i == 0 && w == BlockId::INVALID.raw() {
+                                w
+                            } else {
+                                map_bb(w)
+                            });
                         }
                     }
                 }
@@ -997,10 +1039,11 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
 
     // 4. Append canonical stack-slot descriptors in first-encounter order.
     enc.u32(canon_slots.len() as u32);
-    for (size, align, addr_taken) in canon_slots {
+    for (size, align, addr_taken, scalable) in canon_slots {
         enc.u32(size);
         enc.u32(align);
         enc.bool(addr_taken);
+        enc.bool(scalable);
     }
 
     CanonicalFunc {
@@ -1197,8 +1240,12 @@ fn is_externally_visible_linkage(linkage: Linkage) -> bool {
 
 fn has_inline_asm(func: &Function) -> bool {
     (0..func.blocks.len()).any(|bi| {
-        func.block_insts(BlockId::from_usize(bi))
-            .any(|iid| func.insts[iid.index()].op == Opcode::InlineAsm)
+        func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+            matches!(
+                func.insts[iid.index()].op,
+                Opcode::InlineAsm | Opcode::InlineAsmBr
+            )
+        })
     })
 }
 
@@ -1369,7 +1416,7 @@ fn collect_actually_addr_taken_funcs(module: &Module) -> FxHashSet<FuncId> {
                     {
                         addr_taken.insert(FuncId::new(func.operand_pool[inst.ops_start as usize]));
                     }
-                    Opcode::InlineAsm => {
+                    Opcode::InlineAsm | Opcode::InlineAsmBr => {
                         if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                             for op in &asm.operands {
                                 if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {

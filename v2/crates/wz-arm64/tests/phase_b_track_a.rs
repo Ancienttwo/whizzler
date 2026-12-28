@@ -1556,7 +1556,7 @@ fn windows_arm64_variadic_fp_and_vec_fail_closed() {
     let target = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
     let cc = target.default_c_call_conv();
 
-    // Variadic call with FP argument (`f64`) must fail closed cleanly.
+    // Windows ARM64 variadic calls marshal FP/vector arguments in GPRs `x0..x7` / 8B stack slots.
     for extra_ty in [TypeId::F64, TypeId::F32, TypeId::V128_I32] {
         let mut m = Module::new(target);
         let mut vsig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], cc);
@@ -1574,26 +1574,9 @@ fn windows_arm64_variadic_fp_and_vec_fail_closed() {
         b.ret(&[r]);
 
         verify_module(&m).expect("IR must verify");
-        let func_syms = [wz_arm64::enc::SymRef(0), wz_arm64::enc::SymRef(1)];
-        let ctx = ModuleCtx {
-            func_syms: &func_syms,
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 2,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let err = compile_module(&m, &ctx)
-            .expect_err(&format!("Windows ARM64 variadic {extra_ty} must fail closed"));
-        assert!(
-            err.message.contains("Windows ARM64 variadic FP/vector"),
-            "unexpected error for {extra_ty}: {}",
-            err.message
-        );
+        let (_, obj_bytes) = compile_and_link_obj(&m, &[], true, false);
+        object::File::parse(&*obj_bytes)
+            .unwrap_or_else(|e| panic!("valid COFF for Windows variadic {extra_ty}: {e}"));
     }
 
     // Variadic call with integer-only arguments must still compile cleanly on Windows ARM64.

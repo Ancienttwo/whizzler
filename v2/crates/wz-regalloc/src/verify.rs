@@ -15,7 +15,7 @@ use crate::error::{RegallocVerifyError, VerifyErrorKind};
 use crate::func::MachineFunc;
 use crate::liveness;
 use crate::output::{AllocOutput, Edit, EditPhase};
-use crate::types::{Block, Constraint, Inst, InstPoint, Loc, Operand, PReg, PRegSet, SpillSlot, VReg};
+use crate::types::{Block, Constraint, Inst, InstPoint, Loc, Operand, PReg, PRegSet, RegClass, SpillSlot, VReg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cell {
@@ -25,6 +25,25 @@ enum Cell {
     Clobbered(u32),
     /// Bytes overwritten through an overlapping slot at this point.
     Overwritten(u32),
+    /// Snapshot of a strictly wider aliased register saved to a spill slot while a
+    /// narrower aliased sub-register held `Val(val)` (e.g. saving SVE `z7` while `v7`
+    /// holds a live `Vec128`). Reloading the exact `(wide, wide_class)` restores `sub`.
+    SavedAlias {
+        wide: PReg,
+        wide_class: RegClass,
+        sub: PReg,
+        val: u32,
+    },
+}
+
+fn class_contains(wide: RegClass, narrow: RegClass) -> bool {
+    match (wide, narrow) {
+        (a, b) if a == b => true,
+        (RegClass::ScalableVec, RegClass::Vec128) => true,
+        (RegClass::Vec512, RegClass::Vec256 | RegClass::Vec128) => true,
+        (RegClass::Vec256, RegClass::Vec128) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -38,6 +57,7 @@ struct V<'a, F: MachineFunc> {
     env: &'a MachineEnv,
     out: &'a AllocOutput,
     alias: Vec<PRegSet>,
+    class_of: [Option<RegClass>; PReg::NUM],
     callee: PRegSet,
     slot_overlap: Vec<Vec<u32>>,
 }
@@ -132,18 +152,49 @@ impl<'a, F: MachineFunc> V<'a, F> {
                 let c = st.regs[from.index()];
                 self.write_reg(st, to, c)
             }
-            Edit::Spill { src, slot, .. } => {
+            Edit::Spill { src, slot, class } => {
                 self.slot_ok(slot)?;
                 if !src.is_valid() {
                     return Err(err(VerifyErrorKind::MalformedOutput, "spill from invalid register"));
                 }
-                let c = st.regs[src.index()];
+                let mut c = st.regs[src.index()];
+                if !matches!(c, Cell::Val(_)) && self.out.spill_slots.slots[slot.index()].class == class {
+                    for q in self.alias[src.index()].iter() {
+                        if q != src
+                            && let Cell::Val(v) = st.regs[q.index()]
+                            && let Some(qc) = self.class_of[q.index()]
+                            && class_contains(class, qc)
+                        {
+                            c = Cell::SavedAlias {
+                                wide: src,
+                                wide_class: class,
+                                sub: q,
+                                val: v,
+                            };
+                            break;
+                        }
+                    }
+                }
                 self.write_slot(st, slot, c, pt);
                 Ok(())
             }
-            Edit::Reload { slot, dst, .. } => {
+            Edit::Reload { slot, dst, class } => {
                 self.slot_ok(slot)?;
                 let c = st.slots[slot.index()];
+                if let Cell::SavedAlias {
+                    wide,
+                    wide_class,
+                    sub,
+                    val,
+                } = c
+                {
+                    if dst == wide && class == wide_class {
+                        self.write_reg(st, dst, Cell::Undef)?;
+                        st.regs[sub.index()] = Cell::Val(val);
+                        return Ok(());
+                    }
+                    return self.write_reg(st, dst, Cell::Undef);
+                }
                 self.write_reg(st, dst, c)
             }
             Edit::Remat { kind, dst, vreg, class } => {
@@ -342,7 +393,30 @@ pub fn verify<F: MachineFunc>(f: &F, env: &MachineEnv, out: &AllocOutput) -> Res
     }
     for (k, s) in t.slots.iter().enumerate() {
         let c = s.class.index();
-        if s.offset < 0
+        if s.is_scalable {
+            let bank_units = match s.class {
+                RegClass::ScalableVec => t.scalable_z_units,
+                RegClass::Predicate => t.scalable_p_units,
+                _ => {
+                    return Err(err(
+                        VerifyErrorKind::BadSpillSlot,
+                        format!("slot ss{k} marked scalable for non-scalable class {:?}", s.class),
+                    ));
+                }
+            };
+            if !env.is_scalable[c]
+                || s.offset < 0
+                || s.size != env.spill_vscale_units[c]
+                || s.align != 1
+                || s.offset as u64 + u64::from(s.size) > u64::from(bank_units)
+            {
+                return Err(err(
+                    VerifyErrorKind::BadSpillSlot,
+                    format!("scalable slot ss{k} is misaligned, mis-sized or outside its scalable bank"),
+                ));
+            }
+        } else if env.is_scalable[c]
+            || s.offset < 0
             || s.size != env.spill_size[c]
             || s.align != env.spill_align[c]
             || !(s.offset as u32).is_multiple_of(s.align)
@@ -360,17 +434,38 @@ pub fn verify<F: MachineFunc>(f: &F, env: &MachineEnv, out: &AllocOutput) -> Res
             t.slots
                 .iter()
                 .enumerate()
-                .filter(|&(j, b)| j != i && a.offset < b.offset + b.size as i32 && b.offset < a.offset + a.size as i32)
+                .filter(|&(j, b)| {
+                    j != i
+                        && a.is_scalable == b.is_scalable
+                        && (!a.is_scalable || a.class == b.class)
+                        && a.offset < b.offset + b.size as i32
+                        && b.offset < a.offset + a.size as i32
+                })
                 .map(|(j, _)| j as u32)
                 .collect()
         })
         .collect();
     let alias = (0..PReg::NUM).map(|p| env.alias_mask(PReg(p as u8))).collect();
+    let mut class_of = [None; PReg::NUM];
+    for class in RegClass::ALL {
+        let c = env.class(class);
+        for &r in c
+            .preferred_caller_saved
+            .iter()
+            .chain(&c.non_preferred_callee_saved)
+            .chain(&c.scratch)
+        {
+            if r.is_valid() {
+                class_of[r.index()] = Some(class);
+            }
+        }
+    }
     let v = V {
         f,
         env,
         out,
         alias,
+        class_of,
         callee: env.callee_saved(),
         slot_overlap,
     };
@@ -442,6 +537,16 @@ pub fn verify<F: MachineFunc>(f: &F, env: &MachineEnv, out: &AllocOutput) -> Res
             }
             v.exec_inst(&mut st, b, i)?;
             while ei < out.edits.len() && out.edits[ei].point.0 == up + 1 {
+                if i == r.last() && f.succs(b).len() > 1 {
+                    return Err(v.fail(
+                        err(
+                            VerifyErrorKind::MalformedOutput,
+                            "edits are not permitted at DefPt of a multi-successor terminator",
+                        ),
+                        b,
+                        Some(InstPoint(up + 1)),
+                    ));
+                }
                 v.apply_edit(&mut st, &out.edits[ei].edit, up + 1)
                     .map_err(|e| v.fail(e, b, Some(InstPoint(up + 1))))?;
                 ei += 1;
@@ -460,4 +565,157 @@ pub fn verify<F: MachineFunc>(f: &F, env: &MachineEnv, out: &AllocOutput) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::ClassRegs;
+    use crate::output::{PlacedEdit, SpillSlotDesc};
+    use crate::testing::TFunc;
+    use crate::types::Constraint::Fixed;
+    use crate::types::Operand::{Def, Use};
+    use crate::types::RegClass::{ScalableVec, Vec128};
+
+    #[test]
+    fn aliased_wider_victim_save_reload_preserves_live_vec128_and_rejects_narrow_over_wide() {
+        let mut env = MachineEnv::empty();
+        env.classes[Vec128.index()] = ClassRegs {
+            preferred_caller_saved: vec![PReg(16), PReg(17)],
+            non_preferred_callee_saved: vec![],
+            scratch: vec![],
+        };
+        env.classes[ScalableVec.index()] = ClassRegs {
+            preferred_caller_saved: vec![PReg(32), PReg(33)],
+            non_preferred_callee_saved: vec![],
+            scratch: vec![],
+        };
+        env.aliases.push((PReg(32), PRegSet::empty().with(PReg(16))));
+        env.aliases.push((PReg(33), PRegSet::empty().with(PReg(17))));
+        env.is_scalable[ScalableVec.index()] = true;
+        env.spill_vscale_units[ScalableVec.index()] = 1;
+        env.validate().unwrap();
+
+        // Case 1: v0 (Vec128) is live in p16 (v0); an edit group spills z0 (p32, ScalableVec)
+        // to emergency Z slot ss0, clobbers p16 (v0) via a Vec128 move from p17, and reloads
+        // z0 (p32, ScalableVec) from ss0. `v0` in p16 must still be live afterward!
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let v_live = t.vreg(Vec128);
+        let v_other = t.vreg(Vec128);
+        t.inst(b0, vec![Def(v_live, Fixed(PReg(16))), Def(v_other, Fixed(PReg(17)))]);
+        t.inst(b0, vec![Use(v_live, Fixed(PReg(16))), Use(v_other, Fixed(PReg(17)))]);
+        let f = t.finish();
+
+        let mut out = AllocOutput {
+            inst_op_start: vec![0, 2, 4],
+            allocs: vec![PReg(16), PReg(17), PReg(16), PReg(17)],
+            block_entry_start: vec![0, 0],
+            ..AllocOutput::default()
+        };
+        out.spill_slots.slots = vec![SpillSlotDesc {
+            offset: 0,
+            size: 1,
+            align: 1,
+            class: ScalableVec,
+            is_scalable: true,
+        }];
+        out.spill_slots.scalable_z_units = 1;
+        out.spill_slots.max_align = 1;
+        out.edits = vec![
+            PlacedEdit {
+                point: InstPoint::use_pt(Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                edit: Edit::Spill {
+                    src: PReg(32),
+                    slot: SpillSlot(0),
+                    class: ScalableVec,
+                },
+            },
+            PlacedEdit {
+                point: InstPoint::use_pt(Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 1),
+                edit: Edit::Move {
+                    from: PReg(17),
+                    to: PReg(16),
+                    class: Vec128,
+                },
+            },
+            PlacedEdit {
+                point: InstPoint::use_pt(Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 2),
+                edit: Edit::Reload {
+                    slot: SpillSlot(0),
+                    dst: PReg(32),
+                    class: ScalableVec,
+                },
+            },
+        ];
+        verify(&f, &env, &out).expect("wider ScalableVec save/reload must preserve aliased live Vec128");
+
+        // Negative: reloading ss0 into z1 (p33) instead of z0 (p32) must NOT restore p16!
+        let mut bad_dst = out.clone();
+        bad_dst.edits[2].edit = Edit::Reload {
+            slot: SpillSlot(0),
+            dst: PReg(33),
+            class: ScalableVec,
+        };
+        assert_eq!(verify(&f, &env, &bad_dst).unwrap_err().kind, VerifyErrorKind::UseMismatch);
+
+        // Case 2 (negative): z0 (ScalableVec) is live in p32; saving/reloading ONLY v0 (p16, Vec128)
+        // zeroes upper lanes and MUST fail verification!
+        let mut t2 = TFunc::new();
+        let b0 = t2.block(0);
+        let z_live = t2.vreg(ScalableVec);
+        let v_tmp = t2.vreg(Vec128);
+        t2.inst(b0, vec![Def(z_live, Fixed(PReg(32))), Def(v_tmp, Fixed(PReg(17)))]);
+        t2.inst(b0, vec![Use(z_live, Fixed(PReg(32))), Use(v_tmp, Fixed(PReg(17)))]);
+        let f2 = t2.finish();
+
+        let mut out2 = AllocOutput {
+            inst_op_start: vec![0, 2, 4],
+            allocs: vec![PReg(32), PReg(17), PReg(32), PReg(17)],
+            block_entry_start: vec![0, 0],
+            ..AllocOutput::default()
+        };
+        out2.spill_slots.slots = vec![SpillSlotDesc {
+            offset: 0,
+            size: 16,
+            align: 16,
+            class: Vec128,
+            is_scalable: false,
+        }];
+        out2.spill_slots.frame_size = 16;
+        out2.spill_slots.max_align = 16;
+        out2.edits = vec![
+            PlacedEdit {
+                point: InstPoint::use_pt(Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                edit: Edit::Spill {
+                    src: PReg(16),
+                    slot: SpillSlot(0),
+                    class: Vec128,
+                },
+            },
+            PlacedEdit {
+                point: InstPoint::use_pt(Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 1),
+                edit: Edit::Move {
+                    from: PReg(17),
+                    to: PReg(16),
+                    class: Vec128,
+                },
+            },
+            PlacedEdit {
+                point: InstPoint::use_pt(Inst(1)),
+                order: PlacedEdit::order_key(EditPhase::Transition, 2),
+                edit: Edit::Reload {
+                    slot: SpillSlot(0),
+                    dst: PReg(16),
+                    class: Vec128,
+                },
+            },
+        ];
+        assert_eq!(verify(&f2, &env, &out2).unwrap_err().kind, VerifyErrorKind::UseMismatch);
+    }
 }

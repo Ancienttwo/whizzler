@@ -1,11 +1,13 @@
 //! Clean-room `wz_ir::Function -> VCode` instruction selector for `wz-x86_64`
 //! (`07-wz-x86_64.md` §2–§4, Gates G2–G3 & G5).
 
-mod asm;
+pub(crate) mod asm;
 pub(crate) mod asm_x86_ext;
 mod asm_x86_sys;
+mod f128;
 mod scalar;
 mod simd;
+mod variadic;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -22,33 +24,21 @@ use crate::cfg::MachCfg;
 use crate::enc::regs::{Cc, Gpr, GprSize, Scale, SymRef, SymReloc, VecWidth};
 use crate::regs::{preg_gpr, vec_reg_of};
 use crate::vcode::{
-    AluOp, BitMemOp, FlagToken, MBlock, MKind, ScalarCvtKind, Switch128Data, SwitchJumpTableData,
-    VAddr, VCode, def_any, def_fixed, def_tied, use_any, use_fixed,
+    AluOp, BitMemOp, FlagToken, InlineAsmBrData, MBlock, MKind, ScalarCvtKind, Switch128Data,
+    SwitchJumpTableData, VAddr, VCode, def_any, def_fixed, def_tied, use_any, use_fixed,
 };
 
 /// Standard runtime helper names potentially referenced by instruction selection or frame emission.
-const RUNTIME_HELPERS: [&str; 21] = [
-    "memcpy",
-    "memmove",
-    "memset",
-    "fmodf",
-    "fmod",
-    "roundf",
-    "round",
-    "floorf",
-    "floor",
-    "ceilf",
-    "ceil",
-    "truncf",
-    "trunc",
-    "rintf",
-    "rint",
-    "fmaf",
-    "fma",
-    "__chkstk",
-    "__CxxFrameHandler3",
-    "_Unwind_Resume",
-    "_tls_index",
+const RUNTIME_HELPERS: [&str; 60] = [
+    "memcpy", "memmove", "memset", "fmodf", "fmod", "roundf", "round", "floorf", "floor",
+    "ceilf", "ceil", "truncf", "trunc", "rintf", "rint", "fmaf", "fma", "__chkstk",
+    "__CxxFrameHandler3", "_Unwind_Resume", "_tls_index", "__tls_get_addr",
+    "__addtf3", "__subtf3", "__multf3", "__divtf3", "fmodf128", "fminf128", "fmaxf128",
+    "sqrtf128", "ceilf128", "floorf128", "truncf128", "roundf128", "fmaf128",
+    "__eqtf2", "__netf2", "__lttf2", "__letf2", "__gttf2", "__getf2", "__unordtf2",
+    "__fixtfsi", "__fixtfdi", "__fixtfti", "__fixunstfsi", "__fixunstfdi", "__fixunstfti",
+    "__floatsitf", "__floatditf", "__floattitf", "__floatunsitf", "__floatunditf", "__floatuntitf",
+    "__extendhftf2", "__extendsftf2", "__extenddftf2", "__trunctfhf2", "__trunctfsf2", "__trunctfdf2",
 ];
 
 /// Descriptor for a compiler runtime helper symbol (`memcpy`, `memmove`, `memset`,
@@ -68,6 +58,7 @@ pub struct ModuleInfo<'a> {
     pub data_syms: Vec<SymRef>,
     pub extern_data: Vec<bool>,
     pub pic: bool,
+    pub tls_dynamic: bool,
     helpers: Vec<HelperEntry>,
     next_sym: u32,
 }
@@ -120,6 +111,7 @@ impl<'a> ModuleInfo<'a> {
             data_syms,
             extern_data,
             pic: true,
+            tls_dynamic: false,
             helpers,
             next_sym,
         }
@@ -127,10 +119,11 @@ impl<'a> ModuleInfo<'a> {
 
     /// Configures position-independent code mode for TLS & global addressing selection.
     #[inline]
-    pub fn with_pic(mut self, pic: bool) -> Self {
-        self.pic = pic;
-        self
-    }
+    pub fn with_pic(mut self, pic: bool) -> Self { self.pic = pic; self }
+
+    /// Enables dynamic shared-library ELF General-Dynamic (`TLSGD`) TLS model.
+    #[inline]
+    pub fn with_tls_dynamic(mut self, dynamic: bool) -> Self { self.tls_dynamic = dynamic; self }
 
     /// Allocates a fresh backend-internal [`SymRef`] (e.g., for outlined MSVC SEH funclets)
     /// that does not collide with module symbols or runtime helpers.
@@ -337,6 +330,8 @@ pub(super) struct LowerCtx<'a> {
     /// Pending `MKind::FixedDefs` operands emitted at the head of a multi-successor `Invoke`'s
     /// normal continuation block (or critical-edge split block).
     pub pending_invoke_defs: FxHashMap<MBlock, Vec<Operand>>,
+    /// Pending Win64 implicit `f128` `sret` reloads (`(dst, out_arg_disp)`) at `Invoke` normal edge.
+    pub pending_invoke_sret: FxHashMap<MBlock, (VReg, i32)>,
     /// For shared Itanium `LandingPad` blocks whose unwind predecessors are synthetic
     /// critical-edge split blocks: maps `lpad_m` -> its planned `(exn, sel)` phi join.
     pub split_lpad_phis: FxHashMap<MBlock, SplitLandingPadPhi>,
@@ -397,20 +392,16 @@ pub(crate) fn lower_function_with_cfg(
         None
     } else {
         match func_abi.ret {
-            RetLoc::Indirect {
-                sret_param_index, ..
-            } => {
-                let pid = func.params[sret_param_index];
-                match val_reps[pid.index()] {
-                    ValRep::Single(v) => Some(v),
-                    _ => None,
-                }
-            }
+            RetLoc::Indirect { sret_param_index: usize::MAX, .. } => Some(vcode.new_vreg(RegClass::Gpr64)),
+            RetLoc::Indirect { sret_param_index, .. } => match val_reps[func.params[sret_param_index].index()] {
+                ValRep::Single(v) => Some(v),
+                _ => None,
+            },
             _ => None,
         }
     };
-
-    let force_fp = seh.is_some();
+    vcode.variadic = variadic::variadic_info_from_abi(func, &func_abi);
+    let force_fp = seh.is_some() || func.sig.variadic;
     let idom = if func.meta.opt_level.is_optimized() {
         compute_mblock_idom(&cfg)
     } else {
@@ -450,6 +441,7 @@ pub(crate) fn lower_function_with_cfg(
         carry_vreg_ready: FxHashMap::default(),
         seh,
         pending_invoke_defs: FxHashMap::default(),
+        pending_invoke_sret: FxHashMap::default(),
         split_lpad_phis: FxHashMap::default(),
         multi_results: FxHashMap::default(),
     };
@@ -555,10 +547,7 @@ pub(super) fn single_reg_class(
         TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR => {
             Ok(RegClass::Gpr64)
         }
-        TypeId::F32 | TypeId::F64 => Ok(RegClass::Vec128),
-        TypeId::F16 if features.f16c && features.supports_avx() => Ok(RegClass::Gpr64),
-        TypeId::F16 => Err(CodegenError::unsupported("scalar f16")),
-        TypeId::F128 => Err(CodegenError::unsupported("scalar f128")),
+        TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128 => Ok(RegClass::Vec128),
         other => {
             if let Some((w, _, _)) = other.vec_info() {
                 match w {
@@ -617,7 +606,7 @@ fn count_value_uses(func: &Function, cfg: &MachCfg) -> Vec<u32> {
                 | Opcode::CatchSwitch
                 | Opcode::CatchPad
                 | Opcode::CleanupPad => {}
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         for op in &asm.operands {
                             match op {
@@ -757,7 +746,7 @@ fn compute_mem_only_ptr_offsets(func: &Function, cfg: &MachCfg) -> Vec<bool> {
                         forbid(v.raw());
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         for op in &asm.operands {
                             match op {
@@ -906,6 +895,10 @@ impl<'a> LowerCtx<'a> {
                     self.vcode.set_cur_ir_inst(None);
                     self.vcode.push_inst(MKind::FixedDefs, &defs);
                 }
+                if let Some((dst, off)) = self.pending_invoke_sret.remove(&mb) {
+                    self.vcode.set_cur_ir_inst(None);
+                    self.emit_load_typed(dst, TypeId::F128, VAddr::OutArg { disp: off }, &[])?;
+                }
                 let mut inst_ids: Vec<InstId> = self.func.block_insts(ir_bb).collect();
                 // Locally hoist non-volatile `Load` instructions (and their pure in-block address
                 // computations) above earlier pure register-only arithmetic that shares an operand
@@ -966,7 +959,7 @@ impl<'a> LowerCtx<'a> {
                             | Opcode::CatchSwitch
                             | Opcode::CatchPad
                             | Opcode::CleanupPad => {}
-                            Opcode::InlineAsm => {
+                            Opcode::InlineAsm | Opcode::InlineAsmBr => {
                                 if let Some(asm) = self.func.aux_asm.get(inst.aux as usize) {
                                     for op in &asm.operands {
                                         match op {
@@ -1235,6 +1228,9 @@ impl<'a> LowerCtx<'a> {
                 {
                     self.vcode.push_inst(MKind::FixedDefs, &defs);
                 }
+                if let Some((dst, off)) = self.pending_invoke_sret.remove(&mb) {
+                    self.emit_load_typed(dst, TypeId::F128, VAddr::OutArg { disp: off }, &[])?;
+                }
                 let target = self.cfg.blocks[mb as usize].succs[0];
                 self.vcode.push_inst(MKind::Jmp { target }, &[]);
                 self.vcode.end_block(mb, &[target]);
@@ -1244,94 +1240,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_entry_params(&mut self) -> Result<(), CodegenError> {
-        let mut fixed_defs = Vec::new();
-        let mut stack_loads: Vec<(VReg, TypeId, i32, bool)> = Vec::new();
-        let mut win64_reg_byvals: Vec<(VReg, VReg, u32, i32)> = Vec::new();
-
-        for (i, slot) in self.func_abi.params.clone().iter().enumerate() {
-            let pid = self.func.params[i];
-            let pty = self.func.sig.params[i];
-            let rep = self.val_reps[pid.index()];
-            let vregs: Vec<(VReg, TypeId)> = match rep {
-                ValRep::None => Vec::new(),
-                ValRep::Single(v) => vec![(v, pty)],
-                ValRep::Pair(v0, v1) => {
-                    if pty == TypeId::I128 {
-                        vec![(v0, TypeId::I64), (v1, TypeId::I64)]
-                    } else if let Some((t0, t1)) = pty.pair_elements() {
-                        vec![(v0, t0), (v1, t1)]
-                    } else {
-                        vec![(v0, TypeId::I64), (v1, TypeId::I64)]
-                    }
-                }
-                ValRep::Triple(v0, v1, v2) => {
-                    let t1 = pty.pair_elements().map_or(TypeId::I64, |(_, b)| b);
-                    vec![(v0, TypeId::I64), (v1, TypeId::I64), (v2, t1)]
-                }
-            };
-
-            for (&loc, (vreg, part_ty)) in slot.locs.iter().zip(vregs) {
-                match loc {
-                    ArgLoc::Reg(p) => {
-                        if let ParamKind::ByVal { size, .. } = slot.kind {
-                            let home_disp = match crate::regs::gpr_of(p) {
-                                Some(Gpr::Rcx) => 0,
-                                Some(Gpr::Rdx) => 8,
-                                Some(Gpr::R8) => 16,
-                                Some(Gpr::R9) => 24,
-                                _ => {
-                                    return Err(CodegenError::unsupported(
-                                        "non-Win64-arg-reg small byval parameter",
-                                    ));
-                                }
-                            };
-                            let val_tmp = self.vcode.new_vreg(RegClass::Gpr64);
-                            fixed_defs.push(def_fixed(val_tmp, p));
-                            win64_reg_byvals.push((val_tmp, vreg, size, home_disp));
-                        } else {
-                            fixed_defs.push(def_fixed(vreg, p));
-                        }
-                    }
-                    ArgLoc::Indirect(p) => {
-                        fixed_defs.push(def_fixed(vreg, p));
-                    }
-                    ArgLoc::Stack(disp) => {
-                        let is_byval = matches!(slot.kind, ParamKind::ByVal { .. });
-                        stack_loads.push((vreg, part_ty, disp, is_byval));
-                    }
-                    ArgLoc::IndirectStack(disp) => {
-                        stack_loads.push((vreg, TypeId::PTR, disp, false));
-                    }
-                }
-            }
-        }
-
-        if !fixed_defs.is_empty() {
-            self.vcode.push_inst(MKind::FixedDefs, &fixed_defs);
-        }
-
-        for (val_tmp, dst_ptr, size, home_disp) in win64_reg_byvals {
-            let store_ty = match size {
-                1 => TypeId::I8,
-                2 => TypeId::I16,
-                4 => TypeId::I32,
-                _ => TypeId::I64,
-            };
-            let addr = VAddr::InArg { disp: home_disp };
-            self.emit_store_typed(val_tmp, store_ty, addr, &[])?;
-            self.vcode.push_inst(MKind::LeaMem { addr }, &[def_any(dst_ptr)]);
-        }
-
-        for (vreg, part_ty, disp, is_byval) in stack_loads {
-            let addr = VAddr::InArg { disp };
-            if is_byval {
-                // SysV64 byval passes the aggregate on the stack; parameter `ptr` is its address.
-                self.vcode.push_inst(MKind::LeaMem { addr }, &[def_any(vreg)]);
-            } else {
-                self.emit_load_typed(vreg, part_ty, addr, &[])?;
-            }
-        }
-        Ok(())
+        variadic::lower_entry_params(self)
     }
 
     fn lower_block_phis(&mut self, mb: MBlock, ir_bb: BlockId) -> Result<(), CodegenError> {
@@ -1476,11 +1385,57 @@ impl<'a> LowerCtx<'a> {
 
     /// Dispatches one IR instruction to either `simd::lower_simd_inst` or `scalar::lower_scalar_inst`.
     fn lower_inst(&mut self, inst: Inst) -> Result<(), CodegenError> {
-        if self.is_simd_inst(inst) {
+        if inst.op == Opcode::InlineAsmBr {
+            self.lower_inline_asm_br(inst)
+        } else if inst.op == Opcode::VaStart {
+            variadic::lower_va_start(self, inst)
+        } else if f128::is_win64_f128_return(self, inst) {
+            f128::lower_win64_f128_return(self, inst)
+        } else if f128::is_f128_inst(self, inst) {
+            f128::lower_f128_inst(self, inst)
+        } else if self.is_simd_inst(inst) {
             simd::lower_simd_inst(self, inst)
         } else {
             scalar::lower_scalar_inst(self, inst)
         }
+    }
+
+    fn lower_inline_asm_br(&mut self, inst: Inst) -> Result<(), CodegenError> {
+        let p = asm::asm_br::prepare_inline_asm_br(self, inst)?;
+        if !p.token_out_vregs.is_empty() {
+            self.multi_results
+                .insert(inst.result, p.token_out_vregs.clone());
+        }
+        for bb in p.all_successors() {
+            let tgt = self.edge_target(bb)?;
+            debug_assert!(self.cfg.blocks[self.cur_mblock as usize].succs.contains(&tgt));
+        }
+        let fallthrough = p.fallthrough.map(|bb| self.edge_target(bb)).transpose()?;
+        let label_targets: Vec<MBlock> = p
+            .label_targets
+            .iter()
+            .map(|&bb| self.edge_target(bb))
+            .collect::<Result<_, _>>()?;
+        let succ_count = self.cfg.blocks[self.cur_mblock as usize].succs.len();
+        let needs_local_exit = succ_count == 1 && !p.m_ops.is_empty();
+        let needs_trailing_ud2 = succ_count == 0 && p.m_ops.iter().any(Operand::is_def);
+        self.vcode.push_inst(
+            MKind::InlineAsmBr(Box::new(InlineAsmBrData {
+                steps: p.steps,
+                fallthrough: if needs_local_exit { None } else { fallthrough },
+                label_targets,
+                noreturn: p.noreturn && !needs_trailing_ud2 && !needs_local_exit,
+                local_exit: needs_local_exit,
+            })),
+            &p.m_ops,
+        );
+        if needs_local_exit {
+            let target = self.cfg.blocks[self.cur_mblock as usize].succs[0];
+            self.vcode.push_inst(MKind::Jmp { target }, &[]);
+        } else if needs_trailing_ud2 {
+            self.vcode.push_inst(MKind::Ud2, &[]);
+        }
+        Ok(())
     }
 
     fn is_simd_inst(&self, inst: Inst) -> bool {
@@ -2302,16 +2257,19 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I16 | TypeId::F16 => {
+            TypeId::I16 => {
                 ops.push(def_any(dst));
-                self.vcode.push_inst(
-                    MKind::Load {
-                        size: GprSize::B16,
-                        signed: false,
-                        addr,
-                    },
-                    &ops,
-                );
+                self.vcode.push_inst(MKind::Load { size: GprSize::B16, signed: false, addr }, &ops);
+            }
+            TypeId::F16 => {
+                let tmp = self.vcode.new_vreg(RegClass::Gpr64);
+                ops.push(def_any(tmp));
+                self.vcode.push_inst(MKind::Load { size: GprSize::B16, signed: false, addr }, &ops);
+                self.vcode.push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::GprToXmm32 }, &[use_any(tmp), def_any(dst)]);
+            }
+            TypeId::F128 => {
+                ops.push(def_any(dst));
+                self.vcode.push_inst(MKind::VecLoad { width: VecWidth::V128, aligned: false, addr }, &ops);
             }
             TypeId::I32 => {
                 ops.push(def_any(dst));
@@ -2397,15 +2355,19 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I16 | TypeId::F16 => {
+            TypeId::I16 => {
                 ops.push(use_any(val));
-                self.vcode.push_inst(
-                    MKind::Store {
-                        size: GprSize::B16,
-                        addr,
-                    },
-                    &ops,
-                );
+                self.vcode.push_inst(MKind::Store { size: GprSize::B16, addr }, &ops);
+            }
+            TypeId::F16 => {
+                let tmp = self.vcode.new_vreg(RegClass::Gpr64);
+                self.vcode.push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::XmmToGpr32 }, &[use_any(val), def_any(tmp)]);
+                ops.push(use_any(tmp));
+                self.vcode.push_inst(MKind::Store { size: GprSize::B16, addr }, &ops);
+            }
+            TypeId::F128 => {
+                ops.push(use_any(val));
+                self.vcode.push_inst(MKind::VecStore { width: VecWidth::V128, aligned: false, addr }, &ops);
             }
             TypeId::I32 => {
                 ops.push(use_any(val));
@@ -2775,6 +2737,15 @@ impl<'a> LowerCtx<'a> {
             call_ops.push(use_any(r));
         }
 
+        let mut implicit_f128_sret_off: Option<i32> = None;
+        if let RetLoc::Indirect { sret_param_index: usize::MAX, sret_in_reg, .. } = layout.ret {
+            let off = out_cursor.next_multiple_of(16);
+            out_cursor = off + 16;
+            let ptr = self.vcode.new_vreg(RegClass::Gpr64);
+            self.vcode.push_inst(MKind::LeaMem { addr: VAddr::OutArg { disp: off as i32 } }, &[def_any(ptr)]);
+            call_ops.push(use_fixed(ptr, sret_in_reg));
+            implicit_f128_sret_off = Some(off as i32);
+        }
         let mut touches_wide_avx = false;
         for (i, slot) in layout.args.iter().enumerate() {
             let v = args[i];
@@ -2890,21 +2861,23 @@ impl<'a> LowerCtx<'a> {
 
             for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {
                 match loc {
+                    ArgLoc::Indirect(p) if pty == TypeId::F128 => {
+                        let ptr = f128::spill_f128_to_out_slot(self, vr, &mut out_cursor)?;
+                        call_ops.push(use_fixed(ptr, p));
+                    }
+                    ArgLoc::IndirectStack(disp) if pty == TypeId::F128 => {
+                        let ptr = f128::spill_f128_to_out_slot(self, vr, &mut out_cursor)?;
+                        self.emit_store_typed(ptr, TypeId::PTR, VAddr::OutArg { disp }, &[])?;
+                    }
                     ArgLoc::Reg(p) | ArgLoc::Indirect(p) => {
                         if matches!(vec_reg_of(p), Some((_, VecWidth::V256 | VecWidth::V512))) {
                             touches_wide_avx = true;
                         }
                         call_ops.push(use_fixed(vr, p));
-                        // Win64 variadic FP mirroring: duplicate xmm{i} bits into matching GPR!
                         if let Some(mirror) = slot.mirror_gpr {
                             let tmp = self.vcode.new_vreg(RegClass::Gpr64);
-                            let kind = if pty == TypeId::F32 {
-                                ScalarCvtKind::XmmToGpr32
-                            } else {
-                                ScalarCvtKind::XmmToGpr64
-                            };
-                            self.vcode
-                                .push_inst(MKind::ScalarCvt { kind }, &[use_any(vr), def_any(tmp)]);
+                            let kind = if pty == TypeId::F32 { ScalarCvtKind::XmmToGpr32 } else { ScalarCvtKind::XmmToGpr64 };
+                            self.vcode.push_inst(MKind::ScalarCvt { kind }, &[use_any(vr), def_any(tmp)]);
                             call_ops.push(use_fixed(tmp, preg_gpr(mirror)));
                         }
                     }
@@ -2991,6 +2964,17 @@ impl<'a> LowerCtx<'a> {
                 .push_inst(MKind::CallDirect { sym, cc }, &call_ops),
             (None, None) => self.vcode.push_inst(MKind::CallIndirect { cc }, &call_ops),
         };
+        if let Some(off) = implicit_f128_sret_off
+            && result.is_valid()
+        {
+            let dst = self.val_reg(result)?;
+            if let Some((normal_m, _)) = invoke_targets {
+                let prev = self.pending_invoke_sret.insert(normal_m, (dst, off));
+                debug_assert!(prev.is_none(), "multiple invokes sharing sret normal_m {normal_m}");
+            } else {
+                self.emit_load_typed(dst, TypeId::F128, VAddr::OutArg { disp: off }, &[])?;
+            }
+        }
         Ok(inst_id)
     }
 

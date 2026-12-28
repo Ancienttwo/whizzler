@@ -574,3 +574,70 @@ fn wasm32_targets_and_features() {
             .is_err()
     );
 }
+
+#[test]
+fn arm64_sve_and_wasm_ext_feature_algebra() {
+    let empty_arm = Arm64Features::default();
+    let base_arm = Arm64Features::baseline();
+    let apple_arm = Arm64Features::apple_silicon();
+
+    let sve_flags = [
+        Arm64Features { sve: true, ..empty_arm },
+        Arm64Features { sve2: true, ..empty_arm },
+        Arm64Features { f32mm: true, ..empty_arm },
+        Arm64Features { f64mm: true, ..empty_arm },
+        Arm64Features { i8mm: true, ..empty_arm },
+        Arm64Features { sve2_aes: true, ..empty_arm },
+        Arm64Features { sve2_sm4: true, ..empty_arm },
+        Arm64Features { sve2_sha3: true, ..empty_arm },
+        Arm64Features { sve2_bitperm: true, ..empty_arm },
+    ];
+    let mut all_sve = empty_arm;
+    for flag in sve_flags {
+        assert!(!flag.is_subset_of(&base_arm));
+        assert!(!flag.is_subset_of(&apple_arm));
+        assert_eq!(flag.intersection(&apple_arm), empty_arm);
+        assert_eq!(flag.union(&empty_arm), flag);
+        all_sve = all_sve.union(&flag);
+    }
+    assert!(all_sve.sve && all_sve.sve2 && all_sve.f32mm && all_sve.f64mm && all_sve.i8mm);
+    assert!(all_sve.sve2_aes && all_sve.sve2_sm4 && all_sve.sve2_sha3 && all_sve.sve2_bitperm);
+    let combined = apple_arm.union(&all_sve);
+    assert!(apple_arm.is_subset_of(&combined));
+    assert!(all_sve.is_subset_of(&combined));
+    assert_eq!(combined.intersection(&all_sve), all_sve);
+    assert_eq!(combined.intersection(&apple_arm), apple_arm);
+
+    let empty_wasm = WasmFeatures::default();
+    let base_wasm = WasmFeatures::baseline();
+    assert!(!base_wasm.relaxed_simd && !base_wasm.atomics && !base_wasm.exception_handling);
+    let wasm_ext = [
+        WasmFeatures { relaxed_simd: true, ..empty_wasm },
+        WasmFeatures { atomics: true, ..empty_wasm },
+        WasmFeatures { exception_handling: true, ..empty_wasm },
+    ];
+    let mut all_wasm_ext = empty_wasm;
+    for flag in wasm_ext {
+        assert!(!flag.is_subset_of(&base_wasm));
+        assert_eq!(flag.intersection(&base_wasm), empty_wasm);
+        all_wasm_ext = all_wasm_ext.union(&flag);
+    }
+    let full_wasm = base_wasm.union(&all_wasm_ext);
+    assert!(base_wasm.is_subset_of(&full_wasm));
+    assert!(all_wasm_ext.is_subset_of(&full_wasm));
+    assert_eq!(full_wasm.intersection(&all_wasm_ext), all_wasm_ext);
+}
+
+#[test]
+fn target_has_reliable_f128_math() {
+    assert!(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap().has_reliable_f128_math());
+    assert!(TargetSpec::parse("aarch64-unknown-linux-gnu").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("x86_64-unknown-linux-musl").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("aarch64-unknown-linux-musl").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("aarch64-apple-darwin").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("x86_64-apple-darwin").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("x86_64-pc-windows-msvc").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("aarch64-pc-windows-msvc").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("wasm32-wasip1").unwrap().has_reliable_f128_math());
+    assert!(!TargetSpec::parse("wasm32-unknown-unknown").unwrap().has_reliable_f128_math());
+}

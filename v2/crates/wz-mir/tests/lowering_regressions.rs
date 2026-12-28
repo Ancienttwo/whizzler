@@ -1255,7 +1255,7 @@ pub extern "C" fn asm_four_outputs(mut a: u64, mut b: u64) -> u64 {
     pipe.run_module(&mut opt_mod, None)
         .expect("O2 pipeline must preserve and verify 4-output TOKEN inline asm");
 
-    // C: `label` operand (asm_goto) must fail closed cleanly (never emit Const(0)).
+    // C: `label` operand (asm_goto) lowers natively to `Opcode::InlineAsmBr` and verifies through O2.
     let label_src = r#"
 use core::arch::asm;
 
@@ -1272,16 +1272,18 @@ pub extern "C" fn asm_with_label() -> u64 {
     0
 }
 "#;
-    let (_g2, out_lbl) = run_rustc_raw("defect8_5_asm_label", label_src, &[]);
-    let stderr_lbl = String::from_utf8_lossy(&out_lbl.stderr);
+    let module_lbl = compile_rust_to_verified_ir("defect8_5_asm_label", label_src, &[]);
+    let printed_lbl = print_module(&module_lbl);
     assert!(
-        !out_lbl.status.success(),
-        "expected asm! label to fail closed"
+        printed_lbl.contains("inline_asm_br") && printed_lbl.contains("label("),
+        "expected lowered `inline_asm_br` with `label(...)` operand in IR:\n{printed_lbl}"
     );
-    assert!(
-        stderr_lbl.contains("label") || stderr_lbl.contains("asm_goto"),
-        "expected asm! label diagnostic, got:\n{stderr_lbl}"
-    );
+    let mut opt_lbl = module_lbl.clone();
+    let mut pipe_lbl = wz_opt::OptPipeline::for_level(wz_target::OptLevel::Default, opt_lbl.target);
+    pipe_lbl.config_mut().verify_each = true;
+    pipe_lbl
+        .run_module(&mut opt_lbl, None)
+        .expect("O2 pipeline must preserve and verify asm_goto inline_asm_br");
 }
 
 // ===========================================================================
@@ -1402,8 +1404,7 @@ pub extern "C" fn call_variadic_sink() -> i64 {
         "expected a variadic call with one fixed argument:\n{printed}"
     );
 
-    // 3. Defining a C-variadic function needs `va_start`, which `wz-ir` cannot
-    //    express yet: it must fail closed instead of reading an uninitialized list.
+    // 3. Defining a C-variadic function emits `va_start` + `va_arg` and verifies cleanly.
     let def_src = r#"
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sum_three_va_args(mut ap: ...) -> i64 {
@@ -1411,15 +1412,11 @@ pub unsafe extern "C" fn sum_three_va_args(mut ap: ...) -> i64 {
     a
 }
 "#;
-    let (_guard, output) = run_rustc_raw("defect8_7_va_def", def_src, &[]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let def_mod = compile_rust_to_verified_ir("defect8_7_va_def", def_src, &[]);
+    let def_printed = print_module(&def_mod);
     assert!(
-        !output.status.success(),
-        "defining a C-variadic function must fail closed, but rustc succeeded"
-    );
-    assert!(
-        stderr.contains("defining C-variadic functions") && stderr.contains("va_start"),
-        "unexpected diagnostic for C-variadic definition:\n{stderr}"
+        def_printed.contains("va_start "),
+        "expected C-variadic definition to emit `va_start`:\n{def_printed}"
     );
 }
 

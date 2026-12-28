@@ -775,7 +775,7 @@ fn compute_escape_map_inner<const WITH_ORIGINS: bool>(
                     }
                 }
             }
-            Opcode::InlineAsm => {
+            Opcode::InlineAsm | Opcode::InlineAsmBr => {
                 if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                     for op in &asm.operands {
                         match *op {
@@ -1068,7 +1068,7 @@ pub(crate) fn compute_noalias_param_safe_in_blocks(
                         }
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         for op in &asm.operands {
                             match *op {
@@ -2083,15 +2083,9 @@ pub fn classify_inst_effect(
         | Opcode::VecReduceOr
         | Opcode::VecReduceXor
         | Opcode::VecPopcnt
-        | Opcode::VecAddSatS
-        | Opcode::VecAddSatU
-        | Opcode::VecSubSatS
-        | Opcode::VecSubSatU
-        | Opcode::VecSDot
-        | Opcode::VecUDot
-        | Opcode::VecSadZero
-        | Opcode::VecMovemask
-        | Opcode::VecSelect => EffectKind::Pure,
+        | Opcode::VecAddSatS | Opcode::VecAddSatU | Opcode::VecSubSatS | Opcode::VecSubSatU
+        | Opcode::VecSDot | Opcode::VecUDot | Opcode::VecSadZero | Opcode::VecMovemask
+        | Opcode::VecSelect | Opcode::WasmSimd => EffectKind::Pure,
 
         // Integer division/remainder may trap on zero (or INT_MIN / -1 for signed).
         Opcode::UDiv | Opcode::URem => {
@@ -2129,7 +2123,7 @@ pub fn classify_inst_effect(
                 EffectKind::ReadOnly
             }
         }
-        Opcode::VecMaskedLoad => EffectKind::ReadOnly,
+        Opcode::VecMaskedLoad | Opcode::MemSize => EffectKind::ReadOnly,
         Opcode::Store | Opcode::Memset => {
             if inst.flags.contains(InstFlags::VOLATILE) {
                 EffectKind::AtomicSync
@@ -2148,12 +2142,16 @@ pub fn classify_inst_effect(
             }
         }
 
-        // Atomics & fences.
+        Opcode::VaStart => EffectKind::ReadWrite,
+        // Atomics, fences, and Wasm memory growth / wait / notify.
         Opcode::AtomicLoad
         | Opcode::AtomicStore
         | Opcode::AtomicRmw
         | Opcode::AtomicCmpXchg
-        | Opcode::Fence => EffectKind::AtomicSync,
+        | Opcode::Fence
+        | Opcode::MemGrow
+        | Opcode::AtomicWait
+        | Opcode::AtomicNotify => EffectKind::AtomicSync,
 
         // Non-trapping hardware cache prefetch hint: never writes architectural memory,
         // does not trap, and must not be folded away as a pure instruction.
@@ -2171,7 +2169,8 @@ pub fn classify_inst_effect(
         | Opcode::CatchPad
         | Opcode::CleanupPad
         | Opcode::CatchRet
-        | Opcode::CleanupRet => EffectKind::MayTrap,
+        | Opcode::CleanupRet
+        | Opcode::SveOp => EffectKind::MayTrap,
 
         // Calls.
         Opcode::Call | Opcode::TailCall | Opcode::Invoke | Opcode::IndirectCall => {
@@ -2197,7 +2196,7 @@ pub fn classify_inst_effect(
         }
 
         // Inline assembly.
-        Opcode::InlineAsm => {
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             let Some(asm) = func.aux_asm.get(inst.aux as usize) else {
                 return EffectKind::Diverges;
             };
@@ -3149,7 +3148,7 @@ fn is_non_local_opaque_ptr(func: &Function, v: ValueId) -> bool {
             | Opcode::IndirectCall
             | Opcode::Invoke
             | Opcode::IntToPtr
-            | Opcode::InlineAsm
+            | Opcode::InlineAsm | Opcode::InlineAsmBr
             | Opcode::ExtractResult
     )
 }
@@ -3593,11 +3592,11 @@ fn refine_func_summary_in_place(
                         }
                     }
                 }
-                Opcode::AtomicLoad
-                | Opcode::AtomicStore
-                | Opcode::AtomicRmw
-                | Opcode::AtomicCmpXchg
-                | Opcode::Fence => {
+                Opcode::MemSize => { out.readnone = false; }
+                Opcode::SveOp => { out.readnone = false; out.readonly = false; out.willreturn = false; }
+                Opcode::AtomicLoad | Opcode::AtomicStore | Opcode::AtomicRmw
+                | Opcode::AtomicCmpXchg | Opcode::Fence | Opcode::MemGrow
+                | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::VaStart => {
                     out.readnone = false;
                     out.readonly = false;
                 }
@@ -3659,7 +3658,7 @@ fn refine_func_summary_in_place(
                         }
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         if asm.options.may_unwind {
                             out.nounwind = false;
@@ -3815,7 +3814,7 @@ fn refine_func_summary_in_place(
                         }
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         for op in &asm.operands {
                             match *op {

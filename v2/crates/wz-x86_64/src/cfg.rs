@@ -104,7 +104,8 @@ pub fn ir_succs(f: &Function, bb: BlockId) -> Result<Vec<BlockId>, CfgError> {
         | Opcode::Switch
         | Opcode::CatchSwitch
         | Opcode::CatchRet
-        | Opcode::CleanupRet => {
+        | Opcode::CleanupRet
+        | Opcode::InlineAsmBr => {
             for t in f.terminator_succs(inst) {
                 if !out.contains(&t) {
                     out.push(t);

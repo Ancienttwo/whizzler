@@ -1949,12 +1949,10 @@ impl<'tcx> MiscCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         let fn_abi = self.fn_abi_of_instance(instance, ty::List::empty());
         let sig_def = lower_fn_abi(self, fn_abi);
         let sig_id = self.state.borrow_mut().intern_fn_sig(sig_def);
-        let fid = self.declare_extern_by_name(
-            symbol_name,
-            sig_id,
-            Linkage::External,
-            Visibility::Default,
-        );
+        let fid = self.declare_extern_by_name(symbol_name, sig_id, Linkage::External, Visibility::Default);
+        if let Some(ext) = self.state.borrow_mut().module.extern_funcs.last_mut() && ext.id == fid {
+            crate::abi::apply_wasm_import_module(self.tcx, instance.def_id(), ext);
+        }
         self.fn_by_instance.borrow_mut().insert(instance, fid);
         fid
     }

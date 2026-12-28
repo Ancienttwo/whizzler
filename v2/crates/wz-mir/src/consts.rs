@@ -370,7 +370,7 @@ impl<'tcx> ConstCodegenMethods for WzCodegenCx<'tcx> {
             TypeId::F32 => u128::from((val as f32).to_bits()),
             TypeId::F64 => u128::from(val.to_bits()),
             TypeId::F16 => u128::from(f32_to_f16_bits(val as f32)),
-            TypeId::F128 => u128::from(val.to_bits()),
+            TypeId::F128 => wz_ir::interp::f64_to_f128_bits(val),
             _ => u128::from(val.to_bits()),
         };
         self.state

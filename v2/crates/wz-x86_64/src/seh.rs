@@ -508,6 +508,11 @@ fn analyze_seh(mi: &mut ModuleInfo<'_>, func: &Function) -> Result<SehAnalysis, 
                     visit(BlockId::new(u), cur, &mut block_color, &mut queue);
                 }
             }
+            Opcode::InlineAsmBr => {
+                for t in func.terminator_succs(&last) {
+                    visit(t, cur, &mut block_color, &mut queue);
+                }
+            }
             Opcode::CatchSwitch => {
                 if let Some(cs) = catch_switches.get(&bb) {
                     for &h in &cs.handlers {

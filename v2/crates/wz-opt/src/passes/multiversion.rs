@@ -467,6 +467,7 @@ fn is_multiversion_candidate(f: &Function) -> bool {
                     | Opcode::CatchRet
                     | Opcode::CleanupRet
                     | Opcode::InlineAsm
+                    | Opcode::InlineAsmBr
             ) {
                 return false;
             }

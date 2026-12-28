@@ -348,7 +348,7 @@ fn build_thin_export_snapshot(
                                 }
                             }
                         }
-                        Opcode::InlineAsm => {
+                        Opcode::InlineAsm | Opcode::InlineAsmBr => {
                             if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                                 for op in &asm.operands {
                                     if let AsmOperandKind::Sym(g) = *op {
@@ -421,21 +421,30 @@ fn build_thin_export_snapshot(
         if f_remap.contains_key(&sfid) {
             continue;
         }
-        let (name, sig, linkage, visibility) = match src_ir.func_index.get(sfid.index()).copied() {
-            Some(FuncEntry::Defined(rfi)) => {
-                let rf = &src_ir.functions[rfi as usize];
-                (&rf.name, &rf.sig, rf.meta.linkage, rf.meta.visibility)
-            }
-            Some(FuncEntry::Extern(rei)) => {
-                let ext = &src_ir.extern_funcs[rei as usize];
-                (&ext.name, &ext.sig, ext.linkage, ext.visibility)
-            }
-            None => continue,
-        };
+        let (name, sig, linkage, visibility, import_module) =
+            match src_ir.func_index.get(sfid.index()).copied() {
+                Some(FuncEntry::Defined(rfi)) => {
+                    let rf = &src_ir.functions[rfi as usize];
+                    (&rf.name, &rf.sig, rf.meta.linkage, rf.meta.visibility, None)
+                }
+                Some(FuncEntry::Extern(rei)) => {
+                    let ext = &src_ir.extern_funcs[rei as usize];
+                    (
+                        &ext.name,
+                        &ext.sig,
+                        ext.linkage,
+                        ext.visibility,
+                        ext.import_module.as_deref(),
+                    )
+                }
+                None => continue,
+            };
         let new_id = snap.declare_extern_func(name.clone(), sig.clone());
         if let FuncEntry::Extern(new_ei) = snap.func_index[new_id.index()] {
             snap.extern_funcs[new_ei as usize].linkage = linkage;
             snap.extern_funcs[new_ei as usize].visibility = visibility;
+            snap.extern_funcs[new_ei as usize].import_module =
+                import_module.map(str::to_owned);
         }
         f_remap.insert(sfid, new_id);
     }

@@ -124,26 +124,36 @@ impl PlacedEdit {
 /// One spill slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SpillSlotDesc {
-    /// Byte offset from the base of the spill area (non-negative, `align`-aligned).
+    /// Offset from the base of the slot's bank:
+    /// - Fixed bank (`!is_scalable`): byte offset (non-negative, `align`-aligned).
+    /// - Scalable bank (`is_scalable`): unit offset in bank-native scalable units
+    ///   (`VL` units for `ScalableVec`, `PL` units for `Predicate`).
     pub offset: i32,
-    /// Size in bytes.
+    /// Size in bytes (fixed bank) or bank-native scalable units (scalable bank).
     pub size: u32,
-    /// Alignment in bytes.
+    /// Alignment in bytes (fixed bank) or `1` (scalable bank).
     pub align: u32,
     /// Class of the values stored here.
     pub class: RegClass,
+    /// `true` if this slot resides in a scalable spill bank (`ScalableVec` Z bank
+    /// or `Predicate` P bank); `false` for the fixed-size stack frame bank.
+    pub is_scalable: bool,
 }
 
 /// Spill area layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SpillSlotTable {
-    /// Slots, indexed by [`SpillSlot`]. Distinct slots may share bytes when their
-    /// lifetimes are disjoint.
+    /// Slots, indexed by [`SpillSlot`]. Distinct slots within the same bank may share
+    /// storage when their lifetimes are disjoint.
     pub slots: Vec<SpillSlotDesc>,
-    /// Total spill-area size, rounded up to the target stack alignment.
+    /// Total fixed spill-area size in bytes, rounded up to the target stack alignment.
     pub frame_size: u32,
-    /// Maximum alignment of any slot (1 if there are none).
+    /// Maximum alignment of any fixed-bank slot (1 if there are none).
     pub max_align: u32,
+    /// Total size of the scalable vector (Z) spill bank in bank-native units (`VL`).
+    pub scalable_z_units: u32,
+    /// Total size of the scalable predicate (P) spill bank in bank-native units (`PL`).
+    pub scalable_p_units: u32,
 }
 
 /// Allocation statistics (informational).
@@ -195,6 +205,8 @@ impl AllocOutput {
         self.spill_slots.slots.clear();
         self.spill_slots.frame_size = 0;
         self.spill_slots.max_align = 1;
+        self.spill_slots.scalable_z_units = 0;
+        self.spill_slots.scalable_p_units = 0;
         self.clobbered_callee_saved = PRegSet::empty();
         self.block_entry_start.clear();
         self.block_entry_locs.clear();

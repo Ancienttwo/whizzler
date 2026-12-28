@@ -57,7 +57,57 @@ pub(super) fn emit_inline_asm(
     data: &InlineAsmData,
 ) -> Result<(), CodegenError> {
     for ai in &data.insts {
-        match ai {
+        emit_inline_asm_inst(asm, ctx, inst, ai)?;
+    }
+    if data.noreturn {
+        asm.ud2();
+    }
+    Ok(())
+}
+
+pub(super) fn emit_inline_asm_br(
+    asm: &mut Assembler,
+    ctx: &EmitCtx<'_>,
+    inst: Inst,
+    data: &InlineAsmBrData,
+    next_block: Option<MBlock>,
+) -> Result<(), CodegenError> {
+    let local_exit = data.local_exit.then(|| asm.create_label());
+    let target_labels: Vec<LabelId> = if let Some(exit_lbl) = local_exit {
+        vec![exit_lbl; data.label_targets.len()]
+    } else {
+        data.label_targets
+            .iter()
+            .map(|&mb| block_label(ctx.block_labels, mb))
+            .collect::<Result<_, _>>()?
+    };
+    let mut resolve_gpr = |r| resolve_asm_reg(ctx, inst, r);
+    let mut emit_std = |a: &mut Assembler, ai: &AsmInst| emit_inline_asm_inst(a, ctx, inst, ai);
+    crate::isel::asm::asm_br::emit_inline_asm_br_steps(
+        asm,
+        &data.steps,
+        &target_labels,
+        &mut resolve_gpr,
+        &mut emit_std,
+        data.noreturn,
+    )?;
+    if let Some(exit_lbl) = local_exit {
+        asm.bind_label(exit_lbl);
+    } else if let Some(ft) = data.fallthrough
+        && Some(ft) != next_block
+    {
+        asm.jmp_label(block_label(ctx.block_labels, ft)?);
+    }
+    Ok(())
+}
+
+fn emit_inline_asm_inst(
+    asm: &mut Assembler,
+    ctx: &EmitCtx<'_>,
+    inst: Inst,
+    ai: &AsmInst,
+) -> Result<(), CodegenError> {
+    match ai {
             AsmInst::Zero(op) => match op {
                 AsmZeroOp::Nop => asm.nop_len(1),
                 AsmZeroOp::Pause => asm.pause(),
@@ -217,10 +267,6 @@ pub(super) fn emit_inline_asm(
                 crate::isel::asm_x86_ext::emit_ext_asm(asm, &mut rg, &mut rv, ext)?;
             }
         }
-    }
-    if data.noreturn {
-        asm.ud2();
-    }
     Ok(())
 }
 

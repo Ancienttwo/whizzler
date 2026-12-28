@@ -14,6 +14,7 @@
 mod remat;
 mod scalar;
 mod simd;
+mod variadic;
 
 use remat::{
     LeaRematTracker, emit_edits, emit_k_move, emit_vec_load_unaligned, emit_vec_store_unaligned,
@@ -150,6 +151,18 @@ pub(crate) fn emit_function_detailed(
     let mut pending_debug_labels: Vec<(u32, LabelId)> = Vec::new();
     let mut last_ir_inst: Option<u32> = None;
 
+    let owned_frame;
+    let frame = if matches!(
+        vcode.variadic,
+        Some(crate::vcode::VariadicPrologueInfo::SysV64 { .. })
+    ) && frame.reg_save_offset.is_none()
+    {
+        owned_frame = frame.with_sysv_reg_save();
+        &owned_frame
+    } else {
+        frame
+    };
+
     let shrink_wrap = frame.shrink_wrap;
     let mut pending_sw_cfi: Vec<PendingSwCfiEvent> = Vec::new();
     let mut sw_prologue_emitted = false;
@@ -173,6 +186,9 @@ pub(crate) fn emit_function_detailed(
         }
     }
     asm.pad_patchable_prologue(cfg.patchable_min_prefix);
+    if let Some(info) = vcode.variadic {
+        variadic::emit_variadic_prologue(&mut asm, info, frame)?;
+    }
 
     let ctx = EmitCtx {
         vcode,
@@ -1434,6 +1450,11 @@ pub(super) fn emit_reg_move(
             let src = kreg_from_preg(from)?;
             let dst = kreg_from_preg(to)?;
             emit_k_move(asm, cfg, dst, src);
+        }
+        RegClass::ScalableVec => {
+            return Err(CodegenError::unsupported(
+                "scalable vector register move on x86-64",
+            ));
         }
     }
     Ok(())

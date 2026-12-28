@@ -376,22 +376,27 @@ fn sp_reload_cache_elides_reuses_and_invalidates_cleanly() {
                 size: 8,
                 align: 8,
                 class: RegClass::Gpr64,
+                is_scalable: false,
             },
             SpillSlotDesc {
                 offset: 16,
                 size: 16,
                 align: 16,
                 class: RegClass::Vec128,
+                is_scalable: false,
             },
             SpillSlotDesc {
                 offset: 32,
                 size: 8,
                 align: 8,
                 class: RegClass::Gpr64,
+                is_scalable: false,
             },
         ],
         frame_size: 48,
         max_align: 16,
+        scalable_z_units: 0,
+        scalable_p_units: 0,
     };
     let alloc = AllocOutput {
         inst_op_start: vec![0, 0, 1, 1],
@@ -619,9 +624,12 @@ fn sp_reload_cache_elides_reuses_and_invalidates_cleanly() {
                 size: 8,
                 align: 8,
                 class: RegClass::Gpr64,
+                is_scalable: false,
             }],
             frame_size: 16,
             max_align: 16,
+            scalable_z_units: 0,
+            scalable_p_units: 0,
         },
         edits: vec![
             PlacedEdit {

@@ -1935,12 +1935,12 @@ fn remap_terminator_targets(
                 });
             }
         }
-        Opcode::Invoke => {
-            if len >= 1 {
-                func.operand_pool[start] = map_raw(func.operand_pool[start]);
-            }
-            if len >= 2 {
-                func.operand_pool[start + 1] = map_raw(func.operand_pool[start + 1]);
+        Opcode::Invoke | Opcode::InlineAsmBr => {
+            // Invoke has two successors then arguments. Assembly has only
+            // successors, including a possible INVALID fallthrough sentinel.
+            let count = if inst.op == Opcode::Invoke { len.min(2) } else { len };
+            for word in &mut func.operand_pool[start..start + count] {
+                *word = map_raw(*word);
             }
         }
         Opcode::CatchSwitch => {

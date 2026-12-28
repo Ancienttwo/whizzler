@@ -1242,7 +1242,7 @@ impl<'m> Interpreter<'m> {
                         }
                     }
                 }
-                Opcode::InlineAsm => return Err(InterpError::UnsupportedInlineAsm),
+                Opcode::InlineAsm | Opcode::InlineAsmBr => return Err(InterpError::UnsupportedInlineAsm),
                 _ => {
                     // Pure / Memory / Atomic / SIMD non-terminator instructions
                     let val_opt = exec_non_terminator(func, frame, &mut self.memory, &inst)?;
@@ -1998,7 +1998,7 @@ fn exec_non_terminator(
                 16 => f32_to_f16_bits(sval as f32) as u128,
                 32 => (sval as f32).to_bits() as u128,
                 64 => (sval as f64).to_bits() as u128,
-                128 => f64_to_f128_bits(sval as f64),
+                128 => crate::interp_f128::f128_from_i128(sval),
                 _ => 0,
             };
             Ok(Some(InterpValue::Float {
@@ -2014,7 +2014,7 @@ fn exec_non_terminator(
                 16 => f32_to_f16_bits(bits as f32) as u128,
                 32 => (bits as f32).to_bits() as u128,
                 64 => (bits as f64).to_bits() as u128,
-                128 => f64_to_f128_bits(bits as f64),
+                128 => crate::interp_f128::f128_from_u128(bits),
                 _ => 0,
             };
             Ok(Some(InterpValue::Float {
@@ -2040,10 +2040,13 @@ fn exec_non_terminator(
                     "expected float".to_owned(),
                 ));
             };
-            let fval = float_bits_to_f64(bits, width);
             let dw = res_ty.int_bits().unwrap_or(64);
             let signed = matches!(inst.op, Opcode::FPToSI | Opcode::FPToSISat);
-            let out_bits = float_to_int(fval, dw, signed, sat)?;
+            let out_bits = if width == 128 {
+                crate::interp_f128::f128_to_int(bits, dw, signed, sat)?
+            } else {
+                float_to_int(float_bits_to_f64(bits, width), dw, signed, sat)?
+            };
             Ok(Some(InterpValue::int(out_bits, dw)))
         }
 
@@ -2748,10 +2751,7 @@ fn exec_non_terminator(
             }
             Ok(None)
         }
-        _ => Err(InterpError::InvalidRuntimeState(format!(
-            "unexpected opcode {} in non-terminator executor",
-            inst.op
-        ))),
+        _ => interp_ext::exec_v3_op(inst),
     }
 }
 
@@ -3304,66 +3304,7 @@ pub fn f32_to_f16_bits(f: f32) -> u16 {
     sign | (h_exp as u16) | (h_mant as u16)
 }
 
-/// Converts IEEE-754 binary64 to binary128 bit representation.
-pub fn f64_to_f128_bits(f: f64) -> u128 {
-    let bits = f.to_bits();
-    let sign = ((bits >> 63) as u128) << 127;
-    let exp = ((bits >> 52) & 0x7FF) as i32;
-    let mant = (bits & 0x000F_FFFF_FFFF_FFFF) as u128;
-    if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = -1022i32;
-            while (m & (1u128 << 52)) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= (1u128 << 52) - 1;
-            let q_exp = ((e + 16383) as u128) << 112;
-            sign | q_exp | (m << 60)
-        }
-    } else if exp == 0x7FF {
-        if mant == 0 {
-            sign | (0x7FFFu128 << 112)
-        } else {
-            sign | (0x7FFFu128 << 112) | (1u128 << 111) | (mant << 60)
-        }
-    } else {
-        let q_exp = ((exp - 1023 + 16383) as u128) << 112;
-        sign | q_exp | (mant << 60)
-    }
-}
-
-/// Converts IEEE-754 binary128 bit representation to binary64.
-pub fn f128_bits_to_f64(q: u128) -> f64 {
-    let sign = ((q >> 127) as u64) << 63;
-    let exp = ((q >> 112) & 0x7FFF) as i32;
-    let mant = q & ((1u128 << 112) - 1);
-    if exp == 0x7FFF {
-        if mant == 0 {
-            return f64::from_bits(sign | 0x7FF0_0000_0000_0000);
-        }
-        return f64::from_bits(sign | 0x7FF8_0000_0000_0000 | ((mant >> 60) as u64));
-    }
-    let unbiased = exp - 16383;
-    if exp == 0 || unbiased < -1074 {
-        return f64::from_bits(sign);
-    }
-    if unbiased > 1023 {
-        return f64::from_bits(sign | 0x7FF0_0000_0000_0000);
-    }
-    if unbiased < -1022 {
-        let full = mant | (1u128 << 112);
-        let shift = (-1022 - unbiased) as u32 + 60;
-        let res = (full >> shift) as u64;
-        return f64::from_bits(sign | res);
-    }
-    let d_exp = ((unbiased + 1023) as u64) << 52;
-    let d_mant = (mant >> 60) as u64;
-    f64::from_bits(sign | d_exp | d_mant)
-}
+pub use crate::interp_f128::{f128_bits_to_f64, f64_to_f128_bits};
 
 fn float_bits_to_f64(bits: u128, width: u8) -> f64 {
     match width {
@@ -3382,15 +3323,15 @@ fn convert_float_bits(bits: u128, src_w: u8, dst_w: u8) -> u128 {
     match (src_w, dst_w) {
         (16, 32) => f16_bits_to_f32(bits as u16).to_bits() as u128,
         (16, 64) => (f16_bits_to_f32(bits as u16) as f64).to_bits() as u128,
-        (16, 128) => f64_to_f128_bits(f16_bits_to_f32(bits as u16) as f64),
+        (16, 128) => crate::interp_f128::f16_to_f128_bits(bits as u16),
         (32, 16) => f32_to_f16_bits(f32::from_bits(bits as u32)) as u128,
         (32, 64) => (f32::from_bits(bits as u32) as f64).to_bits() as u128,
-        (32, 128) => f64_to_f128_bits(f32::from_bits(bits as u32) as f64),
+        (32, 128) => crate::interp_f128::f32_to_f128_bits(f32::from_bits(bits as u32)),
         (64, 16) => f32_to_f16_bits(f64::from_bits(bits as u64) as f32) as u128,
         (64, 32) => (f64::from_bits(bits as u64) as f32).to_bits() as u128,
         (64, 128) => f64_to_f128_bits(f64::from_bits(bits as u64)),
-        (128, 16) => f32_to_f16_bits(f128_bits_to_f64(bits) as f32) as u128,
-        (128, 32) => (f128_bits_to_f64(bits) as f32).to_bits() as u128,
+        (128, 16) => crate::interp_f128::f128_bits_to_f16(bits) as u128,
+        (128, 32) => crate::interp_f128::f128_bits_to_f32(bits).to_bits() as u128,
         (128, 64) => f128_bits_to_f64(bits).to_bits() as u128,
         _ => bits,
     }
@@ -3518,25 +3459,17 @@ fn eval_scalar_float_binop(op: Opcode, a: u128, b: u128, w: u8) -> u128 {
             };
             r.to_bits() as u128
         }
-        128 => {
-            if op == Opcode::FCopySign {
-                let sign_mask = 1u128 << 127;
-                return (a & !sign_mask) | (b & sign_mask);
-            }
-            let fa = f128_bits_to_f64(a);
-            let fb = f128_bits_to_f64(b);
-            let r = match op {
-                Opcode::FAdd => fa + fb,
-                Opcode::FSub => fa - fb,
-                Opcode::FMul => fa * fb,
-                Opcode::FDiv => fa / fb,
-                Opcode::FRem => fa % fb,
-                Opcode::FMin => ieee_min_f64(fa, fb),
-                Opcode::FMax => ieee_max_f64(fa, fb),
-                _ => 0.0,
-            };
-            f64_to_f128_bits(r)
-        }
+        128 => match op {
+            Opcode::FCopySign => (a & !(1u128 << 127)) | (b & (1u128 << 127)),
+            Opcode::FAdd => crate::interp_f128::f128_add(a, b),
+            Opcode::FSub => crate::interp_f128::f128_sub(a, b),
+            Opcode::FMul => crate::interp_f128::f128_mul(a, b),
+            Opcode::FDiv => crate::interp_f128::f128_div(a, b),
+            Opcode::FRem => crate::interp_f128::f128_rem(a, b),
+            Opcode::FMin => crate::interp_f128::f128_min(a, b),
+            Opcode::FMax => crate::interp_f128::f128_max(a, b),
+            _ => 0,
+        },
         _ => 0,
     }
 }
@@ -3635,20 +3568,14 @@ fn eval_scalar_float_unop(op: Opcode, a: u128, w: u8) -> u128 {
             }
         }
         128 => match op {
-            Opcode::FNeg => a ^ (1u128 << 127),
-            Opcode::FAbs => a & !(1u128 << 127),
-            _ => {
-                let fa = f128_bits_to_f64(a);
-                let r = match op {
-                    Opcode::FSqrt => fa.sqrt(),
-                    Opcode::FCeil => fa.ceil(),
-                    Opcode::FFloor => fa.floor(),
-                    Opcode::FTrunc => fa.trunc(),
-                    Opcode::FRound => fa.round(),
-                    _ => fa,
-                };
-                f64_to_f128_bits(r)
-            }
+            Opcode::FNeg => crate::interp_f128::f128_neg(a),
+            Opcode::FAbs => crate::interp_f128::f128_abs(a),
+            Opcode::FSqrt => crate::interp_f128::f128_sqrt(a),
+            Opcode::FCeil => crate::interp_f128::f128_ceil(a),
+            Opcode::FFloor => crate::interp_f128::f128_floor(a),
+            Opcode::FTrunc => crate::interp_f128::f128_trunc(a),
+            Opcode::FRound => crate::interp_f128::f128_round(a),
+            _ => a,
         },
         _ => a,
     }
@@ -3706,10 +3633,7 @@ fn eval_scalar_fma(a: u128, b: u128, c: u128, w: u8) -> u128 {
         64 => f64::from_bits(a as u64)
             .mul_add(f64::from_bits(b as u64), f64::from_bits(c as u64))
             .to_bits() as u128,
-        128 => {
-            let r = f128_bits_to_f64(a).mul_add(f128_bits_to_f64(b), f128_bits_to_f64(c));
-            f64_to_f128_bits(r)
-        }
+        128 => crate::interp_f128::f128_fma(a, b, c),
         _ => 0,
     }
 }
@@ -3807,9 +3731,12 @@ fn eval_fcmp(
     }
     match (a, b) {
         (InterpValue::Float { bits: av, width }, InterpValue::Float { bits: bv, .. }) => {
-            let fa = float_bits_to_f64(*av, *width);
-            let fb = float_bits_to_f64(*bv, *width);
-            Ok(InterpValue::bool_val(eval_fcmp_f64(pred, fa, fb)))
+            let res = if *width == 128 {
+                crate::interp_f128::f128_cmp(pred, *av, *bv)
+            } else {
+                eval_fcmp_f64(pred, float_bits_to_f64(*av, *width), float_bits_to_f64(*bv, *width))
+            };
+            Ok(InterpValue::bool_val(res))
         }
         (
             InterpValue::Vec {
@@ -4042,6 +3969,8 @@ fn eval_vec_sat(
     })
 }
 
+#[path = "interp_ext.rs"]
+mod interp_ext;
 #[cfg(test)]
 #[path = "interp_tests.rs"]
 mod vec_sdot_i16_interp_tests;

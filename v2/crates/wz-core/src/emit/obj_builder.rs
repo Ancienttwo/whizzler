@@ -88,6 +88,7 @@ pub(crate) fn demote_available_externally_funcs_in_place(module: &mut IrModule) 
                     sig: func.sig,
                     linkage: IrLinkage::External,
                     visibility: func.meta.visibility,
+                    import_module: None,
                 });
                 module.func_index[fid.index()] = FuncEntry::Extern(ext_idx);
             } else {

@@ -151,8 +151,8 @@ fn attrs_print_parse_and_codec_round_trip() {
     assert_eq!(print_module(&reparsed), text);
 
     let bytes = encode_module(&m);
-    assert_eq!(&bytes[0..8], b"WZIR\x02\x00\x00\x00");
-    assert_eq!(decode_module(&bytes).expect("v2 decodes"), m);
+    assert_eq!(&bytes[0..8], b"WZIR\x03\x00\x00\x00");
+    assert_eq!(decode_module(&bytes).expect("v3 decodes"), m);
 
     // Attrs never change IR-level semantics: (p & 0xffff) sign-extended + p.
     let out = Interpreter::new(&m, InterpConfig::default())

@@ -363,7 +363,7 @@ pub(super) fn clone_inst(
                 aux: cinst.aux,
             }
         }
-        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
             let (ops_start, ops_len) =
                 caller.push_operands(&[map_v(ops[0]), map_v(ops[1]), ops[2]]);
             Inst {
@@ -379,6 +379,7 @@ pub(super) fn clone_inst(
         | Opcode::Memmove
         | Opcode::Memset
         | Opcode::AtomicCmpXchg
+        | Opcode::AtomicWait
         | Opcode::VecMaskedLoad
         | Opcode::VecMaskedStore => {
             let (ops_start, ops_len) =
@@ -408,7 +409,23 @@ pub(super) fn clone_inst(
                 aux: shuf_idx,
             }
         }
-        Opcode::InlineAsm => {
+        Opcode::SveOp => {
+            let words: Vec<u32> = ops.iter().map(|&w| map_v(w)).collect();
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            let sve_idx = caller.aux_sve.len() as u16;
+            caller
+                .aux_sve
+                .push(callee.aux_sve[cinst.aux as usize].clone());
+            Inst {
+                op: Opcode::SveOp,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: sve_idx,
+            }
+        }
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             let mut asm = callee.aux_asm[cinst.aux as usize].clone();
             for op in &mut asm.operands {
                 match op {
@@ -426,12 +443,28 @@ pub(super) fn clone_inst(
             }
             let asm_idx = caller.aux_asm.len() as u16;
             caller.aux_asm.push(asm);
+            let (ops_start, ops_len) = if cinst.op == Opcode::InlineAsmBr {
+                let words: Vec<u32> = ops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| {
+                        if i == 0 && w == BlockId::INVALID.raw() {
+                            w
+                        } else {
+                            map_b(w)
+                        }
+                    })
+                    .collect();
+                caller.push_operands(&words)
+            } else {
+                (0, 0)
+            };
             Inst {
-                op: Opcode::InlineAsm,
+                op: cinst.op,
                 flags: cinst.flags,
                 result: new_res,
-                ops_start: 0,
-                ops_len: 0,
+                ops_start,
+                ops_len,
                 aux: asm_idx,
             }
         }

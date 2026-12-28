@@ -16,6 +16,7 @@ blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 serde_json = { workspace = true }
 wz-arm64 = { path = "../wz-arm64" }
+wz-asm = { path = "../wz-asm" }
 wz-ir = { workspace = true }
 wz-obj = { workspace = true }
 wz-opt = { workspace = true }

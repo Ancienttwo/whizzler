@@ -50,6 +50,7 @@ pub(crate) fn step(m: &str, ops: &[&str]) -> Option<AsmStep> {
         .or_else(|| system::encode(m, &a))
         .or_else(|| memory::encode(m, &a))
         .or_else(|| simd::encode(m, &a))
-        .or_else(|| scalable::encode(m, &a))?;
+        .or_else(|| scalable::encode(m, &a))
+        .or_else(|| crate::enc::isa_tables::encode_arm64_table_inst(m, &a))?;
     Some(AsmStep::Raw(A64Inst::RawWord(word)))
 }

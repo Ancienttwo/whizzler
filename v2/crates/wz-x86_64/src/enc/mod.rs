@@ -2,7 +2,9 @@
 
 pub mod asm;
 pub mod encode;
+pub mod isa_tables;
 pub mod regs;
+pub mod table_emit;
 
 pub use asm::{AssembledCode, Assembler, ConstantPoolEntry, JumpTableDef};
 pub use encode::{

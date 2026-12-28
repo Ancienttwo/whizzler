@@ -240,6 +240,8 @@ pub struct Switch128Data {
 /// Thread-local storage lowering model for [`MKind::TlsAddr`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum TlsModel {
+    /// ELF64 General-Dynamic: 16B `data16 lea rdi, [rip + sym@TLSGD]; call __tls_get_addr`.
+    ElfGd { tls_get_addr: SymRef },
     /// ELF64 Local-Exec: `mov dst, fs:[0]; lea dst, [dst + sym@TPOFF]`.
     ElfLe,
     /// ELF64 Initial-Exec: `mov dst, fs:[0]; add dst, [rip + sym@GOTTPOFF]`.
@@ -248,6 +250,22 @@ pub enum TlsModel {
     MachoTlv,
     /// Win64 PE/COFF TLS: `mov r10d, [rip + _tls_index]; mov dst, gs:[0x58]; mov dst, [dst + r10*8]; lea dst, [dst + sym@SECREL32]`.
     CoffWin64 { tls_index: SymRef },
+}
+
+/// Variadic function prologue / `va_start` metadata stored on [`VCode`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum VariadicPrologueInfo {
+    /// SysV64: 176B reg-save area (`6*8` GP + `8*16` XMM) and 24B `__va_list_tag`.
+    SysV64 {
+        fixed_gp: u8,
+        fixed_xmm: u8,
+        fixed_stack_offset: u32,
+    },
+    /// Win64: home `rcx/rdx/r8/r9` into caller shadow space; `va_list` is a `char*`.
+    Win64 {
+        fixed_slots: u8,
+        fixed_stack_offset: u32,
+    },
 }
 
 /// Reference to a physical GPR in a parsed inline assembly instruction.
@@ -567,6 +585,18 @@ pub struct InlineAsmData {
     pub noreturn: bool,
 }
 
+/// Lowered x86-64 `asm_goto` / `asm_goto_with_outputs` payload attached to [`MKind::InlineAsmBr`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InlineAsmBrData {
+    pub steps: Vec<crate::isel::asm::asm_br::AsmBrStep>,
+    pub fallthrough: Option<MBlock>,
+    pub label_targets: Vec<MBlock>,
+    pub noreturn: bool,
+    /// When `true`, all label jumps redirect to a post-asm local exit label so a trailing
+    /// `MKind::Jmp` handles `EdgeOut` moves (used when a single-successor block has operands).
+    pub local_exit: bool,
+}
+
 /// Lowered Itanium `LandingPad` clause.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ItaniumLpClause {
@@ -725,8 +755,10 @@ pub enum MKind {
     LeaRip { label: LabelId, addend: i32 },
     /// Flag-preserving effective address computation (`lea dst, [addr]`).
     LeaMem { addr: VAddr },
-    /// Thread-local storage address computation (ELF64 LE/IE or Mach-O TLV).
+    /// Thread-local storage address computation (ELF64 GD/LE/IE, Mach-O TLV, or Win64 COFF).
     TlsAddr { sym: SymRef, model: TlsModel },
+    /// Initializes a `va_list` at `ops[0]` (`ptr` GPR64) using `vcode.variadic`.
+    VaStart,
 
     // --- Calls & Control-Flow Terminators ---
     /// Direct function call (`call sym`); operands carry fixed arg uses, fixed result defs, and `CallClobberSet`.
@@ -913,6 +945,8 @@ pub enum MKind {
     Vzeroupper,
     /// Lowered x86-64 inline assembly block.
     InlineAsm(Box<InlineAsmData>),
+    /// Lowered x86-64 `asm_goto` / `asm_goto_with_outputs` branching inline assembly terminator.
+    InlineAsmBr(Box<InlineAsmBrData>),
     /// Zero-code pseudo defining fixed-register values (entry args, `Invoke` results, landing-pad values).
     FixedDefs,
     /// Zero-code pseudo pinning fixed-register inputs immediately before `Ret` or `TailCall*`.
@@ -936,11 +970,54 @@ impl MKind {
                 | Self::Jcc { .. }
                 | Self::SwitchJumpTable(_)
                 | Self::Switch128(_)
+                | Self::InlineAsmBr(_)
                 | Self::Ret
                 | Self::SehCatchRet { .. }
                 | Self::Trap { .. }
                 | Self::Ud2
         )
+    }
+
+    /// Visits every successor [`MBlock`] referenced directly by this terminator.
+    pub fn for_each_target(&self, mut f: impl FnMut(MBlock)) {
+        match self {
+            Self::InvokeDirect { normal, unwind, .. }
+            | Self::InvokeIndirect { normal, unwind, .. } => {
+                f(*normal);
+                f(*unwind);
+            }
+            Self::Jmp { target } => f(*target),
+            Self::Jcc {
+                taken, not_taken, ..
+            } => {
+                f(*taken);
+                f(*not_taken);
+            }
+            Self::SwitchJumpTable(data) => {
+                for &(_, tgt) in &data.outliers {
+                    f(tgt);
+                }
+                for &tgt in &data.targets {
+                    f(tgt);
+                }
+                f(data.default);
+            }
+            Self::Switch128(data) => {
+                for &(_, tgt) in &data.cases {
+                    f(tgt);
+                }
+                f(data.default);
+            }
+            Self::InlineAsmBr(data) => {
+                if let Some(ft) = data.fallthrough {
+                    f(ft);
+                }
+                for &tgt in &data.label_targets {
+                    f(tgt);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Returns `true` if this terminator MUST have zero operands under `wz-regalloc` rules.
@@ -967,7 +1044,7 @@ impl MKind {
                 | Self::InvokeIndirect { .. }
                 | Self::InlineCopyDyn { .. }
                 | Self::TlsAddr {
-                    model: TlsModel::MachoTlv,
+                    model: TlsModel::MachoTlv | TlsModel::ElfGd { .. },
                     ..
                 }
         )
@@ -1047,6 +1124,8 @@ pub struct VCode {
     pub itanium_invokes: Vec<(Inst, wz_ir::BlockId, MBlock)>,
     /// For SysV64 Itanium EH functions: `(lp_ir_bb, descriptor)` for each lowered `LandingPad`.
     pub itanium_landing_pads: Vec<(wz_ir::BlockId, ItaniumLpDesc)>,
+    /// Variadic prologue / `va_start` layout when lowering a C-variadic function.
+    pub variadic: Option<VariadicPrologueInfo>,
     cur_ir_inst: Option<u32>,
     next_flag_token: u32,
 }
@@ -1118,7 +1197,9 @@ impl VCode {
             "terminator {kind:?} must have 0 operands (use preceding FixedUses)"
         );
         debug_assert!(
-            !kind.is_terminator() || ops.iter().all(|o| !o.is_def()),
+            !kind.is_terminator()
+                || matches!(kind, MKind::InlineAsmBr(_))
+                || ops.iter().all(|o| !o.is_def()),
             "terminator {kind:?} must not Def or EarlyClobber any register"
         );
         let is_call = kind.is_call();
@@ -1398,6 +1479,7 @@ fn reads_eflags(kind: &MKind) -> bool {
             | MKind::CmovCc { .. }
             | MKind::MaterializeCarry { .. }
             | MKind::InlineAsm(_)
+            | MKind::InlineAsmBr(_)
             | MKind::AddCarry {
                 carry_in: Some(_),
                 ..

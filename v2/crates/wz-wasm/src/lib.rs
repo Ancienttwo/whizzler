@@ -7,6 +7,8 @@
 pub mod cfg;
 pub mod emit;
 pub mod encode;
+pub mod encode_eh;
+pub mod encode_simd;
 pub mod leb128;
 pub mod opt_size;
 

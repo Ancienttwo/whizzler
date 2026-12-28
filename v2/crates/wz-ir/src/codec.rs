@@ -1,4 +1,4 @@
-//! Hardened versioned binary codec (`WZIR` v2) with BLAKE3 integrity trailer,
+//! Hardened versioned binary codec (`WZIR` v3) with BLAKE3 integrity trailer,
 //! indexed sections, LEB128 varint streams, and zero-panic anti-OOM decoding.
 
 use core::fmt;
@@ -26,17 +26,16 @@ use crate::types::TypeId;
 
 /// 4-byte wire magic prefix for Whizzler v2 IR binary streams.
 pub const WZIR_MAGIC: [u8; 4] = *b"WZIR";
-/// Supported `WZIR` format major version (`2`).
+/// Supported `WZIR` format major version (`3`).
 ///
-/// v2 added per-parameter / per-return ABI attributes to every encoded `Signature`.
-/// v1 streams are rejected with [`CodecError::UnsupportedVersion`] rather than decoded
-/// with "all plain" attributes: a v1 producer could not express `sret`/`byval`/`zext`/`sext`,
-/// so silently treating its signatures as attribute-free would miscompile on AAPCS64.
-pub const WZIR_VERSION_MAJOR: u16 = 2;
+/// v3 extends target feature bitmasks, scalable stack slots, `AsmOperandKind::Label`,
+/// `ExternFunc.import_module`, and `FUNC_EXT_SVE` (`aux_sve`). Legacy v1/v2 streams are
+/// rejected with [`CodecError::UnsupportedVersion`].
+pub const WZIR_VERSION_MAJOR: u16 = 3;
 /// Supported `WZIR` format minor version (`0`).
 pub const WZIR_VERSION_MINOR: u16 = 0;
-/// Exact 8-byte little-endian header prefix: `b"WZIR\x02\x00\x00\x00"`.
-pub const WZIR_HEADER_PREFIX: [u8; 8] = *b"WZIR\x02\x00\x00\x00";
+/// Exact 8-byte little-endian header prefix: `b"WZIR\x03\x00\x00\x00"`.
+pub const WZIR_HEADER_PREFIX: [u8; 8] = *b"WZIR\x03\x00\x00\x00";
 
 const BLAKE3_TRAILER_LEN: usize = 32;
 const FIXED_HEADER_LEN: usize = 8 + 4 + 4 + 8; // prefix(8) + flags(4) + section_count(4) + payload_size(8)
@@ -434,20 +433,7 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
     }
 
     // Slots
-    w.uleb(func.slots.len() as u64);
-    for slot in &func.slots {
-        w.uleb(slot.size as u64);
-        w.uleb(slot.align as u64);
-        let mut sb = u8::from(slot.addr_taken);
-        if slot.name.is_some() {
-            sb |= 2;
-        }
-        w.u8(sb);
-        if let Some(ref name) = slot.name {
-            let sid = interner.intern(name);
-            w.uleb(sid as u64);
-        }
-    }
+    codec_v3::encode_slots(w, &func.slots, interner);
 
     // Regions
     w.uleb(func.regions.len() as u64);
@@ -646,95 +632,7 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
     }
 
     // Aux asm
-    w.uleb(func.aux_asm.len() as u64);
-    for asm in &func.aux_asm {
-        let tid = interner.intern(&asm.template);
-        w.uleb(tid as u64);
-        w.uleb(asm.operands.len() as u64);
-        for op in &asm.operands {
-            match op {
-                AsmOperandKind::In { constraint, value } => {
-                    w.u8(0);
-                    let cid = interner.intern(constraint);
-                    w.uleb(cid as u64);
-                    w.uleb(value.raw() as u64);
-                }
-                AsmOperandKind::Out { constraint, ty } => {
-                    w.u8(1);
-                    let cid = interner.intern(constraint);
-                    w.uleb(cid as u64);
-                    w.u16_le(ty.raw());
-                }
-                AsmOperandKind::InOut {
-                    constraint,
-                    in_value,
-                    out_ty,
-                } => {
-                    w.u8(2);
-                    let cid = interner.intern(constraint);
-                    w.uleb(cid as u64);
-                    w.uleb(in_value.raw() as u64);
-                    w.u16_le(out_ty.raw());
-                }
-                AsmOperandKind::LateOut { constraint, ty } => {
-                    w.u8(3);
-                    let cid = interner.intern(constraint);
-                    w.uleb(cid as u64);
-                    w.u16_le(ty.raw());
-                }
-                AsmOperandKind::InLateOut {
-                    constraint,
-                    in_value,
-                    out_ty,
-                } => {
-                    w.u8(4);
-                    let cid = interner.intern(constraint);
-                    w.uleb(cid as u64);
-                    w.uleb(in_value.raw() as u64);
-                    w.u16_le(out_ty.raw());
-                }
-                AsmOperandKind::Sym(g) => {
-                    w.u8(5);
-                    encode_global_ref(w, *g);
-                }
-                AsmOperandKind::Const(v) => {
-                    w.u8(6);
-                    w.i128_le(*v);
-                }
-            }
-        }
-        w.uleb(asm.clobbers.len() as u64);
-        for cl in &asm.clobbers {
-            let cid = interner.intern(cl);
-            w.uleb(cid as u64);
-        }
-        let mut obits = 0u8;
-        if asm.options.pure_asm {
-            obits |= 1 << 0;
-        }
-        if asm.options.nomem {
-            obits |= 1 << 1;
-        }
-        if asm.options.readonly {
-            obits |= 1 << 2;
-        }
-        if asm.options.preserves_flags {
-            obits |= 1 << 3;
-        }
-        if asm.options.noreturn {
-            obits |= 1 << 4;
-        }
-        if asm.options.nostack {
-            obits |= 1 << 5;
-        }
-        if asm.options.att_syntax {
-            obits |= 1 << 6;
-        }
-        if asm.options.may_unwind {
-            obits |= 1 << 7;
-        }
-        w.u8(obits);
-    }
+    codec_v3::encode_aux_asm(w, &func.aux_asm, interner);
 
     // Optional branch weights (bit 6 of meta_bits)
     if !func.branch_weights.is_empty() {
@@ -756,53 +654,11 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
         }
     }
 
-    // Optional trailing extension block (omitted completely when empty so existing
-    // WZIR v2 streams without `param_deref` or PGO metadata remain bit-identical).
-    let has_pgo = func.has_pgo_profile();
-    let ext_bits = if !func.param_deref.is_empty() { FUNC_EXT_PARAM_DEREF } else { 0 }
-        | if has_pgo { FUNC_EXT_PGO_PROFILE } else { 0 }
-        | if !func.locs.is_empty() { FUNC_EXT_LOCS } else { 0 };
-    if ext_bits != 0 {
-        w.u8(ext_bits);
-        if (ext_bits & FUNC_EXT_PARAM_DEREF) != 0 {
-            w.uleb(func.param_deref.len() as u64);
-            for &(param_idx, bytes, align) in &func.param_deref {
-                w.uleb(param_idx as u64);
-                w.uleb(bytes as u64);
-                w.uleb(align as u64);
-            }
-        }
-        if (ext_bits & FUNC_EXT_PGO_PROFILE) != 0 {
-            match func.pgo_entry_count {
-                Some(c) => {
-                    w.u8(1);
-                    w.uleb(c);
-                }
-                None => w.u8(0),
-            }
-            w.u64_le(func.pgo_cfg_hash);
-            w.uleb(func.pgo_block_counts.len() as u64);
-            for &(bb, count) in &func.pgo_block_counts {
-                w.uleb(bb.raw() as u64);
-                w.uleb(count);
-            }
-            w.uleb(func.pgo_edge_counts.len() as u64);
-            for &(src, dst, count) in &func.pgo_edge_counts {
-                w.uleb(src.raw() as u64);
-                w.uleb(dst.raw() as u64);
-                w.uleb(count);
-            }
-        }
-        if (ext_bits & FUNC_EXT_LOCS) != 0 {
-            w.uleb(func.locs.len() as u64);
-            for &(bb, line) in &func.locs {
-                w.uleb(bb.raw() as u64);
-                w.uleb(line as u64);
-            }
-        }
-    }
+    // Optional trailing extension block (`param_deref`, PGO, `locs`, `aux_sve`).
+    codec_v3::encode_func_ext(w, func);
 }
 
+mod codec_v3;
 mod header;
 
 fn decode_function(
@@ -830,31 +686,7 @@ fn decode_function(
     }
 
     // Slots
-    let slot_count = r.read_count("func.slots", MAX_SLOTS, 3)?;
-    let mut slots = Vec::with_capacity(slot_count);
-    for _ in 0..slot_count {
-        let size = r.uleb_u32()?;
-        let align = r.uleb_u32()?;
-        let sb = r.u8()?;
-        if (sb & !0x03) != 0 {
-            return Err(CodecError::InvalidTag {
-                what: "StackSlot.bits",
-                raw: sb as u32,
-            });
-        }
-        let addr_taken = (sb & 1) != 0;
-        let name = if (sb & 2) != 0 {
-            Some(r.read_str(strings)?.to_owned())
-        } else {
-            None
-        };
-        slots.push(StackSlot {
-            size,
-            align,
-            addr_taken,
-            name,
-        });
-    }
+    let slots = codec_v3::decode_slots(r, strings)?;
 
     // Regions
     let region_count = r.read_count("func.regions", MAX_BLOCKS, 3)?;
@@ -1149,99 +981,7 @@ fn decode_function(
     }
 
     // Aux asm
-    let asm_count = r.read_count("func.aux_asm", MAX_AUX, 4)?;
-    let mut aux_asm = Vec::with_capacity(asm_count);
-    for _ in 0..asm_count {
-        let template = r.read_str(strings)?.to_owned();
-        let oc = r.read_count("asm.operands", MAX_AUX, 1)?;
-        let mut operands = Vec::with_capacity(oc);
-        for _ in 0..oc {
-            let otag = r.u8()?;
-            let op = match otag {
-                0 => AsmOperandKind::In {
-                    constraint: r.read_str(strings)?.to_owned(),
-                    value: ValueId::new(r.uleb_u32()?),
-                },
-                1 => {
-                    let constraint = r.read_str(strings)?.to_owned();
-                    let raw = r.u16_le()?;
-                    let ty = TypeId::from_raw(raw).ok_or(CodecError::InvalidTag {
-                        what: "TypeId",
-                        raw: raw as u32,
-                    })?;
-                    AsmOperandKind::Out { constraint, ty }
-                }
-                2 => {
-                    let constraint = r.read_str(strings)?.to_owned();
-                    let in_value = ValueId::new(r.uleb_u32()?);
-                    let raw = r.u16_le()?;
-                    let out_ty = TypeId::from_raw(raw).ok_or(CodecError::InvalidTag {
-                        what: "TypeId",
-                        raw: raw as u32,
-                    })?;
-                    AsmOperandKind::InOut {
-                        constraint,
-                        in_value,
-                        out_ty,
-                    }
-                }
-                3 => {
-                    let constraint = r.read_str(strings)?.to_owned();
-                    let raw = r.u16_le()?;
-                    let ty = TypeId::from_raw(raw).ok_or(CodecError::InvalidTag {
-                        what: "TypeId",
-                        raw: raw as u32,
-                    })?;
-                    AsmOperandKind::LateOut { constraint, ty }
-                }
-                4 => {
-                    let constraint = r.read_str(strings)?.to_owned();
-                    let in_value = ValueId::new(r.uleb_u32()?);
-                    let raw = r.u16_le()?;
-                    let out_ty = TypeId::from_raw(raw).ok_or(CodecError::InvalidTag {
-                        what: "TypeId",
-                        raw: raw as u32,
-                    })?;
-                    AsmOperandKind::InLateOut {
-                        constraint,
-                        in_value,
-                        out_ty,
-                    }
-                }
-                5 => AsmOperandKind::Sym(decode_global_ref(r)?),
-                6 => AsmOperandKind::Const(r.i128_le()?),
-                _ => {
-                    return Err(CodecError::InvalidTag {
-                        what: "AsmOperandKind",
-                        raw: otag as u32,
-                    });
-                }
-            };
-            operands.push(op);
-        }
-        let cc = r.read_count("asm.clobbers", MAX_AUX, 1)?;
-        let mut clobbers = Vec::with_capacity(cc);
-        for _ in 0..cc {
-            clobbers.push(r.read_str(strings)?.to_owned());
-        }
-        let obits = r.u8()?;
-        let options = AsmOptions {
-            pure_asm: (obits & (1 << 0)) != 0,
-            nomem: (obits & (1 << 1)) != 0,
-            readonly: (obits & (1 << 2)) != 0,
-            preserves_flags: (obits & (1 << 3)) != 0,
-            noreturn: (obits & (1 << 4)) != 0,
-            nostack: (obits & (1 << 5)) != 0,
-            att_syntax: (obits & (1 << 6)) != 0,
-            may_unwind: (obits & (1 << 7)) != 0,
-        };
-        aux_asm.push(AsmData {
-            template,
-            operands,
-            clobbers,
-            options,
-        });
-    }
+    let aux_asm = codec_v3::decode_aux_asm(r, strings)?;
 
     // Optional branch weights
     let branch_weights = if has_branch_weights {
@@ -1273,73 +1013,7 @@ fn decode_function(
         Vec::new()
     };
 
-    // Optional trailing extension block (`ext_bits: u8`). Earlier WZIR v2 function
-    // bodies end immediately after `value_ranges`.
-    let mut param_deref = Vec::new();
-    let mut pgo_entry_count = None;
-    let mut pgo_block_counts = Vec::new();
-    let mut pgo_edge_counts = Vec::new();
-    let mut pgo_cfg_hash = 0u64;
-    let mut locs = Vec::new();
-    if r.remaining() > 0 {
-        let ext_bits = r.u8()?;
-        let allowed = FUNC_EXT_PARAM_DEREF | FUNC_EXT_PGO_PROFILE | FUNC_EXT_LOCS;
-        if ext_bits == 0 || (ext_bits & !allowed) != 0 {
-            return Err(CodecError::InvalidTag {
-                what: "Function.ext_bits",
-                raw: ext_bits as u32,
-            });
-        }
-        if (ext_bits & FUNC_EXT_PARAM_DEREF) != 0 {
-            let pd_count = r.read_count("func.param_deref", MAX_VALUES, 3)?;
-            param_deref.reserve(pd_count);
-            for _ in 0..pd_count {
-                let param_idx = r.uleb_u32()?;
-                let bytes = r.uleb_u32()?;
-                let align = r.uleb_u32()?;
-                param_deref.push((param_idx, bytes, align));
-            }
-        }
-        if (ext_bits & FUNC_EXT_PGO_PROFILE) != 0 {
-            let entry_flag = r.u8()?;
-            pgo_entry_count = match entry_flag {
-                0 => None,
-                1 => Some(r.uleb()?),
-                other => {
-                    return Err(CodecError::InvalidTag {
-                        what: "Function.pgo_entry_count",
-                        raw: other as u32,
-                    });
-                }
-            };
-            pgo_cfg_hash = r.u64_le()?;
-            let bc_count = r.read_count("func.pgo_block_counts", MAX_BLOCKS, 2)?;
-            pgo_block_counts.reserve(bc_count);
-            for _ in 0..bc_count {
-                let bb = BlockId::new(r.uleb_u32()?);
-                let count = r.uleb()?;
-                pgo_block_counts.push((bb, count));
-            }
-            let ec_count = r.read_count("func.pgo_edge_counts", MAX_INSTS, 3)?;
-            pgo_edge_counts.reserve(ec_count);
-            for _ in 0..ec_count {
-                let src = BlockId::new(r.uleb_u32()?);
-                let dst = BlockId::new(r.uleb_u32()?);
-                let count = r.uleb()?;
-                pgo_edge_counts.push((src, dst, count));
-            }
-        }
-        if (ext_bits & FUNC_EXT_LOCS) != 0 {
-            let loc_count = r.read_count("func.locs", MAX_BLOCKS, 2)?;
-            locs.reserve(loc_count);
-            for _ in 0..loc_count {
-                let bb = BlockId::new(r.uleb_u32()?);
-                let line = r.uleb_u32()?;
-                locs.push((bb, line));
-            }
-        }
-    }
-
+    let ext = codec_v3::decode_func_ext(r)?;
     r.ensure_eof("function body")?;
 
     let mut func = Function {
@@ -1362,14 +1036,15 @@ fn decode_function(
         aux_eh,
         aux_shuffles,
         aux_asm,
+        aux_sve: ext.aux_sve,
         branch_weights,
         value_ranges,
-        param_deref,
-        pgo_entry_count,
-        pgo_block_counts,
-        pgo_edge_counts,
-        pgo_cfg_hash,
-        locs,
+        param_deref: ext.param_deref,
+        pgo_entry_count: ext.pgo_entry_count,
+        pgo_block_counts: ext.pgo_block_counts,
+        pgo_edge_counts: ext.pgo_edge_counts,
+        pgo_cfg_hash: ext.pgo_cfg_hash,
+        locs: ext.locs,
     };
     validate_decoded_function(&func, num_funcs, num_data)?;
     func.recompute_cfg();
@@ -1625,7 +1300,8 @@ fn validate_decoded_function(
                 AsmOperandKind::Sym(g) => check_global_ref(*g, num_funcs, num_data)?,
                 AsmOperandKind::Out { .. }
                 | AsmOperandKind::LateOut { .. }
-                | AsmOperandKind::Const(_) => {}
+                | AsmOperandKind::Const(_)
+                | AsmOperandKind::Label(_) => {}
             }
         }
     }
@@ -2125,15 +1801,16 @@ fn validate_decoded_function(
                 expect_exact_ops(inst_idx, inst.op, ops, 1)?;
                 check_id_bound("ValueId", ops[0], num_values)?;
             }
-            Opcode::InlineAsm => {
-                if (inst.aux as usize) >= func.aux_asm.len() {
-                    return Err(CodecError::InvalidRecord(format!(
-                        "inst {inst_idx} (InlineAsm) aux_asm index {} out of bounds (len={})",
-                        inst.aux,
-                        func.aux_asm.len()
-                    )));
-                }
-                expect_exact_ops(inst_idx, inst.op, ops, 0)?;
+            Opcode::MemSize
+            | Opcode::MemGrow
+            | Opcode::AtomicWait
+            | Opcode::AtomicNotify
+            | Opcode::WasmSimd
+            | Opcode::SveOp
+            | Opcode::VaStart
+            | Opcode::InlineAsm
+            | Opcode::InlineAsmBr => {
+                codec_v3::validate_v3_inst(func, inst_idx, inst, ops, num_blocks, num_values)?;
             }
         }
     }
@@ -2145,8 +1822,8 @@ fn validate_decoded_function(
 // Public encode_module / decode_module
 // ===========================================================================
 
-/// Deterministically serializes `module` into the `WZIR` v2 binary format with
-/// leading `b"WZIR\x02\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest,
+/// Deterministically serializes `module` into the `WZIR` v3 binary format with
+/// leading `b"WZIR\x03\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest,
 /// appending directly into `out` without allocating an intermediate full-module buffer.
 pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
     let mut interner = StringInterner::new();
@@ -2188,15 +1865,7 @@ pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
 
     // 3. Extern funcs + unified func_index section
     let mut sec_externs = Writer::new();
-    sec_externs.uleb(module.extern_funcs.len() as u64);
-    for ext in &module.extern_funcs {
-        sec_externs.uleb(ext.id.raw() as u64);
-        let nid = interner.intern(&ext.name);
-        sec_externs.uleb(nid as u64);
-        encode_sig(&mut sec_externs, &ext.sig);
-        sec_externs.u8(ext.linkage as u8);
-        sec_externs.u8(ext.visibility as u8);
-    }
+    codec_v3::encode_extern_funcs(&mut sec_externs, &module.extern_funcs, &mut interner);
     sec_externs.uleb(module.func_index.len() as u64);
     for entry in &module.func_index {
         match *entry {
@@ -2294,21 +1963,21 @@ pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
     out.extend_from_slice(digest.as_bytes());
 }
 
-/// Deterministically serializes `module` into the `WZIR` v2 binary format with
-/// leading `b"WZIR\x02\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest.
+/// Deterministically serializes `module` into the `WZIR` v3 binary format with
+/// leading `b"WZIR\x03\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest.
 pub fn encode_module(module: &Module) -> Vec<u8> {
     let mut out = Vec::new();
     encode_module_into(module, &mut out);
     out
 }
 
-/// Decodes a `WZIR` v2 binary buffer with strict BLAKE3 verification, bounds checking,
+/// Decodes a `WZIR` v3 binary buffer with strict BLAKE3 verification, bounds checking,
 /// and anti-OOM protections. Guaranteed never to panic on arbitrary byte slices.
 pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
     decode_module_inner(bytes, true, &mut |_, _| true)
 }
 
-/// Decodes a `WZIR` v2 binary buffer while skipping the inner BLAKE3 trailer check.
+/// Decodes a `WZIR` v3 binary buffer while skipping the inner BLAKE3 trailer check.
 ///
 /// Header magic, version, trailer length, header flags, section directory bounds,
 /// varints, UTF-8, anti-OOM caps, and record invariants remain strictly validated.
@@ -2541,30 +2210,7 @@ fn decode_module_inner(
 
     // 4. Decode ExternFuncs + func_index
     let mut er = Reader::new(externs_sec);
-    let ext_count = er.read_count("extern_funcs", MAX_FUNCS, 6)?;
-    let mut extern_funcs = Vec::with_capacity(ext_count);
-    for _ in 0..ext_count {
-        let id = FuncId::new(er.uleb_u32()?);
-        let name = er.read_str(&strings)?.to_owned();
-        let sig = decode_sig(&mut er)?;
-        let link_raw = er.u8()?;
-        let linkage = Linkage::from_u8(link_raw).ok_or(CodecError::InvalidTag {
-            what: "Linkage",
-            raw: link_raw as u32,
-        })?;
-        let vis_raw = er.u8()?;
-        let visibility = Visibility::from_u8(vis_raw).ok_or(CodecError::InvalidTag {
-            what: "Visibility",
-            raw: vis_raw as u32,
-        })?;
-        extern_funcs.push(ExternFunc {
-            id,
-            name,
-            sig,
-            linkage,
-            visibility,
-        });
-    }
+    let extern_funcs = codec_v3::decode_extern_funcs(&mut er, &strings)?;
     let idx_count = er.read_count("func_index", MAX_FUNCS, 2)?;
     let mut func_index = Vec::with_capacity(idx_count);
     for _ in 0..idx_count {

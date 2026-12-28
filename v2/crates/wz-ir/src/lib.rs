@@ -9,9 +9,11 @@ pub mod fuzz_gen;
 pub mod ids;
 pub mod inst;
 pub mod interp;
+pub mod interp_f128;
 pub mod module;
 pub mod parse;
 pub mod print;
+pub mod sve;
 pub mod types;
 pub mod verify;
 
@@ -48,5 +50,6 @@ pub use module::{
 };
 pub use parse::{ParseError, parse_module};
 pub use print::{print_function, print_module};
+pub use sve::{PRED_DONTCARE, PRED_MERGING, PRED_NONE, PRED_ZEROING, SveData, WasmSimdOp};
 pub use types::{LaneType, TypeId, VecWidth};
 pub use verify::{DomTree, VerifyError, VerifyErrorKind, verify_function, verify_module};

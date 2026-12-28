@@ -360,7 +360,7 @@ impl FunctionPass for GvnPass {
                         | Opcode::VecMaskedLoad
                         | Opcode::VecMaskedStore
                         | Opcode::Fence
-                        | Opcode::InlineAsm
+                        | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::MemGrow | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::SveOp | Opcode::VaStart
                 ) {
                     has_mem_op = true;
                 }
@@ -457,7 +457,7 @@ impl FunctionPass for GvnPass {
                                 | Opcode::VecMaskedLoad
                                 | Opcode::VecMaskedStore
                                 | Opcode::Fence
-                                | Opcode::InlineAsm
+                                | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::MemGrow | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::SveOp | Opcode::VaStart
                         )
                     {
                         has_mem_op = true;
@@ -1276,7 +1276,7 @@ impl FunctionPass for GvnPass {
                                 }
                                 continue;
                             }
-                            Opcode::InlineAsm if is_readonly_no_unwind_inline_asm(func, &inst) => {
+                            Opcode::InlineAsm | Opcode::InlineAsmBr if is_readonly_no_unwind_inline_asm(func, &inst) => {
                                 continue;
                             }
                             Opcode::LifetimeStart | Opcode::LifetimeEnd => {
@@ -1306,7 +1306,7 @@ impl FunctionPass for GvnPass {
                             | Opcode::AtomicCmpXchg
                             | Opcode::Fence
                             | Opcode::VecMaskedStore
-                            | Opcode::InlineAsm => {
+                            | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::MemGrow | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::SveOp | Opcode::VaStart => {
                                 mem_state.clear();
                                 continue;
                             }
@@ -2204,7 +2204,7 @@ fn compute_heap_alloc_escapes(
                     }
                 }
             }
-            Opcode::InlineAsm => {
+            Opcode::InlineAsm | Opcode::InlineAsmBr => {
                 if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                     for op in &asm.operands {
                         match *op {
@@ -2449,14 +2449,14 @@ fn callee_is_arg_mem_only(
                         break 'walk;
                     }
                 }
-                Opcode::InlineAsm if is_pure_nomem_inline_asm(callee_fn, &inst) => {}
+                Opcode::InlineAsm | Opcode::InlineAsmBr if is_pure_nomem_inline_asm(callee_fn, &inst) => {}
                 Opcode::AtomicLoad
                 | Opcode::AtomicStore
                 | Opcode::AtomicRmw
                 | Opcode::AtomicCmpXchg
                 | Opcode::Fence
                 | Opcode::VecMaskedStore
-                | Opcode::InlineAsm
+                | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::MemGrow | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::SveOp | Opcode::VaStart
                 | Opcode::IndirectCall
                 | Opcode::TailCall => {
                     ok = false;
@@ -3230,7 +3230,7 @@ fn build_expr_key(
             | Opcode::Call
             | Opcode::IndirectCall
             | Opcode::Invoke
-            | Opcode::InlineAsm
+            | Opcode::InlineAsm | Opcode::InlineAsmBr
     ) {
         return None;
     }
@@ -3428,7 +3428,7 @@ fn apply_replacements(func: &mut Function, replacements: &[Option<ValueId>]) {
                     rewrite_slot(&mut func.operand_pool, start);
                 }
             }
-            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
                 for i in 0..len.min(2) {
                     rewrite_slot(&mut func.operand_pool, start + i);
                 }
@@ -3436,7 +3436,7 @@ fn apply_replacements(func: &mut Function, replacements: &[Option<ValueId>]) {
             Opcode::Memcpy
             | Opcode::Memmove
             | Opcode::Memset
-            | Opcode::AtomicCmpXchg
+            | Opcode::AtomicCmpXchg | Opcode::AtomicWait
             | Opcode::VecMaskedLoad
             | Opcode::VecMaskedStore => {
                 for i in 0..len.min(3) {
@@ -3471,7 +3471,7 @@ fn apply_replacements(func: &mut Function, replacements: &[Option<ValueId>]) {
                     *parent_pad = Some(resolve_val(replacements, p));
                 }
             }
-            Opcode::InlineAsm => {
+            Opcode::InlineAsm | Opcode::InlineAsmBr => {
                 if let Some(asm) = func.aux_asm.get_mut(inst.aux as usize) {
                     for op in &mut asm.operands {
                         match op {

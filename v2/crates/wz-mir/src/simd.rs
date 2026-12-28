@@ -9323,7 +9323,9 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
     }
 
     // Generic LLVM round-ties-to-even (`llvm.roundeven.*`, `llvm.rint.*`, `llvm.nearbyint.*`)
-    // — uses 1-instruction `frintn` on AArch64 (never `frinta`) and `rintf`/`rint` elsewhere.
+    // — 1-instruction `frintn` on AArch64, vectorized `v128` on Wasm32 `+simd128`, `rintf`/`rint` elsewhere.
+    let wasm_simd = bx.cx().target.arch == wz_target::Arch::Wasm32
+        && matches!(bx.cx().target.features, wz_target::CpuFeatures::Wasm32(f) if f.simd128);
     if args.len() == 1
         && (llvm_name.starts_with("llvm.roundeven.")
             || llvm_name.starts_with("llvm.rint.")
@@ -9333,25 +9335,38 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
             && matches!(shape.elem_ir, TypeId::F32 | TypeId::F64)
         {
             let a_raw = read_simd_val(bx, args[0], shape);
+            if wasm_simd
+                && let Some((vty, mty, magic_bits)) = match (shape.elem_ir, shape.lanes) {
+                    (TypeId::F32, 4) => Some((TypeId::V128_F32, TypeId::V128_I32, 8388608.0f32.to_bits() as u64)),
+                    (TypeId::F64, 2) => Some((TypeId::V128_F64, TypeId::V128_I64, 4503599627370496.0f64.to_bits())),
+                    _ => None,
+                }
+            {
+                let x = bx.ensure_scalar(a_raw, vty);
+                let ity = if shape.elem_ir == TypeId::F64 { TypeId::I64 } else { TypeId::I32 };
+                let mi = bx.hoist_const_int(ity, magic_bits);
+                let mf = bx.emit_inst(Opcode::Bitcast, shape.elem_ir, &[mi.raw()], 0, InstFlags::NONE);
+                let magic = bx.emit_inst(Opcode::VecSplat, vty, &[mf.raw()], 0, InstFlags::NONE);
+                let ax = bx.emit_inst(Opcode::FAbs, vty, &[x.raw()], 0, InstFlags::NONE);
+                let lt = bx.emit_inst(Opcode::FCmp, mty, &[ax.raw(), magic.raw()], FCmpPred::Olt as u16, InstFlags::NONE);
+                let added = bx.emit_inst(Opcode::FAdd, vty, &[ax.raw(), magic.raw()], 0, InstFlags::NONE);
+                let rounded = bx.emit_inst(Opcode::FSub, vty, &[added.raw(), magic.raw()], 0, InstFlags::NONE);
+                let signed = bx.emit_inst(Opcode::FCopySign, vty, &[rounded.raw(), x.raw()], 0, InstFlags::NONE);
+                let r = bx.emit_inst(Opcode::VecSelect, vty, &[lt.raw(), signed.raw(), x.raw()], 0, InstFlags::NONE);
+                return Some(wrap_vec_asm_result(bx, r, vty, ret_ty));
+            }
             if bx.cx().target.arch == wz_target::Arch::AArch64
                 && let Some((asm_ty, arr)) = neon_fp_vec_arr(shape)
             {
                 let va = bx.ensure_scalar(a_raw, asm_ty);
-                let tmpl = format!("frintn {{0:v}}.{arr}, {{1:v}}.{arr}");
-                if let Some(res) = emit_aarch64_vreg_unop(bx, tmpl, va, asm_ty) {
+                if let Some(res) = emit_aarch64_vreg_unop(bx, format!("frintn {{0:v}}.{arr}, {{1:v}}.{arr}"), va, asm_ty) {
                     return Some(wrap_vec_asm_result(bx, res, asm_ty, ret_ty));
                 }
             }
-            let lanes = unpack_lanes(bx, a_raw, shape);
-            let mut out = Vec::with_capacity(lanes.len());
-            for x in lanes {
-                out.push(emit_scalar_roundeven(bx, x, shape.elem_ir)?);
-            }
+            let out: Vec<ValueId> = unpack_lanes(bx, a_raw, shape).into_iter().map(|x| emit_scalar_roundeven(bx, x, shape.elem_ir)).collect::<Option<_>>()?;
             return Some(pack_vec_lanes_for_ret(bx, &out, shape.elem_ir, ret_ty));
         }
-        if let WzType::Ir(fty) = ret_ty
-            && matches!(fty, TypeId::F32 | TypeId::F64)
-        {
+        if let WzType::Ir(fty) = ret_ty && matches!(fty, TypeId::F32 | TypeId::F64) {
             let a = bx.ensure_scalar(args[0].immediate(), fty);
             let res = emit_scalar_roundeven(bx, a, fty)?;
             return Some(bx.ssa(res, fty));
@@ -9360,143 +9375,105 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
 
     // Generic LLVM unary FP intrinsics: `fabs`, `sqrt`, `floor`, `ceil`, `trunc`, `round` (scalar & vector).
     if args.len() == 1
-        && let Some((ir_op, neon_mnem)) = if llvm_name.starts_with("llvm.fabs.") {
-            Some((Opcode::FAbs, "fabs"))
-        } else if llvm_name.starts_with("llvm.sqrt.") {
-            Some((Opcode::FSqrt, "fsqrt"))
-        } else if llvm_name.starts_with("llvm.floor.") {
-            Some((Opcode::FFloor, "frintm"))
-        } else if llvm_name.starts_with("llvm.ceil.") {
-            Some((Opcode::FCeil, "frintp"))
-        } else if llvm_name.starts_with("llvm.trunc.") {
-            Some((Opcode::FTrunc, "frintz"))
-        } else if llvm_name.starts_with("llvm.round.") {
-            Some((Opcode::FRound, "frinta"))
-        } else {
-            None
-        }
+        && let Some((ir_op, neon_mnem)) = if llvm_name.starts_with("llvm.fabs.") { Some((Opcode::FAbs, "fabs")) }
+        else if llvm_name.starts_with("llvm.sqrt.") { Some((Opcode::FSqrt, "fsqrt")) }
+        else if llvm_name.starts_with("llvm.floor.") { Some((Opcode::FFloor, "frintm")) }
+        else if llvm_name.starts_with("llvm.ceil.") { Some((Opcode::FCeil, "frintp")) }
+        else if llvm_name.starts_with("llvm.trunc.") { Some((Opcode::FTrunc, "frintz")) }
+        else if llvm_name.starts_with("llvm.round.") { Some((Opcode::FRound, "frinta")) }
+        else { None }
     {
-        let native_vec_ok = bx.cx().target.arch == wz_target::Arch::AArch64
-            || matches!(ir_op, Opcode::FAbs | Opcode::FSqrt);
-        if let WzType::Ir(vty) = ret_ty
-            && (is_f32_or_f64_scalar(vty) || (is_f32_or_f64_vec(vty) && native_vec_ok))
-        {
-            let raw = SimdShape::from_layout(bx, args[0].layout)
-                .map(|s| read_simd_val(bx, args[0], s))
-                .unwrap_or_else(|| args[0].immediate());
+        let native_vec_ok = bx.cx().target.arch == wz_target::Arch::AArch64 || wasm_simd || matches!(ir_op, Opcode::FAbs | Opcode::FSqrt);
+        if let WzType::Ir(vty) = ret_ty && (is_f32_or_f64_scalar(vty) || (is_f32_or_f64_vec(vty) && native_vec_ok)) {
+            let raw = SimdShape::from_layout(bx, args[0].layout).map(|s| read_simd_val(bx, args[0], s)).unwrap_or_else(|| args[0].immediate());
             let a = bx.ensure_scalar(raw, vty);
             let r = bx.emit_inst(ir_op, vty, &[a.raw()], 0, InstFlags::NONE);
             return Some(bx.ssa(r, vty));
         }
-        if let Some(shape) = SimdShape::from_layout(bx, args[0].layout)
-            && matches!(shape.elem_ir, TypeId::F32 | TypeId::F64)
-        {
+        if let Some(shape) = SimdShape::from_layout(bx, args[0].layout) && matches!(shape.elem_ir, TypeId::F32 | TypeId::F64) {
             let a_raw = read_simd_val(bx, args[0], shape);
             if bx.cx().target.arch == wz_target::Arch::AArch64
                 && let Some((asm_ty, arr)) = neon_fp_vec_arr(shape)
             {
                 let va = bx.ensure_scalar(a_raw, asm_ty);
-                let tmpl = format!("{neon_mnem} {{0:v}}.{arr}, {{1:v}}.{arr}");
-                if let Some(res) = emit_aarch64_vreg_unop(bx, tmpl, va, asm_ty) {
+                if let Some(res) = emit_aarch64_vreg_unop(bx, format!("{neon_mnem} {{0:v}}.{arr}, {{1:v}}.{arr}"), va, asm_ty) {
                     return Some(wrap_vec_asm_result(bx, res, asm_ty, ret_ty));
                 }
             }
-            let lanes = unpack_lanes(bx, a_raw, shape);
-            let out: Vec<ValueId> = lanes
-                .into_iter()
-                .map(|x| bx.emit_inst(ir_op, shape.elem_ir, &[x.raw()], 0, InstFlags::NONE))
-                .collect();
+            let out: Vec<ValueId> = unpack_lanes(bx, a_raw, shape).into_iter().map(|x| bx.emit_inst(ir_op, shape.elem_ir, &[x.raw()], 0, InstFlags::NONE)).collect();
             return Some(pack_vec_lanes_for_ret(bx, &out, shape.elem_ir, ret_ty));
         }
     }
 
     // Generic LLVM binary FP intrinsics: `copysign`, `minnum`, `maxnum`, `minimum`, `maximum`.
     if args.len() == 2 {
-        if llvm_name.starts_with("llvm.copysign.")
-            || llvm_name.starts_with("llvm.minnum.")
-            || llvm_name.starts_with("llvm.maxnum.")
-        {
-            let (ir_op, neon_mnem) = if llvm_name.starts_with("llvm.copysign.") {
-                (Opcode::FCopySign, None)
-            } else if llvm_name.starts_with("llvm.minnum.") {
-                (Opcode::FMin, Some("fminnm"))
-            } else {
-                (Opcode::FMax, Some("fmaxnm"))
-            };
-            let native_vec_ok = bx.cx().target.arch == wz_target::Arch::AArch64;
-            if let WzType::Ir(vty) = ret_ty
-                && (is_f32_or_f64_scalar(vty) || (is_f32_or_f64_vec(vty) && native_vec_ok))
-            {
-                let a_raw = SimdShape::from_layout(bx, args[0].layout)
-                    .map(|s| read_simd_val(bx, args[0], s))
-                    .unwrap_or_else(|| args[0].immediate());
-                let b_raw = SimdShape::from_layout(bx, args[1].layout)
-                    .map(|s| read_simd_val(bx, args[1], s))
-                    .unwrap_or_else(|| args[1].immediate());
-                let a = bx.ensure_scalar(a_raw, vty);
-                let b = bx.ensure_scalar(b_raw, vty);
+        if llvm_name.starts_with("llvm.copysign.") || llvm_name.starts_with("llvm.minnum.") || llvm_name.starts_with("llvm.maxnum.") {
+            let (ir_op, neon_mnem) = if llvm_name.starts_with("llvm.copysign.") { (Opcode::FCopySign, None) }
+                else if llvm_name.starts_with("llvm.minnum.") { (Opcode::FMin, Some("fminnm")) }
+                else { (Opcode::FMax, Some("fmaxnm")) };
+            let native_vec_ok = bx.cx().target.arch == wz_target::Arch::AArch64 || wasm_simd;
+            if let WzType::Ir(vty) = ret_ty && (is_f32_or_f64_scalar(vty) || (is_f32_or_f64_vec(vty) && native_vec_ok)) {
+                let a_raw = SimdShape::from_layout(bx, args[0].layout).map(|s| read_simd_val(bx, args[0], s)).unwrap_or_else(|| args[0].immediate());
+                let b_raw = SimdShape::from_layout(bx, args[1].layout).map(|s| read_simd_val(bx, args[1], s)).unwrap_or_else(|| args[1].immediate());
+                let (a, b) = (bx.ensure_scalar(a_raw, vty), bx.ensure_scalar(b_raw, vty));
                 let r = bx.emit_inst(ir_op, vty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
                 return Some(bx.ssa(r, vty));
             }
-            if let Some(shape) = SimdShape::from_layout(bx, args[0].layout)
-                && matches!(shape.elem_ir, TypeId::F32 | TypeId::F64)
-            {
-                let a_raw = read_simd_val(bx, args[0], shape);
-                let b_raw = read_simd_val(bx, args[1], shape);
+            if let Some(shape) = SimdShape::from_layout(bx, args[0].layout) && matches!(shape.elem_ir, TypeId::F32 | TypeId::F64) {
+                let (a_raw, b_raw) = (read_simd_val(bx, args[0], shape), read_simd_val(bx, args[1], shape));
                 if bx.cx().target.arch == wz_target::Arch::AArch64
                     && let Some(mnem) = neon_mnem
                     && let Some((asm_ty, arr)) = neon_fp_vec_arr(shape)
                 {
-                    let va = bx.ensure_scalar(a_raw, asm_ty);
-                    let vb = bx.ensure_scalar(b_raw, asm_ty);
-                    let tmpl = format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}");
-                    if let Some(res) = emit_aarch64_vreg_binop(bx, tmpl, va, vb, asm_ty) {
+                    let (va, vb) = (bx.ensure_scalar(a_raw, asm_ty), bx.ensure_scalar(b_raw, asm_ty));
+                    if let Some(res) = emit_aarch64_vreg_binop(bx, format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}"), va, vb, asm_ty) {
                         return Some(wrap_vec_asm_result(bx, res, asm_ty, ret_ty));
                     }
                 }
-                let la = unpack_lanes(bx, a_raw, shape);
-                let lb = unpack_lanes(bx, b_raw, shape);
-                let out: Vec<ValueId> = la
-                    .into_iter()
-                    .zip(lb)
-                    .map(|(x, y)| {
-                        bx.emit_inst(ir_op, shape.elem_ir, &[x.raw(), y.raw()], 0, InstFlags::NONE)
-                    })
-                    .collect();
+                let out: Vec<ValueId> = unpack_lanes(bx, a_raw, shape).into_iter().zip(unpack_lanes(bx, b_raw, shape))
+                    .map(|(x, y)| bx.emit_inst(ir_op, shape.elem_ir, &[x.raw(), y.raw()], 0, InstFlags::NONE)).collect();
                 return Some(pack_vec_lanes_for_ret(bx, &out, shape.elem_ir, ret_ty));
             }
         }
         if llvm_name.starts_with("llvm.minimum.") || llvm_name.starts_with("llvm.maximum.") {
             let is_max = llvm_name.starts_with("llvm.maximum.");
-            if let Some(shape) = SimdShape::from_layout(bx, args[0].layout)
-                && matches!(shape.elem_ir, TypeId::F32 | TypeId::F64)
-            {
-                let a_raw = read_simd_val(bx, args[0], shape);
-                let b_raw = read_simd_val(bx, args[1], shape);
+            if let Some(shape) = SimdShape::from_layout(bx, args[0].layout) && matches!(shape.elem_ir, TypeId::F32 | TypeId::F64) {
+                let (a_raw, b_raw) = (read_simd_val(bx, args[0], shape), read_simd_val(bx, args[1], shape));
+                if wasm_simd
+                    && let Some((vty, mty)) = match (shape.elem_ir, shape.lanes) {
+                        (TypeId::F32, 4) => Some((TypeId::V128_F32, TypeId::V128_I32)),
+                        (TypeId::F64, 2) => Some((TypeId::V128_F64, TypeId::V128_I64)),
+                        _ => None,
+                    }
+                {
+                    let (a, b) = (bx.ensure_scalar(a_raw, vty), bx.ensure_scalar(b_raw, vty));
+                    let (ai, bi) = (bx.emit_inst(Opcode::Bitcast, mty, &[a.raw()], 0, InstFlags::NONE), bx.emit_inst(Opcode::Bitcast, mty, &[b.raw()], 0, InstFlags::NONE));
+                    let eq_i = bx.emit_inst(if is_max { Opcode::And } else { Opcode::Or }, mty, &[ai.raw(), bi.raw()], 0, InstFlags::NONE);
+                    let eq_f = bx.emit_inst(Opcode::Bitcast, vty, &[eq_i.raw()], 0, InstFlags::NONE);
+                    let cmp = if is_max { FCmpPred::Ogt } else { FCmpPred::Olt } as u16;
+                    let is_nan = bx.emit_inst(Opcode::FCmp, mty, &[a.raw(), b.raw()], FCmpPred::Uno as u16, InstFlags::NONE);
+                    let a_wins = bx.emit_inst(Opcode::FCmp, mty, &[a.raw(), b.raw()], cmp, InstFlags::NONE);
+                    let b_wins = bx.emit_inst(Opcode::FCmp, mty, &[b.raw(), a.raw()], cmp, InstFlags::NONE);
+                    let nan_v = bx.emit_inst(Opcode::FAdd, vty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
+                    let p_beq = bx.emit_inst(Opcode::VecSelect, vty, &[b_wins.raw(), b.raw(), eq_f.raw()], 0, InstFlags::NONE);
+                    let p_ord = bx.emit_inst(Opcode::VecSelect, vty, &[a_wins.raw(), a.raw(), p_beq.raw()], 0, InstFlags::NONE);
+                    let r = bx.emit_inst(Opcode::VecSelect, vty, &[is_nan.raw(), nan_v.raw(), p_ord.raw()], 0, InstFlags::NONE);
+                    return Some(wrap_vec_asm_result(bx, r, vty, ret_ty));
+                }
                 if bx.cx().target.arch == wz_target::Arch::AArch64
                     && let Some((asm_ty, arr)) = neon_fp_vec_arr(shape)
                 {
-                    let mnem = if is_max { "fmax" } else { "fmin" };
-                    let va = bx.ensure_scalar(a_raw, asm_ty);
-                    let vb = bx.ensure_scalar(b_raw, asm_ty);
-                    let tmpl = format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}");
-                    if let Some(res) = emit_aarch64_vreg_binop(bx, tmpl, va, vb, asm_ty) {
+                    let (va, vb) = (bx.ensure_scalar(a_raw, asm_ty), bx.ensure_scalar(b_raw, asm_ty));
+                    if let Some(res) = emit_aarch64_vreg_binop(bx, format!("{} {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}", if is_max { "fmax" } else { "fmin" }), va, vb, asm_ty) {
                         return Some(wrap_vec_asm_result(bx, res, asm_ty, ret_ty));
                     }
                 }
-                let la = unpack_lanes(bx, a_raw, shape);
-                let lb = unpack_lanes(bx, b_raw, shape);
-                let mut out = Vec::with_capacity(la.len());
-                for (x, y) in la.into_iter().zip(lb) {
-                    out.push(emit_scalar_ieee_min_max(bx, x, y, shape.elem_ir, is_max)?);
-                }
+                let out: Vec<ValueId> = unpack_lanes(bx, a_raw, shape).into_iter().zip(unpack_lanes(bx, b_raw, shape))
+                    .map(|(x, y)| emit_scalar_ieee_min_max(bx, x, y, shape.elem_ir, is_max)).collect::<Option<_>>()?;
                 return Some(pack_vec_lanes_for_ret(bx, &out, shape.elem_ir, ret_ty));
             }
-            if let WzType::Ir(fty) = ret_ty
-                && matches!(fty, TypeId::F32 | TypeId::F64)
-            {
-                let a = bx.ensure_scalar(args[0].immediate(), fty);
-                let b = bx.ensure_scalar(args[1].immediate(), fty);
+            if let WzType::Ir(fty) = ret_ty && matches!(fty, TypeId::F32 | TypeId::F64) {
+                let (a, b) = (bx.ensure_scalar(args[0].immediate(), fty), bx.ensure_scalar(args[1].immediate(), fty));
                 let res = emit_scalar_ieee_min_max(bx, a, b, fty, is_max)?;
                 return Some(bx.ssa(res, fty));
             }

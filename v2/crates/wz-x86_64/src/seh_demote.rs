@@ -229,7 +229,7 @@ fn scalar_size_align(ty: TypeId) -> Result<(u32, u32), CodegenError> {
         TypeId::I16 => Ok((2, 2)),
         TypeId::I32 | TypeId::F32 => Ok((4, 4)),
         TypeId::I64 | TypeId::F64 | TypeId::PTR => Ok((8, 8)),
-        TypeId::I128 => Ok((16, 16)),
+        TypeId::I128 | TypeId::F128 => Ok((16, 16)),
         other => {
             if let Some((w, _, _)) = other.vec_info() {
                 match w {
@@ -409,7 +409,7 @@ pub(super) fn iter_value_uses(func: &Function, inst: &Inst) -> Vec<(UseSite, Val
         | Opcode::CatchPad
         | Opcode::CatchRet
         | Opcode::CleanupRet => {}
-        Opcode::InlineAsm => {
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                 for (idx, op) in asm.operands.iter().enumerate() {
                     match *op {

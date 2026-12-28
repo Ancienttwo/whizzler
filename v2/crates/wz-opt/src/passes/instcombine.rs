@@ -7530,7 +7530,7 @@ fn replace_all_uses_with_users(
                     rewrite(&mut func.operand_pool, start);
                 }
             }
-            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
                 for i in 0..len.min(2) {
                     rewrite(&mut func.operand_pool, start + i);
                 }
@@ -7538,7 +7538,7 @@ fn replace_all_uses_with_users(
             Opcode::Memcpy
             | Opcode::Memmove
             | Opcode::Memset
-            | Opcode::AtomicCmpXchg
+            | Opcode::AtomicCmpXchg | Opcode::AtomicWait
             | Opcode::VecMaskedLoad
             | Opcode::VecMaskedStore => {
                 for i in 0..len.min(3) {
@@ -7576,7 +7576,7 @@ fn replace_all_uses_with_users(
                     touched = true;
                 }
             }
-            Opcode::InlineAsm => {
+            Opcode::InlineAsm | Opcode::InlineAsmBr => {
                 if let Some(asm) = func.aux_asm.get_mut(inst.aux as usize) {
                     for op in &mut asm.operands {
                         match op {
@@ -7664,7 +7664,7 @@ fn replace_all_uses_safe(func: &mut Function, old: ValueId, new_val: ValueId) {
                     rewrite(&mut func.operand_pool, start);
                 }
             }
-            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
                 for i in 0..len.min(2) {
                     rewrite(&mut func.operand_pool, start + i);
                 }
@@ -7672,7 +7672,7 @@ fn replace_all_uses_safe(func: &mut Function, old: ValueId, new_val: ValueId) {
             Opcode::Memcpy
             | Opcode::Memmove
             | Opcode::Memset
-            | Opcode::AtomicCmpXchg
+            | Opcode::AtomicCmpXchg | Opcode::AtomicWait
             | Opcode::VecMaskedLoad
             | Opcode::VecMaskedStore => {
                 for i in 0..len.min(3) {
@@ -7707,7 +7707,7 @@ fn replace_all_uses_safe(func: &mut Function, old: ValueId, new_val: ValueId) {
                     *parent_pad = Some(new_val);
                 }
             }
-            Opcode::InlineAsm => {
+            Opcode::InlineAsm | Opcode::InlineAsmBr => {
                 if let Some(asm) = func.aux_asm.get_mut(inst.aux as usize) {
                     for op in &mut asm.operands {
                         match op {

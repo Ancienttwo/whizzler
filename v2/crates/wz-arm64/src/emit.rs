@@ -5,6 +5,9 @@
 //! constants inside edits and pseudos); `x16` is the allocator's scratch and is
 //! only used here *inside* a single pseudo instruction (never across edits).
 
+#[path = "emit_variadic.rs"]
+mod emit_variadic;
+
 use wz_ir::{AtomicOrder, AtomicRmwOp, BlockId};
 #[cfg(test)]
 use wz_obj::{UNWIND_ARM64_MODE_FRAMELESS, UnwindRecord};
@@ -20,7 +23,7 @@ use crate::enc::asm::AsmScratch;
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
-    LogicImmOp, LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, RelocKind, Shift, Size,
+    LogicImmOp, LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, Shift, Size,
     SymAccess, SymRef, VArr, VReg, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp, fp_imm8_from_f32,
     fp_imm8_from_f64, materialize_imm64,
 };
@@ -796,6 +799,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
 
     if layout.shrink_wrap.is_none() {
         prolog_setup_nops = e.prologue(chkstk);
+        emit_variadic::emit_linux_varargs_save(&mut e.a, l.vcode.variadic, layout);
         let lbl = e.a.new_label();
         e.a.bind(lbl);
         prolog_end_lbl = Some(lbl);
@@ -888,6 +892,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 emit_loop_err = Some(err);
                 break 'blocks;
             }
+            if let MKind::InlineAsmBr(data) = &vi.kind && let Some(ft) = data.fallthrough { e.jump(b, ft); }
         }
         if let Some(sw) = layout.shrink_wrap
             && b == sw.ret_bb as usize
@@ -1037,6 +1042,7 @@ impl Emitter<'_> {
         self.x17_base = None;
         self.gpr_imm_cache = [None; 31];
         self.sp_reload_cache = [None; 8];
+        emit_variadic::emit_win_varargs_home_prologue(&mut self.a, self.vc.variadic);
         if self.layout.frameless {
             if self.layout.locals_size > 0 {
                 self.a.emit(A64Inst::add_imm(
@@ -1168,6 +1174,7 @@ impl Emitter<'_> {
                     self.layout.csr_size as u16,
                 ));
             }
+            if !self.layout.sve.is_empty() { let mut w = Vec::new(); crate::emit_sve::emit_sve_prologue_words(self.layout, &mut w); for word in w { a.emit(A64Inst::RawWord(word)); } }
         }
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
@@ -1380,6 +1387,7 @@ impl Emitter<'_> {
                 }
             }
         } else {
+            if !self.layout.sve.is_empty() { let mut w = Vec::new(); crate::emit_sve::emit_sve_epilogue_words(self.layout, &mut w); for word in w { a.emit(A64Inst::RawWord(word)); } }
             let win_pair_order = self.layout.os == Os::Windows;
             if csr == 0 {
                 if !self.layout.can_elide_epilogue_mov_sp_fp() || self.has_inline_asm {
@@ -1428,6 +1436,7 @@ impl Emitter<'_> {
                 offset: 16,
             });
         }
+        emit_variadic::emit_win_varargs_home_epilogue(&mut self.a, self.layout);
         if self.layout.shrink_wrap.is_some() {
             Some(ep_lbl)
         } else {
@@ -2200,6 +2209,7 @@ impl Emitter<'_> {
     }
 
     fn frame_addr(&mut self, rd: Gpr, obj: u32, addend: i64) {
+        if !self.layout.sve.is_empty() { let mut w = Vec::new(); if crate::emit_sve::emit_sve_frame_addr(self.layout, rd, obj, addend, &mut w) { self.x17_base = None; for word in w { self.emit_a64(A64Inst::RawWord(word)); } return; } }
         let off = (self.layout.obj_offsets[obj as usize] as i64).wrapping_add(addend);
         self.add_off(rd, Gpr::SP, off);
     }
@@ -2250,6 +2260,7 @@ impl Emitter<'_> {
         r2: PReg,
         o2: i64,
     ) -> bool {
+        if matches!(class, RegClass::ScalableVec | RegClass::Predicate) { return false; }
         let sz: i64 = if class == RegClass::Gpr64 { 8 } else { 16 };
         let (min_off, lo, hi) = match o2.checked_sub(o1) {
             Some(d) if d == sz => (o1, r1, r2),
@@ -2367,6 +2378,7 @@ impl Emitter<'_> {
                     _ => {}
                 }
             }
+            if matches!(edits[idx].edit, Edit::Move { class: RegClass::ScalableVec | RegClass::Predicate, .. } | Edit::Spill { class: RegClass::ScalableVec | RegClass::Predicate, .. } | Edit::Reload { class: RegClass::ScalableVec | RegClass::Predicate, .. }) { let mut w = Vec::new(); crate::emit_sve::emit_sve_edit(self.layout, self.alloc, edits[idx].edit, &mut w); self.x17_base = None; for word in w { self.emit_a64(A64Inst::RawWord(word)); } idx += 1; continue; }
             match edits[idx].edit {
                 Edit::Move { from, to, class } => {
                     if from != to {
@@ -2687,33 +2699,8 @@ impl Emitter<'_> {
             }
             MKind::Tlv { sym } => {
                 self.x17_base = None;
-                let x0 = Gpr::new(0);
-                let x8 = Gpr::new(8);
-                self.a.emit_reloc(
-                    A64Inst::Adrp { rd: x0, pages: 0 },
-                    RelocKind::TlvpLoadPage21,
-                    *sym,
-                    0,
-                );
-                self.a.emit_reloc(
-                    A64Inst::LoadStore {
-                        op: LdStOp::LdrX,
-                        rt: x0,
-                        rn: x0,
-                        mode: AddrMode::Scaled(0),
-                    },
-                    RelocKind::TlvpLoadPageOff12,
-                    *sym,
-                    0,
-                );
-                self.a.emit(A64Inst::LoadStore {
-                    op: LdStOp::LdrX,
-                    rt: x8,
-                    rn: x0,
-                    mode: AddrMode::Scaled(0),
-                });
-                self.record_non_invoke_call();
-                self.a.emit(A64Inst::Blr { rn: x8 });
+                let call_lbl = emit_variadic::emit_macho_tlv(&mut self.a, *sym);
+                self.non_invoke_call_labels.push(call_lbl);
             }
             MKind::TlsElfLe { sym } => {
                 self.x17_base = None;
@@ -2724,6 +2711,22 @@ impl Emitter<'_> {
                 self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
                 self.a.tls_elf_ie(d, X17, *sym);
+            }
+            MKind::TlsElfDesc { sym } => {
+                self.x17_base = None;
+                let d = gpr(self.op_reg(i, 0));
+                self.record_non_invoke_call();
+                self.a.tls_elf_desc(d, *sym);
+            }
+            MKind::TlsWinArm64 { sym, tls_index } => {
+                self.x17_base = None;
+                let d = gpr(self.op_reg(i, 0));
+                self.a.tls_win_arm64(d, *sym, *tls_index);
+            }
+            MKind::VaStart => {
+                self.x17_base = None;
+                let ptr = gpr(self.op_reg(i, 0));
+                emit_variadic::emit_va_start(&mut self.a, ptr, self.vc.variadic, self.layout);
             }
             MKind::Mem {
                 load,
@@ -3571,6 +3574,8 @@ impl Emitter<'_> {
                 }
                 self.x17_base = None;
             }
+            MKind::InlineAsmBr(data) => { self.x17_base = None; self.a.set_pin_emits(true); self.emit_inline_asm_br(i, data)?; self.a.set_pin_emits(false); self.x17_base = None; }
+            MKind::Sve(sve_inst) => { self.x17_base = None; let mut w = Vec::new(); crate::emit_sve::emit_sve_inst(self.layout.os, sve_inst, self.alloc.inst_allocs(Inst(i as u32)), &mut w)?; for word in w { self.emit_a64(A64Inst::RawWord(word)); } }
         }
         Ok(())
     }
@@ -4125,9 +4130,22 @@ impl Emitter<'_> {
         }
     }
 
+    fn emit_inline_asm_br(&mut self, i: usize, data: &crate::vcode::InlineAsmBrData) -> Result<(), CodegenError> {
+        let local_exit = data.local_exit.then(|| self.a.new_label());
+        let targets: Vec<Label> = if let Some(lbl) = local_exit {
+            vec![lbl; data.label_targets.len()]
+        } else {
+            data.label_targets.iter().map(|&t| self.labels[t as usize]).collect()
+        };
+        crate::isel::asm::asm_br::emit_inline_asm_br_steps_ctx(self, &data.steps, &targets, |e| &mut e.a, |e, r| Ok(e.resolve_asm_gpr(i, r)), |e, st| { e.emit_asm_step(i, st, &[]); Ok(()) })?;
+        if let Some(lbl) = local_exit { self.a.bind(lbl); }
+        Ok(())
+    }
     fn emit_inline_asm(&mut self, i: usize, steps: &[AsmStep], label_count: u32) {
         let asm_labels: Vec<Label> = (0..label_count).map(|_| self.a.new_label()).collect();
-        for step in steps {
+        for step in steps { self.emit_asm_step(i, step, &asm_labels); }
+    }
+    fn emit_asm_step(&mut self, i: usize, step: &AsmStep, asm_labels: &[Label]) {
             match *step {
                 AsmStep::Raw(inst) => {
                     if is_a64_call(&inst) {
@@ -4805,7 +4823,6 @@ impl Emitter<'_> {
                     self.a.emit(A64Inst::Blr { rn });
                 }
             }
-        }
     }
 }
 
@@ -4993,7 +5010,7 @@ fn resolve_mem_base(layout: &FrameLayout, base: MBase, off: i64, reg_rn: Option<
             if layout.frameless {
                 (Gpr::SP, (layout.locals_size as i64).wrapping_add(off))
             } else {
-                (Gpr::FP, 16i64.wrapping_add(off))
+                (Gpr::FP, (16i64 + i64::from(layout.win_varargs_home_size)).wrapping_add(off))
             }
         }
     }
@@ -5174,7 +5191,7 @@ fn is_post_index_barrier(kind: &MKind) -> bool {
         MKind::Call { .. }
             | MKind::TailCall { .. }
             | MKind::Invoke { .. }
-            | MKind::InlineAsm(_)
+            | MKind::InlineAsm(_) | MKind::InlineAsmBr(_) | MKind::Sve(_)
             | MKind::Ret
             | MKind::Jump { .. }
             | MKind::BrFlags { .. }
@@ -5187,7 +5204,7 @@ fn is_post_index_barrier(kind: &MKind) -> bool {
             | MKind::InlineCopy { .. } | MKind::InlineCopyDyn { .. } | MKind::InlineCopySmall { .. }
             | MKind::InlineFill { .. }
             | MKind::InlineFillDyn { .. }
-            | MKind::Tlv { .. }
+            | MKind::Tlv { .. } | MKind::TlsElfDesc { .. } | MKind::TlsWinArm64 { .. } | MKind::VaStart
             | MKind::AtomicRmwLlsc { .. }
             | MKind::AtomicCasLlsc { .. }
             | MKind::AtomicCas128Lse { .. }
@@ -6363,33 +6380,15 @@ mod tests {
         let alloc = AllocOutput {
             spill_slots: SpillSlotTable {
                 slots: vec![
-                    SpillSlotDesc {
-                        offset: 0,
-                        size: 8,
-                        align: 8,
-                        class: RegClass::Gpr64,
-                    },
-                    SpillSlotDesc {
-                        offset: 8,
-                        size: 8,
-                        align: 8,
-                        class: RegClass::Gpr64,
-                    },
-                    SpillSlotDesc {
-                        offset: 16,
-                        size: 16,
-                        align: 16,
-                        class: RegClass::Vec128,
-                    },
-                    SpillSlotDesc {
-                        offset: 32,
-                        size: 16,
-                        align: 16,
-                        class: RegClass::Vec128,
-                    },
+                    SpillSlotDesc { offset: 0, size: 8, align: 8, class: RegClass::Gpr64, is_scalable: false },
+                    SpillSlotDesc { offset: 8, size: 8, align: 8, class: RegClass::Gpr64, is_scalable: false },
+                    SpillSlotDesc { offset: 16, size: 16, align: 16, class: RegClass::Vec128, is_scalable: false },
+                    SpillSlotDesc { offset: 32, size: 16, align: 16, class: RegClass::Vec128, is_scalable: false },
                 ],
                 frame_size: 48,
                 max_align: 16,
+                scalable_z_units: 0,
+                scalable_p_units: 0,
             },
             edits: vec![
                 PlacedEdit {

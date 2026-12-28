@@ -84,6 +84,48 @@ pub const fn scalar_to_lane(ty: TypeId) -> Option<LaneType> {
     }
 }
 
+/// Maps a scalable vector `(element, min_lanes, number_of_vectors)` to its native
+/// `wz-ir` `TypeId::NXV*` (or `pair`/`multi` tuple for `number_of_vectors` in `2..=4`),
+/// returning `None` if no native scalable `TypeId` matches.
+pub fn simd_scalable_vector_ir_type(
+    element: Scalar,
+    min_lanes: u64,
+    number_of_vectors: u8,
+) -> Option<TypeId> {
+    let single = if element.is_bool() {
+        match min_lanes {
+            16 => TypeId::NXV16_I1,
+            8 => TypeId::NXV8_I1,
+            4 => TypeId::NXV4_I1,
+            2 => TypeId::NXV2_I1,
+            _ => return None,
+        }
+    } else {
+        match (primitive_to_ir(element.primitive()), min_lanes) {
+            (TypeId::I8, 16) => TypeId::NXV16_I8,
+            (TypeId::I16, 8) => TypeId::NXV8_I16,
+            (TypeId::I32, 4) => TypeId::NXV4_I32,
+            (TypeId::I64, 2) => TypeId::NXV2_I64,
+            (TypeId::F16, 8) => TypeId::NXV8_F16,
+            (TypeId::F32, 4) => TypeId::NXV4_F32,
+            (TypeId::F64, 2) => TypeId::NXV2_F64,
+            (TypeId::I8, 2) => TypeId::NXV2_I8,
+            (TypeId::I8, 4) => TypeId::NXV4_I8,
+            (TypeId::I8, 8) => TypeId::NXV8_I8,
+            (TypeId::I16, 2) => TypeId::NXV2_I16,
+            (TypeId::I16, 4) => TypeId::NXV4_I16,
+            (TypeId::I32, 2) => TypeId::NXV2_I32,
+            _ => return None,
+        }
+    };
+    match number_of_vectors {
+        1 => Some(single),
+        2 => TypeId::pair(single, single),
+        3 | 4 => TypeId::multi(single, number_of_vectors),
+        _ => None,
+    }
+}
+
 /// Maps `(element_scalar, lane_count)` to either a native `wz-ir` `V128`/`V256`/`V512`
 /// vector type or an interned `AggTypeDef::SoftVec` for non-native widths.
 pub fn simd_vector_wz_type<'tcx>(cx: &WzCodegenCx<'tcx>, element: Scalar, count: u64) -> WzType {
@@ -558,7 +600,23 @@ impl<'tcx> LayoutTypeCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                     packed: false,
                 })
             }
-            BackendRepr::Memory { .. } | BackendRepr::SimdScalableVector { .. } => {
+            BackendRepr::SimdScalableVector {
+                element,
+                count,
+                number_of_vectors,
+            } => {
+                if let Some(ir_ty) =
+                    simd_scalable_vector_ir_type(element, count.as_u64(), number_of_vectors.0)
+                {
+                    WzType::Ir(ir_ty)
+                } else {
+                    self.state.borrow_mut().intern_agg_type(AggTypeDef::Opaque {
+                        size: layout.size.bytes(),
+                        align: (layout.align.bytes() as u32).max(1),
+                    })
+                }
+            }
+            BackendRepr::Memory { .. } => {
                 self.state.borrow_mut().intern_agg_type(AggTypeDef::Opaque {
                     size: layout.size.bytes(),
                     align: (layout.align.bytes() as u32).max(1),

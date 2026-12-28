@@ -65,13 +65,15 @@ pub enum RegClass {
     Vec256 = 2,
     /// 512-bit SIMD (x86-64 `zmm0..zmm31`).
     Vec512 = 3,
-    /// Opmask / predicate register (x86-64 `k0..k7`; future SVE `p0..p15`).
+    /// Opmask / predicate register (x86-64 `k0..k7`; AArch64 SVE `p0..p15`).
     Predicate = 4,
+    /// Scalable vector register (AArch64 SVE `z0..z31`).
+    ScalableVec = 5,
 }
 
 impl RegClass {
     /// Number of register classes.
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
     /// All register classes in index order.
     pub const ALL: [RegClass; RegClass::COUNT] = [
         RegClass::Gpr64,
@@ -79,6 +81,7 @@ impl RegClass {
         RegClass::Vec256,
         RegClass::Vec512,
         RegClass::Predicate,
+        RegClass::ScalableVec,
     ];
 
     /// Returns the dense index of this class.

@@ -120,6 +120,7 @@ pub(super) fn convert(f: &mut Function, g: &CfgInfo, loops: &LoopForest) -> bool
                     align: 8,
                     addr_taken: true,
                     name: None,
+                    scalable: false,
                 });
                 let result = f.alloc_value(f.insts.len() as u32, TypeId::PTR, ValueFlags::NONE);
                 let (ops_start, ops_len) = f.push_operands(&[slot.raw()]);

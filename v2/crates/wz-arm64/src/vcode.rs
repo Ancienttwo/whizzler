@@ -186,6 +186,27 @@ pub struct InlineAsmData {
     pub noreturn: bool,
 }
 
+/// Payload for [`MKind::InlineAsmBr`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineAsmBrData {
+    pub steps: Vec<crate::isel::asm::asm_br::AsmBrStep>,
+    pub fallthrough: Option<MBlock>,
+    pub label_targets: Vec<MBlock>,
+    pub noreturn: bool,
+    /// When `true`, all label jumps redirect to a post-asm local exit label so `DefPt` edits
+    /// execute on both taken and fallthrough paths before the trailing `MKind::Jump`/`Trap`.
+    pub local_exit: bool,
+}
+
+impl InlineAsmBrData {
+    /// Iterates over all machine successor blocks (`fallthrough` if present, then `label_targets`).
+    pub fn targets(&self) -> impl Iterator<Item = MBlock> + '_ {
+        self.fallthrough
+            .into_iter()
+            .chain(self.label_targets.iter().copied())
+    }
+}
+
 /// Payload for [`MKind::JumpTable`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct JumpTableData {
@@ -235,6 +256,13 @@ pub enum MKind {
     TlsElfLe { sym: SymRef },
     /// `ops[0]` (def, GPR) = address of Linux ELF64 Initial-Exec TLS `sym`.
     TlsElfIe { sym: SymRef },
+    /// `ops[0]` (def, fixed `x0`) = address of Linux ELF64 General-Dynamic TLSDESC `sym`
+    /// (clobbers `x0`, `x1`, `x30`, flags).
+    TlsElfDesc { sym: SymRef },
+    /// `ops[0]` (def, GPR) = address of Windows ARM64 PE/COFF TLS `sym` via `x18` + `_tls_index`.
+    TlsWinArm64 { sym: SymRef, tls_index: SymRef },
+    /// `ops[0]` (use, GPR) = pointer to `va_list` storage initialized per `VCode::variadic`.
+    VaStart,
     /// Load (`ops[0]` def) or store (`ops[0]` use); `ops[1]` is the base register for
     /// [`MBase::Reg`]. When `volatile` is true, emitted as `Item::PinnedWord` so neither
     /// `compute_ldp_stp_pairing` nor `peephole_pair_ldst` merges it into `ldp`/`stp`.
@@ -354,6 +382,10 @@ pub enum MKind {
     },
     /// Target inline assembly sequence.
     InlineAsm(Box<InlineAsmData>),
+    /// Target branching inline assembly terminator (`asm_goto` / `asm_goto_with_outputs`).
+    InlineAsmBr(Box<InlineAsmBrData>),
+    /// AArch64 SVE / SVE2 pseudo-instruction.
+    Sve(Box<crate::isel::sve::SveVInst>),
     /// No code.
     Nop,
 }
@@ -373,7 +405,7 @@ impl MKind {
                 | SwitchChain(_)
                 | Trap { .. }
                 | Unreachable { .. }
-        )
+        ) || matches!(self, InlineAsmBr(data) if !data.local_exit)
     }
 }
 
@@ -437,6 +469,24 @@ pub struct RematTables {
 }
 
 /// A function in machine form.
+/// Variadic function prologue / `va_start` metadata carried on [`VCode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariadicInfo {
+    /// Linux AAPCS64: 32-byte `struct __va_list`, register-save `FrameObj` holding VR + GP areas.
+    LinuxAapcs64 {
+        fixed_ngrn: u8,
+        fixed_nsrn: u8,
+        fixed_stack_off: u32,
+        save_obj: u32,
+        vr_bytes: u32,
+        gr_bytes: u32,
+    },
+    /// Apple Darwin AAPCS64: `char*` pointing directly to `x29 + 16 + fixed_stack_off`.
+    DarwinAapcs64 { fixed_stack_off: u32 },
+    /// Windows ARM64: 64-byte register home area contiguous below caller stack args (`x29 + 16..80`).
+    WindowsArm64 { fixed_ngrn: u8, fixed_stack_off: u32 },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VCode {
     pub insts: Vec<VInst>,
@@ -447,6 +497,8 @@ pub struct VCode {
     pub remat_tables: RematTables,
     /// Side table of 128-bit vector constants referenced by [`MKind::VConst`].
     pub vconsts: Vec<[u8; 16]>,
+    /// Variadic prologue / `va_start` layout when compiling a C-variadic function.
+    pub variadic: Option<VariadicInfo>,
 }
 
 impl VCode {
@@ -999,6 +1051,19 @@ impl OpList {
     #[inline]
     fn len(&self) -> usize {
         self.inline_len as usize + self.overflow.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0 && self.clobbers.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn has_def(&self) -> bool {
+        self.inline[..self.inline_len as usize]
+            .iter()
+            .chain(self.overflow.iter())
+            .any(Operand::is_def)
     }
 
     #[inline]

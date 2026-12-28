@@ -222,10 +222,23 @@ fn is_memory_or_trap_barrier(op: Opcode) -> bool {
             | Opcode::Call
             | Opcode::IndirectCall
             | Opcode::TailCall
+            | Opcode::Invoke
+            | Opcode::LandingPad
+            | Opcode::Resume
+            | Opcode::CatchSwitch
+            | Opcode::CatchPad
+            | Opcode::CleanupPad
+            | Opcode::CatchRet
+            | Opcode::CleanupRet
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw
             | Opcode::AtomicCmpXchg
+            | Opcode::AtomicWait
+            | Opcode::AtomicNotify
+            | Opcode::MemGrow
+            | Opcode::VaStart
+            | Opcode::VecMaskedStore
             | Opcode::Fence
             | Opcode::SDiv
             | Opcode::UDiv
@@ -347,15 +360,33 @@ fn for_each_value_operand(func: &Function, inst: &Inst, mut f: impl FnMut(ValueI
                 f(ValueId::new(p));
             }
         }
-        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
             if raw.len() >= 2 {
                 f(ValueId::new(raw[0]));
                 f(ValueId::new(raw[1]));
             }
         }
-        Opcode::Memcpy | Opcode::Memmove | Opcode::Memset | Opcode::AtomicCmpXchg => {
+        Opcode::Memcpy
+        | Opcode::Memmove
+        | Opcode::Memset
+        | Opcode::AtomicCmpXchg
+        | Opcode::AtomicWait
+        | Opcode::VecMaskedLoad
+        | Opcode::VecMaskedStore => {
             for &w in raw.iter().take(3) {
                 f(ValueId::new(w));
+            }
+        }
+        Opcode::MemSize | Opcode::LandingPad | Opcode::CatchSwitch => {}
+        Opcode::Invoke => {
+            // `raw[0]` = normal_bb, `raw[1]` = unwind_bb; value operands start at index 2.
+            for &w in raw.iter().skip(2) {
+                f(ValueId::new(w));
+            }
+        }
+        Opcode::CatchRet | Opcode::CleanupRet => {
+            if let Some(&tok) = raw.first() {
+                f(ValueId::new(tok));
             }
         }
         Opcode::Phi => {

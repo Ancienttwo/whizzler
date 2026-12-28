@@ -17,6 +17,17 @@ use crate::spill_pack::{self, PackItem};
 use crate::types::{InstPoint, Loc, PReg, PRegSet, RegClass, SpillSlot, VReg};
 use crate::MachineEnv;
 
+fn is_def_plan(plan: OpPlan) -> bool {
+    matches!(
+        plan,
+        OpPlan::DefReg(_)
+            | OpPlan::DefTiedNc(_)
+            | OpPlan::DefFixed(..)
+            | OpPlan::EcReg(_)
+            | OpPlan::EcFixed(..)
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Piece {
     from: u32,
@@ -31,6 +42,7 @@ struct SlotInfo {
 }
 
 struct Resolver<'a> {
+    env: &'a MachineEnv,
     a: &'a Analysis,
     al: &'a Allocator<'a>,
     info: &'a EnvInfo,
@@ -68,6 +80,15 @@ impl MoveCtx for Ctx<'_, '_> {
     fn victim_reg(&self, class: RegClass) -> PReg {
         let c = class.index();
         self.r.info.caller[c].first().or(self.r.info.callee[c].first()).copied().unwrap_or(PReg(0))
+    }
+    fn victim_save(&self, reg: PReg, default: RegClass) -> (PReg, RegClass) {
+        crate::env::victim_save_for(
+            self.r.env,
+            &self.r.info.alias_masks,
+            self.r.info.has_aliases,
+            reg,
+            default,
+        )
     }
     fn alias_mask(&self, p: PReg) -> PRegSet {
         self.r.info.alias_masks[p.index()]
@@ -410,6 +431,7 @@ pub(crate) fn resolve(
     }
 
     let mut rs = Resolver {
+        env,
         a,
         al,
         info,
@@ -488,6 +510,10 @@ pub(crate) fn resolve(
         if pred == bi || succ == bi || a.succs[pred].len() <= 1 {
             continue;
         }
+        let pred_term = a.block_insts[pred].1 - 1;
+        if a.plans_of(pred_term).iter().any(|&p| is_def_plan(p)) {
+            continue;
+        }
         let pend = a.block_end_pt(pred) - 1;
         let bhead = a.block_start_pt(bi);
         let sstart = a.block_start_pt(succ);
@@ -516,7 +542,51 @@ pub(crate) fn resolve(
         let win_lo = head.saturating_sub(1);
         // Phase 0: edge into a single-predecessor block whose predecessor branches.
         if !is_passthrough && a.preds[bi].len() == 1 && a.succs[a.preds[bi][0] as usize].len() > 1 {
-            let m = rs.edge_moves(a.preds[bi][0] as usize, bi, 0);
+            let pred = a.preds[bi][0] as usize;
+            let term = a.block_insts[pred].1 - 1;
+            let term_plans = a.plans_of(term);
+            if term_plans.iter().any(|&p| is_def_plan(p)) {
+                let dp = 2 * term + 1;
+                let needed = |v: VReg| -> bool {
+                    a.liveness.live_in[bi].contains(v.index())
+                        || a.phi_edges[bi][0].iter().any(|&(_, u)| u == v)
+                };
+                let mut def_copy = Vec::new();
+                for plan in term_plans {
+                    if let OpPlan::DefFixed(v, p) | OpPlan::EcFixed(v, p) = *plan
+                        && needed(v)
+                    {
+                        match rs.loc(v, dp) {
+                            Some(Loc::Reg(r)) if r != p => def_copy.push(PMove {
+                                src: MSrc::Loc(MLoc::Reg(p)),
+                                dst: MLoc::Reg(r),
+                                class: rs.class(v),
+                            }),
+                            Some(Loc::Stack(s)) => def_copy.push(PMove {
+                                src: MSrc::Loc(MLoc::Reg(p)),
+                                dst: MLoc::Slot(s),
+                                class: rs.class(v),
+                            }),
+                            _ => {}
+                        }
+                    }
+                }
+                rs.emit_group(&def_copy, head, EditPhase::EdgeIn, dp, dp + 1);
+                let mut def_spill = Vec::new();
+                for plan in term_plans {
+                    if let OpPlan::DefReg(v)
+                        | OpPlan::DefTiedNc(v)
+                        | OpPlan::DefFixed(v, _)
+                        | OpPlan::EcReg(v)
+                        | OpPlan::EcFixed(v, _) = *plan
+                        && a.liveness.live_in[bi].contains(v.index())
+                    {
+                        rs.spill_if_needed(v, dp, &mut def_spill);
+                    }
+                }
+                rs.emit_group(&def_spill, head, EditPhase::EdgeIn, dp, dp + 1);
+            }
+            let m = rs.edge_moves(pred, bi, 0);
             rs.emit_group(&m, head, EditPhase::EdgeIn, win_lo, head + 1);
         }
         // Phase 1: phi destinations living in registers that also need their slot.
@@ -591,35 +661,39 @@ pub(crate) fn resolve(
                 };
                 rs.emit_group(&m, up, EditPhase::EdgeOut, up.saturating_sub(1), up + 2);
             }
-            // Phase 5: copies out of fixed def registers.
-            let dp = up + 1;
-            let mut m = Vec::new();
-            for plan in plans {
-                if let OpPlan::DefFixed(v, p) | OpPlan::EcFixed(v, p) = *plan {
-                    match rs.loc(v, dp) {
-                        Some(Loc::Reg(r)) if r != p => m.push(PMove {
-                            src: MSrc::Loc(MLoc::Reg(p)),
-                            dst: MLoc::Reg(r),
-                            class: rs.class(v),
-                        }),
-                        Some(Loc::Stack(s)) => m.push(PMove {
-                            src: MSrc::Loc(MLoc::Reg(p)),
-                            dst: MLoc::Slot(s),
-                            class: rs.class(v),
-                        }),
-                        _ => {}
+            // Phase 5 & Phase 6: skipped at `DefPt` of a multi-successor terminator
+            // (materialized on each successor's `EdgeIn` instead).
+            if !(i == be - 1 && a.succs[bi].len() > 1) {
+                // Phase 5: copies out of fixed def registers.
+                let dp = up + 1;
+                let mut m = Vec::new();
+                for plan in plans {
+                    if let OpPlan::DefFixed(v, p) | OpPlan::EcFixed(v, p) = *plan {
+                        match rs.loc(v, dp) {
+                            Some(Loc::Reg(r)) if r != p => m.push(PMove {
+                                src: MSrc::Loc(MLoc::Reg(p)),
+                                dst: MLoc::Reg(r),
+                                class: rs.class(v),
+                            }),
+                            Some(Loc::Stack(s)) => m.push(PMove {
+                                src: MSrc::Loc(MLoc::Reg(p)),
+                                dst: MLoc::Slot(s),
+                                class: rs.class(v),
+                            }),
+                            _ => {}
+                        }
                     }
                 }
-            }
-            rs.emit_group(&m, dp, EditPhase::DefCopy, dp, dp + 2);
-            // Phase 6: store fresh definitions that need their slot.
-            let mut m = Vec::new();
-            for plan in plans {
-                if let OpPlan::DefReg(v) | OpPlan::DefTiedNc(v) | OpPlan::DefFixed(v, _) | OpPlan::EcReg(v) | OpPlan::EcFixed(v, _) = *plan {
-                    rs.spill_if_needed(v, dp, &mut m);
+                rs.emit_group(&m, dp, EditPhase::DefCopy, dp, dp + 2);
+                // Phase 6: store fresh definitions that need their slot.
+                let mut m = Vec::new();
+                for plan in plans {
+                    if let OpPlan::DefReg(v) | OpPlan::DefTiedNc(v) | OpPlan::DefFixed(v, _) | OpPlan::EcReg(v) | OpPlan::EcFixed(v, _) = *plan {
+                        rs.spill_if_needed(v, dp, &mut m);
+                    }
                 }
+                rs.emit_group(&m, dp, EditPhase::DefSpill, dp, dp + 2);
             }
-            rs.emit_group(&m, dp, EditPhase::DefSpill, dp, dp + 2);
         }
     }
     if tcur != transitions.len() {
@@ -660,36 +734,86 @@ pub(crate) fn resolve(
     }
     out.block_entry_start.push(out.block_entry_locs.len() as u32);
 
-    // ---- Spill-slot packing. ----
-    let items: Vec<PackItem> = rs
-        .slots
-        .iter()
-        .map(|s| PackItem {
-            size: env.spill_size[s.class.index()],
-            align: env.spill_align[s.class.index()],
-            first: s.lo.min(s.hi),
-            end: s.hi.max(s.lo.min(s.hi) + 1),
-        })
-        .collect();
-    let (offs, frame, max_align) = if fast_o0 {
-        spill_pack::pack_bump(&items, env.stack_align)
-    } else {
-        spill_pack::pack(&items, env.stack_align)
+    // ---- Spill-slot packing (3 independent banks: fixed, scalable Z, scalable P). ----
+    let mut fixed_idx = Vec::new();
+    let mut z_idx = Vec::new();
+    let mut p_idx = Vec::new();
+    for (idx, s) in rs.slots.iter().enumerate() {
+        let c = s.class.index();
+        if env.is_scalable[c] {
+            match s.class {
+                RegClass::ScalableVec => z_idx.push(idx),
+                RegClass::Predicate => p_idx.push(idx),
+                _ => {
+                    return Err(RegallocError::Internal(format!(
+                        "scalable spill bank not supported for {:?}",
+                        s.class
+                    )));
+                }
+            }
+        } else {
+            fixed_idx.push(idx);
+        }
+    }
+
+    out.spill_slots.slots = vec![
+        SpillSlotDesc {
+            offset: 0,
+            size: 0,
+            align: 1,
+            class: RegClass::Gpr64,
+            is_scalable: false,
+        };
+        rs.slots.len()
+    ];
+
+    let pack_bank = |indices: &[usize], is_scalable: bool, stack_align: u32, dst: &mut [SpillSlotDesc]| -> (u32, u32) {
+        if indices.is_empty() {
+            return (0, 1);
+        }
+        let items: Vec<PackItem> = indices
+            .iter()
+            .map(|&idx| {
+                let s = &rs.slots[idx];
+                let c = s.class.index();
+                let (size, align) = if is_scalable {
+                    (env.spill_vscale_units[c], 1)
+                } else {
+                    (env.spill_size[c], env.spill_align[c])
+                };
+                let first = s.lo.min(s.hi);
+                PackItem {
+                    size,
+                    align,
+                    first,
+                    end: s.hi.max(first + 1),
+                }
+            })
+            .collect();
+        let (offs, total, max_align) = if fast_o0 {
+            spill_pack::pack_bump(&items, stack_align)
+        } else {
+            spill_pack::pack(&items, stack_align)
+        };
+        for ((&idx, it), &off) in indices.iter().zip(&items).zip(&offs) {
+            dst[idx] = SpillSlotDesc {
+                offset: off as i32,
+                size: it.size,
+                align: it.align,
+                class: rs.slots[idx].class,
+                is_scalable,
+            };
+        }
+        (total, max_align)
     };
-    out.spill_slots.slots = rs
-        .slots
-        .iter()
-        .zip(&items)
-        .zip(&offs)
-        .map(|((s, it), &off)| SpillSlotDesc {
-            offset: off as i32,
-            size: it.size,
-            align: it.align,
-            class: s.class,
-        })
-        .collect();
+
+    let (frame, max_align) = pack_bank(&fixed_idx, false, env.stack_align, &mut out.spill_slots.slots);
+    let (z_units, _) = pack_bank(&z_idx, true, 1, &mut out.spill_slots.slots);
+    let (p_units, _) = pack_bank(&p_idx, true, 1, &mut out.spill_slots.slots);
     out.spill_slots.frame_size = frame;
     out.spill_slots.max_align = max_align;
+    out.spill_slots.scalable_z_units = z_units;
+    out.spill_slots.scalable_p_units = p_units;
 
     rs.edits.sort_by_key(|e| (e.point, e.order));
     if !fast_o0 && !rs.edits.is_empty() {
@@ -746,6 +870,8 @@ fn peephole_edits(
                 .enumerate()
                 .filter(|&(j, sb)| {
                     j != i
+                        && sa.is_scalable == sb.is_scalable
+                        && (!sa.is_scalable || sa.class == sb.class)
                         && sa.offset < sb.offset + sb.size as i32
                         && sb.offset < sa.offset + sa.size as i32
                 })
@@ -1068,8 +1194,8 @@ mod tests {
             ..AllocOutput::default()
         };
         out.spill_slots.slots = vec![
-            SpillSlotDesc { offset: 0, size: 8, align: 8, class: Gpr64 },
-            SpillSlotDesc { offset: 0, size: 8, align: 8, class: Gpr64 }, // overlaps ss0!
+            SpillSlotDesc { offset: 0, size: 8, align: 8, class: Gpr64, is_scalable: false },
+            SpillSlotDesc { offset: 0, size: 8, align: 8, class: Gpr64, is_scalable: false }, // overlaps ss0!
         ];
         out.spill_slots.frame_size = 16;
         out.spill_slots.max_align = 8;

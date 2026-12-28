@@ -1651,23 +1651,21 @@ impl CodegenBackend for WzCodegenBackend {
     }
 
     fn target_config(&self, sess: &BackendInitSession) -> TargetConfig {
+        let target_spec = target_spec_from_rustc(&sess.target);
+        let f16_f128 = matches!(target_spec.arch, wz_target::Arch::X86_64 | wz_target::Arch::AArch64 | wz_target::Arch::Wasm32);
         TargetConfig {
             internal_target_features: driver_cpu::compute_enabled_target_features(sess),
-            has_reliable_f16: false,
-            has_reliable_f16_math: false,
+            has_reliable_f16: f16_f128,
+            has_reliable_f16_math: f16_f128,
             #[cfg(wz_rustc_1_100_plus)]
             has_reliable_f16b: false,
-            has_reliable_f128: false,
-            has_reliable_f128_math: false,
+            has_reliable_f128: f16_f128,
+            has_reliable_f128_math: target_spec.has_reliable_f128_math(),
         }
     }
 
     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
-        if DAEMON_MODE.load(AtomicOrdering::Relaxed) {
-            Box::new(CachingMetadataLoader::global())
-        } else {
-            Box::new(DefaultMetadataLoader)
-        }
+        if DAEMON_MODE.load(AtomicOrdering::Relaxed) { Box::new(CachingMetadataLoader::global()) } else { Box::new(DefaultMetadataLoader) }
     }
 
     fn provide(&self, providers: &mut Providers) {

@@ -432,6 +432,7 @@ fn is_forbidden_unroll_op(op: Opcode) -> bool {
                 | Opcode::TailCall
                 | Opcode::Invoke
                 | Opcode::InlineAsm
+                | Opcode::InlineAsmBr
                 | Opcode::Switch
                 | Opcode::Resume
                 | Opcode::CatchRet
@@ -542,7 +543,7 @@ fn is_clonable_cold_terminal_block(
             return false;
         }
         let op = func.insts[iid.index()].op;
-        if op == Opcode::Phi || op.is_eh_pad() || matches!(op, Opcode::Invoke | Opcode::InlineAsm) {
+        if op == Opcode::Phi || op.is_eh_pad() || matches!(op, Opcode::Invoke | Opcode::InlineAsm | Opcode::InlineAsmBr) {
             return false;
         }
     }

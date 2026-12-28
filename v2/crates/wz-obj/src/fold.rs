@@ -1097,56 +1097,24 @@ fn hash_opt_sym(h: &mut blake3::Hasher, sym: Option<ObjSymbolId>, self_id: ObjSy
 fn hash_cfi_ops(h: &mut blake3::Hasher, ops: &[CfiOp]) {
     h.update(&(ops.len() as u64).to_le_bytes());
     for op in ops {
-        match *op {
-            CfiOp::AdvanceLoc(d) => {
-                h.update(&[1]);
-                h.update(&d.to_le_bytes());
-            }
-            CfiOp::DefCfa { reg, offset } => {
-                h.update(&[2]);
-                h.update(&reg.to_le_bytes());
-                h.update(&offset.to_le_bytes());
-            }
-            CfiOp::DefCfaRegister(reg) => {
-                h.update(&[3]);
-                h.update(&reg.to_le_bytes());
-            }
-            CfiOp::DefCfaOffset(offset) => {
-                h.update(&[4]);
-                h.update(&offset.to_le_bytes());
-            }
-            CfiOp::Offset { reg, offset } => {
-                h.update(&[5]);
-                h.update(&reg.to_le_bytes());
-                h.update(&offset.to_le_bytes());
-            }
-            CfiOp::Restore(reg) => {
-                h.update(&[6]);
-                h.update(&reg.to_le_bytes());
-            }
-            CfiOp::RememberState => {
-                h.update(&[7]);
-            }
-            CfiOp::RestoreState => {
-                h.update(&[8]);
-            }
-            CfiOp::SameValue(reg) => {
-                h.update(&[9]);
-                h.update(&reg.to_le_bytes());
-            }
-            CfiOp::Undefined(reg) => {
-                h.update(&[10]);
-                h.update(&reg.to_le_bytes());
-            }
-            CfiOp::Register { reg, target_reg } => {
-                h.update(&[11]);
-                h.update(&reg.to_le_bytes());
-                h.update(&target_reg.to_le_bytes());
-            }
-            CfiOp::NegateRaState => {
-                h.update(&[12]);
-            }
-        };
+        match op {
+            CfiOp::AdvanceLoc(d) => { h.update(&[1]); h.update(&d.to_le_bytes()); }
+            CfiOp::DefCfa { reg, offset } => { h.update(&[2]); h.update(&reg.to_le_bytes()); h.update(&offset.to_le_bytes()); }
+            CfiOp::DefCfaRegister(reg) => { h.update(&[3]); h.update(&reg.to_le_bytes()); }
+            CfiOp::DefCfaOffset(offset) => { h.update(&[4]); h.update(&offset.to_le_bytes()); }
+            CfiOp::Offset { reg, offset } => { h.update(&[5]); h.update(&reg.to_le_bytes()); h.update(&offset.to_le_bytes()); }
+            CfiOp::Restore(reg) => { h.update(&[6]); h.update(&reg.to_le_bytes()); }
+            CfiOp::RememberState => { h.update(&[7]); }
+            CfiOp::RestoreState => { h.update(&[8]); }
+            CfiOp::SameValue(reg) => { h.update(&[9]); h.update(&reg.to_le_bytes()); }
+            CfiOp::Undefined(reg) => { h.update(&[10]); h.update(&reg.to_le_bytes()); }
+            CfiOp::Register { reg, target_reg } => { h.update(&[11]); h.update(&reg.to_le_bytes()); h.update(&target_reg.to_le_bytes()); }
+            CfiOp::NegateRaState => { h.update(&[12]); }
+            CfiOp::DefCfaExpression(expr) => { h.update(&[13]); h.update(&(expr.len() as u64).to_le_bytes()); h.update(expr); }
+            CfiOp::Expression { reg, expr } => { h.update(&[14]); h.update(&reg.to_le_bytes()); h.update(&(expr.len() as u64).to_le_bytes()); h.update(expr); }
+            CfiOp::ValExpression { reg, expr } => { h.update(&[15]); h.update(&reg.to_le_bytes()); h.update(&(expr.len() as u64).to_le_bytes()); h.update(expr); }
+            CfiOp::Escape(raw) => { h.update(&[16]); h.update(&(raw.len() as u64).to_le_bytes()); h.update(raw); }
+        }
     }
 }
 

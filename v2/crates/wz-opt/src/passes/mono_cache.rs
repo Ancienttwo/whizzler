@@ -204,6 +204,8 @@ define_wire_reloc_kinds!(
         CoffArm64PageBaseRel21: 0x030B,
         CoffArm64PageOffset12A: 0x030C,
         CoffArm64PageOffset12L: 0x030D,
+        CoffArm64SecRelHigh12A: 0x030E,
+        CoffArm64SecRelLow12A: 0x030F,
     },
 );
 
@@ -331,6 +333,10 @@ pub enum CachedCfiOp {
     Undefined(u16),
     Register { reg: u16, target_reg: u16 },
     NegateRaState,
+    DefCfaExpression(Vec<u8>),
+    Expression { reg: u16, expr: Vec<u8> },
+    ValExpression { reg: u16, expr: Vec<u8> },
+    Escape(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -565,9 +571,7 @@ pub fn canonicalize_defined_function(
     if ctx.post_opt {
         enc.u32(func.slots.len() as u32);
         for slot in &func.slots {
-            enc.u32(slot.size);
-            enc.u32(slot.align);
-            enc.bool(slot.addr_taken);
+            enc.u32(slot.size); enc.u32(slot.align); enc.bool(slot.addr_taken); enc.bool(slot.scalable);
         }
     }
 
@@ -626,7 +630,7 @@ pub fn canonicalize_defined_function(
 
         for iid in insts {
             let inst = func.insts[iid.index()];
-            if ctx.post_opt && inst.op == Opcode::InlineAsm {
+            if ctx.post_opt && matches!(inst.op, Opcode::InlineAsm | Opcode::InlineAsmBr) {
                 // Fail closed: inline asm templates may reference module-local labels or
                 // directives that cannot be losslessly rebound across crates.
                 return None;
@@ -849,10 +853,8 @@ pub fn canonicalize_defined_function(
                             slot_remap[sidx] = cid;
                             let slot = &func.slots[sidx];
                             enc.u8(1); // first encounter: emit slot layout descriptor
-                            enc.u32(cid);
-                            enc.u32(slot.size);
-                            enc.u32(slot.align);
-                            enc.bool(slot.addr_taken);
+                            enc.u32(cid); enc.u32(slot.size); enc.u32(slot.align);
+                            enc.bool(slot.addr_taken); enc.bool(slot.scalable);
                         } else {
                             enc.u8(0);
                             enc.u32(slot_remap[sidx]);
@@ -876,7 +878,7 @@ pub fn canonicalize_defined_function(
                     enc.u32(ops.first().copied().map_or(u32::MAX, map_val));
                     enc.u32(ops.get(1).copied().unwrap_or(0)); // literal alignment
                 }
-                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
                     enc.u16(inst.aux);
                     enc.u32(ops.first().copied().map_or(u32::MAX, map_val));
                     enc.u32(ops.get(1).copied().map_or(u32::MAX, map_val));
@@ -885,7 +887,7 @@ pub fn canonicalize_defined_function(
                 Opcode::Memcpy
                 | Opcode::Memmove
                 | Opcode::Memset
-                | Opcode::AtomicCmpXchg
+                | Opcode::AtomicCmpXchg | Opcode::AtomicWait
                 | Opcode::VecMaskedLoad
                 | Opcode::VecMaskedStore => {
                     enc.u16(inst.aux);
@@ -903,71 +905,38 @@ pub fn canonicalize_defined_function(
                         enc.u32(0);
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::SveOp => {
+                    if let Some(sve) = func.aux_sve.get(inst.aux as usize) {
+                        enc.u8(1); enc.u16(sve.op); enc.u8(sve.pred_mode); enc.u8(sve.flags); enc.u32(sve.imm as u32);
+                    } else { enc.u8(0); }
+                    enc.u32(ops.len() as u32);
+                    for &w in ops { enc.u32(map_val(w)); }
+                }
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         enc.str(&asm.template);
                         enc.u32(asm.clobbers.len() as u32);
-                        for clob in &asm.clobbers {
-                            enc.str(clob);
-                        }
-                        enc.bool(asm.options.pure_asm);
-                        enc.bool(asm.options.nomem);
-                        enc.bool(asm.options.readonly);
-                        enc.bool(asm.options.preserves_flags);
-                        enc.bool(asm.options.noreturn);
-                        enc.bool(asm.options.nostack);
-                        enc.bool(asm.options.att_syntax);
-                        enc.bool(asm.options.may_unwind);
+                        for clob in &asm.clobbers { enc.str(clob); }
+                        for opt in [asm.options.pure_asm, asm.options.nomem, asm.options.readonly, asm.options.preserves_flags, asm.options.noreturn, asm.options.nostack, asm.options.att_syntax, asm.options.may_unwind] { enc.bool(opt); }
                         enc.u32(asm.operands.len() as u32);
                         for op in &asm.operands {
                             match op {
-                                AsmOperandKind::In { constraint, value } => {
-                                    enc.u8(0);
-                                    enc.str(constraint);
-                                    enc.u32(map_val(value.raw()));
-                                }
-                                AsmOperandKind::Out { constraint, ty } => {
-                                    enc.u8(1);
-                                    enc.str(constraint);
-                                    enc.u16(ty.raw());
-                                }
-                                AsmOperandKind::InOut {
-                                    constraint,
-                                    in_value,
-                                    out_ty,
-                                } => {
-                                    enc.u8(2);
-                                    enc.str(constraint);
-                                    enc.u32(map_val(in_value.raw()));
-                                    enc.u16(out_ty.raw());
-                                }
-                                AsmOperandKind::LateOut { constraint, ty } => {
-                                    enc.u8(3);
-                                    enc.str(constraint);
-                                    enc.u16(ty.raw());
-                                }
-                                AsmOperandKind::InLateOut {
-                                    constraint,
-                                    in_value,
-                                    out_ty,
-                                } => {
-                                    enc.u8(4);
-                                    enc.str(constraint);
-                                    enc.u32(map_val(in_value.raw()));
-                                    enc.u16(out_ty.raw());
-                                }
-                                AsmOperandKind::Sym(gref) => {
-                                    enc.u8(5);
-                                    symtab.encode_global(&mut enc, module, *gref);
-                                }
-                                AsmOperandKind::Const(c) => {
-                                    enc.u8(6);
-                                    enc.u128(*c as u128);
-                                }
+                                AsmOperandKind::In { constraint, value } => { enc.u8(0); enc.str(constraint); enc.u32(map_val(value.raw())); }
+                                AsmOperandKind::Out { constraint, ty } => { enc.u8(1); enc.str(constraint); enc.u16(ty.raw()); }
+                                AsmOperandKind::InOut { constraint, in_value, out_ty } => { enc.u8(2); enc.str(constraint); enc.u32(map_val(in_value.raw())); enc.u16(out_ty.raw()); }
+                                AsmOperandKind::LateOut { constraint, ty } => { enc.u8(3); enc.str(constraint); enc.u16(ty.raw()); }
+                                AsmOperandKind::InLateOut { constraint, in_value, out_ty } => { enc.u8(4); enc.str(constraint); enc.u32(map_val(in_value.raw())); enc.u16(out_ty.raw()); }
+                                AsmOperandKind::Sym(gref) => { enc.u8(5); symtab.encode_global(&mut enc, module, *gref); }
+                                AsmOperandKind::Const(c) => { enc.u8(6); enc.u128(*c as u128); }
+                                AsmOperandKind::Label(idx) => { enc.u8(7); enc.u16(*idx); }
                             }
                         }
-                    } else {
-                        enc.u32(u32::MAX);
+                    } else { enc.u32(u32::MAX); }
+                    if inst.op == Opcode::InlineAsmBr {
+                        enc.u32(ops.len() as u32);
+                        for (i, &w) in ops.iter().enumerate() {
+                            enc.u32(if i == 0 && w == BlockId::INVALID.raw() { w } else { map_bb(w) });
+                        }
                     }
                 }
                 _ => {
@@ -1251,9 +1220,8 @@ fn hash_func_abi(module: &Module, fid: FuncId, is_self: bool) -> [u8; 32] {
             FuncEntry::Extern(idx) => {
                 if let Some(ext) = module.extern_funcs.get(idx as usize) {
                     enc.u8(2); // FuncEntry::Extern
-                    enc.signature(&ext.sig);
-                    enc.linkage(ext.linkage);
-                    enc.visibility(ext.visibility);
+                    enc.signature(&ext.sig); enc.linkage(ext.linkage); enc.visibility(ext.visibility);
+                    match &ext.import_module { None => enc.u8(0), Some(m) => { enc.u8(1); enc.str(m); } }
                 } else {
                     enc.u8(0);
                 }
@@ -1531,48 +1499,22 @@ fn encode_cfi_ops(enc: &mut ByteEncoder, ops: &[CachedCfiOp]) -> Result<(), Stri
     enc.u32(count);
     for op in ops {
         match op {
-            CachedCfiOp::AdvanceLoc(d) => {
-                enc.u8(0);
-                enc.u32(*d);
-            }
-            CachedCfiOp::DefCfa { reg, offset } => {
-                enc.u8(1);
-                enc.u16(*reg);
-                enc.u64(*offset);
-            }
-            CachedCfiOp::DefCfaRegister(reg) => {
-                enc.u8(2);
-                enc.u16(*reg);
-            }
-            CachedCfiOp::DefCfaOffset(offset) => {
-                enc.u8(3);
-                enc.u64(*offset);
-            }
-            CachedCfiOp::Offset { reg, offset } => {
-                enc.u8(4);
-                enc.u16(*reg);
-                enc.u64(*offset as u64);
-            }
-            CachedCfiOp::Restore(reg) => {
-                enc.u8(5);
-                enc.u16(*reg);
-            }
+            CachedCfiOp::AdvanceLoc(d) => { enc.u8(0); enc.u32(*d); }
+            CachedCfiOp::DefCfa { reg, offset } => { enc.u8(1); enc.u16(*reg); enc.u64(*offset); }
+            CachedCfiOp::DefCfaRegister(reg) => { enc.u8(2); enc.u16(*reg); }
+            CachedCfiOp::DefCfaOffset(offset) => { enc.u8(3); enc.u64(*offset); }
+            CachedCfiOp::Offset { reg, offset } => { enc.u8(4); enc.u16(*reg); enc.u64(*offset as u64); }
+            CachedCfiOp::Restore(reg) => { enc.u8(5); enc.u16(*reg); }
             CachedCfiOp::RememberState => enc.u8(6),
             CachedCfiOp::RestoreState => enc.u8(7),
-            CachedCfiOp::SameValue(reg) => {
-                enc.u8(8);
-                enc.u16(*reg);
-            }
-            CachedCfiOp::Undefined(reg) => {
-                enc.u8(9);
-                enc.u16(*reg);
-            }
-            CachedCfiOp::Register { reg, target_reg } => {
-                enc.u8(10);
-                enc.u16(*reg);
-                enc.u16(*target_reg);
-            }
+            CachedCfiOp::SameValue(reg) => { enc.u8(8); enc.u16(*reg); }
+            CachedCfiOp::Undefined(reg) => { enc.u8(9); enc.u16(*reg); }
+            CachedCfiOp::Register { reg, target_reg } => { enc.u8(10); enc.u16(*reg); enc.u16(*target_reg); }
             CachedCfiOp::NegateRaState => enc.u8(11),
+            CachedCfiOp::DefCfaExpression(expr) => { enc.u8(12); enc.bytes(expr); }
+            CachedCfiOp::Expression { reg, expr } => { enc.u8(13); enc.u16(*reg); enc.bytes(expr); }
+            CachedCfiOp::ValExpression { reg, expr } => { enc.u8(14); enc.u16(*reg); enc.bytes(expr); }
+            CachedCfiOp::Escape(raw) => { enc.u8(15); enc.bytes(raw); }
         }
     }
     Ok(())
@@ -1587,26 +1529,21 @@ fn decode_cfi_ops(rd: &mut ByteReader<'_>) -> Option<Vec<CachedCfiOp>> {
     for _ in 0..count {
         let op = match rd.read_u8()? {
             0 => CachedCfiOp::AdvanceLoc(rd.read_u32()?),
-            1 => CachedCfiOp::DefCfa {
-                reg: rd.read_u16()?,
-                offset: rd.read_u64()?,
-            },
+            1 => CachedCfiOp::DefCfa { reg: rd.read_u16()?, offset: rd.read_u64()? },
             2 => CachedCfiOp::DefCfaRegister(rd.read_u16()?),
             3 => CachedCfiOp::DefCfaOffset(rd.read_u64()?),
-            4 => CachedCfiOp::Offset {
-                reg: rd.read_u16()?,
-                offset: rd.read_i64()?,
-            },
+            4 => CachedCfiOp::Offset { reg: rd.read_u16()?, offset: rd.read_i64()? },
             5 => CachedCfiOp::Restore(rd.read_u16()?),
             6 => CachedCfiOp::RememberState,
             7 => CachedCfiOp::RestoreState,
             8 => CachedCfiOp::SameValue(rd.read_u16()?),
             9 => CachedCfiOp::Undefined(rd.read_u16()?),
-            10 => CachedCfiOp::Register {
-                reg: rd.read_u16()?,
-                target_reg: rd.read_u16()?,
-            },
+            10 => CachedCfiOp::Register { reg: rd.read_u16()?, target_reg: rd.read_u16()? },
             11 => CachedCfiOp::NegateRaState,
+            12 => { let n = rd.read_u32()? as usize; CachedCfiOp::DefCfaExpression(rd.read_slice(n)?.to_vec()) }
+            13 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::Expression { reg, expr: rd.read_slice(n)?.to_vec() } }
+            14 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::ValExpression { reg, expr: rd.read_slice(n)?.to_vec() } }
+            15 => { let n = rd.read_u32()? as usize; CachedCfiOp::Escape(rd.read_slice(n)?.to_vec()) }
             _ => return None,
         };
         ops.push(op);
@@ -2442,46 +2379,15 @@ impl ByteEncoder {
         match feat {
             CpuFeatures::AArch64(a) => {
                 self.u8(0);
-                self.bool(a.neon);
-                self.bool(a.dotprod);
-                self.bool(a.lse);
-                self.bool(a.fp16);
-                self.bool(a.crc);
-                self.bool(a.sha2);
-                self.bool(a.rcpc);
+                for f in [a.neon, a.dotprod, a.lse, a.fp16, a.crc, a.sha2, a.rcpc, a.sve, a.sve2, a.f32mm, a.f64mm, a.i8mm, a.sve2_aes, a.sve2_sm4, a.sve2_sha3, a.sve2_bitperm] { self.bool(f); }
             }
             CpuFeatures::X86_64(x) => {
                 self.u8(1);
-                self.bool(x.sse3);
-                self.bool(x.ssse3);
-                self.bool(x.sse41);
-                self.bool(x.sse42);
-                self.bool(x.popcnt);
-                self.bool(x.bmi1);
-                self.bool(x.bmi2);
-                self.bool(x.lzcnt);
-                self.bool(x.f16c);
-                self.bool(x.avx);
-                self.bool(x.avx2);
-                self.bool(x.fma);
-                self.bool(x.avx512f);
-                self.bool(x.avx512bw);
-                self.bool(x.avx512dq);
-                self.bool(x.avx512vl);
-                self.bool(x.avx512vbmi);
-                self.bool(x.avx512vpopcntdq);
-                self.bool(x.xsave_xgetbv);
+                for f in [x.sse3, x.ssse3, x.sse41, x.sse42, x.popcnt, x.bmi1, x.bmi2, x.lzcnt, x.f16c, x.avx, x.avx2, x.fma, x.avx512f, x.avx512bw, x.avx512dq, x.avx512vl, x.avx512vbmi, x.avx512vpopcntdq, x.xsave_xgetbv] { self.bool(f); }
             }
             CpuFeatures::Wasm32(w) => {
                 self.u8(2);
-                self.bool(w.simd128);
-                self.bool(w.bulk_memory);
-                self.bool(w.sign_ext);
-                self.bool(w.nontrapping_fptoint);
-                self.bool(w.mutable_globals);
-                self.bool(w.multivalue);
-                self.bool(w.reference_types);
-                self.bool(w.tail_call);
+                for f in [w.simd128, w.bulk_memory, w.sign_ext, w.nontrapping_fptoint, w.mutable_globals, w.multivalue, w.reference_types, w.tail_call, w.relaxed_simd, w.atomics, w.exception_handling] { self.bool(f); }
             }
         }
     }

@@ -296,6 +296,11 @@ fn emit_spill(
                 asm.kmovw_mk(mem, sk)?;
             }
         }
+        RegClass::ScalableVec => {
+            return Err(CodegenError::unsupported(
+                "scalable vector spill on x86-64",
+            ));
+        }
     }
     Ok(())
 }
@@ -344,6 +349,11 @@ fn emit_reload(
             } else {
                 asm.kmovw_km(dk, mem)?;
             }
+        }
+        RegClass::ScalableVec => {
+            return Err(CodegenError::unsupported(
+                "scalable vector reload on x86-64",
+            ));
         }
     }
     Ok(())
@@ -466,6 +476,11 @@ fn emit_remat(
                         asm.kmovw_kr(dk, SCRATCH_GPR_EMIT);
                     }
                 }
+            }
+            RegClass::ScalableVec => {
+                return Err(CodegenError::unsupported(
+                    "scalable vector constant remat on x86-64",
+                ));
             }
         },
         RematKind::ConstF32(bits) => match class {

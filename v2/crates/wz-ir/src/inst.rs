@@ -232,6 +232,14 @@ pub enum Opcode {
     /// Non-trapping cache prefetch hint (`[ptr]`, `aux = rw | (locality << 1)` where
     /// `rw = 0` read / `1` write and `locality in 0..=3`; no result).
     Prefetch = 145,
+    /// Query linear memory size in pages (`aux = mem_idx`; result `I32`).
+    MemSize = 146,
+    /// Grow linear memory by `delta` pages (`[delta: I32]`, `aux = mem_idx`; result `I32`).
+    MemGrow = 147,
+    /// Wait on atomic address (`[ptr: PTR, expected: I32|I64, timeout: I64, align]`; result `I32`).
+    AtomicWait = 148,
+    /// Wake waiters on atomic address (`[ptr: PTR, count: I32, align]`; result `I32`).
+    AtomicNotify = 149,
 
     // --- Native Wide SIMD (V128, V256, V512) (160..=189) ---
     /// Broadcast scalar to all vector lanes (`[scalar] -> Vec`).
@@ -285,10 +293,18 @@ pub enum Opcode {
     /// Horizontal unsigned 8-byte-group sum of `u8` lanes into `u64` lanes
     /// (`[acc, x]` or `[x]` -> `V*(I64)`, matching x86 `psadbw(x, 0) + paddq`).
     VecSadZero = 184,
+    /// WebAssembly SIMD / Relaxed SIMD operation (`aux = WasmSimdOp`).
+    WasmSimd = 185,
+    /// AArch64 Scalable Vector Extension operation (`aux_sve[aux]`).
+    SveOp = 186,
+    /// Initialize C variadic argument list (`[va_list_ptr: PTR]`; always void).
+    VaStart = 187,
 
-    // --- Inline Assembly (190) ---
+    // --- Inline Assembly (190..=191) ---
     /// Target inline assembly (`aux_asm[aux]`).
     InlineAsm = 190,
+    /// Branching inline assembly terminator (`aux_asm[aux]`, `[fallthrough_or_INVALID, labels...]`).
+    InlineAsmBr = 191,
 }
 
 impl Opcode {
@@ -407,6 +423,10 @@ impl Opcode {
             143 => Some(Self::AtomicCmpXchg),
             144 => Some(Self::Fence),
             145 => Some(Self::Prefetch),
+            146 => Some(Self::MemSize),
+            147 => Some(Self::MemGrow),
+            148 => Some(Self::AtomicWait),
+            149 => Some(Self::AtomicNotify),
 
             160 => Some(Self::VecSplat),
             161 => Some(Self::VecExtractLane),
@@ -432,8 +452,12 @@ impl Opcode {
             181 => Some(Self::VecSelect),
             182 => Some(Self::VecMaskedLoad),
             183 => Some(Self::VecMaskedStore),
+            185 => Some(Self::WasmSimd),
+            186 => Some(Self::SveOp),
+            187 => Some(Self::VaStart),
 
             190 => Some(Self::InlineAsm),
+            191 => Some(Self::InlineAsmBr),
             _ => None,
         }
     }
@@ -455,6 +479,7 @@ impl Opcode {
                 | Self::CatchSwitch
                 | Self::CatchRet
                 | Self::CleanupRet
+                | Self::InlineAsmBr
         )
     }
 
@@ -492,6 +517,7 @@ impl Opcode {
                 | Self::Fence
                 | Self::Prefetch
                 | Self::VecMaskedStore
+                | Self::VaStart
         )
     }
 
@@ -500,7 +526,12 @@ impl Opcode {
     pub const fn has_optional_result(self) -> bool {
         matches!(
             self,
-            Self::Call | Self::IndirectCall | Self::Invoke | Self::InlineAsm
+            Self::Call
+                | Self::IndirectCall
+                | Self::Invoke
+                | Self::InlineAsm
+                | Self::InlineAsmBr
+                | Self::SveOp
         )
     }
 
@@ -633,6 +664,10 @@ impl Opcode {
             Self::AtomicCmpXchg => "atomic_cmpxchg",
             Self::Fence => "fence",
             Self::Prefetch => "prefetch",
+            Self::MemSize => "mem_size",
+            Self::MemGrow => "mem_grow",
+            Self::AtomicWait => "atomic_wait",
+            Self::AtomicNotify => "atomic_notify",
             Self::VecSplat => "vec_splat",
             Self::VecExtractLane => "vec_extract",
             Self::VecInsertLane => "vec_insert",
@@ -658,7 +693,11 @@ impl Opcode {
             Self::VecMaskedLoad => "vec_masked_load",
             Self::VecMaskedStore => "vec_masked_store",
             Self::VecSadZero => "vec_sad_zero",
+            Self::WasmSimd => "wasm_simd",
+            Self::SveOp => "sve_op",
+            Self::VaStart => "va_start",
             Self::InlineAsm => "inline_asm",
+            Self::InlineAsmBr => "inline_asm_br",
         }
     }
 }
@@ -1776,9 +1815,11 @@ pub enum AsmOperandKind {
     Sym(GlobalRef),
     /// Compile-time integer constant operand.
     Const(i128),
+    /// Label target operand indexing `InlineAsmBr`'s label list (`operand_pool[1..]`).
+    Label(u16),
 }
 
-/// Auxiliary record for [`Opcode::InlineAsm`] stored in `Function::aux_asm`.
+/// Auxiliary record for [`Opcode::InlineAsm`] and [`Opcode::InlineAsmBr`] stored in `Function::aux_asm`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AsmData {
     /// Assembly template string.
@@ -1804,7 +1845,8 @@ impl AsmData {
                 | AsmOperandKind::InLateOut { out_ty: ty, .. } => Some(ty),
                 AsmOperandKind::In { .. }
                 | AsmOperandKind::Sym(_)
-                | AsmOperandKind::Const(_) => None,
+                | AsmOperandKind::Const(_)
+                | AsmOperandKind::Label(_) => None,
             })
             .collect()
     }

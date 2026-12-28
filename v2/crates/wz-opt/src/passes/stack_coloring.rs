@@ -295,7 +295,7 @@ fn color_stack_slots(
     // remain strictly blocked.
     let mut has_start = vec![false; num_slots];
     let mut has_end = vec![false; num_slots];
-    let mut blocked = vec![false; num_slots];
+    let mut blocked: Vec<bool> = func.slots.iter().map(|s| s.scalable).collect();
 
     // Any slot referenced in an unreachable block is conservatively left uncolorable.
     for bb_idx in 0..func.blocks.len() {
@@ -483,7 +483,7 @@ fn color_stack_slots(
                         mark_val_slots_blocked(&val_slots, ValueId::new(raw), &mut blocked);
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         for op in &asm.operands {
                             match *op {
@@ -595,7 +595,7 @@ fn color_stack_slots(
                     }
                     Opcode::Memcpy | Opcode::Memmove => {}
                     Opcode::Call | Opcode::IndirectCall | Opcode::Invoke => {}
-                    Opcode::InlineAsm => {
+                    Opcode::InlineAsm | Opcode::InlineAsmBr => {
                         if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                             for op in &asm.operands {
                                 match *op {

@@ -20,6 +20,7 @@
 use wz_regalloc::{ClassRegs, MachineEnv, PReg, PRegSet, RegClass};
 use wz_target::Os;
 
+use crate::enc::sve::{PRegSve, ZReg};
 use crate::enc::{Gpr, VReg};
 
 /// Allocator scratch GPR.
@@ -27,8 +28,14 @@ pub const SCRATCH_ALLOC: Gpr = Gpr::IP0;
 /// Emission scratch GPR (exclusive to this crate's pseudo-instruction expansion).
 pub const SCRATCH_EMIT: Gpr = Gpr::IP1;
 
-/// First `PReg` id of the vector bank.
+/// First `PReg` id of the 128-bit vector bank (`v0..=v31` -> `32..=63`).
 pub const VEC_BASE: u8 = 32;
+/// First `PReg` id of the SVE scalable vector bank (`z0..=z31` -> `64..=95`).
+pub const SVE_Z_BASE: u8 = 64;
+/// First `PReg` id of the SVE predicate bank (`p0..=p15` -> `96..=111`).
+pub const SVE_P_BASE: u8 = 96;
+/// `PReg` id of the SVE First-Fault Register (`ffr` -> `112`).
+pub const SVE_FFR_ID: u8 = 112;
 
 /// `PReg` of `xN`.
 pub const fn px(n: u8) -> PReg {
@@ -40,9 +47,41 @@ pub const fn pv(n: u8) -> PReg {
     PReg(VEC_BASE + n)
 }
 
-/// Whether `p` is a vector register.
+/// `PReg` of SVE scalable vector register `zN` (`n` in `0..=31`).
+pub const fn pz(n: u8) -> PReg {
+    debug_assert!(n <= 31, "SVE Z register index out of range");
+    PReg(SVE_Z_BASE + n)
+}
+
+/// `PReg` of SVE predicate register `pN` (`n` in `0..=15`).
+pub const fn pp(n: u8) -> PReg {
+    debug_assert!(n <= 15, "SVE predicate register index out of range");
+    PReg(SVE_P_BASE + n)
+}
+
+/// `PReg` of the SVE First-Fault Register (`ffr`).
+pub const fn pffr() -> PReg {
+    PReg(SVE_FFR_ID)
+}
+
+/// Whether `p` is a 128-bit vector register (`v0..=v31`).
 pub const fn is_vec(p: PReg) -> bool {
     p.0 >= VEC_BASE && p.0 < VEC_BASE + 32
+}
+
+/// Whether `p` is an SVE scalable vector register (`z0..=z31`).
+pub const fn is_sve_z(p: PReg) -> bool {
+    p.0 >= SVE_Z_BASE && p.0 < SVE_Z_BASE + 32
+}
+
+/// Whether `p` is an SVE predicate register (`p0..=p15`).
+pub const fn is_sve_p(p: PReg) -> bool {
+    p.0 >= SVE_P_BASE && p.0 < SVE_P_BASE + 16
+}
+
+/// Whether `p` is the SVE First-Fault Register (`ffr`).
+pub const fn is_sve_ffr(p: PReg) -> bool {
+    p.0 == SVE_FFR_ID
 }
 
 /// The general register of a GPR `PReg`.
@@ -56,6 +95,23 @@ pub fn vreg(p: PReg) -> VReg {
     debug_assert!(is_vec(p), "not a vector register: {p}");
     VReg::new(p.0 - VEC_BASE)
 }
+
+/// The SVE scalable vector register [`ZReg`] of a `z0..=z31` `PReg`.
+pub fn zreg(p: PReg) -> ZReg {
+    debug_assert!(is_sve_z(p), "not an SVE Z register: {p}");
+    ZReg::new(p.0 - SVE_Z_BASE)
+}
+
+/// The SVE predicate register [`PRegSve`] of a `p0..=p15` `PReg`.
+pub fn preg(p: PReg) -> PRegSve {
+    debug_assert!(is_sve_p(p), "not an SVE predicate register: {p}");
+    PRegSve::new(p.0 - SVE_P_BASE)
+}
+
+/// SVE PCS callee-saved Z registers (`z8..=z23`).
+pub const CSR_SVE_Z: [u8; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+/// SVE PCS callee-saved predicate registers (`p4..=p15`; `p15` is reserved as scratch).
+pub const CSR_SVE_P: [u8; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 /// Argument GPRs `x0..=x7`.
 pub const ARG_GPRS: [PReg; 8] = [px(0), px(1), px(2), px(3), px(4), px(5), px(6), px(7)];
@@ -157,4 +213,84 @@ pub fn call_clobbers_for_os(os: Os) -> PRegSet {
 /// (`x0`, `x8`, `x16`, `x17`, `x30`; only the allocatable ones are listed).
 pub fn tlv_clobbers() -> PRegSet {
     PRegSet::from_slice(&[px(0), px(8)])
+}
+
+/// Builds the AArch64 SVE allocation environment for `os`.
+///
+/// Unlike [`env_for_os`] (which keeps `has_aliases = false` for zero overhead on
+/// non-SVE functions), this environment enables:
+/// - `RegClass::ScalableVec`: `z0..=z30` allocatable (`z0..=z7`, `z24..=z30` caller-saved;
+///   `z8..=z23` SVE PCS callee-saved), `z31` reserved as scratch matching `pv(31)`,
+///   spilling into the scalable Z bank (`1 × VL` per slot).
+/// - `RegClass::Predicate`: `p0..=p14` allocatable (`p0..=p3` caller-saved,
+///   `p4..=p14` SVE PCS callee-saved), `p15` scratch, spilling into the scalable P bank
+///   (`1 × PL` per slot).
+/// - `pffr()` (`PReg(112)`) in `reserved`.
+/// - Bidirectional `pz(n) <-> pv(n)` aliases for `n = 0..=31` (`has_aliases = true`),
+///   since architectural `vN` is the low 128 bits of `zN`.
+pub fn arm64_sve_env(os: Os) -> MachineEnv {
+    let mut env = env_for_os(os);
+
+    // Scalable Z bank: prefer caller-saved `z24..=z30`, then argument regs `z7..=z0`.
+    // `z8..=z23` are SVE PCS callee-saved; `z31` is scratch (aliases `pv(31)` scratch).
+    let mut z_caller: Vec<PReg> = (24..=30).map(pz).collect();
+    z_caller.extend((0..=7).rev().map(pz));
+    env.classes[RegClass::ScalableVec.index()] = ClassRegs {
+        preferred_caller_saved: z_caller,
+        non_preferred_callee_saved: (8..=23).map(pz).collect(),
+        scratch: vec![pz(31)],
+    };
+    env.is_scalable[RegClass::ScalableVec.index()] = true;
+    env.spill_vscale_units[RegClass::ScalableVec.index()] = 1;
+
+    // Scalable P bank: `p0..=p3` caller-saved, `p4..=p14` callee-saved, `p15` scratch.
+    env.classes[RegClass::Predicate.index()] = ClassRegs {
+        preferred_caller_saved: (0..=3).rev().map(pp).collect(),
+        non_preferred_callee_saved: (4..=14).map(pp).collect(),
+        scratch: vec![pp(15)],
+    };
+    env.is_scalable[RegClass::Predicate.index()] = true;
+    env.spill_vscale_units[RegClass::Predicate.index()] = 1;
+
+    // FFR is strictly reserved (never allocated by regalloc).
+    env.reserved.insert(pffr());
+
+    // Architectural overlap: `vN` is the low 128 bits of `zN` for all `n = 0..=31`.
+    env.aliases.reserve(32);
+    for n in 0..=31u8 {
+        env.aliases.push((pz(n), PRegSet::empty().with(pv(n))));
+    }
+
+    env
+}
+
+/// Registers clobbered by a call under the AArch64 SVE PCS for `os`
+/// (preserves `z8..=z23` and `p4..=p15`; clobbers `z0..=z7`, `z24..=z30`, `p0..=p3`,
+/// `v0..=v7`, `v16..=v30`, and caller-saved GPRs).
+pub fn sve_call_clobbers_for_os(os: Os) -> PRegSet {
+    let mut s = call_clobbers_for_os(os);
+    for n in 0..=7 {
+        s.insert(pz(n));
+    }
+    for n in 24..=30 {
+        s.insert(pz(n));
+    }
+    for n in 0..=3 {
+        s.insert(pp(n));
+    }
+    s
+}
+
+/// Registers clobbered by a base-AAPCS64 call from an SVE function:
+/// base-PCS callees only preserve `d8..=d15` (low 64 bits), so ALL `z0..=z30` and
+/// `p0..=p14` are clobbered across a non-SVE call.
+pub fn sve_base_pcs_call_clobbers_for_os(os: Os) -> PRegSet {
+    let mut s = call_clobbers_for_os(os);
+    for n in 0..=30 {
+        s.insert(pz(n));
+    }
+    for n in 0..=14 {
+        s.insert(pp(n));
+    }
+    s
 }

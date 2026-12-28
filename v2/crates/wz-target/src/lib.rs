@@ -417,6 +417,24 @@ pub struct Arm64Features {
     pub sha2: bool,
     /// Release-Consistent Processor-Consistent load-acquire instructions (`LDAPR`, FEAT_LRCPC).
     pub rcpc: bool,
+    /// Scalable Vector Extension (`FEAT_SVE`).
+    pub sve: bool,
+    /// Scalable Vector Extension 2 (`FEAT_SVE2`).
+    pub sve2: bool,
+    /// SVE single-precision floating-point matrix multiply (`FEAT_F32MM`).
+    pub f32mm: bool,
+    /// SVE double-precision floating-point matrix multiply (`FEAT_F64MM`).
+    pub f64mm: bool,
+    /// Int8 matrix multiply-accumulate (`FEAT_I8MM`).
+    pub i8mm: bool,
+    /// SVE2 AES cryptographic extension (`FEAT_SVE_AES`).
+    pub sve2_aes: bool,
+    /// SVE2 SM4 cryptographic extension (`FEAT_SVE_SM4`).
+    pub sve2_sm4: bool,
+    /// SVE2 SHA3 cryptographic extension (`FEAT_SVE_SHA3`).
+    pub sve2_sha3: bool,
+    /// SVE2 bit permutation extension (`FEAT_SVE_BitPerm`).
+    pub sve2_bitperm: bool,
 }
 
 impl Arm64Features {
@@ -430,6 +448,15 @@ impl Arm64Features {
             crc: false,
             sha2: false,
             rcpc: false,
+            sve: false,
+            sve2: false,
+            f32mm: false,
+            f64mm: false,
+            i8mm: false,
+            sve2_aes: false,
+            sve2_sm4: false,
+            sve2_sha3: false,
+            sve2_bitperm: false,
         }
     }
 
@@ -443,6 +470,15 @@ impl Arm64Features {
             crc: true,
             sha2: true,
             rcpc: true,
+            sve: false,
+            sve2: false,
+            f32mm: false,
+            f64mm: false,
+            i8mm: false,
+            sve2_aes: false,
+            sve2_sm4: false,
+            sve2_sha3: false,
+            sve2_bitperm: false,
         }
     }
 
@@ -456,6 +492,15 @@ impl Arm64Features {
             crc,
             sha2,
             rcpc,
+            sve,
+            sve2,
+            f32mm,
+            f64mm,
+            i8mm,
+            sve2_aes,
+            sve2_sm4,
+            sve2_sha3,
+            sve2_bitperm,
         } = *self;
         (!neon || superset.neon)
             && (!dotprod || superset.dotprod)
@@ -464,6 +509,15 @@ impl Arm64Features {
             && (!crc || superset.crc)
             && (!sha2 || superset.sha2)
             && (!rcpc || superset.rcpc)
+            && (!sve || superset.sve)
+            && (!sve2 || superset.sve2)
+            && (!f32mm || superset.f32mm)
+            && (!f64mm || superset.f64mm)
+            && (!i8mm || superset.i8mm)
+            && (!sve2_aes || superset.sve2_aes)
+            && (!sve2_sm4 || superset.sve2_sm4)
+            && (!sve2_sha3 || superset.sve2_sha3)
+            && (!sve2_bitperm || superset.sve2_bitperm)
     }
 
     /// Returns a feature set containing every feature enabled in either `self` or `other`.
@@ -476,6 +530,15 @@ impl Arm64Features {
             crc,
             sha2,
             rcpc,
+            sve,
+            sve2,
+            f32mm,
+            f64mm,
+            i8mm,
+            sve2_aes,
+            sve2_sm4,
+            sve2_sha3,
+            sve2_bitperm,
         } = *self;
         Self {
             neon: neon || other.neon,
@@ -485,6 +548,15 @@ impl Arm64Features {
             crc: crc || other.crc,
             sha2: sha2 || other.sha2,
             rcpc: rcpc || other.rcpc,
+            sve: sve || other.sve,
+            sve2: sve2 || other.sve2,
+            f32mm: f32mm || other.f32mm,
+            f64mm: f64mm || other.f64mm,
+            i8mm: i8mm || other.i8mm,
+            sve2_aes: sve2_aes || other.sve2_aes,
+            sve2_sm4: sve2_sm4 || other.sve2_sm4,
+            sve2_sha3: sve2_sha3 || other.sve2_sha3,
+            sve2_bitperm: sve2_bitperm || other.sve2_bitperm,
         }
     }
 
@@ -498,6 +570,15 @@ impl Arm64Features {
             crc,
             sha2,
             rcpc,
+            sve,
+            sve2,
+            f32mm,
+            f64mm,
+            i8mm,
+            sve2_aes,
+            sve2_sm4,
+            sve2_sha3,
+            sve2_bitperm,
         } = *self;
         Self {
             neon: neon && other.neon,
@@ -507,6 +588,15 @@ impl Arm64Features {
             crc: crc && other.crc,
             sha2: sha2 && other.sha2,
             rcpc: rcpc && other.rcpc,
+            sve: sve && other.sve,
+            sve2: sve2 && other.sve2,
+            f32mm: f32mm && other.f32mm,
+            f64mm: f64mm && other.f64mm,
+            i8mm: i8mm && other.i8mm,
+            sve2_aes: sve2_aes && other.sve2_aes,
+            sve2_sm4: sve2_sm4 && other.sve2_sm4,
+            sve2_sha3: sve2_sha3 && other.sve2_sha3,
+            sve2_bitperm: sve2_bitperm && other.sve2_bitperm,
         }
     }
 
@@ -533,6 +623,15 @@ impl Arm64Features {
                 crc: std::arch::is_aarch64_feature_detected!("crc"),
                 sha2: std::arch::is_aarch64_feature_detected!("sha2"),
                 rcpc: std::arch::is_aarch64_feature_detected!("rcpc"),
+                sve: std::arch::is_aarch64_feature_detected!("sve"),
+                sve2: std::arch::is_aarch64_feature_detected!("sve2"),
+                f32mm: std::arch::is_aarch64_feature_detected!("f32mm"),
+                f64mm: std::arch::is_aarch64_feature_detected!("f64mm"),
+                i8mm: std::arch::is_aarch64_feature_detected!("i8mm"),
+                sve2_aes: std::arch::is_aarch64_feature_detected!("sve2-aes"),
+                sve2_sm4: std::arch::is_aarch64_feature_detected!("sve2-sm4"),
+                sve2_sha3: std::arch::is_aarch64_feature_detected!("sve2-sha3"),
+                sve2_bitperm: std::arch::is_aarch64_feature_detected!("sve2-bitperm"),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -962,6 +1061,12 @@ pub struct WasmFeatures {
     pub reference_types: bool,
     /// Proper tail calls (`return_call`, `return_call_indirect`).
     pub tail_call: bool,
+    /// Relaxed SIMD instructions (`relaxed-simd`).
+    pub relaxed_simd: bool,
+    /// Shared-memory atomic operations (`threads` / `atomics`).
+    pub atomics: bool,
+    /// Native WebAssembly exception handling (`exception-handling`).
+    pub exception_handling: bool,
 }
 
 impl WasmFeatures {
@@ -976,6 +1081,9 @@ impl WasmFeatures {
             multivalue: true,
             reference_types: false,
             tail_call: false,
+            relaxed_simd: false,
+            atomics: false,
+            exception_handling: false,
         }
     }
 
@@ -990,6 +1098,9 @@ impl WasmFeatures {
             multivalue,
             reference_types,
             tail_call,
+            relaxed_simd,
+            atomics,
+            exception_handling,
         } = *self;
         (!simd128 || superset.simd128)
             && (!bulk_memory || superset.bulk_memory)
@@ -999,6 +1110,9 @@ impl WasmFeatures {
             && (!multivalue || superset.multivalue)
             && (!reference_types || superset.reference_types)
             && (!tail_call || superset.tail_call)
+            && (!relaxed_simd || superset.relaxed_simd)
+            && (!atomics || superset.atomics)
+            && (!exception_handling || superset.exception_handling)
     }
 
     /// Returns a feature set containing every feature enabled in either `self` or `other`.
@@ -1012,6 +1126,9 @@ impl WasmFeatures {
             multivalue,
             reference_types,
             tail_call,
+            relaxed_simd,
+            atomics,
+            exception_handling,
         } = *self;
         Self {
             simd128: simd128 || other.simd128,
@@ -1022,6 +1139,9 @@ impl WasmFeatures {
             multivalue: multivalue || other.multivalue,
             reference_types: reference_types || other.reference_types,
             tail_call: tail_call || other.tail_call,
+            relaxed_simd: relaxed_simd || other.relaxed_simd,
+            atomics: atomics || other.atomics,
+            exception_handling: exception_handling || other.exception_handling,
         }
     }
 
@@ -1036,6 +1156,9 @@ impl WasmFeatures {
             multivalue,
             reference_types,
             tail_call,
+            relaxed_simd,
+            atomics,
+            exception_handling,
         } = *self;
         Self {
             simd128: simd128 && other.simd128,
@@ -1046,6 +1169,9 @@ impl WasmFeatures {
             multivalue: multivalue && other.multivalue,
             reference_types: reference_types && other.reference_types,
             tail_call: tail_call && other.tail_call,
+            relaxed_simd: relaxed_simd && other.relaxed_simd,
+            atomics: atomics && other.atomics,
+            exception_handling: exception_handling && other.exception_handling,
         }
     }
 
@@ -1451,6 +1577,12 @@ impl TargetSpec {
     /// Returns the widest usable SIMD vector width permitted by this target's CPU features.
     pub const fn max_simd_width(&self) -> SimdWidth {
         self.features.max_simd_width()
+    }
+
+    /// Returns `true` if the target's system C math library reliably provides full
+    /// binary128 (`*f128` / `__addtf3`) support (Linux GNU / glibc).
+    pub const fn has_reliable_f128_math(&self) -> bool {
+        matches!((self.os, self.abi), (Os::Linux, Abi::Gnu))
     }
 }
 

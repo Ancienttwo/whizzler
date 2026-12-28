@@ -102,9 +102,12 @@ fn preserves_caches_across_single_pred_fallthrough_and_clears_on_merge_or_invoke
                 size: 8,
                 align: 8,
                 class: RegClass::Gpr64,
+                is_scalable: false,
             }],
             frame_size: 16,
             max_align: 16,
+            scalable_z_units: 0,
+            scalable_p_units: 0,
         },
         edits: vec![
             PlacedEdit {

@@ -12,7 +12,6 @@
 use wz_ir::{AsmData, AsmOperandKind, GlobalRef, Inst, TypeId};
 use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
 use wz_target::CallingConv;
-
 use crate::CodegenError;
 use crate::enc::regs::{Gpr, GprSize, VecReg, VecWidth};
 use crate::regs::{
@@ -23,8 +22,9 @@ use crate::vcode::{
     AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp, AsmVecBinOp,
     AsmVecRegRef, AsmVecTernImmOp, AsmVecTernOp, AsmZeroOp, InlineAsmData, MKind, def_any, use_any,
 };
-
 use super::{LowerCtx, ValRep};
+#[path = "asm_br.rs"]
+pub(crate) mod asm_br;
 
 #[derive(Copy, Clone, Debug)]
 enum ParsedConstraint {
@@ -137,7 +137,7 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
             | AsmOperandKind::LateOut { constraint, .. }
             | AsmOperandKind::InOut { constraint, .. }
             | AsmOperandKind::InLateOut { constraint, .. } => Some(constraint.as_str()),
-            AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) => None,
+            AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) | AsmOperandKind::Label(_) => None,
         };
         if let Some(c) = cstr {
             match parse_constraint(c, ctx) {
@@ -358,20 +358,19 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                     });
                 }
             }
-            AsmOperandKind::Const(val) => {
-                arg_slots.push(ArgSlot::Const(*val));
-            }
+            AsmOperandKind::Const(val) => arg_slots.push(ArgSlot::Const(*val)),
             AsmOperandKind::Sym(gref) => {
                 // Validate referenced symbol exists in module tables.
                 match *gref {
-                    GlobalRef::Func(fid) => {
-                        let _ = ctx.mi.func_sym(fid)?;
-                    }
-                    GlobalRef::Data(did) => {
-                        let _ = ctx.mi.data_sym(did)?;
-                    }
+                    GlobalRef::Func(fid) => { let _ = ctx.mi.func_sym(fid)?; }
+                    GlobalRef::Data(did) => { let _ = ctx.mi.data_sym(did)?; }
                 }
                 arg_slots.push(ArgSlot::Sym);
+            }
+            AsmOperandKind::Label(_) => {
+                return Err(CodegenError::unsupported(
+                    "inline asm label operand (asm_goto)",
+                ));
             }
         }
     }
@@ -941,7 +940,12 @@ fn parse_template(
                 continue;
             }
             let prefixes = std::mem::take(&mut pending_prefixes);
-            insts.push(parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops)?);
+            let parsed = parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops)
+                .or_else(|e| {
+                    super::asm_x86_sys::try_parse_table_fallback(after_prefix, prefixes, att_syntax)
+                        .ok_or(e)
+                })?;
+            insts.push(parsed);
         }
     }
     if !pending_prefixes.is_empty() {
@@ -959,13 +963,7 @@ fn parse_statement(
     slots: &[ArgSlot],
     m_ops: &[Operand],
 ) -> Result<AsmInst, CodegenError> {
-    let mut split_at = stmt.len();
-    for (idx, ch) in stmt.char_indices() {
-        if ch.is_whitespace() {
-            split_at = idx;
-            break;
-        }
-    }
+    let split_at = stmt.find(char::is_whitespace).unwrap_or(stmt.len());
     let raw_mnemonic = &stmt[..split_at];
     let rest = stmt[split_at..].trim();
     let lower_mnem = raw_mnemonic.to_ascii_lowercase();

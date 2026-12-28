@@ -33,6 +33,7 @@ mod fast_path;
 mod func;
 mod liveness;
 mod o0_alloc;
+mod o0_slots;
 mod output;
 mod parallel_move;
 mod resolve;

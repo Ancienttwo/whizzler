@@ -148,7 +148,7 @@ pub(super) fn collect_pinned_func_names<'a>(
                                 }
                             }
                         }
-                        Opcode::InlineAsm => {
+                        Opcode::InlineAsm | Opcode::InlineAsmBr => {
                             if let Some(asm) = f.aux_asm.get(inst.aux as usize) {
                                 for op in &asm.operands {
                                     if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {
@@ -1050,6 +1050,7 @@ pub(super) fn dedup_rust_locals_inner(
                         sig: func.sig,
                         linkage: Linkage::External,
                         visibility: wz_ir::Visibility::Hidden,
+                        import_module: None,
                     });
                     m.ir.func_index[old_fid.index()] = FuncEntry::Extern(ei);
                     m.meta.fn_aligns.remove(&old_fid);

@@ -1,4 +1,4 @@
-//! Pre-LTO serialization (`WZIR` v2 + `WZLT` v1) and in-memory zero-copy
+//! Pre-LTO serialization (`WZIR` v3 + `WZLT` v1) and in-memory zero-copy
 //! `WzModuleBuffer` implementing `rustc_codegen_ssa::traits::ModuleBufferMethods`.
 
 use std::io::{Cursor, Seek, Write};
@@ -296,7 +296,7 @@ fn compute_module_nounwind_strs_with_extern<'a>(
                             func.aux_eh.get(inst.aux as usize),
                             Some(EhAux::CatchSwitch { unwind_dest: Some(_), .. })
                         ) => { unwinds = true; break 'scan; }
-                    Opcode::InlineAsm
+                    Opcode::InlineAsm | Opcode::InlineAsmBr
                         if func.aux_asm.get(inst.aux as usize).is_none_or(|a| a.options.may_unwind) => {
                             unwinds = true; break 'scan;
                         }
@@ -756,7 +756,7 @@ fn for_each_func_ref(func: &Function, mut on_ref: impl FnMut(GlobalRef)) {
                         }
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         for op in &asm.operands {
                             if let AsmOperandKind::Sym(g) = *op {
@@ -1726,19 +1726,19 @@ pub fn encode_wzlt_bundle_with_meta(
     encode_wzlt_bundle_with_meta_ref(ir, &meta_ref, is_thin)
 }
 
-/// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v2 bytes)
+/// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v3 bytes)
 /// back into a `wz_ir::Module`.
 pub fn decode_wzlt_module(bytes: &[u8]) -> Result<Module, String> {
     decode_wzlt_bundle_full(bytes).map(|(m, _)| m)
 }
 
-/// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v2 bytes)
+/// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v3 bytes)
 /// back into a `(wz_ir::Module, extern_data)` pair.
 pub fn decode_wzlt_module_with_externs(bytes: &[u8]) -> Result<(Module, FxHashSet<DataId>), String> {
     decode_wzlt_bundle_full(bytes).map(|(m, meta)| (m, meta.extern_data))
 }
 
-/// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v2 bytes)
+/// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v3 bytes)
 /// back into a `(wz_ir::Module, WzModuleMeta)` pair preserving every side table.
 pub fn decode_wzlt_bundle_full(bytes: &[u8]) -> Result<(Module, WzModuleMeta), String> {
     decode_wzlt_bundle_selective(bytes, &mut |_, _| true)
@@ -1758,7 +1758,7 @@ pub(crate) fn decode_wzlt_bundle_selective(
         // Outer `WZLT` BLAKE3 digest was just verified by `LtoEnvelopeRef::decode`, so skip
         // the redundant inner `WZIR` trailer hash. All record ranges are still checked.
         let ir = wz_ir::codec::decode_module_selective_unchecked(rec.payload, keep_body)
-            .map_err(|e| format!("invalid WZIR v2 payload inside WZLT: {e}"))?;
+            .map_err(|e| format!("invalid WZIR v3 payload inside WZLT: {e}"))?;
         let mut meta = WzModuleMeta {
             pre_lto_optimized: (env.flags() & WZLT_FLAG_PRE_LTO_DONE) != 0,
             ..WzModuleMeta::default()
@@ -1777,7 +1777,7 @@ pub(crate) fn decode_wzlt_bundle_selective(
         Ok((ir, meta))
     } else if bytes.starts_with(b"WZIR") {
         let ir =
-            decode_module(bytes).map_err(|e| format!("invalid WZIR v2 payload: {e}"))?;
+            decode_module(bytes).map_err(|e| format!("invalid WZIR v3 payload: {e}"))?;
         Ok((ir, WzModuleMeta::default()))
     } else {
         Err(format!(

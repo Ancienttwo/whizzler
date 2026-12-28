@@ -304,6 +304,7 @@ fn instrument_function(
         align: 8,
         addr_taken: true,
         name: None,
+        scalable: false,
     });
 
     // Emit `stripe_base` once at the start of `bb0` (before any loop!).

@@ -229,6 +229,18 @@ impl<'a> FunctionBuilder<'a> {
             align,
             addr_taken,
             name: Some(name.into()),
+            scalable: false,
+        })
+    }
+
+    /// Allocates a scalable stack slot (`size` is the minimum base byte count scaled by `vscale`).
+    pub fn create_scalable_slot(&mut self, size: u32, align: u32) -> SlotId {
+        self.func.create_slot(StackSlot {
+            size,
+            align,
+            addr_taken: false,
+            name: None,
+            scalable: true,
         })
     }
 
@@ -491,10 +503,9 @@ impl<'a> FunctionBuilder<'a> {
                 "extract_result token cannot be a parameter"
             );
             let def_inst = self.func.insts[meta.def as usize];
-            assert_eq!(
-                def_inst.op,
-                Opcode::InlineAsm,
-                "extract_result on token requires InlineAsm producer"
+            assert!(
+                matches!(def_inst.op, Opcode::InlineAsm | Opcode::InlineAsmBr),
+                "extract_result on token requires InlineAsm or InlineAsmBr producer"
             );
             let outputs = self.func.aux_asm[def_inst.aux as usize].output_types();
             *outputs
@@ -1600,3 +1611,6 @@ impl<'a> FunctionBuilder<'a> {
         }
     }
 }
+
+#[path = "builder_ext.rs"]
+mod builder_ext;

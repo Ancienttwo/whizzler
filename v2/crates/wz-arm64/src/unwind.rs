@@ -40,7 +40,7 @@ pub fn compact_encoding(layout: &FrameLayout) -> u32 {
         }
         return UNWIND_ARM64_MODE_DWARF;
     }
-    if layout.shrink_wrap.is_some() {
+    if layout.shrink_wrap.is_some() || !layout.sve.is_empty() {
         return UNWIND_ARM64_MODE_DWARF;
     }
     let mut enc = UNWIND_ARM64_MODE_FRAME;
@@ -95,6 +95,7 @@ pub struct ShrinkWrapOffsets {
 pub(crate) fn uses_parallel_frame(layout: &FrameLayout) -> bool {
     layout.os != Os::Windows
         && !layout.frameless
+        && layout.sve.is_empty()
         && (!layout.gpr_pairs.is_empty() || !layout.fpr_pairs.is_empty())
         && 16 + layout.csr_size <= 504
 }
@@ -109,6 +110,7 @@ pub(crate) fn uses_parallel_frame(layout: &FrameLayout) -> bool {
 pub(crate) fn uses_unified_single_sp_frame(layout: &FrameLayout, os: Os) -> bool {
     os != Os::Windows
         && !layout.frameless
+        && layout.sve.is_empty()
         && layout.realign == 0
         && !layout.needs_probe()
         && (layout.locals_size > 0 || layout.csr_size > 0)
@@ -218,6 +220,23 @@ pub fn frame_cfi(layout: &FrameLayout) -> Vec<CfiOp> {
     }
     let mut ops = Vec::new();
     push_framed_prolog_cfi(&mut ops, layout);
+    if !layout.sve.is_empty() {
+        let addvl_words = layout.sve.total_vl_units.div_ceil(32);
+        let fixed_to_sve_top = 16 + i64::from(layout.csr_size);
+        ops.push(CfiOp::AdvanceLoc(4 * addvl_words));
+        ops.push(layout.sve.cfa_expression(false, fixed_to_sve_top));
+        let sve_saves = layout.sve.saved_z.len() + layout.sve.saved_p.len();
+        if sve_saves > 0 {
+            ops.push(CfiOp::AdvanceLoc(4 * sve_saves as u32));
+            ops.extend(layout.sve.callee_save_cfi_ops(fixed_to_sve_top));
+        }
+        if layout.locals_size > 0 || layout.realign > 0 {
+            ops.push(CfiOp::DefCfa {
+                reg: DW_FP,
+                offset: 16,
+            });
+        }
+    }
     ops
 }
 
@@ -665,6 +684,7 @@ pub fn win_arm64_record(
     const SAVE_FPLR_X16: u8 = 0x81;
 
     if layout.frameless {
+        debug_assert_eq!(layout.win_varargs_home_size, 0);
         let mut unwind_codes = Vec::new();
         if layout.locals_size > 0 {
             push_win_arm64_alloc(&mut unwind_codes, layout.locals_size);
@@ -699,6 +719,15 @@ pub fn win_arm64_record(
     // discarding the dynamic alignment delta) *before* popping CSR pairs.
     let realign_csr = layout.realign > 0 && layout.csr_size > 0;
     let mut prolog_ops: Vec<Vec<u8>> = Vec::new();
+    // 0. Windows ARM64 variadic pre-frame home area (`sub sp, sp, #64` + 4 `stp x(2k), x(2k+1)`).
+    if layout.win_varargs_home_size > 0 {
+        let mut home_alloc = Vec::new();
+        push_win_arm64_alloc(&mut home_alloc, u64::from(layout.win_varargs_home_size));
+        prolog_ops.push(home_alloc);
+        for _ in 0..4 {
+            prolog_ops.push(vec![NOP]);
+        }
+    }
     // 1. stp x29, x30, [sp, #-16]!
     prolog_ops.push(vec![SAVE_FPLR_X16]);
     // 2. mov x29, sp (unless deferred to `add x29, sp, #csr_size` after CSR pushes)
@@ -760,6 +789,10 @@ pub fn win_arm64_record(
         }
         // 4. ldp x29, x30, [sp], #16
         unwind_codes.push(SAVE_FPLR_X16);
+        // 4b. Windows ARM64 variadic post-epilogue (`add sp, sp, #64`) before `ret`.
+        if layout.win_varargs_home_size > 0 {
+            push_win_arm64_alloc(&mut unwind_codes, u64::from(layout.win_varargs_home_size));
+        }
         // 5. ret
         unwind_codes.push(END);
 

@@ -931,6 +931,33 @@ pub fn compute_noalias_blocked_params<'tcx>(
     blocked
 }
 
+/// Resolves an explicit `#[link(wasm_import_module = "...")]` module name for a
+/// foreign function `DefId` (e.g. `"wasi_snapshot_preview1"` for WASI imports),
+/// returning `None` when the default `"env"` module applies.
+pub fn wasm_import_module_for_def_id<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    def_id: rustc_hir::def_id::DefId,
+) -> Option<String> {
+    if !tcx.is_foreign_item(def_id) {
+        return None;
+    }
+    tcx.wasm_import_module_map(def_id.krate)
+        .get(&def_id)
+        .cloned()
+}
+
+/// Propagates any `#[link(wasm_import_module = "...")]` attribute from `def_id`
+/// onto `extern_func.import_module`.
+pub fn apply_wasm_import_module<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    def_id: rustc_hir::def_id::DefId,
+    extern_func: &mut wz_ir::ExternFunc,
+) {
+    if extern_func.import_module.is_none() {
+        extern_func.import_module = wasm_import_module_for_def_id(tcx, def_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

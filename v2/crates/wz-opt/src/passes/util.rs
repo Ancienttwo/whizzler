@@ -164,7 +164,7 @@ pub fn for_each_inst_value_use(func: &Function, inst: &Inst, mut f: impl FnMut(V
                 f(ValueId::new(tok));
             }
         }
-        Opcode::InlineAsm => {
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                 for op in &asm.operands {
                     match *op {
@@ -186,7 +186,7 @@ pub fn for_each_inst_value_use(func: &Function, inst: &Inst, mut f: impl FnMut(V
                 f(ValueId::new(p));
             }
         }
-        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
             // [ptr, val, align]
             for &w in ops.iter().take(2) {
                 f(ValueId::new(w));
@@ -196,6 +196,7 @@ pub fn for_each_inst_value_use(func: &Function, inst: &Inst, mut f: impl FnMut(V
         | Opcode::Memmove
         | Opcode::Memset
         | Opcode::AtomicCmpXchg
+        | Opcode::AtomicWait
         | Opcode::VecMaskedLoad
         | Opcode::VecMaskedStore => {
             // [a, b, c, align]
@@ -361,7 +362,7 @@ fn replace_use_in_inst_count(
                 replaced += 1;
             }
         }
-        Opcode::InlineAsm => {
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
             if let Some(asm) = func.aux_asm.get_mut(inst.aux as usize) {
                 for op in &mut asm.operands {
                     match op {
@@ -386,7 +387,7 @@ fn replace_use_in_inst_count(
                 replaced += 1;
             }
         }
-        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
             for i in 0..len.min(2) {
                 if func.operand_pool[start + i] == old_raw {
                     func.operand_pool[start + i] = new_raw;
@@ -398,6 +399,7 @@ fn replace_use_in_inst_count(
         | Opcode::Memmove
         | Opcode::Memset
         | Opcode::AtomicCmpXchg
+        | Opcode::AtomicWait
         | Opcode::VecMaskedLoad
         | Opcode::VecMaskedStore => {
             for i in 0..len.min(3) {
@@ -544,7 +546,7 @@ pub fn batch_replace_uses(
                         }
                     }
                 }
-                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
                     for i in 0..len.min(2) {
                         let v = ValueId::new(func.operand_pool[start + i]);
                         let rv = resolve(v);
@@ -558,6 +560,7 @@ pub fn batch_replace_uses(
                 | Opcode::Memmove
                 | Opcode::Memset
                 | Opcode::AtomicCmpXchg
+                | Opcode::AtomicWait
                 | Opcode::VecMaskedLoad
                 | Opcode::VecMaskedStore => {
                     for i in 0..len.min(3) {
@@ -629,7 +632,7 @@ pub fn batch_replace_uses(
                         }
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get_mut(inst.aux as usize) {
                         for op in &mut asm.operands {
                             match op {
@@ -968,10 +971,11 @@ pub fn replace_terminator_target(
                 }
             }
         }
-        Opcode::Invoke => {
-            for idx in 0..len.min(2) {
-                if func.operand_pool[start + idx] == old_target.raw() {
-                    func.operand_pool[start + idx] = new_target.raw();
+        Opcode::Invoke | Opcode::InlineAsmBr => {
+            let count = if inst.op == Opcode::Invoke { len.min(2) } else { len };
+            for word in &mut func.operand_pool[start..start + count] {
+                if *word == old_target.raw() && old_target.is_valid() {
+                    *word = new_target.raw();
                 }
             }
         }
@@ -1411,5 +1415,90 @@ mod tests {
             assert_eq!(ops, &[p2.raw(), p2.raw()]);
         }
         verify_module(&module).expect("module must verify after batch_replace_uses");
+    }
+
+    #[test]
+    fn atomic_wait_and_notify_preserve_trailing_literal_align_on_use_rewrite() {
+        let target = TargetSpec::parse("wasm32-unknown-unknown").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        // 9 params so `ValueId(4)` and `ValueId(8)` collide with literal align values 4 and 8.
+        let fid = mb.declare_function(
+            "atomic_wait_notify_align",
+            vec![
+                TypeId::PTR,
+                TypeId::I32,
+                TypeId::I64,
+                TypeId::I32,
+                TypeId::I32, // ValueId(4) collides with align=4
+                TypeId::I32,
+                TypeId::I32,
+                TypeId::I32,
+                TypeId::I64, // ValueId(8) collides with align=8
+            ],
+            vec![TypeId::I32],
+            CallingConv::Wasm,
+        );
+        let (ptr, exp32, exp64, timeout, cnt, repl32, repl64);
+        {
+            let mut fb = mb.build_function(fid);
+            ptr = fb.param(0);
+            repl32 = fb.param(1);
+            repl64 = fb.param(2);
+            cnt = fb.param(3);
+            exp32 = fb.param(4); // raw == 4
+            timeout = fb.param(8); // raw == 8
+            exp64 = fb.param(8); // raw == 8
+            assert_eq!(exp32.raw(), 4);
+            assert_eq!(exp64.raw(), 8);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let w32 = fb.atomic_wait(ptr, exp32, timeout, 4);
+            let w64 = fb.atomic_wait(ptr, exp64, timeout, 8);
+            let n4 = fb.atomic_notify(ptr, exp32, 4);
+            let s0 = fb.add(w32, w64);
+            let s1 = fb.add(s0, n4);
+            fb.ret(&[s1]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("initial module must verify");
+        {
+            let func = module.defined_func_mut(fid).unwrap();
+            let insts: Vec<InstId> = func.block_insts(BlockId::new(0)).collect();
+            let (wait32_id, wait64_id, notify_id) = (insts[0], insts[1], insts[2]);
+
+            // 1. `for_each_inst_value_use` must NOT yield trailing align words.
+            assert_eq!(
+                inst_value_uses(func, &func.insts[wait32_id.index()]),
+                vec![ptr, exp32, timeout]
+            );
+            assert_eq!(
+                inst_value_uses(func, &func.insts[notify_id.index()]),
+                vec![ptr, exp32]
+            );
+
+            // 2. `replace_use_in_inst_count` must rewrite ValueId(4) without touching align=4.
+            assert_eq!(replace_use_in_inst_count(func, wait32_id, exp32, repl32), 1);
+            assert_eq!(replace_use_in_inst_count(func, notify_id, exp32, cnt), 1);
+            assert_eq!(
+                func.inst_raw_operands(&func.insts[wait32_id.index()]),
+                &[ptr.raw(), repl32.raw(), timeout.raw(), 4]
+            );
+            assert_eq!(
+                func.inst_raw_operands(&func.insts[notify_id.index()]),
+                &[ptr.raw(), cnt.raw(), 4]
+            );
+
+            // 3. `batch_replace_uses` must rewrite ValueId(8) without touching align=8.
+            let mut map = rustc_hash::FxHashMap::default();
+            map.insert(exp64, repl64);
+            let rewritten = batch_replace_uses(func, &map);
+            assert_eq!(rewritten, 3); // timeout in wait32 + expected & timeout in wait64
+            assert_eq!(
+                func.inst_raw_operands(&func.insts[wait64_id.index()]),
+                &[ptr.raw(), repl64.raw(), repl64.raw(), 8]
+            );
+        }
+        verify_module(&module).expect("module must verify after AtomicWait/AtomicNotify rewrites");
     }
 }

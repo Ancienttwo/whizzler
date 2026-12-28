@@ -31,7 +31,10 @@ const DW_CFA_RESTORE_STATE: u8 = 0x0b;
 const DW_CFA_DEF_CFA: u8 = 0x0c;
 const DW_CFA_DEF_CFA_REGISTER: u8 = 0x0d;
 const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
+const DW_CFA_DEF_CFA_EXPRESSION: u8 = 0x0f;
+const DW_CFA_EXPRESSION: u8 = 0x10;
 const DW_CFA_OFFSET_EXTENDED_SF: u8 = 0x11;
+const DW_CFA_VAL_EXPRESSION: u8 = 0x16;
 const DW_CFA_AARCH64_NEGATE_RA_STATE: u8 = 0x2d;
 
 /// Symbolic relocation emitted inside `.eh_frame` or an LSDA table.
@@ -412,18 +415,18 @@ fn emit_fde(
 }
 
 fn encode_cfi_op(out: &mut Vec<u8>, op: &CfiOp) {
-    match *op {
+    match op {
         CfiOp::AdvanceLoc(0) => {}
-        CfiOp::AdvanceLoc(delta) if delta <= 0x3f => {
-            out.push(0x40 | (delta as u8));
+        CfiOp::AdvanceLoc(delta) if *delta <= 0x3f => {
+            out.push(0x40 | (*delta as u8));
         }
-        CfiOp::AdvanceLoc(delta) if delta <= u32::from(u8::MAX) => {
+        CfiOp::AdvanceLoc(delta) if *delta <= u32::from(u8::MAX) => {
             out.push(DW_CFA_ADVANCE_LOC1);
-            out.push(delta as u8);
+            out.push(*delta as u8);
         }
-        CfiOp::AdvanceLoc(delta) if delta <= u32::from(u16::MAX) => {
+        CfiOp::AdvanceLoc(delta) if *delta <= u32::from(u16::MAX) => {
             out.push(DW_CFA_ADVANCE_LOC2);
-            out.extend_from_slice(&(delta as u16).to_le_bytes());
+            out.extend_from_slice(&(*delta as u16).to_le_bytes());
         }
         CfiOp::AdvanceLoc(delta) => {
             out.push(DW_CFA_ADVANCE_LOC4);
@@ -431,58 +434,76 @@ fn encode_cfi_op(out: &mut Vec<u8>, op: &CfiOp) {
         }
         CfiOp::DefCfa { reg, offset } => {
             out.push(DW_CFA_DEF_CFA);
-            write_uleb128(out, u64::from(reg));
-            write_uleb128(out, offset);
+            write_uleb128(out, u64::from(*reg));
+            write_uleb128(out, *offset);
         }
         CfiOp::DefCfaRegister(reg) => {
             out.push(DW_CFA_DEF_CFA_REGISTER);
-            write_uleb128(out, u64::from(reg));
+            write_uleb128(out, u64::from(*reg));
         }
         CfiOp::DefCfaOffset(offset) => {
             out.push(DW_CFA_DEF_CFA_OFFSET);
-            write_uleb128(out, offset);
+            write_uleb128(out, *offset);
         }
         CfiOp::Offset { reg, offset } => {
             // Data alignment factor is -8, so factored = offset / -8.
-            let factored = offset / -8;
-            if factored >= 0 && offset % 8 == 0 {
-                if reg <= 0x3f {
-                    out.push(0x80 | (reg as u8));
+            let factored = *offset / -8;
+            if factored >= 0 && *offset % 8 == 0 {
+                if *reg <= 0x3f {
+                    out.push(0x80 | (*reg as u8));
                 } else {
                     out.push(DW_CFA_OFFSET_EXTENDED);
-                    write_uleb128(out, u64::from(reg));
+                    write_uleb128(out, u64::from(*reg));
                 }
                 write_uleb128(out, factored as u64);
             } else {
                 out.push(DW_CFA_OFFSET_EXTENDED_SF);
-                write_uleb128(out, u64::from(reg));
+                write_uleb128(out, u64::from(*reg));
                 write_sleb128(out, factored);
             }
         }
         CfiOp::Restore(reg) => {
-            if reg <= 0x3f {
-                out.push(0xc0 | (reg as u8));
+            if *reg <= 0x3f {
+                out.push(0xc0 | (*reg as u8));
             } else {
                 out.push(DW_CFA_RESTORE_EXTENDED);
-                write_uleb128(out, u64::from(reg));
+                write_uleb128(out, u64::from(*reg));
             }
         }
         CfiOp::RememberState => out.push(DW_CFA_REMEMBER_STATE),
         CfiOp::RestoreState => out.push(DW_CFA_RESTORE_STATE),
         CfiOp::SameValue(reg) => {
             out.push(DW_CFA_SAME_VALUE);
-            write_uleb128(out, u64::from(reg));
+            write_uleb128(out, u64::from(*reg));
         }
         CfiOp::Undefined(reg) => {
             out.push(DW_CFA_UNDEFINED);
-            write_uleb128(out, u64::from(reg));
+            write_uleb128(out, u64::from(*reg));
         }
         CfiOp::Register { reg, target_reg } => {
             out.push(DW_CFA_REGISTER);
-            write_uleb128(out, u64::from(reg));
-            write_uleb128(out, u64::from(target_reg));
+            write_uleb128(out, u64::from(*reg));
+            write_uleb128(out, u64::from(*target_reg));
         }
         CfiOp::NegateRaState => out.push(DW_CFA_AARCH64_NEGATE_RA_STATE),
+        CfiOp::DefCfaExpression(expr) => {
+            out.push(DW_CFA_DEF_CFA_EXPRESSION);
+            write_uleb128(out, expr.len() as u64);
+            out.extend_from_slice(expr);
+        }
+        CfiOp::Expression { reg, expr } => {
+            out.push(DW_CFA_EXPRESSION);
+            write_uleb128(out, u64::from(*reg));
+            write_uleb128(out, expr.len() as u64);
+            out.extend_from_slice(expr);
+        }
+        CfiOp::ValExpression { reg, expr } => {
+            out.push(DW_CFA_VAL_EXPRESSION);
+            write_uleb128(out, u64::from(*reg));
+            write_uleb128(out, expr.len() as u64);
+            out.extend_from_slice(expr);
+        }
+        CfiOp::Escape(raw) => out.extend_from_slice(raw),
     }
 }
 
@@ -615,5 +636,44 @@ mod tests {
             assert_eq!(&built.bytes[ttype_base..], &[0x00]);
             assert!(built.relocs.is_empty());
         }
+    }
+
+    #[test]
+    fn encode_cfi_op_supports_dwarf_expressions_and_escape() {
+        let mut out = Vec::new();
+        // DW_OP_breg31 16, DW_OP_bregx 46 0, DW_OP_lit8, DW_OP_mul, DW_OP_plus (SVE VG-based CFA)
+        let cfa_expr = vec![0x8f, 0x10, 0x92, 0x2e, 0x00, 0x38, 0x1e, 0x22];
+        encode_cfi_op(&mut out, &CfiOp::DefCfaExpression(cfa_expr.clone()));
+        assert_eq!(out[0], DW_CFA_DEF_CFA_EXPRESSION);
+        assert_eq!(out[1], cfa_expr.len() as u8);
+        assert_eq!(&out[2..], cfa_expr.as_slice());
+
+        out.clear();
+        let reg_expr = vec![0x92, 0x2e, 0x00];
+        encode_cfi_op(
+            &mut out,
+            &CfiOp::Expression {
+                reg: 96,
+                expr: reg_expr.clone(),
+            },
+        );
+        assert_eq!(out[0], DW_CFA_EXPRESSION);
+        assert_eq!(out[1], 96);
+        assert_eq!(out[2], reg_expr.len() as u8);
+        assert_eq!(&out[3..], reg_expr.as_slice());
+
+        out.clear();
+        encode_cfi_op(
+            &mut out,
+            &CfiOp::ValExpression {
+                reg: 128,
+                expr: vec![0x31],
+            },
+        );
+        assert_eq!(out, vec![DW_CFA_VAL_EXPRESSION, 0x80, 0x01, 0x01, 0x31]);
+
+        out.clear();
+        encode_cfi_op(&mut out, &CfiOp::Escape(vec![0xaa, 0xbb]));
+        assert_eq!(out, vec![0xaa, 0xbb]);
     }
 }

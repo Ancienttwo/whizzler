@@ -202,6 +202,14 @@ pub struct FuncAbiLayout {
     pub max_red_zone_bytes: u32,
     /// Stack probing threshold (`Some(4096)` on Win64, `None` on SysV64).
     pub chkstk_threshold: Option<u32>,
+    /// `true` if this function has a C-variadic signature (`...`).
+    pub is_variadic: bool,
+    /// Number of fixed GP registers (SysV64 `0..=6`) or positional slots (Win64 `0..=4`) used.
+    pub fixed_gp_count: u8,
+    /// Number of fixed XMM registers used on SysV64 (`0..=8`; `0` on Win64).
+    pub fixed_xmm_count: u8,
+    /// Exact unrounded incoming stack byte offset where the first overflow variadic argument begins.
+    pub fixed_stack_offset: u32,
 }
 
 /// Machine-level ABI part classification of an IR scalar or vector type.
@@ -265,8 +273,16 @@ fn align_up_i32(off: i32, align: u32) -> i32 {
     if rem == 0 { off } else { off + (a - rem) }
 }
 
-type Win64ArgsPlan = (Vec<ArgSlot>, u32, Option<(usize, PReg)>);
-type SysV64ArgsPlan = (Vec<ArgSlot>, u32, u8, Option<(usize, PReg)>);
+type Win64ArgsPlan = (Vec<ArgSlot>, u32, u8, u32, Option<(usize, PReg)>);
+type SysV64ArgsPlan = (Vec<ArgSlot>, u32, u8, u8, u32, Option<(usize, PReg)>);
+
+/// Returns `true` when `sig` returns scalar `f128` directly on Win64 without an explicit `SRet`
+/// parameter (Win64 passes an implicit `sret` pointer in `rcx`, returned in `rax`).
+#[inline]
+pub fn win64_implicit_f128_sret(sig: &Signature) -> bool {
+    sig.returns.as_slice() == [TypeId::F128]
+        && !sig.param_attrs.iter().any(|a| a.kind == ParamKind::SRet)
+}
 
 /// Plans Win64 positional arguments (`rcx/rdx/r8/r9`, `xmm0..xmm3`, stack starting at `[rsp + 32]`).
 fn plan_win64_args(
@@ -278,6 +294,12 @@ fn plan_win64_args(
     let mut stack_off: i32 = WIN64_SHADOW_SPACE as i32;
     let mut args = Vec::with_capacity(arg_tys.len());
     let mut sret_info: Option<(usize, PReg)> = None;
+
+    if win64_implicit_f128_sret(sig) {
+        let r = preg_gpr(WIN64_ARG_GPRS[0]);
+        slot = 1;
+        sret_info = Some((usize::MAX, r));
+    }
 
     for (i, &ty) in arg_tys.iter().enumerate() {
         let attr = if i < sig.params.len() {
@@ -338,6 +360,28 @@ fn plan_win64_args(
                 kind: attr.kind,
                 size,
                 align,
+            });
+            continue;
+        }
+
+        // Win64 passes `f128` (`__float128`) indirectly via pointer in positional slot (`rcx..r9` / stack).
+        if ty == TypeId::F128 {
+            let loc = if slot < 4 {
+                let r = preg_gpr(WIN64_ARG_GPRS[slot]);
+                slot += 1;
+                ArgLoc::Indirect(r)
+            } else {
+                let off = align_up_i32(stack_off, 8);
+                stack_off = off + 8;
+                ArgLoc::IndirectStack(off)
+            };
+            args.push(ArgSlot {
+                locs: vec![loc],
+                mirror_gpr: None,
+                ext: attr.ext,
+                kind: attr.kind,
+                size: 16,
+                align: 16,
             });
             continue;
         }
@@ -497,10 +541,11 @@ fn plan_win64_args(
         }
     }
 
-    let outgoing = (stack_off as u32)
+    let raw_stack_off = stack_off as u32;
+    let outgoing = raw_stack_off
         .max(WIN64_SHADOW_SPACE)
         .next_multiple_of(STACK_ALIGN);
-    Ok((args, outgoing, sret_info))
+    Ok((args, outgoing, slot.min(4) as u8, raw_stack_off, sret_info))
 }
 
 /// Plans System V AMD64 arguments (independent `rdi..r9` and `xmm0..xmm7` pools, stack starting at `0`).
@@ -696,8 +741,9 @@ fn plan_sysv64_args(
         }
     }
 
-    let outgoing = (stack_off as u32).next_multiple_of(STACK_ALIGN);
-    Ok((args, outgoing, nxmm.min(8) as u8, sret_info))
+    let raw_stack_off = stack_off as u32;
+    let outgoing = raw_stack_off.next_multiple_of(STACK_ALIGN);
+    Ok((args, outgoing, ngpr.min(6) as u8, nxmm.min(8) as u8, raw_stack_off, sret_info))
 }
 
 /// Plans return value register(s) for `sig` under `abi`.
@@ -706,6 +752,15 @@ fn plan_ret(
     sig: &Signature,
     sret_info: Option<(usize, PReg)>,
 ) -> Result<RetLoc, AbiError> {
+    if abi == AbiKind::Win64 && win64_implicit_f128_sret(sig) {
+        let (sret_param_index, sret_in_reg) =
+            sret_info.unwrap_or((usize::MAX, preg_gpr(Gpr::Rcx)));
+        return Ok(RetLoc::Indirect {
+            sret_param_index,
+            sret_in_reg,
+            sret_out_reg: preg_gpr(Gpr::Rax),
+        });
+    }
     if sig.returns.is_empty() {
         if let Some((sret_param_index, sret_in_reg)) = sret_info {
             return Ok(RetLoc::Indirect {
@@ -784,7 +839,8 @@ pub fn plan_call_abi(
 
     match abi {
         AbiKind::Win64 => {
-            let (args, outgoing_arg_bytes, sret_info) = plan_win64_args(sig, arg_tys, fixed)?;
+            let (args, outgoing_arg_bytes, _, _, sret_info) =
+                plan_win64_args(sig, arg_tys, fixed)?;
             let ret = plan_ret(abi, sig, sret_info)?;
             Ok(CallAbiLayout {
                 abi,
@@ -798,7 +854,8 @@ pub fn plan_call_abi(
             })
         }
         AbiKind::SysV64 => {
-            let (args, outgoing_arg_bytes, nxmm, sret_info) = plan_sysv64_args(sig, arg_tys)?;
+            let (args, outgoing_arg_bytes, _, nxmm, _, sret_info) =
+                plan_sysv64_args(sig, arg_tys)?;
             let ret = plan_ret(abi, sig, sret_info)?;
             let al_xmm_count = if sig.variadic { Some(nxmm) } else { None };
             Ok(CallAbiLayout {
@@ -820,7 +877,7 @@ pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayo
     let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
     match abi {
         AbiKind::Win64 => {
-            let (params, outgoing, sret_info) =
+            let (params, outgoing, fixed_slots, raw_stack_off, sret_info) =
                 plan_win64_args(sig, &sig.params, sig.params.len())?;
             let ret = plan_ret(abi, sig, sret_info)?;
             Ok(FuncAbiLayout {
@@ -832,10 +889,15 @@ pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayo
                 shadow_space_bytes: WIN64_SHADOW_SPACE,
                 max_red_zone_bytes: 0,
                 chkstk_threshold: Some(WIN64_CHKSTK_THRESHOLD),
+                is_variadic: sig.variadic,
+                fixed_gp_count: fixed_slots,
+                fixed_xmm_count: 0,
+                fixed_stack_offset: raw_stack_off,
             })
         }
         AbiKind::SysV64 => {
-            let (params, incoming_stack_bytes, _, sret_info) = plan_sysv64_args(sig, &sig.params)?;
+            let (params, incoming_stack_bytes, ngpr, nxmm, raw_stack_off, sret_info) =
+                plan_sysv64_args(sig, &sig.params)?;
             let ret = plan_ret(abi, sig, sret_info)?;
             Ok(FuncAbiLayout {
                 abi,
@@ -846,6 +908,10 @@ pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayo
                 shadow_space_bytes: 0,
                 max_red_zone_bytes: SYSV64_RED_ZONE_SIZE,
                 chkstk_threshold: None,
+                is_variadic: sig.variadic,
+                fixed_gp_count: ngpr,
+                fixed_xmm_count: nxmm,
+                fixed_stack_offset: raw_stack_off,
             })
         }
     }

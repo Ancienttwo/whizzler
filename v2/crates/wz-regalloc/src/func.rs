@@ -13,9 +13,11 @@ use crate::types::{Block, Constraint, Inst, InstRange, Operand, RegClass, RematK
 ///   non-empty, and `block_insts(b + 1).start == block_insts(b).end`.
 /// - Critical edges are split: if a block has more than one successor, each successor
 ///   has exactly one predecessor.
-/// - The last instruction of every block is its terminator and has no `Def` /
-///   `EarlyClobber` operands. The terminator of a block with exactly one successor has
-///   no operands at all (a plain jump): edge moves are inserted right before it.
+/// - The last instruction of every block is its terminator. A single-successor
+///   terminator has no operands at all (a plain jump: edge moves are inserted right
+///   before it). Only multi-successor terminators (`succs.len() > 1`, e.g. `asm goto`)
+///   may carry `Def` / `EarlyClobber` / `Tied` outputs; their post-definition copies
+///   and spills are materialized on each successor's `EdgeIn`.
 /// - SSA: every `VReg` is defined exactly once (by an instruction operand or a phi) and
 ///   every use is dominated by its definition (in particular the entry has no live-ins).
 /// - `Tied(k)` appears only on `Def` operands and `k` indexes a `Use` operand of the same
@@ -159,11 +161,11 @@ pub(crate) fn validate<F: MachineFunc>(f: &F, env: &MachineEnv) -> Result<(), Re
                 if v.index() >= nv {
                     return Err(RegallocError::input(Some(b), Some(inst), format!("{v} out of range")));
                 }
-                if is_term && (op.is_def() || succs.len() == 1) {
+                if is_term && (succs.len() == 1 || (op.is_def() && succs.len() <= 1)) {
                     return Err(RegallocError::input(
                         Some(b),
                         Some(inst),
-                        "terminator must not define values (and a single-successor terminator must have no operands)",
+                        "single-successor terminator must have no operands, and only multi-successor terminators may define values",
                     ));
                 }
                 let class = f.vreg_class(v);

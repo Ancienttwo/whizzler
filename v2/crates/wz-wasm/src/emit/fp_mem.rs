@@ -2,7 +2,7 @@
 //! conversions, linear-memory loads/stores, bulk memory (`memcpy`/`memmove`/`memset`),
 //! and single-threaded Wasm atomic lowering for `wz-wasm`.
 
-use wz_ir::{AtomicRmwOp, FCmpPred, Inst, TypeId, ValueId};
+use wz_ir::{AtomicRmwOp, FCmpPred, Inst, Opcode, TypeId, ValueId};
 
 use crate::WasmError;
 use crate::encode::{MemArg, ValType, WasmOp};
@@ -17,6 +17,12 @@ impl<'a> FuncEmitter<'a> {
         a: ValueId,
         b: ValueId,
     ) -> Result<(), WasmError> {
+        if ty == TypeId::F16 {
+            return self.emit_f16_fcmp(pred, a, b);
+        }
+        if ty == TypeId::F128 {
+            return self.emit_f128_fcmp(pred, a, b);
+        }
         let vt = match ty {
             TypeId::F32 => ValType::F32,
             TypeId::F64 => ValType::F64,
@@ -110,6 +116,74 @@ impl<'a> FuncEmitter<'a> {
         Ok(())
     }
 
+    /// Emits `FCmp` on two `f32` locals (`al`, `bl`) — shared by `f16` promotion.
+    pub(super) fn emit_f32_locals_fcmp(&mut self, pred: FCmpPred, al: u32, bl: u32) {
+        match pred {
+            FCmpPred::Oeq | FCmpPred::Une | FCmpPred::Olt | FCmpPred::Ole | FCmpPred::Ogt | FCmpPred::Oge => {
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(match pred {
+                    FCmpPred::Oeq => WasmOp::F32Eq,
+                    FCmpPred::Une => WasmOp::F32Ne,
+                    FCmpPred::Olt => WasmOp::F32Lt,
+                    FCmpPred::Ole => WasmOp::F32Le,
+                    FCmpPred::Ogt => WasmOp::F32Gt,
+                    FCmpPred::Oge => WasmOp::F32Ge,
+                    _ => unreachable!(),
+                });
+            }
+            FCmpPred::Ult | FCmpPred::Ule | FCmpPred::Ugt | FCmpPred::Uge => {
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(match pred {
+                    FCmpPred::Ult => WasmOp::F32Ge,
+                    FCmpPred::Ule => WasmOp::F32Gt,
+                    FCmpPred::Ugt => WasmOp::F32Le,
+                    FCmpPred::Uge => WasmOp::F32Lt,
+                    _ => unreachable!(),
+                });
+                self.ops.push(WasmOp::I32Eqz);
+            }
+            FCmpPred::One => {
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::F32Lt);
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::F32Gt);
+                self.ops.push(WasmOp::I32Or);
+            }
+            FCmpPred::Ueq => {
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::F32Lt);
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::F32Gt);
+                self.ops.push(WasmOp::I32Or);
+                self.ops.push(WasmOp::I32Eqz);
+            }
+            FCmpPred::Ord => {
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::F32Eq);
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::F32Eq);
+                self.ops.push(WasmOp::I32And);
+            }
+            FCmpPred::Uno => {
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::LocalGet(al));
+                self.ops.push(WasmOp::F32Ne);
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::LocalGet(bl));
+                self.ops.push(WasmOp::F32Ne);
+                self.ops.push(WasmOp::I32Or);
+            }
+        }
+    }
+
     /// Strict IEEE-754 `minNum` / `maxNum` (returns the non-NaN operand if one is NaN).
     pub(super) fn emit_fmin_fmax(
         &mut self,
@@ -118,6 +192,12 @@ impl<'a> FuncEmitter<'a> {
         ty: TypeId,
         is_max: bool,
     ) -> Result<(), WasmError> {
+        if ty == TypeId::F16 {
+            return self.emit_f16_fmin_fmax(a, b, is_max);
+        }
+        if ty == TypeId::F128 {
+            return self.emit_f128_binop(if is_max { Opcode::FMax } else { Opcode::FMin }, a, b);
+        }
         let (vt, ne_op, mm_op) = match ty {
             TypeId::F32 => (
                 ValType::F32,
@@ -158,6 +238,12 @@ impl<'a> FuncEmitter<'a> {
     /// Exact IEEE-754 `round` (ties away from zero):
     /// `t = trunc(x); if abs(x - t) >= 0.5 { t + copysign(1.0, x) } else { t }`.
     pub(super) fn emit_fround(&mut self, a: ValueId, ty: TypeId) -> Result<(), WasmError> {
+        if ty == TypeId::F16 {
+            return self.emit_f16_fround(a);
+        }
+        if ty == TypeId::F128 {
+            return self.emit_f128_unop(Opcode::FRound, a);
+        }
         let vt = match ty {
             TypeId::F32 => ValType::F32,
             TypeId::F64 => ValType::F64,
@@ -328,6 +414,12 @@ impl<'a> FuncEmitter<'a> {
         signed: bool,
         depth: usize,
     ) -> Result<(), WasmError> {
+        if dst_ty == TypeId::F16 {
+            return self.emit_int_to_f16(src, src_ty, signed, depth);
+        }
+        if dst_ty == TypeId::F128 {
+            return self.emit_int_to_f128(src, src_ty, signed, depth);
+        }
         match (src_ty, dst_ty) {
             (TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32, TypeId::F32) => {
                 if signed {
@@ -381,6 +473,12 @@ impl<'a> FuncEmitter<'a> {
         sat: bool,
         depth: usize,
     ) -> Result<(), WasmError> {
+        if src_ty == TypeId::F16 {
+            return self.emit_f16_to_int(src, dst_ty, signed, sat, depth);
+        }
+        if src_ty == TypeId::F128 {
+            return self.emit_f128_to_int(src, dst_ty, signed, sat);
+        }
         let use_hw_sat = sat && self.env.features.nontrapping_fptoint;
         let use_sw_sat = sat && !self.env.features.nontrapping_fptoint;
         match (src_ty, dst_ty) {
@@ -456,7 +554,7 @@ impl<'a> FuncEmitter<'a> {
     /// Software saturating float -> `i32`/`u32` conversion for MVP targets without
     /// `nontrapping_fptoint`: never traps on NaN, ±Inf, or out-of-range floats, and
     /// produces bit-exact IEEE-754 / Wasm `trunc_sat` results.
-    fn emit_sw_sat_fp_to_i32(&mut self, is_f64: bool, signed: bool) {
+    pub(super) fn emit_sw_sat_fp_to_i32(&mut self, is_f64: bool, signed: bool) {
         let x = self.alloc_local(if is_f64 { ValType::F64 } else { ValType::F32 });
         let res = self.alloc_local(ValType::I32);
         self.ops.push(WasmOp::LocalSet(x));
@@ -543,7 +641,7 @@ impl<'a> FuncEmitter<'a> {
 
     /// Software saturating float -> `i64`/`u64` conversion for MVP targets without
     /// `nontrapping_fptoint`.
-    fn emit_sw_sat_fp_to_i64(&mut self, is_f64: bool, signed: bool) {
+    pub(super) fn emit_sw_sat_fp_to_i64(&mut self, is_f64: bool, signed: bool) {
         let x = self.alloc_local(if is_f64 { ValType::F64 } else { ValType::F32 });
         let res = self.alloc_local(ValType::I64);
         self.ops.push(WasmOp::LocalSet(x));
@@ -681,7 +779,7 @@ impl<'a> FuncEmitter<'a> {
                     self.mask_subword_i32(TypeId::I1);
                 }
             }
-            TypeId::I16 => {
+            TypeId::I16 | TypeId::F16 => {
                 self.emit_val(ptr, depth)?;
                 self.ops.push(WasmOp::I32Load16U(Self::memarg(align, 1, 0)));
             }
@@ -701,13 +799,16 @@ impl<'a> FuncEmitter<'a> {
                 self.emit_val(ptr, depth)?;
                 self.ops.push(WasmOp::F64Load(Self::memarg(align, 3, 0)));
             }
-            TypeId::I128 => {
+            TypeId::I128 | TypeId::F128 => {
                 let pl = self.alloc_local(ValType::I32);
                 self.emit_val(ptr, depth)?;
                 self.ops.push(WasmOp::LocalTee(pl));
                 self.ops.push(WasmOp::I64Load(Self::memarg(align, 3, 0)));
                 self.ops.push(WasmOp::LocalGet(pl));
                 self.ops.push(WasmOp::I64Load(Self::memarg(align, 3, 8)));
+            }
+            other if other.is_vec() => {
+                return self.emit_vec_load(ptr, other, align, depth);
             }
             _ => {
                 return Err(WasmError::Unsupported(format!("Load of type `{ty}`")));
@@ -729,7 +830,7 @@ impl<'a> FuncEmitter<'a> {
                 self.emit_int_unsigned(val, ty, 0)?;
                 self.ops.push(WasmOp::I32Store8(Self::memarg(align, 0, 0)));
             }
-            TypeId::I16 => {
+            TypeId::I16 | TypeId::F16 => {
                 self.emit_val(ptr, 0)?;
                 self.emit_val(val, 0)?;
                 self.ops.push(WasmOp::I32Store16(Self::memarg(align, 1, 0)));
@@ -754,7 +855,7 @@ impl<'a> FuncEmitter<'a> {
                 self.emit_val(val, 0)?;
                 self.ops.push(WasmOp::F64Store(Self::memarg(align, 3, 0)));
             }
-            TypeId::I128 => {
+            TypeId::I128 | TypeId::F128 => {
                 let pl = self.alloc_local(ValType::I32);
                 let (vlo, vhi) = self.emit_val_lo_hi(val)?;
                 self.emit_val(ptr, 0)?;
@@ -764,6 +865,9 @@ impl<'a> FuncEmitter<'a> {
                 self.ops.push(WasmOp::LocalGet(pl));
                 self.ops.push(WasmOp::LocalGet(vhi));
                 self.ops.push(WasmOp::I64Store(Self::memarg(align, 3, 8)));
+            }
+            other if other.is_vec() => {
+                return self.emit_vec_store(ptr, val, other, align);
             }
             _ => {
                 return Err(WasmError::Unsupported(format!("Store of type `{ty}`")));

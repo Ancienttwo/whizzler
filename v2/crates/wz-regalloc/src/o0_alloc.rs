@@ -25,8 +25,9 @@
 use crate::env::{EnvInfo, MachineEnv};
 use crate::func::MachineFunc;
 use crate::liveness;
+use crate::o0_slots::{O0MoveCtx, SlotAlloc};
 use crate::output::{AllocOutput, Edit, EditPhase, PlacedEdit, SpillSlotDesc};
-use crate::parallel_move::{self, MLoc, MSrc, MoveCtx, PMove};
+use crate::parallel_move::{self, MLoc, MSrc, PMove};
 use crate::resolve;
 use crate::types::{Block, Constraint, InstPoint, Loc, Operand, PReg, PRegSet, RegClass, SpillSlot, VReg};
 
@@ -68,88 +69,6 @@ impl O0Scratch {
     /// Creates an empty reusable scratch buffer set.
     pub fn new() -> Self {
         Self::default()
-    }
-}
-
-struct SlotAlloc<'e, 's> {
-    env: &'e MachineEnv,
-    slots: &'s mut Vec<SpillSlotDesc>,
-    frame_cursor: u32,
-    max_align: u32,
-    free_local: &'s mut [Vec<u32>; RegClass::COUNT],
-    emergency: [[u32; 2]; RegClass::COUNT],
-}
-
-impl<'e, 's> SlotAlloc<'e, 's> {
-    fn new(
-        env: &'e MachineEnv,
-        slots: &'s mut Vec<SpillSlotDesc>,
-        free_local: &'s mut [Vec<u32>; RegClass::COUNT],
-    ) -> Self {
-        slots.clear();
-        for fl in free_local.iter_mut() {
-            fl.clear();
-        }
-        Self {
-            env,
-            slots,
-            frame_cursor: 0,
-            max_align: 1,
-            free_local,
-            emergency: [[NONE; 2]; RegClass::COUNT],
-        }
-    }
-
-    fn alloc_fresh(&mut self, class: RegClass) -> Option<u32> {
-        let c = class.index();
-        let size = self.env.spill_size[c];
-        let align = self.env.spill_align[c];
-        let off = self.frame_cursor.checked_next_multiple_of(align)?;
-        let end = off.checked_add(size)?;
-        if off > i32::MAX as u32 {
-            return None;
-        }
-        let id = self.slots.len() as u32;
-        self.slots.push(SpillSlotDesc {
-            offset: off as i32,
-            size,
-            align,
-            class,
-        });
-        self.frame_cursor = end;
-        self.max_align = self.max_align.max(align);
-        Some(id)
-    }
-
-    fn alloc_local(&mut self, class: RegClass) -> Option<u32> {
-        if let Some(id) = self.free_local[class.index()].pop() {
-            return Some(id);
-        }
-        self.alloc_fresh(class)
-    }
-
-    fn recycle_local(&mut self, class: RegClass, slot: u32) {
-        self.free_local[class.index()].push(slot);
-    }
-
-    fn emergency_slot(&mut self, class: RegClass, idx: usize) -> Option<SpillSlot> {
-        let e = self.emergency[class.index()][idx];
-        if e != NONE {
-            return Some(SpillSlot(e));
-        }
-        let id = self.alloc_fresh(class)?;
-        self.emergency[class.index()][idx] = id;
-        Some(SpillSlot(id))
-    }
-
-    fn finish(self, out: &mut AllocOutput) -> bool {
-        let Some(frame_size) = self.frame_cursor.checked_next_multiple_of(self.env.stack_align.max(1)) else {
-            return false;
-        };
-        std::mem::swap(&mut out.spill_slots.slots, self.slots);
-        out.spill_slots.frame_size = frame_size;
-        out.spill_slots.max_align = self.max_align;
-        true
     }
 }
 
@@ -239,58 +158,6 @@ impl<'a, 's> RegFile<'a, 's> {
             }
         }
         self.occupied_mask = PRegSet::empty();
-    }
-}
-
-struct O0MoveCtx<'a, 'e, 's> {
-    env: &'e MachineEnv,
-    alias_masks: &'a [PRegSet],
-    slots: &'a mut SlotAlloc<'e, 's>,
-    protected: PRegSet,
-    overflowed: bool,
-}
-
-impl MoveCtx for O0MoveCtx<'_, '_, '_> {
-    fn free_reg(&mut self, class: RegClass, exclude: &PRegSet) -> Option<PReg> {
-        let c = self.env.class(class);
-        let forbid = exclude.union(self.protected);
-        for &r in &c.scratch {
-            if !self.alias_masks[r.index()].intersects(&forbid) {
-                return Some(r);
-            }
-        }
-        for &r in &c.preferred_caller_saved {
-            if !self.alias_masks[r.index()].intersects(&forbid) {
-                return Some(r);
-            }
-        }
-        c.non_preferred_callee_saved
-            .iter()
-            .find(|&&r| !self.alias_masks[r.index()].intersects(&forbid))
-            .copied()
-    }
-
-    fn emergency_slot(&mut self, class: RegClass, idx: usize) -> SpillSlot {
-        match self.slots.emergency_slot(class, idx) {
-            Some(s) => s,
-            None => {
-                self.overflowed = true;
-                SpillSlot(0)
-            }
-        }
-    }
-
-    fn victim_reg(&self, class: RegClass) -> PReg {
-        let c = self.env.class(class);
-        c.preferred_caller_saved
-            .first()
-            .or(c.non_preferred_callee_saved.first())
-            .copied()
-            .unwrap_or(PReg(0))
-    }
-
-    fn alias_mask(&self, p: PReg) -> PRegSet {
-        self.alias_masks[p.index()]
     }
 }
 
@@ -452,6 +319,9 @@ fn run_inner<F: MachineFunc>(
         expected_inst = range.end.0;
 
         if bi == 0 && (!f.preds(b).is_empty() || !f.phis(b).is_empty()) {
+            return false;
+        }
+        if f.succs(b).len() > 1 && f.operands(range.last()).iter().any(|op| op.is_def()) {
             return false;
         }
         let phis = f.phis(b);
@@ -675,6 +545,7 @@ fn run_inner<F: MachineFunc>(
                     let mut mctx = O0MoveCtx {
                         env,
                         alias_masks: rf.alias_masks,
+                        has_aliases,
                         slots: &mut slots,
                         protected: PRegSet::empty(),
                         overflowed: false,
@@ -767,6 +638,7 @@ fn run_inner<F: MachineFunc>(
                         let mut mctx = O0MoveCtx {
                             env,
                             alias_masks: rf.alias_masks,
+                            has_aliases,
                             slots: &mut slots,
                             protected: PRegSet::empty(),
                             overflowed: false,
@@ -1270,6 +1142,7 @@ fn run_inner<F: MachineFunc>(
                 let mut mctx = O0MoveCtx {
                     env,
                     alias_masks: rf.alias_masks,
+                    has_aliases,
                     slots: &mut slots,
                     protected,
                     overflowed: false,

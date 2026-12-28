@@ -111,6 +111,7 @@ impl FunctionPass for SroaMem2RegPass {
             && func.slots.iter().enumerate().any(|(i, s)| {
                 traced.1[i]
                     && escapes[i] == EscapeKind::NoEscape
+                    && !s.scalable
                     && s.size > 0
                     && s.size <= 64
             });
@@ -211,6 +212,7 @@ impl FunctionPass for SroaMem2RegPass {
             && func.slots.iter().enumerate().any(|(i, s)| {
                 traced.1[i]
                     && escapes[i] == EscapeKind::NoEscape
+                    && !s.scalable
                     && s.size > 0
                     && s.size <= 64
             });
@@ -555,7 +557,7 @@ fn trace_slot_pointers(
     let num_slots = func.slots.len();
     let mut disqualified = vec![false; num_slots];
     for (s, dq) in disqualified.iter_mut().enumerate() {
-        if escapes.get(s).copied().unwrap_or(EscapeKind::GlobalEscape) != EscapeKind::NoEscape {
+        if func.slots[s].scalable || escapes.get(s).copied().unwrap_or(EscapeKind::GlobalEscape) != EscapeKind::NoEscape {
             *dq = true;
         }
     }
@@ -818,7 +820,7 @@ fn no_intervening_aliasing_write(
             | Opcode::IndirectCall
             | Opcode::TailCall
             | Opcode::Invoke
-            | Opcode::InlineAsm
+            | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::SveOp | Opcode::MemGrow | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::VaStart
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw
@@ -1114,7 +1116,7 @@ fn intervening_ok_for_sret(
             | Opcode::IndirectCall
             | Opcode::TailCall
             | Opcode::Invoke
-            | Opcode::InlineAsm
+            | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::SveOp | Opcode::MemGrow | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::VaStart
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw
@@ -1155,7 +1157,7 @@ fn forward_sret_staging_slots(
     let mut slot_disqualified = vec![false; num_slots];
     let mut local_slot_has_indirect_alias = vec![false; num_slots];
     for (si, slot) in func.slots.iter().enumerate() {
-        if slot.size == 0 {
+        if slot.size == 0 || slot.scalable {
             slot_disqualified[si] = true;
         }
     }
@@ -1954,7 +1956,7 @@ fn forward_readonly_rodata_slots(
     let mut any_cand = false;
 
     for (s_idx, slot) in func.slots.iter().enumerate() {
-        if slot.size == 0 || escapes[s_idx] != EscapeKind::NoEscape {
+        if slot.size == 0 || slot.scalable || escapes[s_idx] != EscapeKind::NoEscape {
             dq[s_idx] = true;
         }
     }
@@ -4301,8 +4303,7 @@ fn promote_small_dyn_array_loads(
     for (s, &is_dq) in base_dq.iter().enumerate().take(num_slots) {
         if is_dq
             && escapes.get(s).copied() == Some(EscapeKind::NoEscape)
-            && func.slots[s].size > 0
-            && func.slots[s].size <= 64
+            && !func.slots[s].scalable && func.slots[s].size > 0 && func.slots[s].size <= 64
         {
             cand_slots.push(s);
         }
@@ -5243,7 +5244,7 @@ fn split_const_prefix_before_dyn_tail(
     for (s, &is_dq) in base_dq.iter().enumerate().take(num_slots) {
         if is_dq
             && escapes.get(s).copied() == Some(EscapeKind::NoEscape)
-            && (17..=64).contains(&func.slots[s].size)
+            && !func.slots[s].scalable && (17..=64).contains(&func.slots[s].size)
         {
             cand_slots.push(s);
         }
@@ -5702,19 +5703,9 @@ fn split_const_prefix_before_dyn_tail(
 
         // Split `s` into `prefix_slot` (`[0..split_off)`) and `tail_slot` (`[split_off..slot_size)`).
         let orig = func.slots[s].clone();
-        let prefix_slot = func.create_slot(wz_ir::StackSlot {
-            size: split_off,
-            align: orig.align,
-            addr_taken: false,
-            name: None,
-        });
+        let prefix_slot = func.create_slot(wz_ir::StackSlot::new(split_off, orig.align));
         let tail_align = orig.align.min(1u32 << split_off.trailing_zeros().min(4)).max(1);
-        let tail_slot = func.create_slot(wz_ir::StackSlot {
-            size: slot_size - split_off,
-            align: tail_align,
-            addr_taken: false,
-            name: None,
-        });
+        let tail_slot = func.create_slot(wz_ir::StackSlot::new(slot_size - split_off, tail_align));
 
         // Rewrite all constant-offset accesses on `s`.
         for &(acc_iid, off, _, _, _) in caccs {
@@ -6126,12 +6117,7 @@ fn run_sroa(
                 .name
                 .as_ref()
                 .map(|base| format!("{base}.sroa.{}", p.off));
-            let new_slot = func.create_slot(StackSlot {
-                size: p.size,
-                align,
-                addr_taken: false,
-                name,
-            });
+            let new_slot = func.create_slot(StackSlot { size: p.size, align, addr_taken: false, name, scalable: false });
             new_slot_ids.push(new_slot);
         }
 

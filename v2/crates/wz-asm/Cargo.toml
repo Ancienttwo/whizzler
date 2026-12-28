@@ -1,0 +1,16 @@
+[package]
+name = "wz-asm"
+description = "Shared pure-Rust GAS assembly frontend for Whizzler v2: lexer, expression evaluator, macros, directives, DWARF CFI, Windows SEH, and target-agnostic global_asm driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+wz-obj.workspace = true
+wz-target.workspace = true
+
+[dev-dependencies]
+object.workspace = true

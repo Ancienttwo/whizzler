@@ -9,6 +9,7 @@ homepage.workspace = true
 
 [dependencies]
 rustc-hash.workspace = true
+wz-asm = { path = "../wz-asm" }
 wz-ir.workspace = true
 wz-obj.workspace = true
 wz-patcher.workspace = true

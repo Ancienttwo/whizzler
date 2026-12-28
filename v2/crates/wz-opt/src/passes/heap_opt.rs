@@ -171,7 +171,7 @@ impl HeapOptSummary {
                 continue;
             }
             let has_cold_slot_shape = func.slots.iter().any(|s| {
-                s.size >= 8 && s.size <= 96 && s.size.is_multiple_of(8) && s.align >= 8
+                !s.scalable && s.size >= 8 && s.size <= 96 && s.size.is_multiple_of(8) && s.align >= 8
             });
             if !has_cold_slot_shape {
                 continue;
@@ -628,7 +628,7 @@ impl FunctionPass for ColdSlotPromotePass {
         let Some(module) = module else {
             return Ok(PreservedAnalyses::ALL);
         };
-        let has_cold_slot_shape = func.slots.iter().any(|s| s.size >= 2 && s.size <= 96);
+        let has_cold_slot_shape = func.slots.iter().any(|s| !s.scalable && s.size >= 2 && s.size <= 96);
         if !has_cold_slot_shape {
             return Ok(PreservedAnalyses::ALL);
         }
@@ -911,7 +911,7 @@ fn scalarize_dead_vec_slots(
     let num_slots = func.slots.len();
     for si in 0..num_slots {
         let slot = SlotId::from_usize(si);
-        if func.slots[si].size != 24 || func.slots[si].align < 8 {
+        if func.slots[si].scalable || func.slots[si].size != 24 || func.slots[si].align < 8 {
             continue;
         }
         if try_scalarize_vec_slot(func, module, summary, slot) {
@@ -2107,7 +2107,7 @@ fn hoist_loop_vecdeque_scratch(
 
         for si in 0..func.slots.len() {
             let slot = SlotId::from_usize(si);
-            if func.slots[si].size != 32 || func.slots[si].align < 8 {
+            if func.slots[si].scalable || func.slots[si].size != 32 || func.slots[si].align < 8 {
                 continue;
             }
             if try_hoist_vecdeque_slot_in_loop(
@@ -2640,7 +2640,7 @@ fn try_hoist_vecdeque_slot_in_loop(
                         return false;
                     }
                 }
-                Opcode::InlineAsm
+                Opcode::InlineAsm | Opcode::InlineAsmBr
                     if func
                         .aux_asm
                         .get(inst.aux as usize)
@@ -3286,24 +3286,9 @@ fn try_cache_single_alloc_in_loop(
 
     // 4. All checks passed! Allocate 3 fresh 8-byte cache slots in `func`:
     //    `c_ptr` (ptr = null), `c_size` (i64 = 0), `c_align` (i64 = 0).
-    let c_ptr_slot = func.create_slot(StackSlot {
-        size: 8,
-        align: 8,
-        addr_taken: false,
-        name: None,
-    });
-    let c_sz_slot = func.create_slot(StackSlot {
-        size: 8,
-        align: 8,
-        addr_taken: false,
-        name: None,
-    });
-    let c_al_slot = func.create_slot(StackSlot {
-        size: 8,
-        align: 8,
-        addr_taken: false,
-        name: None,
-    });
+    let c_ptr_slot = func.create_slot(StackSlot::new(8, 8));
+    let c_sz_slot = func.create_slot(StackSlot::new(8, 8));
+    let c_al_slot = func.create_slot(StackSlot::new(8, 8));
 
     //    (a) Initialize cache to `(null, 0, 0)` at the top of `bb0` (or `preheader` when no
     //        shared unwind pads exist) so every reachable LandingPad sees an initialized slot.
@@ -3452,7 +3437,7 @@ fn collect_unwind_sites_in_loop(
                         return None;
                     }
                 }
-                Opcode::InlineAsm
+                Opcode::InlineAsm | Opcode::InlineAsmBr
                     if func
                         .aux_asm
                         .get(inst.aux as usize)
@@ -3858,7 +3843,7 @@ fn promote_cold_call_slots(
     // 8-byte-aligned slot AND at least 4 non-cold `Load`/`Store` instructions in the function.
     let is_eligible_slot = |s_idx: usize| -> bool {
         func.slots.get(s_idx).is_some_and(|sl| {
-            sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8
+            !sl.scalable && sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8
         })
     };
     let mut has_live_eligible_addr = false;
@@ -3894,7 +3879,7 @@ fn promote_cold_call_slots(
 
     let mut eligible = vec![false; initial_slots];
     for (s_idx, sl) in func.slots.iter().enumerate() {
-        if sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8 {
+        if !sl.scalable && sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8 {
             eligible[s_idx] = true;
         }
     }
@@ -4335,14 +4320,7 @@ fn try_promote_cold_call_slot(
 
     // 3. Allocate `num_fields` 8-byte non-escaping shadow scalar slots and zero-init at `bb0`.
     let shadow: Vec<SlotId> = (0..num_fields)
-        .map(|_| {
-            func.create_slot(StackSlot {
-                size: 8,
-                align: 8,
-                addr_taken: false,
-                name: None,
-            })
-        })
+        .map(|_| func.create_slot(StackSlot::new(8, 8)))
         .collect();
 
     let bb0_first = func.blocks[0].first_inst;
@@ -4829,7 +4807,7 @@ fn is_dealloc_only_vec_drop_glue(module: &Module, callee_id: FuncId) -> bool {
             | Opcode::Memmove
             | Opcode::Memset
             | Opcode::IndirectCall
-            | Opcode::InlineAsm
+            | Opcode::InlineAsm | Opcode::InlineAsmBr
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw
@@ -4988,7 +4966,7 @@ fn try_narrow_loop_i64_alloc(
             if matches!(
                 op,
                 Opcode::Switch
-                    | Opcode::InlineAsm
+                    | Opcode::InlineAsm | Opcode::InlineAsmBr
                     | Opcode::IndirectCall
                     | Opcode::TailCall
                     | Opcode::VecShuffle
@@ -6529,7 +6507,7 @@ fn is_buffer_only_drop_glue_inner(module: &Module, callee_id: FuncId, allow_nest
         let inst = callee.insts[iid.index()];
         let ops = callee.inst_raw_operands(&inst);
         match inst.op {
-            Opcode::InlineAsm
+            Opcode::InlineAsm | Opcode::InlineAsmBr
             | Opcode::IndirectCall
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
@@ -6666,7 +6644,7 @@ fn is_raw_vec_grow_one(module: &Module, callee_id: FuncId) -> bool {
     for &iid in &live {
         let inst = callee.insts[iid.index()];
         match inst.op {
-            Opcode::InlineAsm
+            Opcode::InlineAsm | Opcode::InlineAsmBr
             | Opcode::IndirectCall
             | Opcode::AtomicLoad
             | Opcode::AtomicStore

@@ -242,7 +242,7 @@ pub fn ir_succs_into(
     }
     let inst = &f.insts[last.index()];
     match inst.op {
-        Opcode::Jump | Opcode::Branch | Opcode::Switch => {
+        Opcode::Jump | Opcode::Branch | Opcode::Switch | Opcode::InlineAsmBr => {
             f.for_each_terminator_succ(inst, |t| {
                 if !out.contains(&t) {
                     out.push(t);
@@ -472,7 +472,9 @@ pub fn build_with_opt_and_scratch(
         if !scratch.reach[b] {
             continue;
         }
-        let multi = scratch.succs[b].len() > 1;
+        let is_asm_br = f.blocks[b].last_inst.is_valid()
+            && f.insts[f.blocks[b].last_inst.index()].op == Opcode::InlineAsmBr;
+        let multi = scratch.succs[b].len() > 1 || is_asm_br;
         for si in 0..scratch.succs[b].len() {
             let t = scratch.succs[b][si];
             let tgt = if multi && out.ir_preds[t.index()].len() > 1 {

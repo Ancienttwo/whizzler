@@ -15,9 +15,11 @@ pub mod bitmask;
 mod encode;
 pub mod imm;
 pub mod inst;
+pub mod isa_tables;
 pub mod peephole_extra;
 pub mod regs;
 pub mod reloc;
+pub mod sve;
 
 pub use asm::{AsmError, AsmOutput, Assembler, Label, POOL_HARD_DISTANCE, POOL_SOFT_DISTANCE, PoolDst, SymAccess};
 pub use bitmask::{BitmaskImm, decode_bitmask, encode_bitmask};

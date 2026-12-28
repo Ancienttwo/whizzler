@@ -14,7 +14,7 @@ use crate::abi::RetLoc;
 use crate::enc::regs::{Cc, Gpr, GprSize, Scale, VecWidth};
 use crate::regs::{call_clobbers, preg_gpr};
 use crate::vcode::{
-    AluOp, Bmi1Op, Bmi2Op, ItaniumLpDesc, MKind, ScalarCvtKind, ScalarFpOp, TlsModel, UnaryOp,
+    AluOp, Bmi1Op, Bmi2Op, ItaniumLpDesc, MKind, ScalarCvtKind, ScalarFpOp, UnaryOp,
     VAddr, def_any, def_fixed, def_tied, early_clobber_any, use_any, use_fixed,
 };
 
@@ -394,42 +394,18 @@ fn lower_const_zero(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
 fn zero_one_vreg(ctx: &mut LowerCtx<'_>, v: VReg) {
     match ctx.vcode.classes[v.index()] {
         RegClass::Gpr64 => ctx.materialize_const_into(v, GprSize::B32, 0),
-        RegClass::Vec128 => {
-            ctx.vcode.push_inst(
-                MKind::VecConst {
-                    width: VecWidth::V128,
-                    bytes: Box::new([0u8; 64]),
-                },
-                &[def_any(v)],
-            );
-        }
-        RegClass::Vec256 => {
-            ctx.vcode.push_inst(
-                MKind::VecConst {
-                    width: VecWidth::V256,
-                    bytes: Box::new([0u8; 64]),
-                },
-                &[def_any(v)],
-            );
-        }
-        RegClass::Vec512 => {
-            ctx.vcode.push_inst(
-                MKind::VecConst {
-                    width: VecWidth::V512,
-                    bytes: Box::new([0u8; 64]),
-                },
-                &[def_any(v)],
-            );
+        RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512 => {
+            let width = match ctx.vcode.classes[v.index()] {
+                RegClass::Vec128 => VecWidth::V128,
+                RegClass::Vec256 => VecWidth::V256,
+                _ => VecWidth::V512,
+            };
+            ctx.vcode.push_inst(MKind::VecConst { width, bytes: Box::new([0u8; 64]) }, &[def_any(v)]);
         }
         RegClass::Predicate => {
-            ctx.vcode.push_inst(
-                MKind::MovImm {
-                    size: GprSize::B32,
-                    imm: 0,
-                },
-                &[def_any(v)],
-            );
+            ctx.vcode.push_inst(MKind::MovImm { size: GprSize::B32, imm: 0 }, &[def_any(v)]);
         }
+        RegClass::ScalableVec => unreachable!("scalable vector register unsupported on x86-64"),
     }
 }
 
@@ -3275,8 +3251,13 @@ fn emit_select_single(
         return Ok(());
     }
 
-    if let Some((w, _, _)) = ty.vec_info() {
-        let vw = super::simd::ir_vec_width(w, ctx.features)?;
+    if let Some(vw) = if ty == TypeId::F128 {
+        Some(VecWidth::V128)
+    } else if let Some((w, _, _)) = ty.vec_info() {
+        Some(super::simd::ir_vec_width(w, ctx.features)?)
+    } else {
+        None
+    } {
         let cond = ctx.val_reg(cond_v)?;
         let bit = emit_alu_ri(ctx, AluOp::And, GprSize::B64, cond, 1);
         let mask_gpr = ctx.vcode.new_vreg(RegClass::Gpr64);
@@ -3787,9 +3768,9 @@ fn lower_bitcast(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError>
         return Ok(());
     }
     let kind = match (src_ty, dst_ty) {
-        (TypeId::I32, TypeId::F32) => ScalarCvtKind::GprToXmm32,
+        (TypeId::I16 | TypeId::I32, TypeId::F16 | TypeId::F32) => ScalarCvtKind::GprToXmm32,
         (TypeId::I64 | TypeId::PTR, TypeId::F64) => ScalarCvtKind::GprToXmm64,
-        (TypeId::F32, TypeId::I32) => ScalarCvtKind::XmmToGpr32,
+        (TypeId::F16 | TypeId::F32, TypeId::I16 | TypeId::I32) => ScalarCvtKind::XmmToGpr32,
         (TypeId::F64, TypeId::I64 | TypeId::PTR) => ScalarCvtKind::XmmToGpr64,
         _ => {
             return Err(CodegenError::unsupported(&format!(
@@ -4829,66 +4810,7 @@ fn lower_addr_of_global(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codege
         if let Some(dobj) = ctx.mi.module.data_objects.get(did.index())
             && dobj.section == DataSection::Tls
         {
-            let (sym, is_ext) = ctx.mi.data_sym(did)?;
-            let dst = ctx.val_reg(inst.result)?;
-            match ctx.mi.module.target.object_format() {
-                ObjectFormat::Elf => {
-                    if !ctx.mi.pic && !is_ext {
-                        ctx.vcode.push_inst(
-                            MKind::TlsAddr {
-                                sym,
-                                model: TlsModel::ElfLe,
-                            },
-                            &[def_any(dst)],
-                        );
-                    } else {
-                        ctx.flush_carry_before_clobber();
-                        ctx.vcode.push_inst(
-                            MKind::TlsAddr {
-                                sym,
-                                model: TlsModel::ElfIe,
-                            },
-                            &[def_any(dst)],
-                        );
-                    }
-                    return Ok(());
-                }
-                ObjectFormat::MachO => {
-                    ctx.flush_carry_before_clobber();
-                    ctx.has_calls = true;
-                    if ctx.vcode.uses_wide_avx {
-                        ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
-                    }
-                    let clobbers = call_clobbers(CallingConv::SysV64, ctx.features);
-                    ctx.vcode.push_inst(
-                        MKind::TlsAddr {
-                            sym,
-                            model: TlsModel::MachoTlv,
-                        },
-                        &[
-                            def_fixed(dst, preg_gpr(Gpr::Rax)),
-                            Operand::CallClobberSet(clobbers),
-                        ],
-                    );
-                    return Ok(());
-                }
-                ObjectFormat::Coff => {
-                    let tls_index = ctx.mi.tls_index_sym();
-                    ctx.vcode.push_inst(
-                        MKind::TlsAddr {
-                            sym,
-                            model: TlsModel::CoffWin64 { tls_index },
-                        },
-                        &[def_any(dst)],
-                    );
-                    return Ok(());
-                }
-                ObjectFormat::Wasm => {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: unsupported Wasm object format for TLS".to_owned(),
-                    ));
-                }
-            }
+            return super::variadic::lower_tls_global(ctx, did, inst);
         }
     }
     let (sym, reloc) = ctx.global_sym_and_reloc(raw_id, is_func)?;

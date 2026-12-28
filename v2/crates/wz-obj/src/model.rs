@@ -733,6 +733,8 @@ pub enum RelocKind {
     CoffArm64PageBaseRel21,
     CoffArm64PageOffset12A,
     CoffArm64PageOffset12L,
+    CoffArm64SecRelHigh12A,
+    CoffArm64SecRelLow12A,
 }
 
 impl RelocKind {
@@ -790,7 +792,9 @@ impl RelocKind {
             | Self::CoffArm64Branch26
             | Self::CoffArm64PageBaseRel21
             | Self::CoffArm64PageOffset12A
-            | Self::CoffArm64PageOffset12L => 4,
+            | Self::CoffArm64PageOffset12L
+            | Self::CoffArm64SecRelHigh12A
+            | Self::CoffArm64SecRelLow12A => 4,
         }
     }
 
@@ -823,6 +827,8 @@ impl RelocKind {
                 | Self::CoffArm64PageBaseRel21
                 | Self::CoffArm64PageOffset12A
                 | Self::CoffArm64PageOffset12L
+                | Self::CoffArm64SecRelHigh12A
+                | Self::CoffArm64SecRelLow12A
         )
     }
 
@@ -953,6 +959,8 @@ impl RelocKind {
                     | Self::CoffArm64PageBaseRel21
                     | Self::CoffArm64PageOffset12A
                     | Self::CoffArm64PageOffset12L
+                    | Self::CoffArm64SecRelHigh12A
+                    | Self::CoffArm64SecRelLow12A
             ),
             (ObjectFormat::Wasm, _) | (_, Arch::Wasm32) => false,
         }
@@ -986,6 +994,14 @@ pub enum CfiOp {
     Register { reg: u16, target_reg: u16 },
     /// Toggle AArch64 pointer authentication state (`DW_CFA_AARCH64_negate_ra_state`).
     NegateRaState,
+    /// Define CFA via arbitrary DWARF location expression (`DW_CFA_def_cfa_expression`, e.g. SVE `VG`).
+    DefCfaExpression(Vec<u8>),
+    /// Register saved at address computed by DWARF expression (`DW_CFA_expression`, e.g. SVE `z`/`p`).
+    Expression { reg: u16, expr: Vec<u8> },
+    /// Register value computed by DWARF expression (`DW_CFA_val_expression`).
+    ValExpression { reg: u16, expr: Vec<u8> },
+    /// Raw CFI bytecode emitted by `.cfi_escape`.
+    Escape(Vec<u8>),
 }
 
 /// Call-site entry within an Itanium C++/Rust exception table (`.gcc_except_table`).

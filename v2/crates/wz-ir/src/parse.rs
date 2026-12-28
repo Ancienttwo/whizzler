@@ -21,7 +21,11 @@ use crate::inst::{
 use crate::module::{
     DataObject, DataReloc, DataRelocKind, DataSection, ExternFunc, FuncAlias, FuncEntry, Module,
 };
+use crate::sve::SveData;
 use crate::types::{LaneType, TypeId, VecWidth};
+
+#[path = "parse_ext.rs"]
+mod parse_ext;
 
 /// Structured syntax or semantic-resolution error returned by [`parse_module`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,6 +88,7 @@ struct ParsedExtern {
     sig: Signature,
     linkage: Linkage,
     visibility: Visibility,
+    import_module: Option<String>,
 }
 
 struct ParsedAlias {
@@ -200,6 +205,7 @@ enum ParsedAsmOp {
     },
     Sym(ParsedGlobalRef),
     Const(i128),
+    Label(u16),
 }
 
 enum ParsedInstBody {
@@ -309,6 +315,18 @@ enum ParsedInstBody {
         operands: Vec<ParsedAsmOp>,
         clobbers: Vec<String>,
         options: AsmOptions,
+    },
+    InlineAsmBr {
+        template: String,
+        operands: Vec<ParsedAsmOp>,
+        clobbers: Vec<String>,
+        options: AsmOptions,
+        fallthrough: Option<String>,
+        labels: Vec<String>,
+    },
+    SveOp {
+        data: SveData,
+        vals: Vec<String>,
     },
 }
 
@@ -643,7 +661,8 @@ impl Parser {
                 self.expect(&TokKind::RAngle)?;
                 Ok(TypeId::vec(width, lane))
             }
-            _ => Err(self.err_at(t.line, t.col, format!("unknown type '{name}'"))),
+            _ => parse_ext::parse_scalable_type(&name)
+                .ok_or_else(|| self.err_at(t.line, t.col, format!("unknown type '{name}'"))),
         }
     }
 
@@ -743,108 +762,7 @@ impl Parser {
     }
 
     fn parse_features(&mut self, arch: Arch) -> Result<CpuFeatures, ParseError> {
-        self.expect(&TokKind::LBracket)?;
-        let mut names = Vec::new();
-        if *self.peek_kind() != TokKind::RBracket {
-            loop {
-                let tok = self.cur().clone();
-                let ident = self.expect_ident()?;
-                names.push((ident, tok.line, tok.col));
-                if *self.peek_kind() == TokKind::Comma {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-        }
-        self.expect(&TokKind::RBracket)?;
-        match arch {
-            Arch::AArch64 => {
-                let mut f = Arm64Features::default();
-                for (name, line, col) in names {
-                    match name.as_str() {
-                        "neon" => f.neon = true,
-                        "dotprod" => f.dotprod = true,
-                        "lse" => f.lse = true,
-                        "fp16" => f.fp16 = true,
-                        "crc" => f.crc = true,
-                        "sha2" => f.sha2 = true,
-                        "rcpc" => f.rcpc = true,
-                        _ => {
-                            return Err(self.err_at(
-                                line,
-                                col,
-                                format!("unknown AArch64 feature '{name}'"),
-                            ));
-                        }
-                    }
-                }
-                Ok(CpuFeatures::AArch64(f))
-            }
-            Arch::X86_64 => {
-                let mut f = X86_64Features::default();
-                for (name, line, col) in names {
-                    match name.as_str() {
-                        "sse3" => f.sse3 = true,
-                        "ssse3" => f.ssse3 = true,
-                        "sse41" | "sse4.1" => f.sse41 = true,
-                        "sse42" | "sse4.2" => f.sse42 = true,
-                        "popcnt" => f.popcnt = true,
-                        "bmi1" => f.bmi1 = true,
-                        "bmi2" => f.bmi2 = true,
-                        "lzcnt" => f.lzcnt = true,
-                        "f16c" => f.f16c = true,
-                        "avx" => f.avx = true,
-                        "avx2" => f.avx2 = true,
-                        "fma" => f.fma = true,
-                        "avx512f" => f.avx512f = true,
-                        "avx512bw" => f.avx512bw = true,
-                        "avx512dq" => f.avx512dq = true,
-                        "avx512vl" => f.avx512vl = true,
-                        "avx512vbmi" => f.avx512vbmi = true,
-                        "avx512vpopcntdq" => f.avx512vpopcntdq = true,
-                        "avx_vnni" | "avxvnni" => f.avx_vnni = true,
-                        "avx512_vnni" | "avx512vnni" => f.avx512_vnni = true,
-                        "avx512_bf16" | "avx512bf16" => f.avx512_bf16 = true,
-                        "avx512_vbmi2" | "avx512vbmi2" => f.avx512_vbmi2 = true,
-                        "xsave_xgetbv" | "xsave" | "xgetbv" => f.xsave_xgetbv = true,
-                        _ => {
-                            return Err(self.err_at(
-                                line,
-                                col,
-                                format!("unknown x86_64 feature '{name}'"),
-                            ));
-                        }
-                    }
-                }
-                Ok(CpuFeatures::X86_64(f))
-            }
-            Arch::Wasm32 => {
-                let mut f = WasmFeatures::default();
-                for (name, line, col) in names {
-                    match name.as_str() {
-                        "simd128" => f.simd128 = true,
-                        "bulk_memory" | "bulk-memory" => f.bulk_memory = true,
-                        "sign_ext" | "sign-ext" => f.sign_ext = true,
-                        "nontrapping_fptoint" | "nontrapping-fptoint" => {
-                            f.nontrapping_fptoint = true
-                        }
-                        "mutable_globals" | "mutable-globals" => f.mutable_globals = true,
-                        "multivalue" => f.multivalue = true,
-                        "reference_types" | "reference-types" => f.reference_types = true,
-                        "tail_call" | "tail-call" => f.tail_call = true,
-                        _ => {
-                            return Err(self.err_at(
-                                line,
-                                col,
-                                format!("unknown wasm32 feature '{name}'"),
-                            ));
-                        }
-                    }
-                }
-                Ok(CpuFeatures::Wasm32(f))
-            }
-        }
+        self.parse_features_ext(arch)
     }
 
     fn parse_global_ref(&mut self) -> Result<ParsedGlobalRef, ParseError> {
@@ -1142,83 +1060,7 @@ impl Parser {
     }
 
     fn parse_extern(&mut self) -> Result<ParsedExtern, ParseError> {
-        let name = self.expect_sym()?;
-        self.expect(&TokKind::LParen)?;
-        let mut params = Vec::new();
-        let mut param_attrs = Vec::new();
-        let mut variadic = false;
-        if *self.peek_kind() != TokKind::RParen {
-            loop {
-                if *self.peek_kind() == TokKind::Dots {
-                    self.bump();
-                    variadic = true;
-                    break;
-                }
-                params.push(self.parse_type()?);
-                param_attrs.push(self.parse_param_attrs()?);
-                if *self.peek_kind() == TokKind::Comma {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-        }
-        self.expect(&TokKind::RParen)?;
-        let (returns, ret_attrs) = self.parse_returns()?;
-        let mut cc = CallingConv::C;
-        let mut linkage = Linkage::External;
-        let mut visibility = Visibility::Default;
-
-        if *self.peek_kind() == TokKind::LBracket {
-            self.bump();
-            while *self.peek_kind() != TokKind::RBracket {
-                let kt = self.cur().clone();
-                let key = self.expect_ident()?;
-                self.expect(&TokKind::Eq)?;
-                match key.as_str() {
-                    "cc" => {
-                        let v = self.expect_ident()?;
-                        cc = parse_cc(&v).ok_or_else(|| {
-                            self.err_at(kt.line, kt.col, format!("unknown calling conv '{v}'"))
-                        })?;
-                    }
-                    "linkage" => {
-                        let v = self.expect_ident()?;
-                        linkage = Linkage::parse(&v).ok_or_else(|| {
-                            self.err_at(kt.line, kt.col, format!("unknown linkage '{v}'"))
-                        })?;
-                    }
-                    "vis" => {
-                        let v = self.expect_ident()?;
-                        visibility = Visibility::parse(&v).ok_or_else(|| {
-                            self.err_at(kt.line, kt.col, format!("unknown visibility '{v}'"))
-                        })?;
-                    }
-                    _ => {
-                        return Err(self.err_at(
-                            kt.line,
-                            kt.col,
-                            format!("unknown extern attribute '{key}'"),
-                        ));
-                    }
-                }
-            }
-            self.expect(&TokKind::RBracket)?;
-        }
-
-        Ok(ParsedExtern {
-            name,
-            sig: Signature {
-                params,
-                returns,
-                calling_conv: cc,
-                variadic,
-                param_attrs: canonical_param_attrs(param_attrs),
-                ret_attrs,
-            },
-            linkage,
-            visibility,
-        })
+        self.parse_extern_ext()
     }
 
     fn parse_alias(&mut self, line: usize, col: usize) -> Result<ParsedAlias, ParseError> {
@@ -1504,44 +1346,7 @@ impl Parser {
     }
 
     fn parse_slot(&mut self) -> Result<ParsedSlot, ParseError> {
-        let local_name = self.expect_local()?;
-        self.expect(&TokKind::Colon)?;
-        self.expect_kw("size")?;
-        let size = self.expect_u32()?;
-        self.expect(&TokKind::Comma)?;
-        self.expect_kw("align")?;
-        let align = self.expect_u32()?;
-        let mut addr_taken = false;
-        let mut name = None;
-        if *self.peek_kind() == TokKind::LBracket {
-            self.bump();
-            while *self.peek_kind() != TokKind::RBracket {
-                let kt = self.cur().clone();
-                let key = self.expect_ident()?;
-                self.expect(&TokKind::Eq)?;
-                match key.as_str() {
-                    "addr_taken" => addr_taken = self.expect_bool()?,
-                    "name" => name = Some(self.expect_str()?),
-                    _ => {
-                        return Err(self.err_at(
-                            kt.line,
-                            kt.col,
-                            format!("unknown slot attribute '{key}'"),
-                        ));
-                    }
-                }
-            }
-            self.expect(&TokKind::RBracket)?;
-        }
-        Ok(ParsedSlot {
-            local_name,
-            slot: StackSlot {
-                size,
-                align,
-                addr_taken,
-                name,
-            },
-        })
+        self.parse_slot_ext()
     }
 
     fn parse_region(&mut self, line: usize, col: usize) -> Result<ParsedRegion, ParseError> {
@@ -2876,14 +2681,16 @@ impl Parser {
                 }
             }
 
-            "inline_asm" => self.parse_inline_asm()?,
-
             _ => {
-                return Err(self.err_at(
-                    op_tok.line,
-                    op_tok.col,
-                    format!("unknown instruction opcode '{op_raw}'"),
-                ));
+                if let Some(v3) = self.parse_v3_inst(&op_tok, head, &parts)? {
+                    v3
+                } else {
+                    return Err(self.err_at(
+                        op_tok.line,
+                        op_tok.col,
+                        format!("unknown instruction opcode '{op_raw}'"),
+                    ));
+                }
             }
         };
 
@@ -2944,158 +2751,6 @@ impl Parser {
                 format!("expected float literal, found {:?}", tok.kind),
             )),
         }
-    }
-
-    fn parse_inline_asm(&mut self) -> Result<ParsedInstBody, ParseError> {
-        let template = self.expect_str()?;
-        let mut operands = Vec::new();
-        let mut clobbers = Vec::new();
-        let mut options = AsmOptions::default();
-
-        if *self.peek_kind() == TokKind::LBracket {
-            self.bump();
-            while *self.peek_kind() != TokKind::RBracket {
-                let kt = self.cur().clone();
-                let sec = self.expect_ident()?;
-                match sec.as_str() {
-                    "operands" => {
-                        self.expect(&TokKind::LParen)?;
-                        if *self.peek_kind() != TokKind::RParen {
-                            loop {
-                                let ot = self.cur().clone();
-                                let ok = self.expect_ident()?;
-                                self.expect(&TokKind::LParen)?;
-                                let op = match ok.as_str() {
-                                    "in" => {
-                                        let constraint = self.expect_str()?;
-                                        self.expect(&TokKind::Comma)?;
-                                        let value = self.expect_local()?;
-                                        ParsedAsmOp::In { constraint, value }
-                                    }
-                                    "out" => {
-                                        let constraint = self.expect_str()?;
-                                        self.expect(&TokKind::Comma)?;
-                                        let ty = self.parse_type()?;
-                                        ParsedAsmOp::Out { constraint, ty }
-                                    }
-                                    "inout" => {
-                                        let constraint = self.expect_str()?;
-                                        self.expect(&TokKind::Comma)?;
-                                        let in_value = self.expect_local()?;
-                                        self.expect(&TokKind::Comma)?;
-                                        let out_ty = self.parse_type()?;
-                                        ParsedAsmOp::InOut {
-                                            constraint,
-                                            in_value,
-                                            out_ty,
-                                        }
-                                    }
-                                    "lateout" => {
-                                        let constraint = self.expect_str()?;
-                                        self.expect(&TokKind::Comma)?;
-                                        let ty = self.parse_type()?;
-                                        ParsedAsmOp::LateOut { constraint, ty }
-                                    }
-                                    "inlateout" => {
-                                        let constraint = self.expect_str()?;
-                                        self.expect(&TokKind::Comma)?;
-                                        let in_value = self.expect_local()?;
-                                        self.expect(&TokKind::Comma)?;
-                                        let out_ty = self.parse_type()?;
-                                        ParsedAsmOp::InLateOut {
-                                            constraint,
-                                            in_value,
-                                            out_ty,
-                                        }
-                                    }
-                                    "sym" => ParsedAsmOp::Sym(self.parse_global_ref()?),
-                                    "const" => ParsedAsmOp::Const(self.expect_i128()?),
-                                    _ => {
-                                        return Err(self.err_at(
-                                            ot.line,
-                                            ot.col,
-                                            format!("unknown inline_asm operand '{ok}'"),
-                                        ));
-                                    }
-                                };
-                                self.expect(&TokKind::RParen)?;
-                                operands.push(op);
-                                if *self.peek_kind() == TokKind::Comma {
-                                    self.bump();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect(&TokKind::RParen)?;
-                    }
-                    "clobbers" => {
-                        self.expect(&TokKind::LParen)?;
-                        if *self.peek_kind() != TokKind::RParen {
-                            loop {
-                                clobbers.push(self.expect_str()?);
-                                if *self.peek_kind() == TokKind::Comma {
-                                    self.bump();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect(&TokKind::RParen)?;
-                    }
-                    "options" => {
-                        self.expect(&TokKind::LParen)?;
-                        if *self.peek_kind() != TokKind::RParen {
-                            loop {
-                                let ot = self.cur().clone();
-                                let o = self.expect_ident()?;
-                                match o.as_str() {
-                                    "pure" => options.pure_asm = true,
-                                    "nomem" => options.nomem = true,
-                                    "readonly" => options.readonly = true,
-                                    "preserves_flags" => options.preserves_flags = true,
-                                    "noreturn" => options.noreturn = true,
-                                    "nostack" => options.nostack = true,
-                                    "att_syntax" => options.att_syntax = true,
-                                    "may_unwind" => options.may_unwind = true,
-                                    _ => {
-                                        return Err(self.err_at(
-                                            ot.line,
-                                            ot.col,
-                                            format!("unknown inline_asm option '{o}'"),
-                                        ));
-                                    }
-                                }
-                                if *self.peek_kind() == TokKind::Comma {
-                                    self.bump();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect(&TokKind::RParen)?;
-                    }
-                    _ => {
-                        return Err(self.err_at(
-                            kt.line,
-                            kt.col,
-                            format!("unknown inline_asm section '{sec}'"),
-                        ));
-                    }
-                }
-                if *self.peek_kind() == TokKind::Comma {
-                    self.bump();
-                }
-            }
-            self.expect(&TokKind::RBracket)?;
-        }
-
-        Ok(ParsedInstBody::InlineAsm {
-            template,
-            operands,
-            clobbers,
-            options,
-        })
     }
 }
 
@@ -3296,6 +2951,7 @@ pub fn parse_module(input: &str) -> Result<Module, ParseError> {
                     sig: pe.sig,
                     linkage: pe.linkage,
                     visibility: pe.visibility,
+                    import_module: pe.import_module,
                 });
                 module.func_index.push(FuncEntry::Extern(ext_idx));
             }
@@ -3496,6 +3152,7 @@ fn resolve_function(
         aux_eh: Vec::new(),
         aux_shuffles: Vec::new(),
         aux_asm: Vec::new(),
+        aux_sve: Vec::new(),
         branch_weights: Vec::new(),
         value_ranges: Vec::new(),
         param_deref: Vec::new(),
@@ -4183,61 +3840,47 @@ fn resolve_function(
                     operands,
                     clobbers,
                     options,
-                } => {
-                    let mut rops = Vec::with_capacity(operands.len());
-                    for op in operands {
-                        rops.push(match op {
-                            ParsedAsmOp::In { constraint, value } => AsmOperandKind::In {
-                                constraint,
-                                value: lookup_val(&value, line, col)?,
-                            },
-                            ParsedAsmOp::Out { constraint, ty } => {
-                                AsmOperandKind::Out { constraint, ty }
-                            }
-                            ParsedAsmOp::InOut {
-                                constraint,
-                                in_value,
-                                out_ty,
-                            } => AsmOperandKind::InOut {
-                                constraint,
-                                in_value: lookup_val(&in_value, line, col)?,
-                                out_ty,
-                            },
-                            ParsedAsmOp::LateOut { constraint, ty } => {
-                                AsmOperandKind::LateOut { constraint, ty }
-                            }
-                            ParsedAsmOp::InLateOut {
-                                constraint,
-                                in_value,
-                                out_ty,
-                            } => AsmOperandKind::InLateOut {
-                                constraint,
-                                in_value: lookup_val(&in_value, line, col)?,
-                                out_ty,
-                            },
-                            ParsedAsmOp::Sym(g) => AsmOperandKind::Sym(lookup_gref(&g, line, col)?),
-                            ParsedAsmOp::Const(c) => AsmOperandKind::Const(c),
-                        });
-                    }
-                    let aux = u16::try_from(func.aux_asm.len()).map_err(|_| ParseError {
-                        line,
-                        col,
-                        message: "inline asm auxiliary table overflow (> u16::MAX)".to_owned(),
-                    })?;
-                    func.aux_asm.push(AsmData {
-                        template,
-                        operands: rops,
-                        clobbers,
-                        options,
-                    });
-                    Inst {
-                        op: Opcode::InlineAsm,
-                        flags: InstFlags::NONE,
-                        result: res_vid,
-                        ops_start: 0,
-                        ops_len: 0,
-                        aux,
-                    }
+                } => parse_ext::resolve_inline_asm(
+                    &mut func,
+                    Opcode::InlineAsm,
+                    res_vid,
+                    template,
+                    operands,
+                    clobbers,
+                    options,
+                    None,
+                    Vec::new(),
+                    line,
+                    col,
+                    &lookup_val,
+                    &lookup_bb,
+                    &lookup_gref,
+                )?,
+                ParsedInstBody::InlineAsmBr {
+                    template,
+                    operands,
+                    clobbers,
+                    options,
+                    fallthrough,
+                    labels,
+                } => parse_ext::resolve_inline_asm(
+                    &mut func,
+                    Opcode::InlineAsmBr,
+                    res_vid,
+                    template,
+                    operands,
+                    clobbers,
+                    options,
+                    Some(fallthrough),
+                    labels,
+                    line,
+                    col,
+                    &lookup_val,
+                    &lookup_bb,
+                    &lookup_gref,
+                )?,
+                ParsedInstBody::SveOp { data, vals } => {
+                    parse_ext::resolve_sve_op(&mut func, res_vid, data, vals, line, col, &lookup_val)?
                 }
             };
 

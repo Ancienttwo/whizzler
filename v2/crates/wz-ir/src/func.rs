@@ -10,6 +10,7 @@ use crate::inst::{
     AsmData, CallData, ConstData, EhAux, Inst, InstFlags, InstLink, Opcode, ShuffleMask, Signature,
     SwitchData, ValueFlags, ValueMeta,
 };
+use crate::sve::SveData;
 use crate::types::TypeId;
 
 /// Symbol linkage for functions and static data objects.
@@ -239,7 +240,7 @@ impl Default for Block {
 /// Stack allocation slot descriptor scaling cleanly past 8,192+ slots per function.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct StackSlot {
-    /// Byte size of the slot (`0` permitted for zero-sized slots).
+    /// Byte size of the slot (`0` permitted for zero-sized slots; minimum base bytes when `scalable`).
     pub size: u32,
     /// Non-zero power-of-two byte alignment.
     pub align: u32,
@@ -247,16 +248,19 @@ pub struct StackSlot {
     pub addr_taken: bool,
     /// Optional human-readable slot name for diagnostics and textual IR.
     pub name: Option<String>,
+    /// True if this slot's runtime byte size scales with target `vscale` (AArch64 SVE).
+    pub scalable: bool,
 }
 
 impl StackSlot {
-    /// Constructs a stack slot with the given byte size and power-of-two alignment.
+    /// Constructs a fixed-size stack slot with the given byte size and power-of-two alignment.
     pub fn new(size: u32, align: u32) -> Self {
         Self {
             size,
             align,
             addr_taken: false,
             name: None,
+            scalable: false,
         }
     }
 }
@@ -357,6 +361,8 @@ pub struct Function {
     pub aux_shuffles: Vec<ShuffleMask>,
     /// Side pool for inline assembly templates, operands, clobbers, and options.
     pub aux_asm: Vec<AsmData>,
+    /// Side pool for AArch64 SVE operation descriptors ([`Opcode::SveOp`]).
+    pub aux_sve: Vec<SveData>,
     /// Optional conditional branch weights `(block, true_weight, false_weight)` (`06-wz-opt.md` §3.9).
     pub branch_weights: Vec<(BlockId, u32, u32)>,
     /// Optional known unsigned integer value ranges `(value, ValueRange)` (`06-wz-opt.md` §3.2 / §5.6B).
@@ -421,6 +427,7 @@ impl Function {
             aux_eh: Vec::new(),
             aux_shuffles: Vec::new(),
             aux_asm: Vec::new(),
+            aux_sve: Vec::new(),
             branch_weights: Vec::new(),
             value_ranges: Vec::new(),
             param_deref: Vec::new(),
@@ -585,50 +592,52 @@ impl Function {
         self.inst_links[id.index()] = InstLink::default();
     }
 
-    /// Prunes unreferenced entries from `aux_calls`, `aux_eh`, and `aux_asm` (such as
+    /// Prunes unreferenced entries from `aux_calls`, `aux_eh`, `aux_asm`, and `aux_sve` (such as
     /// calls eliminated by inlining or dead-code removal), scrubs dead unlinked slots so
     /// `wz-ir` codec validation remains valid, and rewrites live `inst.aux` indices in place.
     pub fn compact_aux_tables(&mut self) {
         let n_calls = self.aux_calls.len();
         let n_eh = self.aux_eh.len();
         let n_asm = self.aux_asm.len();
-        if n_calls == 0 && n_eh == 0 && n_asm == 0 {
+        let n_sve = self.aux_sve.len();
+        if n_calls == 0 && n_eh == 0 && n_asm == 0 && n_sve == 0 {
             return;
         }
         let mut call_used = vec![false; n_calls];
         let mut eh_used = vec![false; n_eh];
         let mut asm_used = vec![false; n_asm];
-        let mut live_calls = 0usize;
-        let mut live_eh = 0usize;
-        let mut live_asm = 0usize;
+        let mut sve_used = vec![false; n_sve];
+        let (mut live_calls, mut live_eh, mut live_asm, mut live_sve) = (0, 0, 0, 0);
 
         for bi in 0..self.blocks.len() {
             for iid in self.block_insts(BlockId::from_usize(bi)) {
                 let inst = self.insts[iid.index()];
                 let aux = inst.aux as usize;
                 match inst.op {
-                    Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke => {
-                        if aux < n_calls && !call_used[aux] {
-                            call_used[aux] = true;
-                            live_calls += 1;
-                        }
+                    Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke
+                        if aux < n_calls && !call_used[aux] =>
+                    {
+                        call_used[aux] = true;
+                        live_calls += 1;
                     }
-                    Opcode::LandingPad | Opcode::CatchSwitch => {
-                        if aux < n_eh && !eh_used[aux] {
-                            eh_used[aux] = true;
-                            live_eh += 1;
-                        }
+                    Opcode::LandingPad | Opcode::CatchSwitch if aux < n_eh && !eh_used[aux] => {
+                        eh_used[aux] = true;
+                        live_eh += 1;
                     }
-                    Opcode::InlineAsm if aux < n_asm && !asm_used[aux] => {
+                    Opcode::InlineAsm | Opcode::InlineAsmBr if aux < n_asm && !asm_used[aux] => {
                         asm_used[aux] = true;
                         live_asm += 1;
+                    }
+                    Opcode::SveOp if aux < n_sve && !sve_used[aux] => {
+                        sve_used[aux] = true;
+                        live_sve += 1;
                     }
                     _ => {}
                 }
             }
         }
 
-        if live_calls == n_calls && live_eh == n_eh && live_asm == n_asm {
+        if live_calls == n_calls && live_eh == n_eh && live_asm == n_asm && live_sve == n_sve {
             return;
         }
 
@@ -646,6 +655,8 @@ impl Function {
                         | Opcode::LandingPad
                         | Opcode::CatchSwitch
                         | Opcode::InlineAsm
+                        | Opcode::InlineAsmBr
+                        | Opcode::SveOp
                         | Opcode::AddrOfGlobal
                 ) {
                     inst.op = if inst.result.is_valid() {
@@ -661,50 +672,42 @@ impl Function {
             }
         }
 
-        let mut call_map = vec![0u16; n_calls];
-        if live_calls < n_calls {
+        fn compact_pool<T>(pool: &mut Vec<T>, used: &[bool]) -> Vec<u16> {
+            let mut map = vec![0u16; pool.len()];
             let mut dst = 0usize;
-            for src in 0..n_calls {
-                if call_used[src] {
-                    call_map[src] = dst as u16;
+            for (src, &is_used) in used.iter().enumerate() {
+                if is_used {
+                    map[src] = dst as u16;
                     if dst != src {
-                        self.aux_calls.swap(dst, src);
+                        pool.swap(dst, src);
                     }
                     dst += 1;
                 }
             }
-            self.aux_calls.truncate(dst);
+            pool.truncate(dst);
+            map
         }
 
-        let mut eh_map = vec![0u16; n_eh];
-        if live_eh < n_eh {
-            let mut dst = 0usize;
-            for src in 0..n_eh {
-                if eh_used[src] {
-                    eh_map[src] = dst as u16;
-                    if dst != src {
-                        self.aux_eh.swap(dst, src);
-                    }
-                    dst += 1;
-                }
-            }
-            self.aux_eh.truncate(dst);
-        }
-
-        let mut asm_map = vec![0u16; n_asm];
-        if live_asm < n_asm {
-            let mut dst = 0usize;
-            for src in 0..n_asm {
-                if asm_used[src] {
-                    asm_map[src] = dst as u16;
-                    if dst != src {
-                        self.aux_asm.swap(dst, src);
-                    }
-                    dst += 1;
-                }
-            }
-            self.aux_asm.truncate(dst);
-        }
+        let call_map = if live_calls < n_calls {
+            compact_pool(&mut self.aux_calls, &call_used)
+        } else {
+            Vec::new()
+        };
+        let eh_map = if live_eh < n_eh {
+            compact_pool(&mut self.aux_eh, &eh_used)
+        } else {
+            Vec::new()
+        };
+        let asm_map = if live_asm < n_asm {
+            compact_pool(&mut self.aux_asm, &asm_used)
+        } else {
+            Vec::new()
+        };
+        let sve_map = if live_sve < n_sve {
+            compact_pool(&mut self.aux_sve, &sve_used)
+        } else {
+            Vec::new()
+        };
 
         for bi in 0..self.blocks.len() {
             let mut cur = self.blocks[bi].first_inst;
@@ -723,8 +726,11 @@ impl Function {
                     Opcode::LandingPad | Opcode::CatchSwitch if live_eh < n_eh => {
                         inst.aux = eh_map[inst.aux as usize];
                     }
-                    Opcode::InlineAsm if live_asm < n_asm => {
+                    Opcode::InlineAsm | Opcode::InlineAsmBr if live_asm < n_asm => {
                         inst.aux = asm_map[inst.aux as usize];
+                    }
+                    Opcode::SveOp if live_sve < n_sve => {
+                        inst.aux = sve_map[inst.aux as usize];
                     }
                     _ => {}
                 }
@@ -1294,7 +1300,10 @@ fn insts_semantically_eq(fa: &Function, a: &Inst, fb: &Function, b: &Inst) -> bo
         Opcode::VecShuffle => {
             fa.aux_shuffles.get(a.aux as usize) == fb.aux_shuffles.get(b.aux as usize)
         }
-        Opcode::InlineAsm => fa.aux_asm.get(a.aux as usize) == fb.aux_asm.get(b.aux as usize),
+        Opcode::InlineAsm | Opcode::InlineAsmBr => {
+            fa.aux_asm.get(a.aux as usize) == fb.aux_asm.get(b.aux as usize)
+        }
+        Opcode::SveOp => fa.aux_sve.get(a.aux as usize) == fb.aux_sve.get(b.aux as usize),
         _ => a.aux == b.aux,
     }
 }
@@ -1396,6 +1405,17 @@ fn for_each_terminator_succ_raw(
                 && let Some(&t) = ops.get(1)
             {
                 f(BlockId::new(t));
+            }
+        }
+        Opcode::InlineAsmBr => {
+            if let Some((&ft, labels)) = ops.split_first() {
+                let ft_bb = BlockId::new(ft);
+                if ft_bb.is_valid() {
+                    f(ft_bb);
+                }
+                for &lbl in labels {
+                    f(BlockId::new(lbl));
+                }
             }
         }
         _ => {}

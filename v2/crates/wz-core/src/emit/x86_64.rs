@@ -213,7 +213,7 @@ impl X86_64Emitter {
                     ..MachineFunctionCode::default()
                 });
             }
-            let extra_externs = compiled
+            let mut extra_externs: Vec<SymbolDecl> = compiled
                 .helper_externs
                 .into_iter()
                 .map(|h| {
@@ -233,6 +233,17 @@ impl X86_64Emitter {
                     }
                 })
                 .collect();
+            for ge in compiled.global_asm_externs {
+                extra_externs.push(SymbolDecl {
+                    id: ObjSymbolId(ge.sym.0),
+                    name: ge.name,
+                    linkage: ObjLinkage::External,
+                    visibility: ObjVisibility::Default,
+                    kind: SymbolKind::Function,
+                    weak_import: ge.weak_import,
+                    verbatim_name: true,
+                });
+            }
             let extra_functions = compiled
                 .funclets
                 .into_iter()
@@ -258,12 +269,72 @@ impl X86_64Emitter {
                     local_vars: Vec::new(),
                 })
                 .collect();
+            let global_asm_functions = compiled
+                .global_asm_functions
+                .into_iter()
+                .map(|gf| ObjDefinedFunction {
+                    symbol: SymbolDecl {
+                        id: ObjSymbolId(gf.sym.0),
+                        name: gf.name,
+                        linkage: gf.linkage,
+                        visibility: gf.visibility,
+                        kind: SymbolKind::Function,
+                        weak_import: false,
+                        verbatim_name: true,
+                    },
+                    bytes: gf.bytes,
+                    align: gf.align,
+                    relocs: gf.relocs,
+                    unwind: gf.unwind,
+                    cold: false,
+                    address_significant: true,
+                    comdat: gf.comdat,
+                    section_override: gf.section_override,
+                    line_entries: Vec::new(),
+                    local_vars: Vec::new(),
+                })
+                .collect();
+            let mut global_asm_retained = Vec::new();
+            let mut global_asm_data = compiled.const_pools;
+            for gd in compiled.global_asm_data {
+                let sym_id = ObjSymbolId(gd.sym.0);
+                if gd.retained {
+                    global_asm_retained.push(sym_id);
+                }
+                let address_significant = !gd.bytes.is_empty() || gd.zero_fill_len > 0;
+                global_asm_data.push(ObjDataObject {
+                    symbol: SymbolDecl {
+                        id: sym_id,
+                        name: gd.name,
+                        linkage: gd.linkage,
+                        visibility: gd.visibility,
+                        kind: SymbolKind::Data,
+                        weak_import: false,
+                        verbatim_name: true,
+                    },
+                    section: gd.section,
+                    bytes: gd.bytes,
+                    zero_fill_len: gd.zero_fill_len,
+                    align: gd.align,
+                    relocs: gd.relocs,
+                    address_significant,
+                    comdat: gd.comdat,
+                    section_override: gd.section_override,
+                });
+            }
+            let global_asm_weak_externs = compiled
+                .global_asm_weak_externs
+                .into_iter()
+                .map(|s| ObjSymbolId(s.0))
+                .collect();
             Ok(MachineModuleCode {
                 functions,
                 extra_externs,
                 extra_functions,
-                global_asm_data: compiled.const_pools,
-                ..MachineModuleCode::default()
+                global_asm_functions,
+                global_asm_data,
+                global_asm_retained,
+                global_asm_weak_externs,
             })
         };
         let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");

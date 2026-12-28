@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--native", action="store_true", help="strict ARM64 macOS Rust execution")
     parser.add_argument("--weekly", action="store_true", help="include native and real crate probes")
+    parser.add_argument("--v12", action="store_true", help="verify clean-room x86-64 & ARM64 v1.2 ISA tables and conformance suites")
     parser.add_argument("--strict", action="store_true", help="fail for existing gaps too")
     parser.add_argument("--out", type=Path, default=OUT / "results")
     args = parser.parse_args()
@@ -61,6 +62,26 @@ def main():
         baseline.verify(args.full)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         report.errors.append(str(error))
+    if args.v12:
+        try:
+            gen_script = HERE.parent.parent / "tools" / "isa_gen" / "gen_isa.py"
+            gen_cmd = [sys.executable, str(gen_script), "--check"]
+            if args.live or args.llvm_mc or shutil.which("llvm-mc") or Path("/opt/homebrew/opt/llvm/bin/llvm-mc").is_file():
+                gen_cmd.append("--verify-llvm-mc")
+                if args.llvm_mc:
+                    gen_cmd.extend(["--llvm-mc", args.llvm_mc])
+            subprocess.run(gen_cmd, check=True)
+            cargo = oracle.tool("cargo")
+            env = oracle.build_env()
+            for pkg in ("wz-x86_64", "wz-arm64"):
+                subprocess.run(
+                    [cargo, "test", "-p", pkg, "--test", "isa_conformance", "--locked"],
+                    cwd=HERE.parent.parent,
+                    env=env,
+                    check=True,
+                )
+        except (OSError, subprocess.SubprocessError) as error:
+            report.errors.append(f"v1.2 ISA conformance failed: {error}")
     if args.native or args.weekly:
         try:
             report.native = native.run(args.weekly)

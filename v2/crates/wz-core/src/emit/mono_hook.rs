@@ -179,6 +179,7 @@ map_reloc_kinds!(
         CoffAddr64, CoffAddr32Nb, CoffSecRel, CoffSection,
         CoffArm64Branch26, CoffArm64PageBaseRel21,
         CoffArm64PageOffset12A, CoffArm64PageOffset12L,
+        CoffArm64SecRelHigh12A, CoffArm64SecRelLow12A,
     },
 );
 
@@ -512,42 +513,76 @@ impl<'a> WzMonoBodyHook<'a> {
 
     fn extract_cfi_ops(ops: &[wz_obj::CfiOp]) -> Vec<CachedCfiOp> {
         ops.iter()
-            .map(|op| match *op {
-                wz_obj::CfiOp::AdvanceLoc(d) => CachedCfiOp::AdvanceLoc(d),
-                wz_obj::CfiOp::DefCfa { reg, offset } => CachedCfiOp::DefCfa { reg, offset },
-                wz_obj::CfiOp::DefCfaRegister(r) => CachedCfiOp::DefCfaRegister(r),
-                wz_obj::CfiOp::DefCfaOffset(o) => CachedCfiOp::DefCfaOffset(o),
-                wz_obj::CfiOp::Offset { reg, offset } => CachedCfiOp::Offset { reg, offset },
-                wz_obj::CfiOp::Restore(r) => CachedCfiOp::Restore(r),
+            .map(|op| match op {
+                wz_obj::CfiOp::AdvanceLoc(d) => CachedCfiOp::AdvanceLoc(*d),
+                wz_obj::CfiOp::DefCfa { reg, offset } => CachedCfiOp::DefCfa {
+                    reg: *reg,
+                    offset: *offset,
+                },
+                wz_obj::CfiOp::DefCfaRegister(r) => CachedCfiOp::DefCfaRegister(*r),
+                wz_obj::CfiOp::DefCfaOffset(o) => CachedCfiOp::DefCfaOffset(*o),
+                wz_obj::CfiOp::Offset { reg, offset } => CachedCfiOp::Offset {
+                    reg: *reg,
+                    offset: *offset,
+                },
+                wz_obj::CfiOp::Restore(r) => CachedCfiOp::Restore(*r),
                 wz_obj::CfiOp::RememberState => CachedCfiOp::RememberState,
                 wz_obj::CfiOp::RestoreState => CachedCfiOp::RestoreState,
-                wz_obj::CfiOp::SameValue(r) => CachedCfiOp::SameValue(r),
-                wz_obj::CfiOp::Undefined(r) => CachedCfiOp::Undefined(r),
-                wz_obj::CfiOp::Register { reg, target_reg } => {
-                    CachedCfiOp::Register { reg, target_reg }
-                }
+                wz_obj::CfiOp::SameValue(r) => CachedCfiOp::SameValue(*r),
+                wz_obj::CfiOp::Undefined(r) => CachedCfiOp::Undefined(*r),
+                wz_obj::CfiOp::Register { reg, target_reg } => CachedCfiOp::Register {
+                    reg: *reg,
+                    target_reg: *target_reg,
+                },
                 wz_obj::CfiOp::NegateRaState => CachedCfiOp::NegateRaState,
+                wz_obj::CfiOp::DefCfaExpression(e) => CachedCfiOp::DefCfaExpression(e.clone()),
+                wz_obj::CfiOp::Expression { reg, expr } => CachedCfiOp::Expression {
+                    reg: *reg,
+                    expr: expr.clone(),
+                },
+                wz_obj::CfiOp::ValExpression { reg, expr } => CachedCfiOp::ValExpression {
+                    reg: *reg,
+                    expr: expr.clone(),
+                },
+                wz_obj::CfiOp::Escape(raw) => CachedCfiOp::Escape(raw.clone()),
             })
             .collect()
     }
 
     fn rebuild_cfi_ops(ops: &[CachedCfiOp]) -> Vec<wz_obj::CfiOp> {
         ops.iter()
-            .map(|op| match *op {
-                CachedCfiOp::AdvanceLoc(d) => wz_obj::CfiOp::AdvanceLoc(d),
-                CachedCfiOp::DefCfa { reg, offset } => wz_obj::CfiOp::DefCfa { reg, offset },
-                CachedCfiOp::DefCfaRegister(r) => wz_obj::CfiOp::DefCfaRegister(r),
-                CachedCfiOp::DefCfaOffset(o) => wz_obj::CfiOp::DefCfaOffset(o),
-                CachedCfiOp::Offset { reg, offset } => wz_obj::CfiOp::Offset { reg, offset },
-                CachedCfiOp::Restore(r) => wz_obj::CfiOp::Restore(r),
+            .map(|op| match op {
+                CachedCfiOp::AdvanceLoc(d) => wz_obj::CfiOp::AdvanceLoc(*d),
+                CachedCfiOp::DefCfa { reg, offset } => wz_obj::CfiOp::DefCfa {
+                    reg: *reg,
+                    offset: *offset,
+                },
+                CachedCfiOp::DefCfaRegister(r) => wz_obj::CfiOp::DefCfaRegister(*r),
+                CachedCfiOp::DefCfaOffset(o) => wz_obj::CfiOp::DefCfaOffset(*o),
+                CachedCfiOp::Offset { reg, offset } => wz_obj::CfiOp::Offset {
+                    reg: *reg,
+                    offset: *offset,
+                },
+                CachedCfiOp::Restore(r) => wz_obj::CfiOp::Restore(*r),
                 CachedCfiOp::RememberState => wz_obj::CfiOp::RememberState,
                 CachedCfiOp::RestoreState => wz_obj::CfiOp::RestoreState,
-                CachedCfiOp::SameValue(r) => wz_obj::CfiOp::SameValue(r),
-                CachedCfiOp::Undefined(r) => wz_obj::CfiOp::Undefined(r),
-                CachedCfiOp::Register { reg, target_reg } => {
-                    wz_obj::CfiOp::Register { reg, target_reg }
-                }
+                CachedCfiOp::SameValue(r) => wz_obj::CfiOp::SameValue(*r),
+                CachedCfiOp::Undefined(r) => wz_obj::CfiOp::Undefined(*r),
+                CachedCfiOp::Register { reg, target_reg } => wz_obj::CfiOp::Register {
+                    reg: *reg,
+                    target_reg: *target_reg,
+                },
                 CachedCfiOp::NegateRaState => wz_obj::CfiOp::NegateRaState,
+                CachedCfiOp::DefCfaExpression(e) => wz_obj::CfiOp::DefCfaExpression(e.clone()),
+                CachedCfiOp::Expression { reg, expr } => wz_obj::CfiOp::Expression {
+                    reg: *reg,
+                    expr: expr.clone(),
+                },
+                CachedCfiOp::ValExpression { reg, expr } => wz_obj::CfiOp::ValExpression {
+                    reg: *reg,
+                    expr: expr.clone(),
+                },
+                CachedCfiOp::Escape(raw) => wz_obj::CfiOp::Escape(raw.clone()),
             })
             .collect()
     }

@@ -20,7 +20,7 @@ use wz_target::{CallingConv, Os};
 
 use crate::CodegenError;
 use crate::enc::FpSize;
-use crate::regs::{ARG_FPRS, ARG_GPRS, SRET_REG};
+use crate::regs::{ARG_FPRS, ARG_GPRS, SRET_REG, pp, pz};
 
 /// Register class of one machine part of an IR value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,10 @@ pub enum Part {
     Fp(FpSize),
     /// Full 128-bit vector register (`q`): SIMD `V128` values and `f128`.
     Vec,
+    /// Scalable SVE vector register (`z0..=z31`, passed/returned in `z0..=z7`).
+    ScalableVec,
+    /// Scalable SVE predicate register (`p0..=p15`, passed/returned in `p0..=p3`).
+    Predicate,
 }
 
 /// The machine parts of a value of type `ty`.
@@ -41,6 +45,7 @@ pub fn type_parts(ty: TypeId) -> Result<Vec<Part>, CodegenError> {
         TypeId::F16 => vec![Part::Fp(FpSize::H)],
         TypeId::F32 => vec![Part::Fp(FpSize::S)],
         TypeId::F64 => vec![Part::Fp(FpSize::D)],
+        TypeId::F128 => vec![Part::Vec],
         TypeId::VOID => Vec::new(),
         t => {
             if let Some((a, b)) = t.pair_elements() {
@@ -60,6 +65,10 @@ pub fn type_parts(ty: TypeId) -> Result<Vec<Part>, CodegenError> {
                     VecWidth::V256 => vec![Part::Vec; 2],
                     VecWidth::V512 => vec![Part::Vec; 4],
                 }
+            } else if t.is_scalable_vec() {
+                vec![Part::ScalableVec]
+            } else if t.is_pred() {
+                vec![Part::Predicate]
             } else {
                 return Err(CodegenError::unsupported(&format!("type {t}")));
             }
@@ -73,7 +82,7 @@ fn stack_size_align(ty: TypeId) -> (u32, u32) {
         TypeId::I1 | TypeId::I8 => (1, 1),
         TypeId::I16 | TypeId::F16 => (2, 2),
         TypeId::I32 | TypeId::F32 => (4, 4),
-        TypeId::I128 => (16, 16),
+        TypeId::I128 | TypeId::F128 => (16, 16),
         _ => (8, 8),
     }
 }
@@ -93,6 +102,12 @@ pub struct ArgPlan {
     pub args: Vec<Vec<ArgLoc>>,
     /// Bytes of stack-argument area used (rounded up to 16).
     pub stack_size: u32,
+    /// Number of GP argument registers consumed (`0..=8`).
+    pub ngrn: u8,
+    /// Number of SIMD/FP argument registers consumed (`0..=8`).
+    pub nsrn: u8,
+    /// Exact unrounded byte offset where the next stack argument would begin.
+    pub raw_stack_off: u32,
 }
 
 /// Fails closed on calling conventions this backend does not implement.
@@ -128,6 +143,7 @@ pub fn plan_args_for_os(
     let darwin_abi = os == Os::MacOs || sig.calling_conv == CallingConv::AppleAapcs64;
     let mut ngrn = 0usize;
     let mut nsrn = 0usize;
+    let mut nprn = 0usize;
     let mut off = 0u32;
     let mut args = Vec::with_capacity(arg_tys.len());
     for (i, &ty) in arg_tys.iter().enumerate() {
@@ -185,9 +201,16 @@ pub fn plan_args_for_os(
             }
             [Part::Fp(s)] => {
                 if os == Os::Windows && (sig.variadic || i >= fixed) {
-                    return Err(CodegenError::unsupported(
-                        "Windows ARM64 variadic FP/vector argument",
-                    ));
+                    // Windows ARM64 variadic ABI passes FP values in GPRs `x0..x7` / 8B stack slots.
+                    if ngrn < 8 {
+                        args.push(vec![ArgLoc::Reg(ARG_GPRS[ngrn])]);
+                        ngrn += 1;
+                    } else {
+                        off = off.next_multiple_of(8);
+                        args.push(vec![ArgLoc::Stack { off, size: 8 }]);
+                        off += 8;
+                    }
+                    continue;
                 }
                 if nsrn < 8 {
                     args.push(vec![ArgLoc::Reg(ARG_FPRS[nsrn])]);
@@ -211,9 +234,21 @@ pub fn plan_args_for_os(
             }
             ps if !ps.is_empty() && ps.iter().all(|p| *p == Part::Vec) => {
                 if os == Os::Windows && (sig.variadic || i >= fixed) {
-                    return Err(CodegenError::unsupported(
-                        "Windows ARM64 variadic FP/vector argument",
-                    ));
+                    // Windows ARM64 variadic ABI passes 128-bit vector/f128 args in GPR pairs / 8B stack slots.
+                    let gpr_slots = ps.len() * 2;
+                    let mut locs = Vec::with_capacity(gpr_slots);
+                    for _ in 0..gpr_slots {
+                        if ngrn < 8 {
+                            locs.push(ArgLoc::Reg(ARG_GPRS[ngrn]));
+                            ngrn += 1;
+                        } else {
+                            off = off.next_multiple_of(8);
+                            locs.push(ArgLoc::Stack { off, size: 8 });
+                            off += 8;
+                        }
+                    }
+                    args.push(locs);
+                    continue;
                 }
                 let chunks = ps.len();
                 if nsrn + chunks <= 8 {
@@ -237,6 +272,26 @@ pub fn plan_args_for_os(
                     args.push(locs);
                 }
             }
+            [Part::ScalableVec] => {
+                if nsrn < 8 {
+                    args.push(vec![ArgLoc::Reg(pz(nsrn as u8))]);
+                    nsrn += 1;
+                } else {
+                    return Err(CodegenError::unsupported(
+                        "more than 8 scalable SVE vector arguments",
+                    ));
+                }
+            }
+            [Part::Predicate] => {
+                if nprn < 4 {
+                    args.push(vec![ArgLoc::Reg(pp(nprn as u8))]);
+                    nprn += 1;
+                } else {
+                    return Err(CodegenError::unsupported(
+                        "more than 4 scalable SVE predicate arguments",
+                    ));
+                }
+            }
             _ => {
                 return Err(CodegenError::unsupported(&format!("argument of type {ty}")));
             }
@@ -245,6 +300,9 @@ pub fn plan_args_for_os(
     Ok(ArgPlan {
         args,
         stack_size: off.next_multiple_of(16),
+        ngrn: ngrn.min(8) as u8,
+        nsrn: nsrn.min(8) as u8,
+        raw_stack_off: off,
     })
 }
 
@@ -252,6 +310,7 @@ pub fn plan_args_for_os(
 pub fn plan_rets(ret_tys: &[TypeId]) -> Result<Vec<Vec<PReg>>, CodegenError> {
     let mut ng = 0usize;
     let mut nf = 0usize;
+    let mut np = 0usize;
     let mut out = Vec::with_capacity(ret_tys.len());
     for &ty in ret_tys {
         let mut regs = Vec::new();
@@ -270,6 +329,22 @@ pub fn plan_rets(ret_tys: &[TypeId]) -> Result<Vec<Vec<PReg>>, CodegenError> {
                     }
                     regs.push(ARG_FPRS[nf]);
                     nf += 1;
+                }
+                Part::ScalableVec => {
+                    if nf >= 8 {
+                        return Err(CodegenError::unsupported("more than 8 SVE Z return registers"));
+                    }
+                    regs.push(pz(nf as u8));
+                    nf += 1;
+                }
+                Part::Predicate => {
+                    if np >= 4 {
+                        return Err(CodegenError::unsupported(
+                            "more than 4 SVE predicate return registers",
+                        ));
+                    }
+                    regs.push(pp(np as u8));
+                    np += 1;
                 }
             }
         }

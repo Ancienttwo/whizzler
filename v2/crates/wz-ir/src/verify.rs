@@ -1703,6 +1703,17 @@ fn collect_terminator_edges(
                 add_edge(BlockId::new(u), EdgeKind::SehUnwind);
             }
         }
+        Opcode::InlineAsmBr => {
+            if let Some((&ft, labels)) = ops.split_first() {
+                let ft_bb = BlockId::new(ft);
+                if ft_bb.is_valid() {
+                    add_edge(ft_bb, EdgeKind::Normal);
+                }
+                for &lbl in labels {
+                    add_edge(BlockId::new(lbl), EdgeKind::Normal);
+                }
+            }
+        }
         Opcode::Return | Opcode::Unreachable | Opcode::Trap | Opcode::TailCall | Opcode::Resume => {
         }
         _ => {}
@@ -2341,7 +2352,9 @@ fn verify_instruction(
                         .value_meta(src_val)
                         .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))
                         .and_then(|m| func.insts.get(m.def as usize))
-                        .filter(|def_inst| def_inst.op == Opcode::InlineAsm)
+                        .filter(|def_inst| {
+                            matches!(def_inst.op, Opcode::InlineAsm | Opcode::InlineAsmBr)
+                        })
                         .and_then(|def_inst| func.aux_asm.get(def_inst.aux as usize))
                         .map(|asm| asm.output_types());
                     if let Some(output_tys) = asm_outputs {
@@ -3102,21 +3115,16 @@ fn verify_instruction(
         Opcode::Bitcast => {
             if expect_ops(1, errors)
                 && let Some(src) = use_val(ops[0], errors)
+                && !verify_ext::bitcast_compatible(src, res_ty, ptr_bits)
             {
-                let sb = src.bit_width(ptr_bits);
-                let db = res_ty.bit_width(ptr_bits);
-                if sb.is_none() || sb != db {
-                    push_err(
-                        errors,
-                        fid,
-                        Some(bb),
-                        Some(inst_id),
-                        VerifyErrorKind::TypeMismatch,
-                        format!(
-                            "bitcast requires equal bit widths ({src} [{sb:?}] -> {res_ty} [{db:?}])"
-                        ),
-                    );
-                }
+                push_err(
+                    errors,
+                    fid,
+                    Some(bb),
+                    Some(inst_id),
+                    VerifyErrorKind::TypeMismatch,
+                    format!("bitcast requires compatible equal bit widths ({src} -> {res_ty})"),
+                );
             }
         }
 
@@ -4178,122 +4186,26 @@ fn verify_instruction(
                 }
             }
         }
-        Opcode::InlineAsm => {
-            expect_ops(0, errors);
-            let Some(asm) = func.aux_asm.get(inst.aux as usize) else {
-                push_err(
-                    errors,
-                    fid,
-                    Some(bb),
-                    Some(inst_id),
-                    VerifyErrorKind::OutOfBounds,
-                    format!("inline_asm aux index {} out of bounds", inst.aux),
-                );
-                return;
-            };
-            let output_tys = asm.output_types();
-            if inst.result.is_valid() {
-                if res_ty.is_token() {
-                    if output_tys.len() < 2 {
-                        push_err(
-                            errors,
-                            fid,
-                            Some(bb),
-                            Some(inst_id),
-                            VerifyErrorKind::InvalidType,
-                            format!(
-                                "inline_asm cannot produce token result with {} output(s) (requires >= 2)",
-                                output_tys.len()
-                            ),
-                        );
-                    }
-                } else if let Some((t0, t1)) = res_ty.pair_elements() {
-                    if output_tys.len() != 2 || output_tys[0] != t0 || output_tys[1] != t1 {
-                        push_err(
-                            errors,
-                            fid,
-                            Some(bb),
-                            Some(inst_id),
-                            VerifyErrorKind::TypeMismatch,
-                            format!(
-                                "inline_asm pair result {res_ty} does not match output operand types {output_tys:?}"
-                            ),
-                        );
-                    }
-                } else if !res_ty.is_memory_type() {
-                    push_err(
-                        errors,
-                        fid,
-                        Some(bb),
-                        Some(inst_id),
-                        VerifyErrorKind::InvalidType,
-                        format!("inline_asm cannot produce result type {res_ty}"),
-                    );
-                }
-            }
-            for operand in &asm.operands {
-                match operand {
-                    AsmOperandKind::In { value, .. } => {
-                        if let Some(in_ty) = use_val(value.raw(), errors)
-                            && !in_ty.is_memory_type()
-                        {
-                            push_err(
-                                errors,
-                                fid,
-                                Some(bb),
-                                Some(inst_id),
-                                VerifyErrorKind::InvalidType,
-                                format!("inline_asm input has invalid type {in_ty}"),
-                            );
-                        }
-                    }
-                    AsmOperandKind::InOut {
-                        in_value, out_ty, ..
-                    }
-                    | AsmOperandKind::InLateOut {
-                        in_value, out_ty, ..
-                    } => {
-                        if let Some(in_ty) = use_val(in_value.raw(), errors)
-                            && !in_ty.is_memory_type()
-                        {
-                            push_err(
-                                errors,
-                                fid,
-                                Some(bb),
-                                Some(inst_id),
-                                VerifyErrorKind::InvalidType,
-                                format!("inline_asm in-out input has invalid type {in_ty}"),
-                            );
-                        }
-                        if !out_ty.is_memory_type() {
-                            push_err(
-                                errors,
-                                fid,
-                                Some(bb),
-                                Some(inst_id),
-                                VerifyErrorKind::InvalidType,
-                                format!("inline_asm in-out output has invalid type {out_ty}"),
-                            );
-                        }
-                    }
-                    AsmOperandKind::Out { ty, .. } | AsmOperandKind::LateOut { ty, .. } => {
-                        if !ty.is_memory_type() {
-                            push_err(
-                                errors,
-                                fid,
-                                Some(bb),
-                                Some(inst_id),
-                                VerifyErrorKind::InvalidType,
-                                format!("inline_asm output has invalid type {ty}"),
-                            );
-                        }
-                    }
-                    AsmOperandKind::Sym(g) => {
-                        verify_global_ref(module, *g, fid, Some(bb), Some(inst_id), errors);
-                    }
-                    AsmOperandKind::Const(_) => {}
-                }
-            }
+        Opcode::MemSize
+        | Opcode::MemGrow
+        | Opcode::AtomicWait
+        | Opcode::AtomicNotify
+        | Opcode::WasmSimd
+        | Opcode::SveOp
+        | Opcode::VaStart
+        | Opcode::InlineAsm
+        | Opcode::InlineAsmBr => {
+            verify_ext::verify_v3_inst(
+                module,
+                func,
+                bb,
+                inst_id,
+                inst,
+                res_ty,
+                ops,
+                &use_val,
+                errors,
+            );
         }
     }
 }
@@ -5234,6 +5146,9 @@ fn verify_eh_structure(
         }
     }
 }
+
+#[path = "verify_ext.rs"]
+mod verify_ext;
 
 #[cfg(test)]
 #[path = "verify_tests.rs"]

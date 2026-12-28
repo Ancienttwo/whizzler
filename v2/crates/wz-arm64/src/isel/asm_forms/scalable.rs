@@ -157,12 +157,12 @@ pub(super) fn encode(m: &str, a: &[&str]) -> Option<u32> {
         ("movprfx", [d, p, s]) => {
             let (rd, sz) = vector(d)?;
             let (rn, w) = vector(s)?;
-            let pg = if let Some(pg) = pred(p, "/z") {
-                pg
+            let (pg, m_bit) = if let Some(pg) = pred(p, "/z") {
+                (pg, 0u32)
             } else {
-                pred(p, "/m")? | 8
+                (pred(p, "/m")?, 1u32 << 16)
             };
-            (sz == w).then_some(0x04102000 | sz << 22 | pg << 10 | rn << 5 | rd)
+            (sz == w).then_some(0x04102000 | sz << 22 | m_bit | pg << 10 | rn << 5 | rd)
         }
         _ => None,
     }

@@ -56,8 +56,10 @@ pub struct FrameLayout {
     pub fpr_pairs: Vec<(u8, u8)>,
     /// Bytes of callee-saved registers below `x29`.
     pub csr_size: u32,
-    /// `sp`-relative offset of every frame object.
+    /// `sp`-relative offset of every frame object (`VL`-scaled offset when `obj_is_scalable[i]` is true).
     pub obj_offsets: Vec<u64>,
+    /// Parallel to `obj_offsets`: `true` when frame object `i` is a scalable SVE stack slot.
+    pub obj_is_scalable: Vec<bool>,
     /// `sp`-relative base of the spill area.
     pub spill_base: u64,
     /// `sp` decrement after the callee-saved pushes (16-byte multiple).
@@ -68,6 +70,10 @@ pub struct FrameLayout {
     pub frameless: bool,
     /// Callee-saved shrink-wrapping plan (`MachO` / `Elf` only).
     pub shrink_wrap: Option<ShrinkWrapPlan>,
+    /// Pre-frame Windows ARM64 variadic home area size (`64` when variadic on Windows, else `0`).
+    pub win_varargs_home_size: u32,
+    /// Scalable SVE stack-frame layout (empty/zero-cost for all non-SVE functions).
+    pub sve: crate::emit_sve::SveFrameLayout,
 }
 
 impl Default for FrameLayout {
@@ -78,11 +84,14 @@ impl Default for FrameLayout {
             fpr_pairs: Vec::new(),
             csr_size: 0,
             obj_offsets: Vec::new(),
+            obj_is_scalable: Vec::new(),
             spill_base: 0,
             locals_size: 0,
             realign: 0,
             frameless: false,
             shrink_wrap: None,
+            win_varargs_home_size: 0,
+            sve: crate::emit_sve::SveFrameLayout::default(),
         }
     }
 }
@@ -115,11 +124,14 @@ impl FrameLayout {
                 fpr_pairs: Vec::new(),
                 csr_size: 0,
                 obj_offsets: vec![0; l.frame_objs.len()],
+                obj_is_scalable: vec![false; l.frame_objs.len()],
                 spill_base: 0,
                 locals_size: 0,
                 realign: 0,
                 frameless: true,
                 shrink_wrap: None,
+                win_varargs_home_size: 0,
+                sve: crate::emit_sve::SveFrameLayout::default(),
             };
         }
         let cs = alloc.clobbered_callee_saved;
@@ -157,14 +169,29 @@ impl FrameLayout {
                 *u = true;
             }
         }
+        if let Some(crate::vcode::VariadicInfo::LinuxAapcs64 { save_obj, .. }) = l.vcode.variadic
+            && let Some(u) = obj_used.get_mut(save_obj as usize)
+        {
+            *u = true;
+        }
+        let win_varargs_home_size = if matches!(
+            l.vcode.variadic,
+            Some(crate::vcode::VariadicInfo::WindowsArm64 { .. })
+        ) {
+            64
+        } else {
+            0
+        };
 
         let mut off = u64::from(l.out_args).next_multiple_of(16);
         let mut max_align = 16u32;
         let mut obj_offsets = vec![0u64; l.frame_objs.len()];
+        let obj_is_scalable: Vec<bool> = l.frame_objs.iter().map(|o| o.scalable).collect();
+        let mut scalable_slot_vl_units = 0u32;
         let mut used_indices: Vec<usize> = obj_used
             .iter()
             .enumerate()
-            .filter_map(|(idx, &used)| used.then_some(idx))
+            .filter_map(|(idx, &used)| (used && !l.frame_objs[idx].scalable).then_some(idx))
             .collect();
         let eff_align = |idx: usize| -> u32 {
             let o = &l.frame_objs[idx];
@@ -183,6 +210,20 @@ impl FrameLayout {
             obj_offsets[idx] = off;
             off = off.saturating_add(u64::from(o.size));
         }
+        let mut scalable_used: Vec<(usize, u32)> = Vec::new();
+        for (idx, o) in l.frame_objs.iter().enumerate() {
+            if obj_used[idx] && o.scalable {
+                let vl_units = o.size.div_ceil(16).max(1);
+                scalable_used.push((idx, vl_units));
+                scalable_slot_vl_units = scalable_slot_vl_units.saturating_add(vl_units);
+            }
+        }
+        let sve = crate::emit_sve::SveFrameLayout::compute_with_slots(alloc, scalable_slot_vl_units);
+        let mut slot_vl_cursor = sve.scalable_slot_base_vl();
+        for (idx, vl_units) in scalable_used {
+            obj_offsets[idx] = u64::from(slot_vl_cursor);
+            slot_vl_cursor = slot_vl_cursor.saturating_add(vl_units);
+        }
         let sa = alloc.spill_slots.max_align.max(16);
         max_align = max_align.max(sa);
         let spill_base = off.next_multiple_of(u64::from(sa));
@@ -197,6 +238,7 @@ impl FrameLayout {
             && l.landing_pads.is_empty()
             && gpr_pairs.is_empty()
             && fpr_pairs.is_empty()
+            && sve.is_empty()
             && realign == 0
             && locals_size <= FRAMELESS_MAX_LOCALS;
 
@@ -206,16 +248,20 @@ impl FrameLayout {
             fpr_pairs,
             csr_size,
             obj_offsets,
+            obj_is_scalable,
             spill_base,
             locals_size,
             realign,
             frameless,
             shrink_wrap: None,
+            win_varargs_home_size,
+            sve,
         };
 
         if !matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less)
             && !is_cold
             && !layout.frameless
+            && layout.sve.is_empty()
             && layout.csr_size >= 32
             && os != Os::Windows
             && !l.force_fp
@@ -252,6 +298,7 @@ impl FrameLayout {
     pub fn can_elide_epilogue_mov_sp_fp(&self) -> bool {
         self.os != Os::Windows
             && !self.frameless
+            && self.sve.is_empty()
             && self.csr_size == 0
             && self.locals_size == 0
             && self.realign == 0
@@ -265,6 +312,7 @@ impl FrameLayout {
     pub fn can_pop_csr_via_sp_post_index(&self) -> bool {
         self.os != Os::Windows
             && !self.frameless
+            && self.sve.is_empty()
             && self.csr_size > 0
             && self.csr_size <= 16
             && self.locals_size == 0
@@ -279,6 +327,7 @@ impl FrameLayout {
     pub fn can_restore_fp_via_sp_offset(&self) -> bool {
         self.os != Os::Windows
             && !self.frameless
+            && self.sve.is_empty()
             && self.realign == 0
             && !self.needs_probe()
             && (self.locals_size > 0 || self.csr_size > 0)
@@ -334,6 +383,8 @@ fn block_is_shrink_wrap_clean(vc: &VCode, alloc: &AllocOutput, mb: MBlock) -> bo
         }
         match vi.kind {
             MKind::InlineAsm(_)
+            | MKind::InlineAsmBr(_)
+            | MKind::Sve(_)
             | MKind::TailCall { .. }
             | MKind::FrameAddr { .. }
             | MKind::Mem {
@@ -516,11 +567,11 @@ mod tests {
         let lowered = Lowered {
             vcode: vc,
             frame_objs: vec![
-                FrameObj { size: 1, align: 1 },
-                FrameObj { size: 8, align: 8 },
-                FrameObj { size: 2, align: 2 },
-                FrameObj { size: 16, align: 16 },
-                FrameObj { size: 8, align: 8 }, // unused
+                FrameObj { size: 1, align: 1, scalable: false },
+                FrameObj { size: 8, align: 8, scalable: false },
+                FrameObj { size: 2, align: 2, scalable: false },
+                FrameObj { size: 16, align: 16, scalable: false },
+                FrameObj { size: 8, align: 8, scalable: false }, // unused
             ],
             out_args: 0,
             landing_pads: Vec::new(),
@@ -572,8 +623,8 @@ mod tests {
         let lowered_buf = Lowered {
             vcode: vc,
             frame_objs: vec![
-                FrameObj { size: 8, align: 8 },
-                FrameObj { size: 24, align: 1 }, // e.g. zmij::Buffer
+                FrameObj { size: 8, align: 8, scalable: false },
+                FrameObj { size: 24, align: 1, scalable: false }, // e.g. zmij::Buffer
             ],
             out_args: 0,
             landing_pads: Vec::new(),

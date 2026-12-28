@@ -86,6 +86,8 @@ pub struct FrameLayout {
     /// omits callee-saved pushes and `sub rsp, stack_alloc` from block 0 / `ret_bb`
     /// and defers them to `slow_bb` entry with symmetric DWARF CFI.
     pub shrink_wrap: Option<(MBlock, MBlock)>,
+    /// `[rsp + off]` offset of the 176-byte 16B-aligned SysV64 variadic register-save area.
+    pub reg_save_offset: Option<i32>,
 }
 
 impl FrameLayout {
@@ -314,6 +316,7 @@ impl FrameLayout {
                     spill_slot_offsets: spill_offs,
                     outgoing_area: 0,
                     shrink_wrap: None,
+                    reg_save_offset: None,
                 };
             }
             red_zone_ok = false;
@@ -456,6 +459,44 @@ impl FrameLayout {
             spill_slot_offsets,
             outgoing_area,
             shrink_wrap: None,
+            reg_save_offset: None,
+        }
+    }
+
+    /// Clones this frame layout and reserves the 176-byte 16-byte-aligned SysV64 variadic
+    /// register-save area (`6*8` GP + `8*16` XMM) at `[rsp + off]`, preserving stack alignment.
+    pub fn with_sysv_reg_save(&self) -> Self {
+        let mut fl = self.clone();
+        let num_pushes = fl.saved_gprs.len() as u32 + u32::from(fl.uses_fp);
+        let push_bytes = num_pushes * 8;
+        let reg_save_off = align_up(fl.stack_alloc, 16);
+        let raw_end = reg_save_off.saturating_add(176);
+        let new_alloc = if fl.stack_realign > 0 {
+            align_up(raw_end, fl.stack_realign)
+        } else {
+            let misalign = (8 + push_bytes + raw_end) % 16;
+            if misalign == 0 {
+                raw_end
+            } else {
+                raw_end + (16 - misalign)
+            }
+        };
+        fl.uses_red_zone = false;
+        fl.shrink_wrap = None;
+        fl.stack_alloc = new_alloc;
+        fl.rsp_to_ret_addr = (push_bytes + fl.xmm_save_alloc + new_alloc) as i32;
+        fl.reg_save_offset = Some(reg_save_off as i32);
+        fl
+    }
+
+    /// Returns the `[rbp + disp]` offset of caller incoming stack argument at `in_arg_disp`
+    /// for a frame with `uses_fp == true` (handles both standard `rbp` and `stack_realign > 0`).
+    #[inline]
+    pub fn caller_stack_arg_rbp_offset(&self, in_arg_disp: i32) -> i32 {
+        if self.stack_realign > 0 {
+            self.incoming_arg_rbp_offset(in_arg_disp)
+        } else {
+            16 + in_arg_disp
         }
     }
 
@@ -592,7 +633,7 @@ fn block_is_fast_path_clean(
             return false;
         }
         match &minst.kind {
-            MKind::InlineAsm(_) | MKind::LeaSlot { .. } => return false,
+            MKind::InlineAsm(_) | MKind::InlineAsmBr(_) | MKind::LeaSlot { .. } => return false,
             MKind::Load { addr, .. }
             | MKind::Store { addr, .. }
             | MKind::IncMem { addr, .. }
@@ -664,6 +705,7 @@ mod tests {
             size: 4096,
             align: 16,
             addr_taken: false,
+            scalable: false,
             name: None,
         }];
         let spills = SpillSlotTable {
@@ -672,9 +714,12 @@ mod tests {
                 size: 8,
                 align: 8,
                 offset: 0,
+                is_scalable: false,
             }],
             frame_size: 8,
             max_align: 8,
+            scalable_z_units: 0,
+            scalable_p_units: 0,
         };
         let fl = FrameLayout::compute(
             AbiKind::Win64,
@@ -706,6 +751,7 @@ mod tests {
             size: 32,
             align: 16,
             addr_taken: false,
+            scalable: false,
             name: None,
         }];
         let fl = FrameLayout::compute(
@@ -729,6 +775,7 @@ mod tests {
             size: 32,
             align: 32,
             addr_taken: false,
+            scalable: false,
             name: None,
         }];
         let fl_over = FrameLayout::compute(

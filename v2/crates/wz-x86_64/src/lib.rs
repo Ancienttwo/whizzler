@@ -14,6 +14,7 @@ pub mod cfg;
 pub mod emit;
 pub mod enc;
 pub mod frame;
+pub mod global_asm;
 pub mod isel;
 pub mod regs;
 pub mod seh;
@@ -39,6 +40,9 @@ use crate::abi::AbiKind;
 use crate::emit::{EmitConfig, emit_function_detailed};
 use crate::enc::asm::{ConstantPoolEntry, ExternalConstPoolFixup, translate_const_pool_reloc};
 pub use crate::enc::SymRef;
+pub use crate::global_asm::{
+    GlobalAsmData, GlobalAsmExtern, GlobalAsmFunction, GlobalAsmOutput,
+};
 use crate::frame::FrameLayout;
 use crate::isel::{ModuleInfo, lower_function};
 
@@ -162,6 +166,14 @@ pub struct CompiledModule {
     /// `SectionKind::{Literal4, Literal8, Literal16, Rodata}` (`Linkage::Local`,
     /// `address_significant: false`).
     pub const_pools: Vec<DataObject>,
+    /// Functions assembled from module-level `global_asm!` blocks.
+    pub global_asm_functions: Vec<GlobalAsmFunction>,
+    /// Static data objects and zero-byte section anchors assembled from `global_asm!` blocks.
+    pub global_asm_data: Vec<GlobalAsmData>,
+    /// Additional external symbols referenced solely by `global_asm!` (`verbatim_name: true`).
+    pub global_asm_externs: Vec<GlobalAsmExtern>,
+    /// Existing IR symbol IDs marked `.weak`/`.weak_reference` by `global_asm!`.
+    pub global_asm_weak_externs: Vec<SymRef>,
 }
 
 struct CompiledOne {
@@ -264,9 +276,6 @@ pub fn compile_module_with_mono_cache_and_threads(
         return Err(CodegenError::new(
             "wz-x86_64: symbol tables shorter than the module".into(),
         ));
-    }
-    if !module.global_asm.is_empty() {
-        return Err(CodegenError::unsupported("module-level global_asm"));
     }
 
     let mut mi = ModuleInfo::new(
@@ -663,6 +672,21 @@ pub fn compile_module_with_mono_cache_and_threads(
         }
     };
 
+    let global_asm_out = if module.global_asm.is_empty() {
+        GlobalAsmOutput::default()
+    } else {
+        let mut next_sym = mi.peek_next_sym();
+        let out = global_asm::compile_global_asm(
+            module,
+            ctx.func_syms,
+            ctx.data_syms,
+            &mut next_sym,
+        )?;
+        let delta = next_sym.saturating_sub(mi.peek_next_sym());
+        mi.advance_next_sym(delta);
+        out
+    };
+
     let mut helper_externs = Vec::new();
     for h in mi.helpers() {
         if h.declared_by_module {
@@ -674,7 +698,15 @@ pub fn compile_module_with_mono_cache_and_threads(
         let used_in_funclets = funclets.iter().any(|fl| {
             fl.relocs.iter().any(|r| r.symbol.0 == h.sym.0) || unwind_uses_sym(&fl.unwind, h.sym.0)
         });
-        if used_in_funcs || used_in_funclets {
+        let used_in_gasm = global_asm_out
+            .functions
+            .iter()
+            .any(|gf| gf.relocs.iter().any(|r| r.symbol.0 == h.sym.0))
+            || global_asm_out
+                .data
+                .iter()
+                .any(|gd| gd.relocs.iter().any(|r| r.symbol.0 == h.sym.0));
+        if used_in_funcs || used_in_funclets || used_in_gasm {
             helper_externs.push(HelperExtern {
                 sym: h.sym,
                 name: h.name.to_owned(),
@@ -687,6 +719,10 @@ pub fn compile_module_with_mono_cache_and_threads(
         funclets,
         helper_externs,
         const_pools,
+        global_asm_functions: global_asm_out.functions,
+        global_asm_data: global_asm_out.data,
+        global_asm_externs: global_asm_out.externs,
+        global_asm_weak_externs: global_asm_out.weak_extern_syms,
     })
 }
 

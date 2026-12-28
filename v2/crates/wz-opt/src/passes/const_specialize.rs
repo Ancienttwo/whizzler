@@ -793,7 +793,7 @@ fn collect_ipcp_addr_taken(module: &Module) -> FxHashSet<FuncId> {
                     {
                         addr_taken.insert(FuncId::new(func.operand_pool[inst.ops_start as usize]));
                     }
-                    Opcode::InlineAsm => {
+                    Opcode::InlineAsm | Opcode::InlineAsmBr => {
                         if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                             for op in &asm.operands {
                                 if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {

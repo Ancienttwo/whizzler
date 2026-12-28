@@ -11,7 +11,6 @@
 use wz_ir::{AsmData, AsmOperandKind, GlobalRef, Inst, TypeId};
 use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
 use wz_target::Os;
-
 use crate::CodegenError;
 use crate::abi::{Part, type_parts};
 use crate::enc::{A64Inst, Gpr, Size, SysReg, VReg as PhysVReg, materialize_imm64, try_encode};
@@ -25,9 +24,9 @@ use crate::vcode::{
     AsmDataReg, AsmFpr, AsmGpr, AsmMemOff, AsmRhs, AsmStep, AsmUnOp, InlineAsmData, MKind, MemOp,
     OpList,
 };
-
 use super::Lower;
-
+#[path = "asm_br.rs"]
+pub(crate) mod asm_br;
 #[cfg(test)]
 #[path = "asm_branch_tests.rs"]
 mod asm_branch_tests;
@@ -140,7 +139,7 @@ impl Lower<'_> {
                 | AsmOperandKind::LateOut { constraint, .. }
                 | AsmOperandKind::InOut { constraint, .. }
                 | AsmOperandKind::InLateOut { constraint, .. } => Some(constraint.as_str()),
-                AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) => None,
+                AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) | AsmOperandKind::Label(_) => None,
             };
             if let Some(c) = cstr
                 && let Ok(ParsedConstraint::FixedVec(p, _)) = parse_constraint(c, os)
@@ -335,9 +334,8 @@ impl Lower<'_> {
                         });
                     }
                 }
-                AsmOperandKind::Const(val) => {
-                    arg_slots.push(ArgSlot::Const(*val));
-                }
+                AsmOperandKind::Const(val) => arg_slots.push(ArgSlot::Const(*val)),
+                AsmOperandKind::Label(_) => return Err(CodegenError::unsupported("inline asm label operand (asm_goto)")),
                 AsmOperandKind::Sym(gref) => arg_slots.push(match *gref {
                     GlobalRef::Func(id) => ArgSlot::Function(*self.mi.func_syms.get(id.index())
                         .ok_or_else(|| CodegenError::new("wz-arm64: inline asm references invalid FuncId".into()))?),
@@ -513,6 +511,7 @@ fn check_asm_out_type(
     let actual_class = match parts[0] {
         Part::Gpr => RegClass::Gpr64,
         Part::Fp(_) | Part::Vec => RegClass::Vec128,
+        Part::ScalableVec => RegClass::ScalableVec, Part::Predicate => RegClass::Predicate,
     };
     if actual_class != expected_class {
         let convertible = actual_class == RegClass::Gpr64

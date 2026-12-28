@@ -12,6 +12,7 @@ members = [
     "crates/whizzler-depot",
     "crates/whizzler-live",
     "v2/crates/wz-arm64",
+    "v2/crates/wz-asm",
     "v2/crates/wz-core",
     "v2/crates/wz-ir",
     "v2/crates/wz-obj",

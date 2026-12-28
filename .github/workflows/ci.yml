@@ -327,3 +327,70 @@ jobs:
             surface_module_files_read_by_include_macros_compile_in_full `
             surface_cargo_build_after_a_fast_patch_links_cleanly `
             surface_patch_linker_reports_patch_links
+
+  aarch64-linux-gnu-cross:
+    name: Linux AArch64 GNU Cross-Compile & Link
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install AArch64 GNU cross-toolchain and optional QEMU user emulator
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user llvm
+
+      - name: Install pinned Rust toolchain with aarch64-unknown-linux-gnu target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          targets: aarch64-unknown-linux-gnu
+          components: rustc-dev, llvm-tools-preview, rust-src
+
+      - name: Verify ARM64 SVE encodings and ABI lowering
+        env:
+          WZ_LLVM_MC: /usr/bin/llvm-mc
+        run: cargo +1.101.0 test -p wz-arm64 --test sve_encoding --test track_d_abi_tls --locked
+
+      - name: Build shared compiler core and wz-mir backend plugin
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo +1.101.0 build --release -p wz-core --locked
+          cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+          mkdir -p v2/crates/wz-mir/target/release
+          cp target/release/libwhizzler_core.so v2/crates/wz-mir/target/release/libwhizzler_core.so
+
+      - name: Cross-compile and link aarch64-unknown-linux-gnu binary with Whizzler
+        shell: bash
+        env:
+          RUSTC_BOOTSTRAP: "1"
+          WHIZZLER_CORE_LIB: ${{ github.workspace }}/target/release/libwhizzler_core.so
+        run: |
+          set -euo pipefail
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          cat > "$TMPDIR/hello.rs" << 'EOF'
+          use std::cell::Cell;
+          thread_local! {
+              static COUNTER: Cell<u64> = const { Cell::new(41) };
+          }
+          fn main() {
+              COUNTER.with(|c| c.set(c.get() + 1));
+              let v = COUNTER.with(|c| c.get());
+              assert_eq!(v, 42);
+              println!("aarch64-linux-gnu-ok:{v}");
+          }
+          EOF
+          rustc +1.101.0 \
+            -Zcodegen-backend="$PWD/v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.so" \
+            --target aarch64-unknown-linux-gnu \
+            -Clinker=aarch64-linux-gnu-gcc \
+            -O \
+            -o "$TMPDIR/hello" \
+            "$TMPDIR/hello.rs"
+          file "$TMPDIR/hello" | grep -q "ARM aarch64"
+          if command -v qemu-aarch64 >/dev/null 2>&1; then
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64 "$TMPDIR/hello" | grep -q "aarch64-linux-gnu-ok:42"
+          fi

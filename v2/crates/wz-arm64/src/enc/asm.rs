@@ -22,6 +22,8 @@
 use std::fmt;
 
 use crate::FxHashMap;
+#[path = "asm_tls.rs"]
+mod asm_tls;
 mod pc_relative;
 use pc_relative::PcRelative;
 use super::encode::{encode, try_encode};
@@ -748,56 +750,6 @@ impl Assembler {
             mode: AddrMode::Scaled(0),
         });
         self.emit(A64Inst::Blr { rn: x8 });
-    }
-
-    /// Linux ELF64 Local-Exec TLS access:
-    /// `mrs rd, tpidr_el0; add rd, rd, :tprel_hi12:sym, lsl #12; add rd, rd, :tprel_lo12_nc:sym`.
-    pub fn tls_elf_le(&mut self, rd: Gpr, sym: SymRef) {
-        self.emit(A64Inst::Mrs {
-            rt: rd,
-            reg: super::inst::SysReg::TpidrEl0,
-        });
-        self.emit_reloc(
-            A64Inst::AddSubImm {
-                op: AddSubOp::Add,
-                size: Size::X,
-                rd,
-                rn: rd,
-                imm12: 0,
-                lsl12: true,
-            },
-            RelocKind::TlsLeHi12,
-            sym,
-            0,
-        );
-        self.emit_reloc(
-            A64Inst::add_imm(AddSubOp::Add, Size::X, rd, rd, 0),
-            RelocKind::TlsLeLo12,
-            sym,
-            0,
-        );
-    }
-
-    /// Linux ELF64 Initial-Exec TLS access:
-    /// `mrs rd, tpidr_el0; adrp tmp, :gottprel:sym; ldr tmp, [tmp, :gottprel_lo12:sym]; add rd, rd, tmp`.
-    pub fn tls_elf_ie(&mut self, rd: Gpr, tmp: Gpr, sym: SymRef) {
-        self.emit(A64Inst::Mrs {
-            rt: rd,
-            reg: super::inst::SysReg::TpidrEl0,
-        });
-        self.emit_reloc(A64Inst::Adrp { rd: tmp, pages: 0 }, RelocKind::TlsIePage21, sym, 0);
-        self.emit_reloc(
-            A64Inst::LoadStore {
-                op: LdStOp::LdrX,
-                rt: tmp,
-                rn: tmp,
-                mode: AddrMode::Scaled(0),
-            },
-            RelocKind::TlsIePageOff12,
-            sym,
-            0,
-        );
-        self.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, rd, rd, tmp));
     }
 
     /// Emits a jump-table dispatch on the 64-bit `index` (already

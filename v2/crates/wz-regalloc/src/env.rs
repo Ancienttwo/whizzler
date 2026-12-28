@@ -30,19 +30,29 @@ pub struct MachineEnv {
     /// register in `set` (the relation is made symmetric internally). Registers not
     /// mentioned alias only themselves. ARM64 leaves this empty.
     pub aliases: Vec<(PReg, PRegSet)>,
-    /// Spill size in bytes per class.
+    /// Spill size in bytes per class (used for non-scalable classes).
     pub spill_size: [u32; RegClass::COUNT],
-    /// Spill alignment in bytes per class.
+    /// Spill alignment in bytes per class (used for non-scalable classes).
     pub spill_align: [u32; RegClass::COUNT],
-    /// Final spill-area size is rounded up to this alignment.
+    /// Whether each register class spills into a scalable bank rather than the fixed
+    /// stack frame (`ScalableVec` -> Z bank, `Predicate` -> P bank).
+    pub is_scalable: [bool; RegClass::COUNT],
+    /// Spill slot size in bank-native scalable units for scalable classes (e.g., `1` for
+    /// `ScalableVec` = `1 × VL = 16B × vscale`, `1` for `Predicate` = `1 × PL = 2B × vscale`).
+    /// For scalable classes, `SpillSlotDesc::{offset, size}` are in these bank units and
+    /// `SpillSlotDesc::align` is `1`.
+    pub spill_vscale_units: [u32; RegClass::COUNT],
+    /// Final fixed spill-area size is rounded up to this alignment.
     pub stack_align: u32,
 }
 
 impl MachineEnv {
-    /// Default spill sizes (`Gpr64` 8, `Vec128` 16, `Vec256` 32, `Vec512` 64, `Predicate` 8).
-    pub const DEFAULT_SPILL_SIZE: [u32; RegClass::COUNT] = [8, 16, 32, 64, 8];
+    /// Default spill sizes (`Gpr64` 8, `Vec128` 16, `Vec256` 32, `Vec512` 64, `Predicate` 8, `ScalableVec` 16).
+    pub const DEFAULT_SPILL_SIZE: [u32; RegClass::COUNT] = [8, 16, 32, 64, 8, 16];
     /// Default spill alignments (equal to sizes).
-    pub const DEFAULT_SPILL_ALIGN: [u32; RegClass::COUNT] = [8, 16, 32, 64, 8];
+    pub const DEFAULT_SPILL_ALIGN: [u32; RegClass::COUNT] = [8, 16, 32, 64, 8, 16];
+    /// Default scalable spill slot sizes in bank-native units (`ScalableVec` = `1 × VL`).
+    pub const DEFAULT_SPILL_VSCALE_UNITS: [u32; RegClass::COUNT] = [0, 0, 0, 0, 0, 1];
 
     /// Creates an environment with empty pools and the default spill layout, taking
     /// the stack alignment from `target`.
@@ -60,6 +70,8 @@ impl MachineEnv {
             aliases: Vec::new(),
             spill_size: Self::DEFAULT_SPILL_SIZE,
             spill_align: Self::DEFAULT_SPILL_ALIGN,
+            is_scalable: [false; RegClass::COUNT],
+            spill_vscale_units: Self::DEFAULT_SPILL_VSCALE_UNITS,
             stack_align: 16,
         }
     }
@@ -97,16 +109,18 @@ impl MachineEnv {
     }
 
     /// Checks internal consistency: valid IDs, disjoint pools, scratch/reserved registers
-    /// not allocatable, power-of-two spill alignments.
+    /// not allocatable (including across physical register aliases), and valid fixed/scalable
+    /// spill layouts.
     pub fn validate(&self) -> Result<(), RegallocError> {
         let mut seen = PRegSet::empty();
+        let mut all_alloc = PRegSet::empty();
+        let mut all_scratch = PRegSet::empty();
         for class in RegClass::ALL {
             let c = self.class(class);
             for &r in c
                 .preferred_caller_saved
                 .iter()
                 .chain(&c.non_preferred_callee_saved)
-                .chain(&c.scratch)
             {
                 if !r.is_valid() {
                     return Err(RegallocError::invalid_env(format!("invalid register id {r} in {class:?}")));
@@ -118,11 +132,59 @@ impl MachineEnv {
                     return Err(RegallocError::invalid_env(format!("reserved register {r} listed in a pool")));
                 }
                 seen.insert(r);
+                all_alloc.insert(r);
             }
-            let size = self.spill_size[class.index()];
-            let align = self.spill_align[class.index()];
-            if size == 0 || !align.is_power_of_two() {
-                return Err(RegallocError::invalid_env(format!("bad spill layout for {class:?}")));
+            for &s in &c.scratch {
+                if !s.is_valid() {
+                    return Err(RegallocError::invalid_env(format!("invalid register id {s} in {class:?}")));
+                }
+                if seen.contains(s) {
+                    return Err(RegallocError::invalid_env(format!("register {s} listed twice")));
+                }
+                if self.reserved.contains(s) {
+                    return Err(RegallocError::invalid_env(format!("reserved register {s} listed in a pool")));
+                }
+                seen.insert(s);
+                all_scratch.insert(s);
+            }
+            let ci = class.index();
+            if self.is_scalable[ci] {
+                if !matches!(class, RegClass::ScalableVec | RegClass::Predicate) {
+                    return Err(RegallocError::invalid_env(format!(
+                        "scalable spill bank not supported for {class:?}"
+                    )));
+                }
+                if self.spill_vscale_units[ci] == 0 {
+                    return Err(RegallocError::invalid_env(format!(
+                        "scalable class {class:?} must have spill_vscale_units > 0"
+                    )));
+                }
+            } else {
+                let size = self.spill_size[ci];
+                let align = self.spill_align[ci];
+                if size == 0 || !align.is_power_of_two() {
+                    return Err(RegallocError::invalid_env(format!("bad spill layout for {class:?}")));
+                }
+            }
+        }
+        for r in all_alloc.iter() {
+            let mask = self.alias_mask(r);
+            if mask.intersects(&self.reserved) {
+                return Err(RegallocError::invalid_env(format!(
+                    "allocatable register {r} aliases a reserved register"
+                )));
+            }
+            if mask.intersects(&all_scratch) {
+                return Err(RegallocError::invalid_env(format!(
+                    "allocatable register {r} aliases a scratch register"
+                )));
+            }
+        }
+        for s in all_scratch.iter() {
+            if self.alias_mask(s).intersects(&self.reserved) {
+                return Err(RegallocError::invalid_env(format!(
+                    "scratch register {s} aliases a reserved register"
+                )));
             }
         }
         if !self.stack_align.is_power_of_two() {
@@ -130,6 +192,39 @@ impl MachineEnv {
         }
         Ok(())
     }
+}
+
+/// Returns the `(save_reg, save_class)` to save and reload around borrowing `reg` as a
+/// memory-to-memory victim temporary.
+///
+/// When `has_aliases` is `true` and [`RegClass::ScalableVec`] uses a scalable spill bank,
+/// writing a narrower aliased register (e.g. AArch64 `v7`) zeroes upper lanes `z[VL-1:128]`.
+/// Upgrading the save/reload to the aliased `ScalableVec` register preserves the full vector.
+#[inline]
+pub(crate) fn victim_save_for(
+    env: &MachineEnv,
+    alias_masks: &[PRegSet],
+    has_aliases: bool,
+    reg: PReg,
+    default: RegClass,
+) -> (PReg, RegClass) {
+    let sv = RegClass::ScalableVec;
+    if !has_aliases || default == sv || !env.is_scalable[sv.index()] {
+        return (reg, default);
+    }
+    let mask = alias_masks[reg.index()];
+    let sv_regs = env.class(sv);
+    for &z in sv_regs
+        .preferred_caller_saved
+        .iter()
+        .chain(&sv_regs.non_preferred_callee_saved)
+        .chain(&sv_regs.scratch)
+    {
+        if mask.contains(z) {
+            return (z, sv);
+        }
+    }
+    (reg, default)
 }
 
 /// Precomputed per-register facts for the full allocator.

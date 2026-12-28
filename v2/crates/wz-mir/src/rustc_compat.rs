@@ -365,6 +365,30 @@ pub fn cpu_features_from_symbols<'a>(
                         "crc" => f.crc = false,
                         "sha2" => f.sha2 = false,
                         "rcpc" => f.rcpc = false,
+                        "sve" => {
+                            f.sve = false;
+                            f.sve2 = false;
+                            f.f32mm = false;
+                            f.f64mm = false;
+                            f.sve2_aes = false;
+                            f.sve2_sm4 = false;
+                            f.sve2_sha3 = false;
+                            f.sve2_bitperm = false;
+                        }
+                        "sve2" => {
+                            f.sve2 = false;
+                            f.sve2_aes = false;
+                            f.sve2_sm4 = false;
+                            f.sve2_sha3 = false;
+                            f.sve2_bitperm = false;
+                        }
+                        "f32mm" => f.f32mm = false,
+                        "f64mm" => f.f64mm = false,
+                        "i8mm" => f.i8mm = false,
+                        "sve2-aes" | "sve2_aes" => f.sve2_aes = false,
+                        "sve2-sm4" | "sve2_sm4" => f.sve2_sm4 = false,
+                        "sve2-sha3" | "sve2_sha3" => f.sve2_sha3 = false,
+                        "sve2-bitperm" | "sve2_bitperm" => f.sve2_bitperm = false,
                         _ => {}
                     }
                     continue;
@@ -387,6 +411,61 @@ pub fn cpu_features_from_symbols<'a>(
                         f.sha2 = true;
                     }
                     "rcpc" | "rcpc2" => f.rcpc = true,
+                    "sve" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                    }
+                    "sve2" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                        f.sve2 = true;
+                    }
+                    "f32mm" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                        f.f32mm = true;
+                    }
+                    "f64mm" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                        f.f64mm = true;
+                    }
+                    "i8mm" => {
+                        f.neon = true;
+                        f.i8mm = true;
+                    }
+                    "sve2-aes" | "sve2_aes" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                        f.sve2 = true;
+                        f.sve2_aes = true;
+                    }
+                    "sve2-sm4" | "sve2_sm4" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                        f.sve2 = true;
+                        f.sve2_sm4 = true;
+                    }
+                    "sve2-sha3" | "sve2_sha3" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                        f.sve2 = true;
+                        f.sve2_sha3 = true;
+                    }
+                    "sve2-bitperm" | "sve2_bitperm" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.sve = true;
+                        f.sve2 = true;
+                        f.sve2_bitperm = true;
+                    }
                     "v8.1a" | "v8.2a" => {
                         f.neon = true;
                         f.crc = true;
@@ -398,12 +477,22 @@ pub fn cpu_features_from_symbols<'a>(
                         f.lse = true;
                         f.rcpc = true;
                     }
-                    "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v9a" => {
+                    "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" => {
                         f.neon = true;
                         f.crc = true;
                         f.lse = true;
                         f.rcpc = true;
                         f.dotprod = true;
+                    }
+                    "v9a" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                        f.crc = true;
+                        f.lse = true;
+                        f.rcpc = true;
+                        f.dotprod = true;
+                        f.sve = true;
+                        f.sve2 = true;
                     }
                     _ => {}
                 }
@@ -554,7 +643,10 @@ pub fn cpu_features_from_symbols<'a>(
             for raw in features {
                 if let Some(neg) = raw.strip_prefix('-') {
                     match neg {
-                        "simd128" => f.simd128 = false,
+                        "simd128" => {
+                            f.simd128 = false;
+                            f.relaxed_simd = false;
+                        }
                         "bulk-memory" | "bulk_memory" => f.bulk_memory = false,
                         "sign-ext" | "sign_ext" => f.sign_ext = false,
                         "nontrapping-fptoint" | "nontrapping_fptoint" => {
@@ -564,6 +656,11 @@ pub fn cpu_features_from_symbols<'a>(
                         "multivalue" => f.multivalue = false,
                         "reference-types" | "reference_types" => f.reference_types = false,
                         "tail-call" | "tail_call" => f.tail_call = false,
+                        "relaxed-simd" | "relaxed_simd" => f.relaxed_simd = false,
+                        "atomics" => f.atomics = false,
+                        "exception-handling" | "exception_handling" => {
+                            f.exception_handling = false
+                        }
                         _ => {}
                     }
                     continue;
@@ -578,6 +675,12 @@ pub fn cpu_features_from_symbols<'a>(
                     "multivalue" => f.multivalue = true,
                     "reference-types" | "reference_types" => f.reference_types = true,
                     "tail-call" | "tail_call" => f.tail_call = true,
+                    "relaxed-simd" | "relaxed_simd" => {
+                        f.simd128 = true;
+                        f.relaxed_simd = true;
+                    }
+                    "atomics" => f.atomics = true,
+                    "exception-handling" | "exception_handling" => f.exception_handling = true,
                     _ => {}
                 }
             }

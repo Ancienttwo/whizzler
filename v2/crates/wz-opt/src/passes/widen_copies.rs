@@ -308,6 +308,7 @@ fn is_barrier_or_store_for_widen(op: Opcode, flags: InstFlags) -> bool {
             | Opcode::TailCall
             | Opcode::Invoke
             | Opcode::InlineAsm
+            | Opcode::InlineAsmBr
             | Opcode::AtomicLoad
             | Opcode::AtomicStore
             | Opcode::AtomicRmw

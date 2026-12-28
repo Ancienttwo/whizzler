@@ -197,7 +197,7 @@ impl ColdTierMap {
                         }
                     }
                     Opcode::Call | Opcode::TailCall => {}
-                    Opcode::InlineAsm => {
+                    Opcode::InlineAsm | Opcode::InlineAsmBr => {
                         if let Some(asm) = func.aux_asm.get(inst.aux as usize)
                             && asm.options.noreturn
                         {

@@ -6,7 +6,7 @@
 //! host Rust call stack or Wasm runtime control-flow nesting limits.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use wz_ir::{BlockId, Function, Opcode, TypeId, ValueId};
+use wz_ir::{BlockId, EhAux, Function, InstFlags, Opcode, TypeId, ValueId};
 use wz_target::OptLevel;
 
 use crate::WasmError;
@@ -87,6 +87,16 @@ pub enum CfgOp {
     Trap(BlockId),
     /// Emits Wasm `unreachable`.
     Unreachable,
+    /// Executes the `Invoke` terminator of `BlockId` inside a `try_table` and
+    /// opens an `if` (pushing `label`) whose `then` arm is `normal_bb` and
+    /// `else` arm is `unwind_bb`.
+    InvokeCheck { label: CfgLabel, bb: BlockId },
+    /// Emits the `Resume` terminator of `BlockId` (`throw_ref` / `throw`).
+    Resume(BlockId),
+    /// Emits `CleanupRet(tok, None)` (unwinds out of function via `throw_ref`).
+    CleanupRetUnwind(BlockId),
+    /// Emits `CatchSwitch` with no handlers and no unwind dest (unwinds via `throw_ref`).
+    CatchSwitchRethrow(BlockId),
 }
 
 /// Complete structured control-flow plan for a single `wz-ir` function.
@@ -123,6 +133,13 @@ enum Term {
     TailCall,
     Trap,
     Unreachable,
+    Invoke {
+        normal_bb: BlockId,
+        unwind_bb: BlockId,
+    },
+    Resume,
+    CleanupRetUnwind,
+    CatchSwitchRethrow,
 }
 
 impl Term {
@@ -145,12 +162,27 @@ impl Term {
                 }
                 f(*default_bb);
             }
-            Self::Return | Self::TailCall | Self::Trap | Self::Unreachable => {}
+            Self::Invoke {
+                normal_bb,
+                unwind_bb,
+            } => {
+                f(*normal_bb);
+                if unwind_bb != normal_bb {
+                    f(*unwind_bb);
+                }
+            }
+            Self::Return
+            | Self::TailCall
+            | Self::Trap
+            | Self::Unreachable
+            | Self::Resume
+            | Self::CleanupRetUnwind
+            | Self::CatchSwitchRethrow => {}
         }
     }
 }
 
-fn extract_term(func: &Function, bb: BlockId) -> Result<Term, WasmError> {
+fn extract_term(func: &Function, bb: BlockId, eh_enabled: bool) -> Result<Term, WasmError> {
     let block = &func.blocks[bb.index()];
     if block.last_inst.is_invalid() {
         return Ok(Term::Unreachable);
@@ -226,14 +258,98 @@ fn extract_term(func: &Function, bb: BlockId) -> Result<Term, WasmError> {
         Opcode::TailCall => Ok(Term::TailCall),
         Opcode::Trap => Ok(Term::Trap),
         Opcode::Unreachable => Ok(Term::Unreachable),
-        Opcode::Invoke
-        | Opcode::Resume
-        | Opcode::CatchSwitch
-        | Opcode::CatchRet
-        | Opcode::CleanupRet => Err(WasmError::Unsupported(format!(
-            "{}: exception-handling terminator `{}` is not supported on wasm32",
-            func.name, inst.op
-        ))),
+        Opcode::Invoke => {
+            if !eh_enabled {
+                return Err(WasmError::Unsupported(format!(
+                    "{}: exception-handling terminator `{}` requires `+exception-handling` on wasm32",
+                    func.name, inst.op
+                )));
+            }
+            if ops.len() < 2 {
+                return Err(WasmError::InvalidIr(format!(
+                    "{}: Invoke in bb{} missing normal/unwind targets",
+                    func.name,
+                    bb.index()
+                )));
+            }
+            Ok(Term::Invoke {
+                normal_bb: BlockId::new(ops[0]),
+                unwind_bb: BlockId::new(ops[1]),
+            })
+        }
+        Opcode::Resume => {
+            if !eh_enabled {
+                return Err(WasmError::Unsupported(format!(
+                    "{}: exception-handling terminator `{}` requires `+exception-handling` on wasm32",
+                    func.name, inst.op
+                )));
+            }
+            Ok(Term::Resume)
+        }
+        Opcode::CatchSwitch => {
+            if !eh_enabled {
+                return Err(WasmError::Unsupported(format!(
+                    "{}: exception-handling terminator `{}` requires `+exception-handling` on wasm32",
+                    func.name, inst.op
+                )));
+            }
+            let Some(EhAux::CatchSwitch {
+                handlers,
+                unwind_dest,
+                ..
+            }) = func.aux_eh.get(inst.aux as usize)
+            else {
+                return Err(WasmError::InvalidIr(format!(
+                    "{}: CatchSwitch aux index {} invalid in bb{}",
+                    func.name,
+                    inst.aux,
+                    bb.index()
+                )));
+            };
+            if let Some(&first_handler) = handlers.first() {
+                Ok(Term::Jump(first_handler))
+            } else if let Some(u) = *unwind_dest {
+                Ok(Term::Jump(u))
+            } else {
+                Ok(Term::CatchSwitchRethrow)
+            }
+        }
+        Opcode::CatchRet => {
+            if !eh_enabled {
+                return Err(WasmError::Unsupported(format!(
+                    "{}: exception-handling terminator `{}` requires `+exception-handling` on wasm32",
+                    func.name, inst.op
+                )));
+            }
+            if ops.len() < 2 {
+                return Err(WasmError::InvalidIr(format!(
+                    "{}: CatchRet in bb{} missing target block",
+                    func.name,
+                    bb.index()
+                )));
+            }
+            Ok(Term::Jump(BlockId::new(ops[1])))
+        }
+        Opcode::CleanupRet => {
+            if !eh_enabled {
+                return Err(WasmError::Unsupported(format!(
+                    "{}: exception-handling terminator `{}` requires `+exception-handling` on wasm32",
+                    func.name, inst.op
+                )));
+            }
+            if inst.flags.contains(InstFlags::HAS_UNWIND_DEST) {
+                if ops.len() < 2 {
+                    return Err(WasmError::InvalidIr(format!(
+                        "{}: CleanupRet in bb{} missing unwind dest",
+                        func.name,
+                        bb.index()
+                    )));
+                }
+                Ok(Term::Jump(BlockId::new(ops[1])))
+            } else {
+                Ok(Term::CleanupRetUnwind)
+            }
+        }
         other => Err(WasmError::InvalidIr(format!(
             "{}: bb{} ends with non-terminator `{other}`",
             func.name,
@@ -315,10 +431,20 @@ fn select_br_table_range(
     }
 }
 
-/// Structurizes `func`'s CFG iteratively into a flat `StructuredCfg`.
+/// Structurizes `func`'s CFG iteratively into a flat `StructuredCfg` (without EH).
 pub fn structurize_function(
     func: &Function,
     opt_level: OptLevel,
+) -> Result<StructuredCfg, WasmError> {
+    structurize_function_with_eh(func, opt_level, false)
+}
+
+/// Structurizes `func`'s CFG iteratively into a flat `StructuredCfg`, optionally
+/// permitting Wasm `+exception-handling` terminators (`Invoke`, `Resume`, etc.).
+pub fn structurize_function_with_eh(
+    func: &Function,
+    opt_level: OptLevel,
+    eh_enabled: bool,
 ) -> Result<StructuredCfg, WasmError> {
     if func.blocks.is_empty() {
         return Ok(StructuredCfg {
@@ -340,7 +466,7 @@ pub fn structurize_function(
 
     let entry = BlockId::new(0);
     visited[0] = true;
-    let entry_term = extract_term(func, entry)?;
+    let entry_term = extract_term(func, entry, eh_enabled)?;
     let mut entry_succs = Vec::new();
     entry_term.for_each_succ(|s| entry_succs.push(s));
     terms[0] = Some(entry_term);
@@ -359,7 +485,7 @@ pub fn structurize_function(
             }
             if !visited[si] {
                 visited[si] = true;
-                let sterm = extract_term(func, succ)?;
+                let sterm = extract_term(func, succ, eh_enabled)?;
                 let mut s_succs = Vec::new();
                 sterm.for_each_succ(|s| s_succs.push(s));
                 terms[si] = Some(sterm);
@@ -533,6 +659,10 @@ pub fn structurize_function(
             label: CfgLabel,
             cond: ValueId,
         },
+        EmitInvokeCheck {
+            label: CfgLabel,
+            bb: BlockId,
+        },
         EmitBeginIfEq {
             label: CfgLabel,
             val: ValueId,
@@ -595,6 +725,11 @@ pub fn structurize_function(
             }
             Frame::EmitBeginIf { label, cond } => {
                 ops.push(CfgOp::BeginIf { label, cond });
+                label_stack.push(label);
+                max_label_depth = max_label_depth.max(label_stack.len());
+            }
+            Frame::EmitInvokeCheck { label, bb } => {
+                ops.push(CfgOp::InvokeCheck { label, bb });
                 label_stack.push(label);
                 max_label_depth = max_label_depth.max(label_stack.len());
             }
@@ -710,6 +845,27 @@ pub fn structurize_function(
                     Term::TailCall => ops.push(CfgOp::TailCall(bb)),
                     Term::Trap => ops.push(CfgOp::Trap(bb)),
                     Term::Unreachable => ops.push(CfgOp::Unreachable),
+                    Term::Resume => ops.push(CfgOp::Resume(bb)),
+                    Term::CleanupRetUnwind => ops.push(CfgOp::CleanupRetUnwind(bb)),
+                    Term::CatchSwitchRethrow => ops.push(CfgOp::CatchSwitchRethrow(bb)),
+                    Term::Invoke {
+                        normal_bb,
+                        unwind_bb,
+                    } => {
+                        let if_lbl = CfgLabel::If(next_if_id);
+                        next_if_id += 1;
+                        work.push(Frame::EmitEnd(if_lbl));
+                        work.push(Frame::EmitEdge {
+                            pred: bb,
+                            succ: *unwind_bb,
+                        });
+                        work.push(Frame::EmitElse(if_lbl));
+                        work.push(Frame::EmitEdge {
+                            pred: bb,
+                            succ: *normal_bb,
+                        });
+                        work.push(Frame::EmitInvokeCheck { label: if_lbl, bb });
+                    }
                     Term::Jump(target) => {
                         work.push(Frame::EmitEdge {
                             pred: bb,
@@ -886,6 +1042,21 @@ fn structurize_irreducible(
                 Term::TailCall => ops.push(CfgOp::TailCall(bb)),
                 Term::Trap => ops.push(CfgOp::Trap(bb)),
                 Term::Unreachable => ops.push(CfgOp::Unreachable),
+                Term::Resume => ops.push(CfgOp::Resume(bb)),
+                Term::CleanupRetUnwind => ops.push(CfgOp::CleanupRetUnwind(bb)),
+                Term::CatchSwitchRethrow => ops.push(CfgOp::CatchSwitchRethrow(bb)),
+                Term::Invoke {
+                    normal_bb,
+                    unwind_bb,
+                } => {
+                    let lbl = CfgLabel::If(*next_if_id);
+                    *next_if_id += 1;
+                    ops.push(CfgOp::InvokeCheck { label: lbl, bb });
+                    emit_irred_edge(ops, bb, *normal_bb);
+                    ops.push(CfgOp::Else(lbl));
+                    emit_irred_edge(ops, bb, *unwind_bb);
+                    ops.push(CfgOp::End(lbl));
+                }
                 Term::Jump(target) => emit_irred_edge(ops, bb, *target),
                 Term::Branch {
                     cond,

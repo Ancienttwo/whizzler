@@ -119,6 +119,11 @@ pub enum SysAsmInst {
         dst: AsmVecRegRef,
         mem: AsmOperand,
     },
+    /// Clean-room table-encoded register-concrete x86-64 instruction (`isa_tables` + `table_emit`).
+    TableEncoded {
+        bytes: Vec<u8>,
+        usage: crate::enc::table_emit::TableRegUsage,
+    },
 }
 
 /// Implicit fixed-register contract for a `MemSys` instruction.
@@ -227,6 +232,15 @@ pub(super) fn collect_sys_literal_fixed_regs(
             rec_vec(*dst, out_vec_banks);
             rec_op(mem, out_gprs, out_vec_banks);
         }
+        SysAsmInst::TableEncoded { usage, .. } => {
+            for &g in &usage.gprs {
+                out_gprs.insert(preg_gpr(g));
+            }
+            *out_vec_banks |= usage.vec_banks;
+            if usage.uses_wide_avx {
+                *uses_wide_avx = true;
+            }
+        }
     }
 }
 
@@ -240,14 +254,17 @@ pub(super) fn try_parse_sys_statement(
 ) -> Result<Option<SysAsmInst>, CodegenError> {
     // 0-operand system instructions.
     if raw_operands.is_empty() {
-        return Ok(match mnem {
+        let dedicated = match mnem {
             "vzeroall" => Some(SysAsmInst::Vzeroall),
             "xsetbv" => Some(SysAsmInst::Xsetbv),
             "xend" => Some(SysAsmInst::Xend),
             "xtest" => Some(SysAsmInst::Xtest),
             "xbegin_next" => Some(SysAsmInst::XbeginNext),
             _ => None,
-        });
+        };
+        if let Some(inst) = dedicated {
+            return Ok(Some(inst));
+        }
     }
 
     // 1-operand instructions.
@@ -306,7 +323,6 @@ pub(super) fn try_parse_sys_statement(
                 implicit,
             }));
         }
-        return Ok(None);
     }
 
     // 2-operand instructions.
@@ -509,8 +525,6 @@ pub(super) fn try_parse_sys_statement(
                 mem,
             }));
         }
-
-        return Ok(None);
     }
 
     // 3-operand GPR instructions (`bextr`, `bzhi`, `pdep`, `pext`, TBM `bextri`).
@@ -608,6 +622,75 @@ pub(super) fn try_parse_sys_statement(
     }
 
     Ok(None)
+}
+
+/// Clean-room table-driven fallback for concrete v1.2 inline assembly statements
+/// (AVX-512, AMX, x87, CET, BMI/ADX, system, crypto, etc.) invoked only after
+/// the dedicated `isel/asm.rs` and `asm_x86_ext.rs` parsers decline a statement.
+pub(super) fn try_parse_table_fallback(
+    stmt: &str,
+    prefixes: crate::vcode::AsmPrefixes,
+    att_syntax: bool,
+) -> Option<crate::vcode::AsmInst> {
+    if prefixes.xacquire || prefixes.xrelease || has_template_placeholder(stmt) {
+        return None;
+    }
+    let trimmed = stmt.trim();
+    let split = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let mnem = trimmed[..split].to_ascii_lowercase();
+    let ops_str = trimmed[split..].trim();
+
+    struct ConstOnlyLookup;
+    impl crate::enc::table_emit::AsmSymLookup for ConstOnlyLookup {
+        fn eval_imm(&self, expr: &str) -> Option<i128> {
+            let s = expr.trim();
+            let (neg, body) = if let Some(r) = s.strip_prefix('-') {
+                (true, r.trim())
+            } else if let Some(r) = s.strip_prefix('+') {
+                (false, r.trim())
+            } else {
+                (false, s)
+            };
+            let mag = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+                i128::from_str_radix(h, 16).ok()?
+            } else {
+                body.parse::<i128>().ok()?
+            };
+            Some(if neg { -mag } else { mag })
+        }
+        fn resolve_rip_mem(&mut self, _: &str, _: i64, _: bool) -> Option<crate::enc::regs::Mem> {
+            None
+        }
+    }
+
+    let mut scratch = Assembler::new();
+    let mut lookup = ConstOnlyLookup;
+    match crate::enc::table_emit::try_emit_x86_table_asm_with_usage(
+        &mut scratch,
+        &mnem,
+        ops_str,
+        att_syntax,
+        prefixes.lock,
+        &mut lookup,
+    ) {
+        Ok(Some(usage)) => Some(crate::vcode::AsmInst::Ext(
+            super::asm_x86_ext::ExtAsmInst::Sys(SysAsmInst::TableEncoded {
+                bytes: scratch.encoder().bytes().to_vec(),
+                usage,
+            }),
+        )),
+        _ => None,
+    }
+}
+
+fn has_template_placeholder(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'{' && bytes[i + 1].is_ascii_digit() {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_cmovcc_exact(mnem: &str) -> Option<u8> {
@@ -968,6 +1051,9 @@ pub(super) fn emit_sys_asm(
             emit_rex_if_needed(enc, false, d.bit3(), false, b.high_bit(), false);
             enc.emit_raw(&[0x0F, 0x38, *opcode]);
             emit_mem_modrm(enc, d.low3(), b, disp);
+        }
+        SysAsmInst::TableEncoded { bytes, .. } => {
+            enc.emit_raw(bytes);
         }
     }
     Ok(())
@@ -1428,5 +1514,51 @@ mod tests {
         assert!(parse_and_emit_one("cmovz [rax], rbx").is_err());
         assert!(parse_and_emit_one("cmovz rax, dword ptr [rbx]").is_err());
         assert!(parse_and_emit_syntax("cmovzq %ecx, %eax", true).is_err());
+    }
+
+    #[test]
+    fn table_encoded_collects_literal_fixed_regs_and_wide_avx_usage() {
+        use super::*;
+        let mulx_inst = try_parse_table_fallback("mulx r8, r9, r10", AsmPrefixes::default(), false)
+            .expect("mulx must parse via table fallback");
+        let crate::vcode::AsmInst::Ext(super::super::asm_x86_ext::ExtAsmInst::Sys(ref mulx_sys)) =
+            mulx_inst
+        else {
+            panic!("expected TableEncoded SysAsmInst");
+        };
+        let mut gprs = PRegSet::empty();
+        let mut vec_banks = 0u16;
+        let mut uses_wide_avx = false;
+        collect_sys_literal_fixed_regs(mulx_sys, &mut gprs, &mut vec_banks, &mut uses_wide_avx);
+        for g in [Gpr::R8, Gpr::R9, Gpr::R10, Gpr::Rdx] {
+            assert!(gprs.contains(preg_gpr(g)), "missing {g:?} in mulx usage");
+        }
+        assert!(!uses_wide_avx);
+
+        let avx512_inst = try_parse_table_fallback(
+            "vaddph zmm0 {k1}{z}, zmm1, zmm2, {rn-sae}",
+            AsmPrefixes::default(),
+            false,
+        )
+        .expect("vaddph must parse via table fallback");
+        let crate::vcode::AsmInst::Ext(super::super::asm_x86_ext::ExtAsmInst::Sys(ref avx512_sys)) =
+            avx512_inst
+        else {
+            panic!("expected TableEncoded SysAsmInst");
+        };
+        let mut gprs2 = PRegSet::empty();
+        let mut vec_banks2 = 0u16;
+        let mut uses_wide_avx2 = false;
+        collect_sys_literal_fixed_regs(
+            avx512_sys,
+            &mut gprs2,
+            &mut vec_banks2,
+            &mut uses_wide_avx2,
+        );
+        assert_eq!(vec_banks2 & 0b111, 0b111, "zmm0..zmm2 banks must be marked");
+        assert!(uses_wide_avx2, "zmm EVEX instruction must set uses_wide_avx");
+        if let SysAsmInst::TableEncoded { usage, .. } = avx512_sys {
+            assert!(usage.uses_kreg, "masked EVEX instruction must set uses_kreg");
+        }
     }
 }

@@ -476,7 +476,7 @@ fn has_eh_or_unsupported_ops(func: &Function) -> bool {
                     | Opcode::CatchPad
                     | Opcode::CleanupRet
                     | Opcode::CatchRet
-                    | Opcode::InlineAsm
+                    | Opcode::InlineAsm | Opcode::InlineAsmBr
                     | Opcode::TailCall
                     | Opcode::IndirectCall
             ) {
@@ -4806,7 +4806,7 @@ fn callee_only_touches_args_or_alloc(
                 }
                 Opcode::IndirectCall
                 | Opcode::Invoke
-                | Opcode::InlineAsm
+                | Opcode::InlineAsm | Opcode::InlineAsmBr
                 | Opcode::AtomicStore
                 | Opcode::AtomicRmw
                 | Opcode::AtomicCmpXchg => return false,
@@ -5930,7 +5930,7 @@ fn try_splice_consumer_into_two_half_producer_loop(
                             }
                         }
                     }
-                    Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm | Opcode::TailCall => {
+                    Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::TailCall => {
                         lp_writes_safe = false;
                         break;
                     }
@@ -6892,7 +6892,7 @@ fn verify_sync_post_call_noalias_with_consumer(
                         }
                     }
                 }
-                Opcode::Call | Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm => {
+                Opcode::Call | Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     return false;
                 }
                 _ => {
@@ -7422,7 +7422,7 @@ fn rewrite_caller_direct_pair(
                     | Opcode::TailCall
                     | Opcode::IndirectCall
                     | Opcode::Invoke
-                    | Opcode::InlineAsm
+                    | Opcode::InlineAsm | Opcode::InlineAsmBr
                     | Opcode::AtomicStore
                     | Opcode::AtomicRmw
                     | Opcode::AtomicCmpXchg => true,
@@ -7665,7 +7665,7 @@ fn intervening_loads_safe_across_sync(
                         }
                     }
                 }
-                Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm => {
+                Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     writes_unknown = true;
                 }
                 _ => {
@@ -9772,7 +9772,7 @@ mod tests {
         let w0_alt_did = m.add_data_object("w0_alt", 2, DataSection::Rodata, i16_bytes(&w0_alt));
         {
             let f = m.defined_func_mut(entry).unwrap();
-            let net2_slot = f.create_slot(wz_ir::StackSlot { size: 40, align: 8, addr_taken: true, name: None });
+            let net2_slot = f.create_slot(wz_ir::StackSlot { size: 40, align: 8, addr_taken: true, name: None, scalable: false });
             let call1_iid = f
                 .block_insts(BlockId::from_usize(0))
                 .find(|&iid| {
@@ -10189,7 +10189,7 @@ mod tests {
             //    and store `arc_slot` (or `null` when `is_null_arc`) into `*(ctx_p + 0)`!
             {
                 let f = m.defined_func_mut(entry).unwrap();
-                let arc_slot = f.create_slot(wz_ir::StackSlot { size: 56, align: 8, addr_taken: true, name: None });
+                let arc_slot = f.create_slot(wz_ir::StackSlot { size: 56, align: 8, addr_taken: true, name: None, scalable: false });
                 let call_iid = f
                     .block_insts(BlockId::from_usize(0))
                     .find(|&iid| {
@@ -12876,18 +12876,8 @@ mod tests {
             {
                 let f = m.defined_func_mut(caller_fid).unwrap();
                 // slot_0: NoEscape; slot_1: GlobalEscape (address stored into `ctx`).
-                let s0 = f.create_slot(wz_ir::StackSlot {
-                    size: 8,
-                    align: 8,
-                    addr_taken: false,
-                    name: None,
-                });
-                let s1 = f.create_slot(wz_ir::StackSlot {
-                    size: 8,
-                    align: 8,
-                    addr_taken: true,
-                    name: None,
-                });
+                let s0 = f.create_slot(wz_ir::StackSlot::new(8, 8));
+                let s1 = f.create_slot(wz_ir::StackSlot { size: 8, align: 8, addr_taken: true, name: None, scalable: false });
                 assert_eq!(s0.index(), 0);
                 assert_eq!(s1.index(), 1);
                 let call_s_iid = (0..f.blocks.len())

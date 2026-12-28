@@ -143,6 +143,15 @@ impl DedupEncoder {
                 self.bool(a.crc);
                 self.bool(a.sha2);
                 self.bool(a.rcpc);
+                self.bool(a.sve);
+                self.bool(a.sve2);
+                self.bool(a.f32mm);
+                self.bool(a.f64mm);
+                self.bool(a.i8mm);
+                self.bool(a.sve2_aes);
+                self.bool(a.sve2_sm4);
+                self.bool(a.sve2_sha3);
+                self.bool(a.sve2_bitperm);
             }
             CpuFeatures::X86_64(x) => {
                 self.u8(1);
@@ -176,6 +185,9 @@ impl DedupEncoder {
                 self.bool(w.multivalue);
                 self.bool(w.reference_types);
                 self.bool(w.tail_call);
+                self.bool(w.relaxed_simd);
+                self.bool(w.atomics);
+                self.bool(w.exception_handling);
             }
         }
     }
@@ -317,6 +329,13 @@ pub(super) fn encode_dedup_func_ref(
             }
             enc.u8(DEDUP_TAG_GLOBAL_FUNC);
             enc.str(&ext.name);
+            match &ext.import_module {
+                None => enc.u8(0),
+                Some(im) => {
+                    enc.u8(1);
+                    enc.str(im);
+                }
+            }
             Some(())
         }
     }
@@ -535,7 +554,7 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
     }
 
     let mut slot_remap: Vec<u32> = vec![u32::MAX; func.slots.len()];
-    let mut canon_slots: Vec<(u32, u32, bool)> = Vec::new();
+    let mut canon_slots: Vec<(u32, u32, bool, bool)> = Vec::new();
     let mut intern_slot = |raw_slot: u32| -> Option<u32> {
         let idx = raw_slot as usize;
         if idx >= slot_remap.len() {
@@ -545,7 +564,7 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
             let cid = canon_slots.len() as u32;
             slot_remap[idx] = cid;
             let s = &func.slots[idx];
-            canon_slots.push((s.size, s.align, s.addr_taken));
+            canon_slots.push((s.size, s.align, s.addr_taken, s.scalable));
         }
         Some(slot_remap[idx])
     };
@@ -846,7 +865,7 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
                     enc.u32(map_val(*ops.first()?));
                     enc.u32(ops.get(1).copied().unwrap_or(0));
                 }
-                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicNotify => {
                     enc.u16(inst.aux);
                     enc.u32(map_val(*ops.first()?));
                     enc.u32(map_val(*ops.get(1)?));
@@ -856,6 +875,7 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
                 | Opcode::Memmove
                 | Opcode::Memset
                 | Opcode::AtomicCmpXchg
+                | Opcode::AtomicWait
                 | Opcode::VecMaskedLoad
                 | Opcode::VecMaskedStore => {
                     enc.u16(inst.aux);
@@ -870,7 +890,18 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
                     let shuf = func.aux_shuffles.get(inst.aux as usize)?;
                     enc.bytes(shuf.as_slice());
                 }
-                Opcode::InlineAsm => {
+                Opcode::SveOp => {
+                    let sve = func.aux_sve.get(inst.aux as usize)?;
+                    enc.u16(sve.op);
+                    enc.u8(sve.pred_mode);
+                    enc.u8(sve.flags);
+                    enc.u32(sve.imm as u32);
+                    enc.u32(ops.len() as u32);
+                    for &w in ops {
+                        enc.u32(map_val(w));
+                    }
+                }
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     let asm = func.aux_asm.get(inst.aux as usize)?;
                     enc.str(&asm.template);
                     enc.bool(asm.options.pure_asm);
@@ -940,6 +971,20 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
                                 enc.u8(6);
                                 enc.u128(*c as u128);
                             }
+                            AsmOperandKind::Label(idx) => {
+                                enc.u8(7);
+                                enc.u16(*idx);
+                            }
+                        }
+                    }
+                    if inst.op == Opcode::InlineAsmBr {
+                        enc.u32(ops.len() as u32);
+                        for (i, &w) in ops.iter().enumerate() {
+                            if i == 0 && w == BlockId::INVALID.raw() {
+                                enc.u32(w);
+                            } else {
+                                enc.u32(map_bb(w)?);
+                            }
                         }
                     }
                 }
@@ -956,10 +1001,11 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
 
     // 4. Canonical stack-slot descriptors in first-encounter order.
     enc.u32(canon_slots.len() as u32);
-    for (size, align, addr_taken) in canon_slots {
+    for (size, align, addr_taken, scalable) in canon_slots {
         enc.u32(size);
         enc.u32(align);
         enc.bool(addr_taken);
+        enc.bool(scalable);
     }
 
     // 5. Semantic EH-scope regions only (`Loop`/`Cold` regions, `branch_weights`, and

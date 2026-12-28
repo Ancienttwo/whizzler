@@ -1030,6 +1030,7 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
         aux_eh: Vec::new(),
         aux_shuffles: Vec::new(),
         aux_asm: Vec::new(),
+        aux_sve: Vec::new(),
         branch_weights: Vec::new(),
         value_ranges: Vec::new(),
         param_deref: func.param_deref.clone(),
@@ -1346,7 +1347,10 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
                         aux: old_inst.aux,
                     }
                 }
-                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                Opcode::Store
+                | Opcode::AtomicStore
+                | Opcode::AtomicRmw
+                | Opcode::AtomicNotify => {
                     if ops.len() < 3 {
                         return None;
                     }
@@ -1366,6 +1370,7 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
                 | Opcode::Memmove
                 | Opcode::Memset
                 | Opcode::AtomicCmpXchg
+                | Opcode::AtomicWait
                 | Opcode::VecMaskedLoad
                 | Opcode::VecMaskedStore => {
                     if ops.len() < 4 {
@@ -1404,7 +1409,25 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
                         aux,
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::SveOp => {
+                    let sve = func.aux_sve.get(old_inst.aux as usize)?.clone();
+                    let aux = u16::try_from(new_func.aux_sve.len()).ok()?;
+                    new_func.aux_sve.push(sve);
+                    let mut words = Vec::with_capacity(ops.len());
+                    for &w in ops {
+                        words.push(map_val(w)?.raw());
+                    }
+                    let (ops_start, ops_len) = new_func.push_operands(&words);
+                    Inst {
+                        op: Opcode::SveOp,
+                        flags: old_inst.flags,
+                        result: new_res,
+                        ops_start,
+                        ops_len,
+                        aux,
+                    }
+                }
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     let old_asm = func.aux_asm.get(old_inst.aux as usize)?;
                     let mut new_ops = Vec::with_capacity(old_asm.operands.len());
                     for op in &old_asm.operands {
@@ -1441,6 +1464,7 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
                             },
                             AsmOperandKind::Sym(g) => AsmOperandKind::Sym(*g),
                             AsmOperandKind::Const(c) => AsmOperandKind::Const(*c),
+                            AsmOperandKind::Label(idx) => AsmOperandKind::Label(*idx),
                         });
                     }
                     let aux = u16::try_from(new_func.aux_asm.len()).ok()?;
@@ -1450,12 +1474,28 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
                         clobbers: old_asm.clobbers.clone(),
                         options: old_asm.options,
                     });
+                    let (ops_start, ops_len) = if old_inst.op == Opcode::InlineAsmBr {
+                        let (&ft, labels) = ops.split_first()?;
+                        let mut words = Vec::with_capacity(ops.len());
+                        let ft_bb = BlockId::new(ft);
+                        words.push(if ft_bb.is_valid() {
+                            map_bb(ft)?.raw()
+                        } else {
+                            BlockId::INVALID.raw()
+                        });
+                        for &lbl in labels {
+                            words.push(map_bb(lbl)?.raw());
+                        }
+                        new_func.push_operands(&words)
+                    } else {
+                        (0, 0)
+                    };
                     Inst {
-                        op: Opcode::InlineAsm,
+                        op: old_inst.op,
                         flags: old_inst.flags,
                         result: new_res,
-                        ops_start: 0,
-                        ops_len: 0,
+                        ops_start,
+                        ops_len,
                         aux,
                     }
                 }
@@ -1547,7 +1587,11 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
                 | Opcode::VecUDot
                 | Opcode::VecSadZero
                 | Opcode::VecMovemask
-                | Opcode::VecSelect => {
+                | Opcode::VecSelect
+                | Opcode::MemSize
+                | Opcode::MemGrow
+                | Opcode::WasmSimd
+                | Opcode::VaStart => {
                     let mut words = Vec::with_capacity(ops.len());
                     for &w in ops {
                         words.push(map_val(w)?.raw());

@@ -166,6 +166,14 @@ pub fn merge_ir_modules_with_externs(
                 FuncEntry::Extern(ei) => &m.extern_funcs[ei as usize].name,
             };
             let target_id = if let Some(&existing) = merged_funcs_by_name.get(name) {
+                if let FuncEntry::Extern(src_ei) = *entry
+                    && let Some(ref src_mod) = m.extern_funcs[src_ei as usize].import_module
+                    && let Some(FuncEntry::Extern(dst_ei)) =
+                        merged.func_index.get(existing.index()).copied()
+                    && merged.extern_funcs[dst_ei as usize].import_module.is_none()
+                {
+                    merged.extern_funcs[dst_ei as usize].import_module = Some(src_mod.clone());
+                }
                 existing
             } else {
                 let ext = match *entry {
@@ -176,6 +184,7 @@ pub fn merge_ir_modules_with_externs(
                 if let FuncEntry::Extern(new_ei) = merged.func_index[new_id.index()] {
                     merged.extern_funcs[new_ei as usize].linkage = ext.linkage;
                     merged.extern_funcs[new_ei as usize].visibility = ext.visibility;
+                    merged.extern_funcs[new_ei as usize].import_module = ext.import_module.clone();
                 }
                 merged_funcs_by_name.insert(ext.name.clone(), new_id);
                 new_id
@@ -624,6 +633,7 @@ pub fn import_thin_functions<'a>(
                     sig: src_fn.sig.clone(),
                     linkage: Linkage::External,
                     visibility: src_fn.meta.visibility,
+                    import_module: None,
                 });
                 dst_ir.func_index[target_fid.index()] = FuncEntry::Extern(ext_idx);
             }
@@ -669,7 +679,7 @@ pub(super) fn resolve_global_func_ref(
     src_ir: &Module,
     sfid: FuncId,
 ) -> Option<FuncId> {
-    let (sname, ssig, svis) = match src_ir.func_index.get(sfid.index()).copied()? {
+    let (sname, ssig, svis, simp) = match src_ir.func_index.get(sfid.index()).copied()? {
         FuncEntry::Defined(rfi) => {
             let rf = &src_ir.functions[rfi as usize];
             if !matches!(
@@ -678,11 +688,11 @@ pub(super) fn resolve_global_func_ref(
             ) {
                 return None;
             }
-            (&rf.name, &rf.sig, rf.meta.visibility)
+            (&rf.name, &rf.sig, rf.meta.visibility, None)
         }
         FuncEntry::Extern(rei) => {
             let ext = &src_ir.extern_funcs[rei as usize];
-            (&ext.name, &ext.sig, ext.visibility)
+            (&ext.name, &ext.sig, ext.visibility, ext.import_module.as_deref())
         }
     };
     if let Some(&existing) = dst_funcs_by_name.get(sname) {
@@ -692,6 +702,7 @@ pub(super) fn resolve_global_func_ref(
     if let FuncEntry::Extern(new_ei) = dst_ir.func_index[new_fid.index()] {
         dst_ir.extern_funcs[new_ei as usize].linkage = Linkage::External;
         dst_ir.extern_funcs[new_ei as usize].visibility = svis;
+        dst_ir.extern_funcs[new_ei as usize].import_module = simp.map(str::to_owned);
     }
     dst_funcs_by_name.insert(sname.clone(), new_fid);
     Some(new_fid)
@@ -809,6 +820,7 @@ pub(super) fn resolve_or_clone_direct_func(
                     sig: rf.sig.clone(),
                     linkage: Linkage::External,
                     visibility: Visibility::Hidden,
+                    import_module: None,
                 });
                 dst_ir.func_index[new_fid.index()] = FuncEntry::Extern(ext_idx);
                 return None;
@@ -1094,7 +1106,7 @@ pub(super) fn collect_function_global_refs(func: &Function) -> (Vec<FuncId>, Vec
                         }
                     }
                 }
-                Opcode::InlineAsm => {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
                         for op in &asm.operands {
                             if let AsmOperandKind::Sym(g) = *op {

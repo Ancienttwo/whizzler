@@ -541,10 +541,16 @@ fn is_shift_safe_reloc_kind(k: RelocKind) -> bool {
             | RelocKind::Arm64GotLoadPageOff12
             | RelocKind::Arm64TlvpLoadPage21
             | RelocKind::Arm64TlvpLoadPageOff12
+            | RelocKind::Arm64TlsGdPage21
+            | RelocKind::Arm64TlsGdPageOff12
+            | RelocKind::Arm64TlsGdAddLo12
+            | RelocKind::Arm64TlsGdCall
             | RelocKind::Arm64TlsIePage21
             | RelocKind::Arm64TlsIePageOff12
             | RelocKind::Arm64TlsLeHi12
             | RelocKind::Arm64TlsLeLo12
+            | RelocKind::CoffArm64SecRelHigh12A
+            | RelocKind::CoffArm64SecRelLow12A
     )
 }
 

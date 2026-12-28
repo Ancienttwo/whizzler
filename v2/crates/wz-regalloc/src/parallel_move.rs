@@ -44,6 +44,11 @@ pub(crate) trait MoveCtx {
     fn emergency_slot(&mut self, class: RegClass, idx: usize) -> SpillSlot;
     /// Some register of `class` to borrow (save/restore) when nothing is free.
     fn victim_reg(&self, class: RegClass) -> PReg;
+    /// Returns the `(save_reg, save_class)` pair used to save and reload around borrowing
+    /// `reg` as a memory-to-memory temporary. Defaults to `(reg, default)`.
+    fn victim_save(&self, reg: PReg, default: RegClass) -> (PReg, RegClass) {
+        (reg, default)
+    }
     /// `alias_mask(p)`.
     fn alias_mask(&self, p: PReg) -> PRegSet;
 }
@@ -138,11 +143,20 @@ fn emit<C: MoveCtx>(src: MSrc, dst: MLoc, class: RegClass, busy: &mut PRegSet, c
                 out.push(Edit::Spill { src: t, slot, class });
             } else {
                 let v = ctx.victim_reg(class);
-                let save = ctx.emergency_slot(class, 1);
-                out.push(Edit::Spill { src: v, slot: save, class });
+                let (save_reg, save_class) = ctx.victim_save(v, class);
+                let save = ctx.emergency_slot(save_class, 1);
+                out.push(Edit::Spill {
+                    src: save_reg,
+                    slot: save,
+                    class: save_class,
+                });
                 load(src, v, class, out, ctx);
                 out.push(Edit::Spill { src: v, slot, class });
-                out.push(Edit::Reload { slot: save, dst: v, class });
+                out.push(Edit::Reload {
+                    slot: save,
+                    dst: save_reg,
+                    class: save_class,
+                });
             }
         }
     }

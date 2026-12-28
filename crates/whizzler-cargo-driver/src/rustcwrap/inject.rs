@@ -198,6 +198,14 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     let zig_or_lld = is_zig_or_lld_linker(line, base);
     if target.contains("-linux-musl") && !host.contains("-linux-") && !line.user_linker() && line.links_artifact() {
         push(&mut dress, "-Clinker=rust-lld".to_string(), true);
+    } else if target.contains("-linux-gnu")
+        && !host.is_empty()
+        && target != host
+        && !line.user_linker()
+        && line.links_artifact()
+        && let Some(driver) = find_cross_gnu_linker(target, base)
+    {
+        push(&mut dress, format!("-Clinker={driver}"), true);
     }
     let fast_linker = base.text(names::FAST_LINKER);
     let apple_link = host.contains("-apple-darwin") && target.contains("-apple-darwin") && line.links_artifact();
@@ -426,6 +434,43 @@ pub(crate) fn is_zig_or_lld_linker(line: &RustcLine, base: &ConductorEnv) -> boo
     }
     false
 }
+/// Probes `PATH` in `env` for a target-specific GNU cross-compiler driver when
+/// cross-linking a `-linux-gnu` target. Never injects bare `rust-lld` without a glibc sysroot.
+fn find_cross_gnu_linker(target: &str, env: &ConductorEnv) -> Option<&'static str> {
+    let driver = match target {
+        "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu-gcc",
+        "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu-gcc",
+        _ => return None,
+    };
+    let path_var = env.present_value("PATH")?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(driver);
+        if is_executable_on_path(&candidate) {
+            return Some(driver);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{driver}.exe"));
+            if is_executable_on_path(&exe) {
+                return Some(driver);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_on_path(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file())
+    }
+}
+
 /// A standard-library crate built from the sysroot sources (`-Zbuild-std`).
 fn sysroot_crate(line: &RustcLine) -> bool {
     line.input.as_deref().is_some_and(|i| i.contains("/lib/rustlib/src/rust/library/") || i.contains("\\lib\\rustlib\\src\\rust\\library\\"))
@@ -939,6 +984,87 @@ mod tests {
         assert!(!d.flags.contains(&"-Clinker=rust-lld".to_string()));
         let user = dress(&mac, "--crate-name b b.rs --crate-type bin --target x86_64-unknown-linux-musl -C linker=cc", true, false, &base);
         assert!(!user.flags.contains(&"-Clinker=rust-lld".to_string()));
+    }
+
+    #[test]
+    fn cross_linker_for_linux_gnu_probes_path_driver() {
+        let dir = crate::chores::burrow::scratch_den("inject-gnu-cross");
+        let aarch64_gcc = dir.join("aarch64-linux-gnu-gcc");
+        let x86_gcc = dir.join("x86_64-linux-gnu-gcc");
+        std::fs::write(&aarch64_gcc, "#!/bin/sh\n").unwrap();
+        std::fs::write(&x86_gcc, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&aarch64_gcc, &x86_gcc] {
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        }
+        let path_str = dir.to_str().unwrap();
+        let with_tools = env_of(&[("PATH", path_str)]);
+        let empty_path = env_of(&[("PATH", "")]);
+
+        let linux_x64 = handoff("x86_64-unknown-linux-gnu", &[]);
+        let d_a64 = dress(
+            &linux_x64,
+            "--crate-name b b.rs --crate-type bin --target aarch64-unknown-linux-gnu",
+            true,
+            false,
+            &with_tools,
+        );
+        assert!(d_a64.flags.contains(&"-Clinker=aarch64-linux-gnu-gcc".to_string()), "{:?}", d_a64.flags);
+        assert!(d_a64.keyed_flags.contains(&"-Clinker=aarch64-linux-gnu-gcc".to_string()));
+
+        // Never inject bare rust-lld when GNU cross driver is absent from PATH.
+        let d_missing = dress(
+            &linux_x64,
+            "--crate-name b b.rs --crate-type bin --target aarch64-unknown-linux-gnu",
+            true,
+            false,
+            &empty_path,
+        );
+        assert!(!d_missing.flags.iter().any(|f| f.starts_with("-Clinker=")), "{:?}", d_missing.flags);
+
+        // Native Linux x86_64 -> x86_64 (target == host) does not inject a cross driver.
+        let d_native = dress(
+            &linux_x64,
+            "--crate-name b b.rs --crate-type bin --target x86_64-unknown-linux-gnu",
+            true,
+            false,
+            &with_tools,
+        );
+        assert!(!d_native.flags.iter().any(|f| f.starts_with("-Clinker=")), "{:?}", d_native.flags);
+
+        // Respect explicit user `-C linker=...` and non-linking rlibs.
+        let d_user = dress(
+            &linux_x64,
+            "--crate-name b b.rs --crate-type bin --target aarch64-unknown-linux-gnu -C linker=custom-cc",
+            true,
+            false,
+            &with_tools,
+        );
+        assert!(!d_user.flags.iter().any(|f| f.starts_with("-Clinker=")), "{:?}", d_user.flags);
+        let d_rlib = dress(
+            &linux_x64,
+            "--crate-name b b.rs --crate-type lib --target aarch64-unknown-linux-gnu",
+            true,
+            false,
+            &with_tools,
+        );
+        assert!(!d_rlib.flags.iter().any(|f| f.starts_with("-Clinker=")), "{:?}", d_rlib.flags);
+
+        // Cross-compiling from macOS ARM64 to Linux x86_64 GNU picks x86_64-linux-gnu-gcc when present.
+        let mac = handoff("aarch64-apple-darwin", &[]);
+        let d_x64 = dress(
+            &mac,
+            "--crate-name b b.rs --crate-type bin --target x86_64-unknown-linux-gnu",
+            true,
+            false,
+            &with_tools,
+        );
+        assert!(d_x64.flags.contains(&"-Clinker=x86_64-linux-gnu-gcc".to_string()), "{:?}", d_x64.flags);
     }
 
     #[test]

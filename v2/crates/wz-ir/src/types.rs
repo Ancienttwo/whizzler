@@ -190,6 +190,9 @@ impl fmt::Display for LaneType {
 /// - `16..=22`: `V128(LaneType)`
 /// - `24..=30`: `V256(LaneType)`
 /// - `32..=38`: `V512(LaneType)`
+/// - `39..=45`: full 128b-base scalable SVE vector types (`nxv16i8`..`nxv2f64`).
+/// - `46..=49`: scalable SVE predicate types (`nxv16i1`..`nxv2i1`).
+/// - `50..=55`: sub-128b unpacked scalable SVE integer vectors (`nxv2i8`..`nxv2i32`).
 /// - `0x4000 | (count << 8) | elem`: homogeneous 3- or 4-element tuple `(elem, ...)` for
 ///   AAPCS64 HFA/HVA direct multi-value call results (`count` in `3..=4`).
 /// - `0x8000 | (first << 6) | second`: 2-element value pair `(first, second)` for
@@ -278,6 +281,42 @@ impl TypeId {
     /// `v512<f64>` (8 × f64).
     pub const V512_F64: Self = Self::vec(VecWidth::V512, LaneType::F64);
 
+    // --- Scalable SVE vector & predicate types (39..=55) ---
+    /// Full 128b-base scalable SVE vector `nxv16i8`.
+    pub const NXV16_I8: Self = Self(39);
+    /// Full 128b-base scalable SVE vector `nxv8i16`.
+    pub const NXV8_I16: Self = Self(40);
+    /// Full 128b-base scalable SVE vector `nxv4i32`.
+    pub const NXV4_I32: Self = Self(41);
+    /// Full 128b-base scalable SVE vector `nxv2i64`.
+    pub const NXV2_I64: Self = Self(42);
+    /// Full 128b-base scalable SVE vector `nxv8f16`.
+    pub const NXV8_F16: Self = Self(43);
+    /// Full 128b-base scalable SVE vector `nxv4f32`.
+    pub const NXV4_F32: Self = Self(44);
+    /// Full 128b-base scalable SVE vector `nxv2f64`.
+    pub const NXV2_F64: Self = Self(45);
+    /// Scalable SVE predicate `nxv16i1`.
+    pub const NXV16_I1: Self = Self(46);
+    /// Scalable SVE predicate `nxv8i1`.
+    pub const NXV8_I1: Self = Self(47);
+    /// Scalable SVE predicate `nxv4i1`.
+    pub const NXV4_I1: Self = Self(48);
+    /// Scalable SVE predicate `nxv2i1`.
+    pub const NXV2_I1: Self = Self(49);
+    /// Sub-128b unpacked scalable SVE integer vector `nxv2i8`.
+    pub const NXV2_I8: Self = Self(50);
+    /// Sub-128b unpacked scalable SVE integer vector `nxv4i8`.
+    pub const NXV4_I8: Self = Self(51);
+    /// Sub-128b unpacked scalable SVE integer vector `nxv8i8`.
+    pub const NXV8_I8: Self = Self(52);
+    /// Sub-128b unpacked scalable SVE integer vector `nxv2i16`.
+    pub const NXV2_I16: Self = Self(53);
+    /// Sub-128b unpacked scalable SVE integer vector `nxv4i16`.
+    pub const NXV4_I16: Self = Self(54);
+    /// Sub-128b unpacked scalable SVE integer vector `nxv2i32`.
+    pub const NXV2_I32: Self = Self(55);
+
     /// Constructs a fixed-width SIMD vector `TypeId`.
     #[inline]
     pub const fn vec(width: VecWidth, lane: LaneType) -> Self {
@@ -332,6 +371,7 @@ impl TypeId {
             || (self.0 >= 16 && self.0 <= 22)
             || (self.0 >= 24 && self.0 <= 30)
             || (self.0 >= 32 && self.0 <= 38)
+            || (self.0 >= 39 && self.0 <= 55)
     }
 
     #[inline]
@@ -394,10 +434,53 @@ impl TypeId {
         self.0 == Self::TOKEN.0
     }
 
-    /// Returns `true` for fixed SIMD vector types (`V128`/`V256`/`V512`).
+    /// Returns `true` for fixed SIMD vector types (`V128`/`V256`/`V512`), never scalable types.
     #[inline]
     pub const fn is_vec(self) -> bool {
         self.vec_info().is_some()
+    }
+
+    /// Returns `true` for scalable SVE vector types (`39..=45 | 50..=55`), excluding predicates.
+    #[inline]
+    pub const fn is_scalable_vec(self) -> bool {
+        (self.0 >= 39 && self.0 <= 45) || (self.0 >= 50 && self.0 <= 55)
+    }
+
+    /// Returns `true` for scalable SVE predicate types (`46..=49`).
+    #[inline]
+    pub const fn is_pred(self) -> bool {
+        self.0 >= 46 && self.0 <= 49
+    }
+
+    /// Returns `true` for any scalable SVE vector or predicate type (`39..=55`).
+    #[inline]
+    pub const fn is_scalable(self) -> bool {
+        self.0 >= 39 && self.0 <= 55
+    }
+
+    /// Extracts `(elem_ty, min_lanes)` if this is a scalable SVE vector or predicate type.
+    #[inline]
+    pub const fn scalable_info(self) -> Option<(Self, u16)> {
+        match self.0 {
+            39 => Some((Self::I8, 16)),
+            40 => Some((Self::I16, 8)),
+            41 => Some((Self::I32, 4)),
+            42 => Some((Self::I64, 2)),
+            43 => Some((Self::F16, 8)),
+            44 => Some((Self::F32, 4)),
+            45 => Some((Self::F64, 2)),
+            46 => Some((Self::I1, 16)),
+            47 => Some((Self::I1, 8)),
+            48 => Some((Self::I1, 4)),
+            49 => Some((Self::I1, 2)),
+            50 => Some((Self::I8, 2)),
+            51 => Some((Self::I8, 4)),
+            52 => Some((Self::I8, 8)),
+            53 => Some((Self::I16, 2)),
+            54 => Some((Self::I16, 4)),
+            55 => Some((Self::I32, 2)),
+            _ => None,
+        }
     }
 
     /// Returns `true` for integer SIMD vector types (`V*(I8|I16|I32|I64)`).
@@ -542,7 +625,10 @@ impl TypeId {
         }
     }
 
-    /// Returns the exact bit width for single-value types (using `ptr_bits` for `Ptr`).
+    /// Returns the exact fixed bit width for single-value types (using `ptr_bits` for `Ptr`).
+    ///
+    /// Returns `None` for void, tokens, pairs/tuples, and scalable SVE types whose runtime
+    /// bit width depends on `vscale`.
     #[inline]
     pub const fn bit_width(self, ptr_bits: u32) -> Option<u32> {
         match self {
@@ -560,7 +646,10 @@ impl TypeId {
         }
     }
 
-    /// Returns the byte storage size in memory (`I1` occupies 1 byte).
+    /// Returns the fixed byte storage size in memory (`I1` occupies 1 byte).
+    ///
+    /// Returns `None` for void, tokens, pairs/tuples, and scalable SVE types whose runtime
+    /// storage size depends on `vscale`.
     #[inline]
     pub const fn byte_size(self, ptr_bytes: u32) -> Option<u32> {
         match self {
@@ -610,6 +699,8 @@ impl fmt::Display for TypeId {
             other => {
                 if let Some((w, lane, _)) = other.vec_info() {
                     write!(f, "{w}<{lane}>")
+                } else if let Some((elem, min_lanes)) = other.scalable_info() {
+                    write!(f, "nxv{min_lanes}{elem}")
                 } else if let Some((a, b)) = other.pair_elements() {
                     write!(f, "({a}, {b})")
                 } else if let Some((elem, count)) = other.multi_elements() {

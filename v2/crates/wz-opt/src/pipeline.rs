@@ -2320,7 +2320,7 @@ fn has_cold_tier_trigger(func: &Function) -> bool {
             {
                 return true;
             }
-            if inst.op == Opcode::InlineAsm
+            if matches!(inst.op, Opcode::InlineAsm | Opcode::InlineAsmBr)
                 && func
                     .aux_asm
                     .get(inst.aux as usize)

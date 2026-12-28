@@ -1118,16 +1118,13 @@ fn validate_reloc_addend(
         (ObjectFormat::Elf, Arch::X86_64, RelocKind::PcRel32Off3) => check_sub_bias(7, "ELF")?,
         (ObjectFormat::Elf, Arch::X86_64, RelocKind::PcRel32Off4) => check_sub_bias(8, "ELF")?,
         (ObjectFormat::Elf, Arch::X86_64, RelocKind::PcRel32Off5) => check_sub_bias(9, "ELF")?,
-        (
-            ObjectFormat::Elf,
-            Arch::X86_64,
-            RelocKind::CallRel32
-            | RelocKind::GotPcRel32
-            | RelocKind::GotPcRelX32
-            | RelocKind::GotLoadPcRel32
-            | RelocKind::TlsGdX86
-            | RelocKind::TlsIeX86,
-        ) => check_sub_bias(4, "ELF")?,
+        (ObjectFormat::Elf, Arch::X86_64, RelocKind::CallRel32 | RelocKind::GotPcRel32 | RelocKind::GotPcRelX32 | RelocKind::GotLoadPcRel32 | RelocKind::TlsGdX86 | RelocKind::TlsIeX86) => check_sub_bias(4, "ELF")?,
+        (ObjectFormat::Elf, Arch::AArch64, RelocKind::Arm64TlsGdCall) if reloc.addend != 0 => {
+            return Err(ObjectError::InvalidRelocationAddend {
+                symbol: owner, kind: reloc.kind, addend: reloc.addend,
+                reason: "ELF Arm64TlsGdCall (TLSDESC_CALL) requires zero addend".to_owned(),
+            });
+        }
 
         // Mach-O ARM64 addend bounds.
         (
@@ -1218,19 +1215,13 @@ fn validate_reloc_addend(
         (
             ObjectFormat::Coff,
             Arch::AArch64,
-            RelocKind::Arm64Branch26
-            | RelocKind::Arm64Call26
-            | RelocKind::Arm64Page21
-            | RelocKind::Arm64PageOff12
-            | RelocKind::Arm64PageOff12LdSt1
-            | RelocKind::Arm64PageOff12LdSt2
-            | RelocKind::Arm64PageOff12LdSt4
-            | RelocKind::Arm64PageOff12LdSt8
-            | RelocKind::Arm64PageOff12LdSt16
-            | RelocKind::CoffArm64Branch26
-            | RelocKind::CoffArm64PageBaseRel21
-            | RelocKind::CoffArm64PageOffset12A
-            | RelocKind::CoffArm64PageOffset12L,
+            RelocKind::Arm64Branch26 | RelocKind::Arm64Call26 | RelocKind::Arm64Page21
+            | RelocKind::Arm64PageOff12 | RelocKind::Arm64PageOff12LdSt1
+            | RelocKind::Arm64PageOff12LdSt2 | RelocKind::Arm64PageOff12LdSt4
+            | RelocKind::Arm64PageOff12LdSt8 | RelocKind::Arm64PageOff12LdSt16
+            | RelocKind::CoffArm64Branch26 | RelocKind::CoffArm64PageBaseRel21
+            | RelocKind::CoffArm64PageOffset12A | RelocKind::CoffArm64PageOffset12L
+            | RelocKind::CoffArm64SecRelHigh12A | RelocKind::CoffArm64SecRelLow12A,
         ) if reloc.addend != 0 => {
             return Err(ObjectError::InvalidRelocationAddend {
                 symbol: owner,

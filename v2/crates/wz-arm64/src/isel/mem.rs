@@ -205,6 +205,9 @@ impl Lower<'_> {
             (Part::Gpr, 2) => MemOp::Int(LdStOp::Ldrh),
             (Part::Gpr, 4) => MemOp::Int(LdStOp::LdrW),
             (Part::Gpr, _) => MemOp::Int(LdStOp::LdrX),
+            (Part::ScalableVec | Part::Predicate, _) => {
+                unreachable!("scalable SVE arguments are never passed in fixed stack slots")
+            }
         };
         let addr = Addr {
             base: MBase::InArg,
@@ -575,8 +578,11 @@ impl Lower<'_> {
     }
 
     pub(crate) fn lower_load(&mut self, ptr: ValueId, res: ValueId, volatile: bool) -> Result<(), CodegenError> {
-        if self.try_lower_vec_load(ptr, res, volatile)? { return Ok(()); }
         let ty = self.ty(res);
+        if ty.is_scalable() {
+            return self.lower_scalable_load(ptr, res);
+        }
+        if self.try_lower_vec_load(ptr, res, volatile)? { return Ok(()); }
         if ty == TypeId::I128 {
             let addr = self.addr_of(ptr)?;
             let lo = self.new_g();
@@ -627,6 +633,9 @@ impl Lower<'_> {
 
     pub(crate) fn lower_store(&mut self, ptr: ValueId, val: ValueId, volatile: bool) -> Result<(), CodegenError> {
         let ty = self.ty(val);
+        if ty.is_scalable() {
+            return self.lower_scalable_store(ptr, val);
+        }
         if ty == TypeId::I128 {
             if let Some(c) = self.const_int(val) {
                 let addr = self.addr_of(ptr)?;
