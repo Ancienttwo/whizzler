@@ -944,6 +944,13 @@ impl Assembler {
     /// (body <= 128 items) after all peepholes so hot inner loops start on 16-byte fetch
     /// boundaries, preserving monotonic `debug_anchors` and raising function alignment.
     pub fn align_hot_loop_headers(&mut self) {
+        self.align_hot_loop_headers_filtered(None);
+    }
+
+    /// Variant of [`Self::align_hot_loop_headers`] that skips labels where
+    /// `allow_label.get(label.index()) == Some(&false)` (avoiding bogus NOP padding
+    /// before non-loop merge/epilogue blocks targeted by backward jumps from cold tails).
+    pub fn align_hot_loop_headers_filtered(&mut self, allow_label: Option<&[bool]>) {
         let n = self.items.len();
         if n < 4 {
             return;
@@ -971,7 +978,11 @@ impl Assembler {
                 target,
             } = *item
             {
-                let pos = bind_pos.get(target.index() as usize).copied().unwrap_or(usize::MAX);
+                let tidx = target.index() as usize;
+                if allow_label.is_some_and(|al| al.get(tidx) == Some(&false)) {
+                    continue;
+                }
+                let pos = bind_pos.get(tidx).copied().unwrap_or(usize::MAX);
                 if pos < j && j - pos <= 128 {
                     let mut start = pos;
                     while start > 0 && matches!(self.items[start - 1], Item::Bind(_)) {

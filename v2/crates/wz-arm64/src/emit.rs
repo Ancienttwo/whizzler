@@ -941,7 +941,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.a.peephole_extra();
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
         if opt_level == OptLevel::Aggressive && !e.has_inline_asm {
-            e.a.align_hot_loop_headers();
+            let mut allow = vec![false; nb]; for b in 0..nb { let blk = &l.vcode.blocks[b]; if !blk.cold && blk.loop_depth > 0 && blk.preds.iter().any(|&p| l.vcode.blocks[p.0 as usize].loop_depth < blk.loop_depth) { allow[e.labels[b].index() as usize] = true; } } e.a.align_hot_loop_headers_filtered(Some(&allow));
         }
     }
 

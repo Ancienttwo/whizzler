@@ -3646,7 +3646,7 @@ fn thread_phi_switch_blocks(
                         | Opcode::Bitcast
                         | Opcode::PtrToInt
                         | Opcode::IntToPtr
-                        | Opcode::ConstInt
+                        | Opcode::ConstInt | Opcode::AddrOfSlot | Opcode::AddrOfGlobal | Opcode::PtrOffset
                         | Opcode::ConstZero
                         | Opcode::LifetimeStart
                         | Opcode::LifetimeEnd
@@ -3929,7 +3929,7 @@ fn thread_correlated_branches(
                         | Opcode::Bitcast
                         | Opcode::PtrToInt
                         | Opcode::IntToPtr
-                        | Opcode::ConstInt
+                        | Opcode::ConstInt | Opcode::AddrOfSlot | Opcode::AddrOfGlobal | Opcode::PtrOffset
                         | Opcode::ConstZero
                         | Opcode::LifetimeStart
                         | Opcode::LifetimeEnd
@@ -6915,7 +6915,7 @@ fn thread_full_phi_merge_branches(
                         | Opcode::PtrToInt
                         | Opcode::IntToPtr
                         | Opcode::Select
-                        | Opcode::ConstInt
+                        | Opcode::ConstInt | Opcode::AddrOfSlot | Opcode::AddrOfGlobal | Opcode::PtrOffset
                         | Opcode::ConstZero
                         | Opcode::LifetimeStart
                         | Opcode::LifetimeEnd
@@ -8701,8 +8701,7 @@ pub(super) fn determine_threaded_target(
     if let Some((bits, _)) = const_along_pred_with_term(func, m, pred, Some(p_term), cond, 0) {
         return Some(if (bits & 1) != 0 { t_bb } else { f_bb });
     }
-
-    None
+    super::cfg_empty_thread::eval_known_bits_cond_along_pred(func, m, pred, cond).map(|b| if b { t_bb } else { f_bb })
 }
 
 /// Resolves an `i1` branch condition inside `m` along `Jump(m)` predecessor `pred` to a

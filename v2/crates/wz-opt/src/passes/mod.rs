@@ -2,8 +2,10 @@
 
 pub mod buffer_batch;
 pub mod byte_reductions;
+mod byte_skip_simd;
 pub mod carried_values;
 mod cfg_empty_thread;
+mod cfg_merge_cold_err;
 pub mod cfg_simplify;
 mod cfg_switch_thread;
 mod cold_slot_promote_mixed;
@@ -12,9 +14,11 @@ pub mod dce_dse;
 pub mod fill_memset;
 pub mod fuse_pc;
 pub mod gvn;
+mod gvn_load_pre;
 mod gvn_loop_mem;
 pub mod heap_opt;
 pub mod hot_split;
+mod hot_split_frameless;
 mod hot_split_sig;
 pub mod icf;
 pub mod inline;
@@ -52,6 +56,7 @@ pub mod switch_lut;
 pub mod tail_dispatch;
 pub mod tail_rec;
 pub mod util;
+mod vec_append_coalesce;
 pub mod x86_vec_ext;
 
 pub use buffer_batch::BufferAppendBatchPass;
@@ -65,6 +70,7 @@ pub use fuse_pc::FuseProducerConsumerPass;
 pub use gvn::GvnPass;
 pub use heap_opt::{ColdSlotPromotePass, HeapOptPass, NarrowLoopArrayPass};
 pub use hot_split::HotFastPathSplitPass;
+pub use hot_split_frameless::FramelessFastPathSplitPass;
 pub use hot_split_sig::PreInlineHotSplitPass;
 pub use icf::BisimulationIcfPass;
 pub use inline::InlinePass;

@@ -679,7 +679,7 @@ fn peel_first_iteration_flag_loop(
             if inst.op == Opcode::Call || inst.op == Opcode::Invoke {
                 call_count += 1;
                 if !blk_is_cold { non_cold_call_count += 1; }
-                if (pre_is_branch && non_cold_call_count > 1) || call_count > 4 { return false; }
+                if (pre_is_branch && non_cold_call_count > 1) || non_cold_call_count > 2 || call_count > 4 { return false; }
                 if inst.op == Opcode::Invoke {
                     invoke_count += 1;
                     if invoke_count > 3 {

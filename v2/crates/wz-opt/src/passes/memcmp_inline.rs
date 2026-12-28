@@ -259,9 +259,23 @@ fn append_val_inst(
 }
 
 fn append_const_int(func: &mut Function, bb: BlockId, ty: TypeId, val: u128) -> ValueId {
-    let aux = func.aux_consts.len() as u16;
+    let cidx = func.aux_consts.len() as u32;
     func.aux_consts.push(ConstData::Int(val));
-    append_val_inst(func, bb, Opcode::ConstInt, ty, &[], aux, ValueFlags::CONST)
+    let est = func.insts.len() as u32;
+    let vid = func.alloc_value(est, ty, ValueFlags::CONST);
+    let iid = func.append_inst(
+        bb,
+        Inst {
+            op: Opcode::ConstInt,
+            flags: InstFlags::NONE,
+            result: vid,
+            ops_start: cidx,
+            ops_len: 0,
+            aux: 0,
+        },
+    );
+    func.values[vid.index()].def = iid.raw();
+    vid
 }
 
 fn append_jump(func: &mut Function, bb: BlockId, dst: BlockId) {
@@ -447,7 +461,7 @@ fn emit_overlap_chunk_blocks(
     func: &mut Function,
     bb: BlockId,
     cont_bb: BlockId,
-    region: RegionId,
+    _region: RegionId,
     p1: ValueId,
     p2: ValueId,
     len_v: ValueId,
@@ -582,17 +596,9 @@ fn emit_overlap_chunk_blocks(
         return;
     }
 
-    let first_diff_bb = func.create_block();
-    let second_bb = func.create_block();
-    func.blocks[first_diff_bb.index()].region = region;
-    func.blocks[second_bb.index()].region = region;
-
-    let eq0 = append_icmp(func, bb, ICmpPred::Eq, a0, b0);
-    append_branch(func, bb, eq0, second_bb, first_diff_bb);
-
     let aw0 = append_val_inst(
         func,
-        first_diff_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[a0.raw()],
@@ -601,20 +607,16 @@ fn emit_overlap_chunk_blocks(
     );
     let bw0 = append_val_inst(
         func,
-        first_diff_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[b0.raw()],
         0,
         ValueFlags::NONE,
     );
-    let res0 = emit_word_cmp_result(func, first_diff_bb, aw0, bw0, res_ty, false);
-    append_jump(func, first_diff_bb, cont_bb);
-    incomings.push((first_diff_bb, res0));
-
     let aw1 = append_val_inst(
         func,
-        second_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[a1.raw()],
@@ -623,16 +625,35 @@ fn emit_overlap_chunk_blocks(
     );
     let bw1 = append_val_inst(
         func,
-        second_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[b1.raw()],
         0,
         ValueFlags::NONE,
     );
-    let res1 = emit_word_cmp_result(func, second_bb, aw1, bw1, res_ty, true);
-    append_jump(func, second_bb, cont_bb);
-    incomings.push((second_bb, res1));
+    let ne0 = append_icmp(func, bb, ICmpPred::Ne, a0, b0);
+    let fa = append_val_inst(
+        func,
+        bb,
+        Opcode::Select,
+        word_ty,
+        &[ne0.raw(), aw0.raw(), aw1.raw()],
+        0,
+        ValueFlags::NONE,
+    );
+    let fb = append_val_inst(
+        func,
+        bb,
+        Opcode::Select,
+        word_ty,
+        &[ne0.raw(), bw0.raw(), bw1.raw()],
+        0,
+        ValueFlags::NONE,
+    );
+    let res = emit_word_cmp_result(func, bb, fa, fb, res_ty, true);
+    append_jump(func, bb, cont_bb);
+    incomings.push((bb, res));
 }
 
 fn expand_memcmp_site(func: &mut Function, s: MemcmpSite) {
@@ -871,8 +892,12 @@ mod tests {
             let bb = fb.create_block();
             fb.switch_to_block(bb);
             let (a, b, n) = (fb.param(0), fb.param(1), fb.param(2));
+            // Pre-populate aux_consts[0] = 1 so any ConstInt with wrong ops_start=0 fails immediately.
+            let c1_pre = fb.const_int(TypeId::I64, 1);
+            let n_eff = fb.binop(Opcode::Add, InstFlags::NONE, n, c1_pre);
+            let n_orig = fb.binop(Opcode::Sub, InstFlags::NONE, n_eff, c1_pre);
             let r = fb
-                .call(memcmp_fn, &[a, b, n], TypeId::I32, None, None)
+                .call(memcmp_fn, &[a, b, n_orig], TypeId::I32, None, None)
                 .unwrap();
             fb.ret(&[r]);
             fb.finish();
@@ -915,9 +940,11 @@ mod tests {
                 cases.push((b_ext, a_ext));
             }
             for (buf1, buf2) in cases {
-                let run_one = |m: &Module| -> i32 {
+                let run_one = |m: &Module, allow_extern: bool| -> i32 {
                     let mut interp = Interpreter::new(m, InterpConfig::default());
-                    interp.register_extern("memcmp", memcmp_host);
+                    if allow_extern {
+                        interp.register_extern("memcmp", memcmp_host);
+                    }
                     let pad1 = if buf1.is_empty() { vec![0u8] } else { buf1.clone() };
                     let pad2 = if buf2.is_empty() { vec![0u8] } else { buf2.clone() };
                     let p1 = interp.memory_mut().alloc_external(&pad1, 1, false);
@@ -940,8 +967,10 @@ mod tests {
                         other => panic!("unexpected status: {other:?}"),
                     }
                 };
-                let r_orig = run_one(&orig);
-                let r_opt = run_one(&opt);
+                let r_orig = run_one(&orig, true);
+                // For len <= 16, do NOT register extern `memcmp` on `opt`: proves the inline
+                // fast path handles all 0..=16 lengths with zero fallback calls.
+                let r_opt = run_one(&opt, len > 16);
                 assert_eq!(
                     sign(r_orig),
                     sign(r_opt),

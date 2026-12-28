@@ -867,9 +867,16 @@ pub fn write_native_only_rlib_archive(
     }
     let long_map: HashMap<usize, usize> = long_offsets.into_iter().collect();
     for (i, (name, payload)) in native_members.iter().enumerate() {
-        if use_bsd && (name.len() > 16 || name.contains(' ')) {
+        // Apple `ld64` requires 64-bit Mach-O archive member payloads to start at 8-byte
+        // aligned file offsets; BSD `#1/<N>` NUL-padded extended names guarantee alignment.
+        let needs_bsd_ext =
+            use_bsd && (name.len() > 16 || name.contains(' ') || (ar.len() + 60) % 8 != 0);
+        if needs_bsd_ext {
             let mut name_bytes = name.as_bytes().to_vec();
-            while name_bytes.len() % 4 != 0 {
+            if !name_bytes.ends_with(&[0]) {
+                name_bytes.push(0);
+            }
+            while (ar.len() + 60 + name_bytes.len()) % 8 != 0 {
                 name_bytes.push(0);
             }
             let total_size = name_bytes.len() + payload.len();

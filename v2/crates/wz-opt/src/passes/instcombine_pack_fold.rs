@@ -932,12 +932,32 @@ pub(super) fn widen_subword_range_checks(func: &mut Function) -> bool {
 /// Remaining float uses receive a single per-block `Bitcast(int_load -> float_ty)` right
 /// before the first float use in that block.
 pub(super) fn fold_float_load_int_bitcasts(func: &mut Function) -> bool {
+    let mut store_rewrites: Vec<(usize, u32)> = Vec::new();
     let mut cands: Vec<(BlockId, InstId, ValueId, TypeId, TypeId)> = Vec::new();
     let mut has_int_bitcast = false;
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Store
+                && !inst.flags.contains(InstFlags::VOLATILE)
+                && inst.ops_len >= 2
+            {
+                let val_idx = inst.ops_start as usize + 1;
+                let stored = ValueId::new(func.operand_pool[val_idx]);
+                if let Some(fp_ty @ (TypeId::F32 | TypeId::F64)) = func.value_type(stored)
+                    && let Some(def) = defining_inst(func, stored)
+                    && def.op == Opcode::Bitcast
+                    && def.ops_len >= 1
+                {
+                    let src = ValueId::new(func.operand_pool[def.ops_start as usize]);
+                    let expected_int = if fp_ty == TypeId::F64 { TypeId::I64 } else { TypeId::I32 };
+                    if func.value_type(src) == Some(expected_int) {
+                        store_rewrites.push((val_idx, src.raw()));
+                    }
+                }
+                continue;
+            }
             if !inst.result.is_valid() {
                 continue;
             }
@@ -954,8 +974,12 @@ pub(super) fn fold_float_load_int_bitcasts(func: &mut Function) -> bool {
             }
         }
     }
+    let store_changed = !store_rewrites.is_empty();
+    for (val_idx, raw) in store_rewrites {
+        func.operand_pool[val_idx] = raw;
+    }
     if cands.is_empty() || !has_int_bitcast {
-        return false;
+        return store_changed;
     }
 
     let mut cand_map: rustc_hash::FxHashMap<ValueId, usize> = rustc_hash::FxHashMap::default();
@@ -1059,7 +1083,7 @@ pub(super) fn fold_float_load_int_bitcasts(func: &mut Function) -> bool {
         changed = true;
     }
 
-    changed
+    changed || store_changed
 }
 
 #[cfg(test)]
@@ -1696,5 +1720,50 @@ bb0:
             }),
             "i8 range check without ZExt(d) consumer must stay i8 so ByteReductionsPass vectorizes wz_digits"
         );
+    }
+
+    #[test]
+    fn rewrites_store_of_int_to_fp_bitcast_to_direct_int_store_bit_exact() {
+        use wz_ir::BlockId;
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "store_f64_bits",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bits = fb.param(0);
+            let slot = fb.create_slot(8, 8);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let ptr = fb.addr_of_slot(slot);
+            let fp = fb.cast(Opcode::Bitcast, bits, TypeId::F64);
+            fb.store(ptr, fp, 8);
+            let out = fb.load(ptr, TypeId::I64, 8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+        verify_module(&opt).unwrap();
+
+        let f = opt.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::Bitcast),
+            "Store(ptr, Bitcast(i64 -> f64)) must fold to Store(ptr, i64) and DCE Bitcast"
+        );
+        for bits in [0u64, 0x3ff0_0000_0000_0000, 0x7ff8_0000_0000_0001, u64::MAX] {
+            let args = [InterpValue::i64(bits as i64)];
+            assert_eq!(
+                Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
+                Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
+            );
+        }
     }
 }

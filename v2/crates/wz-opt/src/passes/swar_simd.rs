@@ -63,7 +63,7 @@ impl FunctionPass for SwarToSimdPass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -75,16 +75,21 @@ impl FunctionPass for SwarToSimdPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        let mut changed = super::byte_skip_simd::run_byte_skip_simd(func, module, cfg, analyses);
+
         // O(C) fast reject: Mycroft 8-byte SWAR always tests against `0x8080_8080_8080_8080`.
         let has_hi_mask = func
             .aux_consts
             .iter()
             .any(|c| matches!(*c, ConstData::Int(v) if (v as u64) == SWAR_HI_MASK));
         if !has_hi_mask {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if changed {
+                PreservedAnalyses::NONE
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
-        let mut changed = false;
         let mut transformed_headers: FxHashSet<BlockId> = FxHashSet::default();
         loop {
             let (cfg_info, _dom, loops) = analyses.cfg_dom_loops(func);
@@ -102,7 +107,13 @@ impl FunctionPass for SwarToSimdPass {
                 break;
             };
             transformed_headers.insert(m.hdr);
-            apply_swar_to_simd(func, &m);
+            if let Some(remap) = apply_swar_to_simd(func, &m) {
+                let updated: FxHashSet<BlockId> = transformed_headers
+                    .drain()
+                    .filter_map(|old| remap.get(old.index()).copied().filter(|b| b.is_valid()))
+                    .collect();
+                transformed_headers = updated;
+            }
             analyses.invalidate(PreservedAnalyses::NONE);
             changed = true;
         }
@@ -933,144 +944,32 @@ fn emit_phi_at_top(
     vid
 }
 
-fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
-    let region = func.blocks[m.hdr.index()].region;
-    let cold = func.blocks[m.hdr.index()].cold;
-
-    if m.needs_preheader_split {
-        let split_ph = func.create_block();
-        func.blocks[split_ph.index()].region = region;
-        func.blocks[split_ph.index()].cold = cold;
-        append_void(func, split_ph, Opcode::Jump, &[m.hdr.raw()]);
-        replace_terminator_target(func, m.entry_pred, m.hdr, split_ph);
-        rename_phi_pred(func, m.hdr, m.entry_pred, split_ph);
+fn find_non_matching_pad_byte(preds: &[SwarPred]) -> Option<u8> {
+    // Prefer 0x7f (ASCII DEL) then 0xff..0x00 so high-byte or ASCII-control predicates never match.
+    for b in [0x7fu8, 0xff, 0xfe, 0x41].into_iter().chain(0u8..=255) {
+        let matches_any = preds.iter().any(|&p| match p {
+            SwarPred::Lt(c) => b < c,
+            SwarPred::Eq(c) => b == c,
+        });
+        if !matches_any {
+            return Some(b);
+        }
     }
+    None
+}
 
-    let simd_pre = func.create_block();
-    let simd_hdr = func.create_block();
-    let simd_latch = func.create_block();
-    let simd_tail_chk = func.create_block();
-    let simd_tail_8b = func.create_block();
-    let simd_tail_found = func.create_block();
-    let simd_tail_miss = func.create_block();
-    let simd_found = func.create_block();
-    let scalar_tail_chk = func.create_block();
-    let scalar_found = func.create_block();
-    for bb in [
-        simd_pre,
-        simd_hdr,
-        simd_latch,
-        simd_tail_chk,
-        simd_tail_8b,
-        simd_tail_found,
-        simd_tail_miss,
-        simd_found,
-        scalar_tail_chk,
-        scalar_found,
-    ] {
-        func.blocks[bb.index()].region = region;
-        func.blocks[bb.index()].cold = cold;
-    }
-
-    // 1. Peel the first 8-byte GPR SWAR check (`ph -> hdr -> latch`) so short strings
-    // (`<= 8` bytes, e.g. JSON keys) stay purely in GPR registers with zero NEON setup
-    // or FP->GPR transfer latency. Only after 8 clean bytes (`latch`) with
-    // `rem_next >= 16` do we exit into the 16-byte SIMD loop (`simd_pre -> simd_hdr`),
-    // keeping `simd_pre` strictly outside any loop (`loop_depth = 0`) so NEON constants
-    // never hoist above the 8-byte fast path.
-
-    // Rewrite `m.latch` terminator: `if rem_next >= 16 { goto simd_pre } else { goto scalar_tail_chk }`.
-    let latch_term = func.blocks[m.latch.index()].last_inst;
-    let c16_latch = insert_const_int_before(func, latch_term, m.rem_ty, 16);
-    let has_16_latch = insert_val_before(
-        func,
-        latch_term,
-        Opcode::ICmp,
-        TypeId::I1,
-        &[m.rem_next.raw(), c16_latch.raw()],
-        ICmpPred::Uge as u16,
-    );
-    let (lb_start, lb_len) =
-        func.push_operands(&[has_16_latch.raw(), simd_pre.raw(), scalar_tail_chk.raw()]);
-    func.insts[latch_term.index()] = Inst {
-        op: Opcode::Branch,
-        flags: InstFlags::NONE,
-        result: ValueId::INVALID,
-        ops_start: lb_start,
-        ops_len: lb_len,
-        aux: 0,
-    };
-
-    // Build `scalar_tail_chk`: `if rem_next >= 8 { goto m.hdr } else { goto m.done_bb }`.
-    let c8_st = append_const_int(func, scalar_tail_chk, m.rem_ty, 8);
-    let (_, has_8_st) = append_val(
-        func,
-        scalar_tail_chk,
-        Opcode::ICmp,
-        InstFlags::NONE,
-        TypeId::I1,
-        ValueFlags::NONE,
-        &[m.rem_next.raw(), c8_st.raw()],
-        ICmpPred::Uge as u16,
-    );
-    append_void(
-        func,
-        scalar_tail_chk,
-        Opcode::Branch,
-        &[has_8_st.raw(), m.hdr.raw(), m.done_bb.raw()],
-    );
-
-    // 2. Build `simd_pre`: hoisted `v128_i8` vector constants -> `Jump(simd_hdr)`.
-    let mut vec_consts: Vec<(SwarPred, ValueId)> = Vec::with_capacity(m.preds.len());
-    for &p in &m.preds {
-        let byte = match p {
-            SwarPred::Lt(c) | SwarPred::Eq(c) => c,
-        };
-        let cv = append_const_vec_splat_u8(func, simd_pre, byte);
-        vec_consts.push((p, cv));
-    }
-    let c0_i16 = append_const_int(func, simd_pre, TypeId::I16, 0);
-    let c16_simd = append_const_int(func, simd_pre, m.rem_ty, 16);
-    let c8_simd = append_const_int(func, simd_pre, m.rem_ty, 8);
-    append_void(func, simd_pre, Opcode::Jump, &[simd_hdr.raw()]);
-
-    // 3. Build `simd_hdr`: Phis, 16B load, vector comparisons, `VecMovemask -> i16`, branch.
-    let (s_ptr_iid, s_ptr) = append_val(
-        func,
-        simd_hdr,
-        Opcode::Phi,
-        InstFlags::NONE,
-        TypeId::PTR,
-        ValueFlags::NONE,
-        &[simd_pre.raw(), m.ptr_next.raw()],
-        0,
-    );
-    let (s_rem_iid, s_rem) = append_val(
-        func,
-        simd_hdr,
-        Opcode::Phi,
-        InstFlags::NONE,
-        m.rem_ty,
-        ValueFlags::NONE,
-        &[simd_pre.raw(), m.rem_next.raw()],
-        0,
-    );
-    let (_, vec_val) = append_val(
-        func,
-        simd_hdr,
-        Opcode::Load,
-        InstFlags::NONE,
-        TypeId::V128_I8,
-        ValueFlags::NONE,
-        &[s_ptr.raw(), 1],
-        0,
-    );
+fn emit_vec_pred_mask(
+    func: &mut Function,
+    bb: BlockId,
+    vec_val: ValueId,
+    vec_consts: &[(SwarPred, ValueId)],
+) -> ValueId {
     let mut acc_mask: Option<ValueId> = None;
-    for &(pred, cv) in &vec_consts {
+    for &(pred, cv) in vec_consts {
         let cmp = match pred {
             SwarPred::Lt(_) => append_val(
                 func,
-                simd_hdr,
+                bb,
                 Opcode::ICmp,
                 InstFlags::NONE,
                 TypeId::V128_I8,
@@ -1081,7 +980,7 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
             .1,
             SwarPred::Eq(_) => append_val(
                 func,
-                simd_hdr,
+                bb,
                 Opcode::ICmp,
                 InstFlags::NONE,
                 TypeId::V128_I8,
@@ -1095,7 +994,7 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
             None => cmp,
             Some(prev) => append_val(
                 func,
-                simd_hdr,
+                bb,
                 Opcode::Or,
                 InstFlags::NONE,
                 TypeId::V128_I8,
@@ -1106,7 +1005,126 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
             .1,
         });
     }
-    let mask_vec = acc_mask.expect("at least one SWAR predicate");
+    acc_mask.expect("at least one SWAR predicate")
+}
+
+fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) -> Option<Vec<BlockId>> {
+    let region = func.blocks[m.hdr.index()].region;
+    let cold = func.blocks[m.hdr.index()].cold;
+    let pad_byte = find_non_matching_pad_byte(&m.preds);
+
+    // 1. Direct 16-byte SIMD first (`entry_chk: rem_init >= 16 ? simd_pre : swar_pre`).
+    // When a non-matching padding byte exists, replace the single-trip `< 16` B SWAR tail
+    // with a single 8-byte SIMD check (lane 0 = 64-bit load, lanes 8..15 = pad_byte) so the
+    // 7-GPR SWAR loop is completely eliminated, cutting both tail latency and GPR pressure.
+    let entry_chk = if m.needs_preheader_split {
+        let split_ph = func.create_block();
+        func.blocks[split_ph.index()].region = region;
+        func.blocks[split_ph.index()].cold = cold;
+        append_void(func, split_ph, Opcode::Jump, &[m.hdr.raw()]);
+        replace_terminator_target(func, m.entry_pred, m.hdr, split_ph);
+        rename_phi_pred(func, m.hdr, m.entry_pred, split_ph);
+        split_ph
+    } else {
+        m.entry_pred
+    };
+
+    let simd_pre = func.create_block();
+    let simd_hdr = func.create_block();
+    let simd_latch = func.create_block();
+    let simd_tail_chk = func.create_block();
+    let swar_pre = func.create_block();
+    let simd_found = func.create_block();
+    let scalar_found = func.create_block();
+    let simd8_miss = pad_byte.map(|_| func.create_block());
+    for bb in [
+        simd_pre,
+        simd_hdr,
+        simd_latch,
+        simd_tail_chk,
+        swar_pre,
+        simd_found,
+        scalar_found,
+    ]
+    .into_iter()
+    .chain(simd8_miss)
+    {
+        func.blocks[bb.index()].region = region;
+        func.blocks[bb.index()].cold = cold;
+    }
+
+    // Rewrite `entry_chk` terminator: `if rem_init >= 16 { goto simd_pre } else { goto swar_pre }`.
+    let entry_term = func.blocks[entry_chk.index()].last_inst;
+    let c0_i16_entry = pad_byte.map(|_| insert_const_int_before(func, entry_term, TypeId::I16, 0));
+    let c8_entry = pad_byte.map(|_| insert_const_int_before(func, entry_term, m.rem_ty, 8));
+    let c16_entry = insert_const_int_before(func, entry_term, m.rem_ty, 16);
+    let has_16_entry = insert_val_before(
+        func,
+        entry_term,
+        Opcode::ICmp,
+        TypeId::I1,
+        &[m.rem_init.raw(), c16_entry.raw()],
+        ICmpPred::Uge as u16,
+    );
+    let (eb_start, eb_len) =
+        func.push_operands(&[has_16_entry.raw(), simd_pre.raw(), swar_pre.raw()]);
+    func.insts[entry_term.index()] = Inst {
+        op: Opcode::Branch,
+        flags: InstFlags::NONE,
+        result: ValueId::INVALID,
+        ops_start: eb_start,
+        ops_len: eb_len,
+        aux: 0,
+    };
+    func.set_branch_weight(entry_chk, 1000, 1);
+
+    // 2. Build `simd_pre`: hoisted `v128_i8` vector constants (kept separate from `swar_pre`
+    // so the 16-byte loop preheader never duplicates constants already emitted in `entry_chk`).
+    let mut vec_consts: Vec<(SwarPred, ValueId)> = Vec::with_capacity(m.preds.len());
+    for &p in &m.preds {
+        let byte = match p {
+            SwarPred::Lt(c) | SwarPred::Eq(c) => c,
+        };
+        let cv = append_const_vec_splat_u8(func, simd_pre, byte);
+        vec_consts.push((p, cv));
+    }
+    let c0_i16 = c0_i16_entry.unwrap_or_else(|| append_const_int(func, simd_pre, TypeId::I16, 0));
+    let c16_simd = append_const_int(func, simd_pre, m.rem_ty, 16);
+    let c8_simd = c8_entry.unwrap_or_else(|| append_const_int(func, simd_pre, m.rem_ty, 8));
+    append_void(func, simd_pre, Opcode::Jump, &[simd_hdr.raw()]);
+
+    // 3. Build `simd_hdr`: Phis, 16B load, vector comparisons, `VecMovemask -> i16`, branch.
+    let (s_ptr_iid, s_ptr) = append_val(
+        func,
+        simd_hdr,
+        Opcode::Phi,
+        InstFlags::NONE,
+        TypeId::PTR,
+        ValueFlags::NONE,
+        &[simd_pre.raw(), m.ptr_init.raw()],
+        0,
+    );
+    let (s_rem_iid, s_rem) = append_val(
+        func,
+        simd_hdr,
+        Opcode::Phi,
+        InstFlags::NONE,
+        m.rem_ty,
+        ValueFlags::NONE,
+        &[simd_pre.raw(), m.rem_init.raw()],
+        0,
+    );
+    let (_, vec_val) = append_val(
+        func,
+        simd_hdr,
+        Opcode::Load,
+        InstFlags::NONE,
+        TypeId::V128_I8,
+        ValueFlags::NONE,
+        &[s_ptr.raw(), 1],
+        0,
+    );
+    let mask_vec = emit_vec_pred_mask(func, simd_hdr, vec_val, &vec_consts);
     let (_, mm) = append_val(
         func,
         simd_hdr,
@@ -1182,8 +1200,8 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
         func.insts[phi_iid.index()].ops_len = ops_len;
     }
 
-    // 5. Build `simd_tail_chk`: since `s_rem_next < 16`, if `s_rem_next >= 8` check the
-    // single remaining 8-byte word in acyclic `simd_tail_8b`, else jump to `done_bb`.
+    // 5. Build `simd_tail_chk`: since `s_rem_next < 16`, if `s_rem_next >= 8` fall into
+    // `swar_pre`, else exit directly to `m.done_bb`.
     let (_, more8) = append_val(
         func,
         simd_tail_chk,
@@ -1198,216 +1216,129 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
         func,
         simd_tail_chk,
         Opcode::Branch,
-        &[more8.raw(), simd_tail_8b.raw(), m.done_bb.raw()],
+        &[more8.raw(), swar_pre.raw(), m.done_bb.raw()],
     );
 
-    // 5b. Build non-looping `simd_tail_8b` (8B Mycroft SWAR check at `s_ptr_next`).
-    let (_, t_word) = append_val(
+    // 5b. Build `swar_pre` merging `(entry_chk, simd_tail_chk)`.
+    let (_, sw_ptr) = append_val(
         func,
-        simd_tail_8b,
-        Opcode::Load,
-        InstFlags::NONE,
-        TypeId::I64,
-        ValueFlags::NONE,
-        &[s_ptr_next.raw(), 1],
-        0,
-    );
-    let tc_ff = append_const_int(func, simd_tail_8b, TypeId::I64, u128::from(u64::MAX));
-    let tc_80 = append_const_int(func, simd_tail_8b, TypeId::I64, u128::from(SWAR_HI_MASK));
-    let tc_0 = append_const_int(func, simd_tail_8b, TypeId::I64, 0);
-    let tc_01 = m
-        .preds
-        .iter()
-        .any(|p| matches!(p, SwarPred::Eq(_)))
-        .then(|| append_const_int(func, simd_tail_8b, TypeId::I64, 0x0101_0101_0101_0101));
-    let (_, t_not_w) = append_val(
-        func,
-        simd_tail_8b,
-        Opcode::Xor,
-        InstFlags::NONE,
-        TypeId::I64,
-        ValueFlags::NONE,
-        &[t_word.raw(), tc_ff.raw()],
-        0,
-    );
-    let (_, t_nw_hi) = append_val(
-        func,
-        simd_tail_8b,
-        Opcode::And,
-        InstFlags::NONE,
-        TypeId::I64,
-        ValueFlags::NONE,
-        &[t_not_w.raw(), tc_80.raw()],
-        0,
-    );
-    let mut t_acc: Option<ValueId> = None;
-    for &pred in &m.preds {
-        let term = match pred {
-            SwarPred::Lt(c) => {
-                let cc = append_const_int(
-                    func,
-                    simd_tail_8b,
-                    TypeId::I64,
-                    u128::from(u64::from(c) * 0x0101_0101_0101_0101),
-                );
-                append_val(
-                    func,
-                    simd_tail_8b,
-                    Opcode::Sub,
-                    InstFlags::NONE,
-                    TypeId::I64,
-                    ValueFlags::NONE,
-                    &[t_word.raw(), cc.raw()],
-                    0,
-                )
-                .1
-            }
-            SwarPred::Eq(0) => append_val(
-                func,
-                simd_tail_8b,
-                Opcode::Sub,
-                InstFlags::NONE,
-                TypeId::I64,
-                ValueFlags::NONE,
-                &[t_word.raw(), tc_01.unwrap().raw()],
-                0,
-            )
-            .1,
-            SwarPred::Eq(k) => {
-                let ck = append_const_int(
-                    func,
-                    simd_tail_8b,
-                    TypeId::I64,
-                    u128::from(u64::from(k) * 0x0101_0101_0101_0101),
-                );
-                let (_, xk) = append_val(
-                    func,
-                    simd_tail_8b,
-                    Opcode::Xor,
-                    InstFlags::NONE,
-                    TypeId::I64,
-                    ValueFlags::NONE,
-                    &[t_word.raw(), ck.raw()],
-                    0,
-                );
-                append_val(
-                    func,
-                    simd_tail_8b,
-                    Opcode::Sub,
-                    InstFlags::NONE,
-                    TypeId::I64,
-                    ValueFlags::NONE,
-                    &[xk.raw(), tc_01.unwrap().raw()],
-                    0,
-                )
-                .1
-            }
-        };
-        t_acc = Some(match t_acc {
-            None => term,
-            Some(prev) => append_val(
-                func,
-                simd_tail_8b,
-                Opcode::Or,
-                InstFlags::NONE,
-                TypeId::I64,
-                ValueFlags::NONE,
-                &[prev.raw(), term.raw()],
-                0,
-            )
-            .1,
-        });
-    }
-    let (_, t_masked) = append_val(
-        func,
-        simd_tail_8b,
-        Opcode::And,
-        InstFlags::NONE,
-        TypeId::I64,
-        ValueFlags::NONE,
-        &[t_nw_hi.raw(), t_acc.expect("at least one SWAR predicate").raw()],
-        0,
-    );
-    let (_, t_hit) = append_val(
-        func,
-        simd_tail_8b,
-        Opcode::ICmp,
-        InstFlags::NONE,
-        TypeId::I1,
-        ValueFlags::NONE,
-        &[t_masked.raw(), tc_0.raw()],
-        ICmpPred::Ne as u16,
-    );
-    append_void(
-        func,
-        simd_tail_8b,
-        Opcode::Branch,
-        &[t_hit.raw(), simd_tail_found.raw(), simd_tail_miss.raw()],
-    );
-
-    // Build `simd_tail_found`: `Ctz(t_masked) >> 3` -> `Jump(found_bb)`.
-    let (_, t_tz) = append_val(
-        func,
-        simd_tail_found,
-        Opcode::Ctz,
-        InstFlags::NONE,
-        TypeId::I64,
-        ValueFlags::NONE,
-        &[t_masked.raw()],
-        0,
-    );
-    let tc_3 = append_const_int(func, simd_tail_found, TypeId::I64, 3);
-    let (_, t_bidx64) = append_val(
-        func,
-        simd_tail_found,
-        Opcode::LShr,
-        InstFlags::NONE,
-        TypeId::I64,
-        ValueFlags::NONE,
-        &[t_tz.raw(), tc_3.raw()],
-        0,
-    );
-    let t_byte_idx = match m.byte_idx_ty {
-        TypeId::I64 => t_bidx64,
-        other => append_val(
-            func,
-            simd_tail_found,
-            Opcode::Trunc,
-            InstFlags::NONE,
-            other,
-            ValueFlags::NONE,
-            &[t_bidx64.raw()],
-            0,
-        )
-        .1,
-    };
-    append_void(func, simd_tail_found, Opcode::Jump, &[m.found_bb.raw()]);
-
-    // Build `simd_tail_miss`: advance by 8 -> `Jump(done_bb)`.
-    let (_, t_ptr_next) = append_val(
-        func,
-        simd_tail_miss,
-        Opcode::PtrOffset,
+        swar_pre,
+        Opcode::Phi,
         InstFlags::NONE,
         TypeId::PTR,
         ValueFlags::NONE,
-        &[s_ptr_next.raw(), c8_simd.raw()],
+        &[
+            entry_chk.raw(),
+            m.ptr_init.raw(),
+            simd_tail_chk.raw(),
+            s_ptr_next.raw(),
+        ],
         0,
     );
-    let (_, t_rem_next) = append_val(
+    let (_, sw_rem) = append_val(
         func,
-        simd_tail_miss,
-        Opcode::Sub,
+        swar_pre,
+        Opcode::Phi,
         InstFlags::NONE,
         m.rem_ty,
         ValueFlags::NONE,
-        &[s_rem_next.raw(), c8_simd.raw()],
+        &[
+            entry_chk.raw(),
+            m.rem_init.raw(),
+            simd_tail_chk.raw(),
+            s_rem_next.raw(),
+        ],
         0,
     );
-    append_void(func, simd_tail_miss, Opcode::Jump, &[m.done_bb.raw()]);
 
-    // Wire `done_bb` Phis: rename `(m.latch, v)` -> `(scalar_tail_chk, v)` and add
-    // `(simd_tail_chk, simd_v)` and `(simd_tail_miss, tail_v)`.
+    let build_ctz_found = |func: &mut Function, bb: BlockId, mv: ValueId| -> ValueId {
+        let (_, tz16) = append_val(func, bb, Opcode::Ctz, InstFlags::NONE, TypeId::I16, ValueFlags::NONE, &[mv.raw()], 0);
+        let bidx = match m.byte_idx_ty {
+            TypeId::I16 => tz16,
+            other => append_val(func, bb, Opcode::ZExt, InstFlags::NONE, other, ValueFlags::NONE, &[tz16.raw()], 0).1,
+        };
+        append_void(func, bb, Opcode::Jump, &[m.found_bb.raw()]);
+        bidx
+    };
+    let simd_byte_idx = build_ctz_found(func, simd_found, mm);
+
+    let (scalar_ptr_val, scalar_idx_val, miss_extra) = if let (Some(pad_b), Some(miss_bb)) = (pad_byte, simd8_miss) {
+        // Single-trip 8-byte SIMD tail: load 8 bytes into lane 0 of `pad_vec` (lanes 8..15
+        // guaranteed non-matching) and reuse the exact same SIMD predicate + `VecMovemask`.
+        let mut vec_consts_8: Vec<(SwarPred, ValueId)> = Vec::with_capacity(m.preds.len());
+        for &p in &m.preds {
+            let byte = match p {
+                SwarPred::Lt(c) | SwarPred::Eq(c) => c,
+            };
+            let cv = append_const_vec_splat_u8(func, swar_pre, byte);
+            vec_consts_8.push((p, cv));
+        }
+        let (_, w64) = append_val(func, swar_pre, Opcode::Load, InstFlags::NONE, TypeId::I64, ValueFlags::NONE, &[sw_ptr.raw(), 1], 0);
+        let pad_vec = append_const_vec_splat_u8(func, swar_pre, pad_b);
+        let (_, pad_i64) = append_val(func, swar_pre, Opcode::Bitcast, InstFlags::NONE, TypeId::V128_I64, ValueFlags::NONE, &[pad_vec.raw()], 0);
+        let (_, v64) = append_val(func, swar_pre, Opcode::VecInsertLane, InstFlags::NONE, TypeId::V128_I64, ValueFlags::NONE, &[pad_i64.raw(), w64.raw()], 0);
+        let (_, v8) = append_val(func, swar_pre, Opcode::Bitcast, InstFlags::NONE, TypeId::V128_I8, ValueFlags::NONE, &[v64.raw()], 0);
+        let mask8 = emit_vec_pred_mask(func, swar_pre, v8, &vec_consts_8);
+        let (_, mm8) = append_val(func, swar_pre, Opcode::VecMovemask, InstFlags::NONE, TypeId::I16, ValueFlags::NONE, &[mask8.raw()], 0);
+        let (_, hit8) = append_val(func, swar_pre, Opcode::ICmp, InstFlags::NONE, TypeId::I1, ValueFlags::NONE, &[mm8.raw(), c0_i16.raw()], ICmpPred::Ne as u16);
+        append_void(func, swar_pre, Opcode::Branch, &[hit8.raw(), scalar_found.raw(), miss_bb.raw()]);
+
+        let (_, sw_ptr_next) = append_val(func, miss_bb, Opcode::PtrOffset, InstFlags::NONE, TypeId::PTR, ValueFlags::NONE, &[sw_ptr.raw(), c8_simd.raw()], 0);
+        let (_, sw_rem_next) = append_val(func, miss_bb, Opcode::Sub, InstFlags::NONE, m.rem_ty, ValueFlags::NONE, &[sw_rem.raw(), c8_simd.raw()], 0);
+        append_void(func, miss_bb, Opcode::Jump, &[m.done_bb.raw()]);
+
+        let simd8_byte_idx = build_ctz_found(func, scalar_found, mm8);
+        for &ciid in m.ctz_chain.iter().rev() {
+            func.unlink_inst(ciid);
+        }
+        (sw_ptr, simd8_byte_idx, Some((miss_bb, sw_ptr_next, sw_rem_next)))
+    } else {
+        append_void(func, swar_pre, Opcode::Jump, &[m.hdr.raw()]);
+        let hdr_phis: Vec<InstId> = func
+            .block_insts(m.hdr)
+            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+            .collect();
+        for phi_iid in hdr_phis {
+            let res = func.insts[phi_iid.index()].result;
+            let sw_v = if res == m.ptr_phi { sw_ptr } else { debug_assert_eq!(res, m.rem_phi); sw_rem };
+            let mut words: Vec<u32> = func.inst_raw_operands(&func.insts[phi_iid.index()]).to_vec();
+            for pair in words.as_chunks_mut::<2>().0 {
+                if pair[0] == entry_chk.raw() {
+                    pair[0] = swar_pre.raw();
+                    pair[1] = sw_v.raw();
+                }
+            }
+            let (ops_start, ops_len) = func.push_operands(&words);
+            func.insts[phi_iid.index()].ops_start = ops_start;
+            func.insts[phi_iid.index()].ops_len = ops_len;
+        }
+        append_void(func, scalar_found, Opcode::Jump, &[m.found_bb.raw()]);
+        let sf_term = func.blocks[scalar_found.index()].last_inst;
+        for &ciid in &m.ctz_chain {
+            let inst = func.insts[ciid.index()];
+            if matches!(inst.op, Opcode::LShr | Opcode::UDiv) {
+                let ops = func.inst_raw_operands(&inst).to_vec();
+                if ops.len() >= 2
+                    && let Some((cval, _)) = const_int_of(func, ValueId::new(ops[1]))
+                    && let Some(cty) = func.value_type(ValueId::new(ops[1]))
+                    && let Some((k_iid, _)) = def_inst_of(func, ValueId::new(ops[1]))
+                    && func.inst_links[k_iid.index()].block == m.found_bb
+                {
+                    let fresh_c = insert_const_int_before(func, sf_term, cty, cval);
+                    let mut new_ops = ops;
+                    new_ops[1] = fresh_c.raw();
+                    let (s, l) = func.push_operands(&new_ops);
+                    func.insts[ciid.index()].ops_start = s;
+                    func.insts[ciid.index()].ops_len = l;
+                }
+            }
+            move_inst_before(func, ciid, sf_term);
+        }
+        replace_terminator_target(func, m.hdr, m.found_bb, scalar_found);
+        (m.ptr_phi, m.byte_idx, None)
+    };
+
+    // Wire `done_bb` Phis with `(simd_tail_chk, s_*)` (and `(miss_bb, sw_*_next)` for 8B SIMD).
     let done_phis: Vec<InstId> = func
         .block_insts(m.done_bb)
         .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
@@ -1416,100 +1347,20 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
         let inst = func.insts[phi_iid.index()];
         let inc = func.phi_incomings(&inst);
         if let Some(&(_, latch_v)) = inc.iter().find(|&&(b, _)| b == m.latch) {
-            let (simd_v, tail_v) = if latch_v == m.ptr_next {
-                (s_ptr_next, t_ptr_next)
-            } else if latch_v == m.rem_next {
-                (s_rem_next, t_rem_next)
-            } else {
-                (latch_v, latch_v)
-            };
+            let map_val = |pn, rn| if latch_v == m.ptr_next { pn } else if latch_v == m.rem_next { rn } else { latch_v };
             let mut words: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
-            for pair in words.as_chunks_mut::<2>().0 {
-                if pair[0] == m.latch.raw() {
-                    pair[0] = scalar_tail_chk.raw();
-                }
-            }
             words.push(simd_tail_chk.raw());
-            words.push(simd_v.raw());
-            words.push(simd_tail_miss.raw());
-            words.push(tail_v.raw());
+            words.push(map_val(s_ptr_next, s_rem_next).raw());
+            if let Some((miss_bb, sw_pn, sw_rn)) = miss_extra {
+                words.push(miss_bb.raw());
+                words.push(map_val(sw_pn, sw_rn).raw());
+            }
             let (ops_start, ops_len) = func.push_operands(&words);
             func.insts[phi_iid.index()].ops_start = ops_start;
             func.insts[phi_iid.index()].ops_len = ops_len;
         }
     }
 
-    // 6. Update `hdr` Phis: `(latch, next) -> (scalar_tail_chk, next)`; `(ph, init)` stays direct.
-    let hdr_phis: Vec<InstId> = func
-        .block_insts(m.hdr)
-        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
-        .collect();
-    for phi_iid in hdr_phis {
-        let mut words: Vec<u32> = func.inst_raw_operands(&func.insts[phi_iid.index()]).to_vec();
-        for pair in words.as_chunks_mut::<2>().0 {
-            if pair[0] == m.latch.raw() {
-                pair[0] = scalar_tail_chk.raw();
-            }
-        }
-        let (ops_start, ops_len) = func.push_operands(&words);
-        func.insts[phi_iid.index()].ops_start = ops_start;
-        func.insts[phi_iid.index()].ops_len = ops_len;
-    }
-
-    // 7. Build `simd_found` (`Ctz(mm: i16)` cast to `byte_idx_ty`) -> `Jump(found_bb)`.
-    let (_, tz_simd_i16) = append_val(
-        func,
-        simd_found,
-        Opcode::Ctz,
-        InstFlags::NONE,
-        TypeId::I16,
-        ValueFlags::NONE,
-        &[mm.raw()],
-        0,
-    );
-    let simd_byte_idx = match m.byte_idx_ty {
-        TypeId::I16 => tz_simd_i16,
-        other => append_val(
-            func,
-            simd_found,
-            Opcode::ZExt,
-            InstFlags::NONE,
-            other,
-            ValueFlags::NONE,
-            &[tz_simd_i16.raw()],
-            0,
-        )
-        .1,
-    };
-    append_void(func, simd_found, Opcode::Jump, &[m.found_bb.raw()]);
-
-    // 8. Build `scalar_found`: move the `ctz -> [casts] -> shr(_, 3) -> [zext]` chain
-    // from `found_bb` into `scalar_found` (cloning any `found_bb`-local shift constant
-    // so dominance holds), redirect `hdr -> found_bb` to `hdr -> scalar_found -> found_bb`,
-    // and merge `(found_ptr, found_byte_idx)` via Phis at top of `found_bb`.
-    append_void(func, scalar_found, Opcode::Jump, &[m.found_bb.raw()]);
-    let sf_term = func.blocks[scalar_found.index()].last_inst;
-    for &ciid in &m.ctz_chain {
-        let inst = func.insts[ciid.index()];
-        if matches!(inst.op, Opcode::LShr | Opcode::UDiv) {
-            let ops = func.inst_raw_operands(&inst).to_vec();
-            if ops.len() >= 2
-                && let Some((cval, _)) = const_int_of(func, ValueId::new(ops[1]))
-                && let Some(cty) = func.value_type(ValueId::new(ops[1]))
-                && let Some((k_iid, _)) = def_inst_of(func, ValueId::new(ops[1]))
-                && func.inst_links[k_iid.index()].block == m.found_bb
-            {
-                let fresh_c = insert_const_int_before(func, sf_term, cty, cval);
-                let mut new_ops = ops;
-                new_ops[1] = fresh_c.raw();
-                let (s, l) = func.push_operands(&new_ops);
-                func.insts[ciid.index()].ops_start = s;
-                func.insts[ciid.index()].ops_len = l;
-            }
-        }
-        move_inst_before(func, ciid, sf_term);
-    }
-    replace_terminator_target(func, m.hdr, m.found_bb, scalar_found);
     let pre_found_phis: Vec<InstId> = func
         .block_insts(m.found_bb)
         .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
@@ -1518,21 +1369,17 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
         let inst = func.insts[phi_iid.index()];
         let inc = func.phi_incomings(&inst);
         if let Some(&(_, hdr_v)) = inc.iter().find(|&&(b, _)| b == m.hdr) {
-            let (sv, tv) = if hdr_v == m.ptr_phi {
-                (s_ptr, s_ptr_next)
-            } else {
-                (hdr_v, hdr_v)
-            };
+            let sv16 = if hdr_v == m.ptr_phi { s_ptr } else { hdr_v };
+            let sv8 = if hdr_v == m.ptr_phi { scalar_ptr_val } else { hdr_v };
             let mut words: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
             for pair in words.as_chunks_mut::<2>().0 {
                 if pair[0] == m.hdr.raw() {
                     pair[0] = scalar_found.raw();
+                    pair[1] = sv8.raw();
                 }
             }
             words.push(simd_found.raw());
-            words.push(sv.raw());
-            words.push(simd_tail_found.raw());
-            words.push(tv.raw());
+            words.push(sv16.raw());
             let (ops_start, ops_len) = func.push_operands(&words);
             func.insts[phi_iid.index()].ops_start = ops_start;
             func.insts[phi_iid.index()].ops_len = ops_len;
@@ -1540,30 +1387,9 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
     }
 
     // Replace outside uses of `ptr_phi` and `byte_idx` with merged Phis in `found_bb`.
-    let merged_ptr = emit_phi_at_top(
-        func,
-        m.found_bb,
-        TypeId::PTR,
-        &[
-            (scalar_found, m.ptr_phi),
-            (simd_found, s_ptr),
-            (simd_tail_found, s_ptr_next),
-        ],
-    );
-    let merged_idx = emit_phi_at_top(
-        func,
-        m.found_bb,
-        m.byte_idx_ty,
-        &[
-            (scalar_found, m.byte_idx),
-            (simd_found, simd_byte_idx),
-            (simd_tail_found, t_byte_idx),
-        ],
-    );
+    let merged_ptr = emit_phi_at_top(func, m.found_bb, TypeId::PTR, &[(scalar_found, scalar_ptr_val), (simd_found, s_ptr)]);
+    let merged_idx = emit_phi_at_top(func, m.found_bb, m.byte_idx_ty, &[(scalar_found, scalar_idx_val), (simd_found, simd_byte_idx)]);
 
-    // Replace all outside uses of `m.ptr_phi` and `m.byte_idx` safely via `replace_use_in_inst`
-    // (never raw operand-pool scanning, which would corrupt `SlotId`/`BlockId` operands whose
-    // raw index happens to equal `ptr_phi.raw()`).
     let merged_idx_iid = InstId::new(func.values[merged_idx.index()].def);
     let merged_ptr_iid = InstId::new(func.values[merged_ptr.index()].def);
     for bi in 0..func.blocks.len() {
@@ -1571,15 +1397,13 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
         if bb == m.hdr
             || bb == m.latch
             || bb == scalar_found
-            || bb == scalar_tail_chk
+            || bb == swar_pre
             || bb == simd_pre
             || bb == simd_hdr
             || bb == simd_latch
             || bb == simd_tail_chk
-            || bb == simd_tail_8b
-            || bb == simd_tail_found
-            || bb == simd_tail_miss
             || bb == simd_found
+            || Some(bb) == simd8_miss
         {
             continue;
         }
@@ -1593,7 +1417,12 @@ fn apply_swar_to_simd(func: &mut Function, m: &SwarLoopMatch) {
         }
     }
     super::scan_unroll_short::mark_swar_found_escape_cold(func, m.found_bb);
-    let _ = (replace_all_uses_with, m.masked, m.ptr_init, m.rem_init, m.rem_phi);
+    let _ = (replace_all_uses_with, m.masked);
+    if miss_extra.is_some() {
+        crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(func)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

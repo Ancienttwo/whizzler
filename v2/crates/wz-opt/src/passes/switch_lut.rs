@@ -48,12 +48,11 @@ impl ModulePass for SwitchLutPass {
         if matches!(cfg.level, OptLevel::None | OptLevel::Less) {
             return Ok(PreservedAnalyses::ALL);
         }
-
         // Lazily seed BLAKE3 -> DataId maps from existing immutable `.rodata` / `.data.rel.ro`
         // objects only when a module actually lowers a table LUT.
         let mut rodata_dedup: Option<FxHashMap<[u8; 32], Vec<DataId>>> = None;
         let mut relro_dedup: Option<FxHashMap<[u8; 32], Vec<DataId>>> = None;
-
+        let vec_coalesced = super::vec_append_coalesce::run_module(module, cfg);
         let mut any_changed = false;
         let mut rodata_modified_fids: Vec<wz_ir::FuncId> = Vec::new();
         let num_funcs = module.functions.len();
@@ -172,11 +171,12 @@ impl ModulePass for SwitchLutPass {
             }
         }
 
+        if vec_coalesced {
+            return Ok(PreservedAnalyses::NONE);
+        }
         if any_changed {
-            // Switch/equality-chain LUT lowering never adds, removes, or redirects calls.
-            // Pure bitset lowering preserves all effect bits; `.rodata` LUTs add immutable
-            // loads (still `readonly`), so updating `readnone` in place preserves `EFFECTS`
-            // without forcing a full module effects recomputation.
+            // Switch/equality-chain LUT lowering preserves CALL_GRAPH and EFFECTS (`.rodata`
+            // loads only clear `readnone` in place).
             if !rodata_modified_fids.is_empty() {
                 analyses.mark_rodata_read_non_readnone(&rodata_modified_fids);
             }

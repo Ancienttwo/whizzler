@@ -35,10 +35,11 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 funclet,
                 instance,
             );
+            self.apply_call_return_nonnull(fn_abi, ret);
             self.br(then);
             return ret;
         }
-        self.emit_call_or_invoke(
+        let ret = self.emit_call_or_invoke(
             llty,
             llfn,
             return_slot,
@@ -47,7 +48,9 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             false,
             funclet,
             instance,
-        )
+        );
+        self.apply_call_return_nonnull(fn_abi, ret);
+        ret
     }
 
     pub(super) fn atomic_load_inner(
@@ -104,6 +107,16 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
     }
 
     pub(crate) fn gep_stride(&mut self, stride: Size, ptr: WzValue, index: WzValue) -> WzValue {
+        self.gep_stride_with_inbounds(stride, ptr, index, false)
+    }
+
+    pub(crate) fn gep_stride_with_inbounds(
+        &mut self,
+        stride: Size,
+        ptr: WzValue,
+        index: WzValue,
+        inbounds: bool,
+    ) -> WzValue {
         let mut st = self.cx.state.borrow_mut();
         let base = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
             Some(v) => v,
@@ -193,12 +206,27 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             )
             .1
         };
+        let base_nonnull = inbounds
+            && st.module.defined_func(self.func).is_some_and(|f| {
+                f.value_meta(base).is_some_and(|m| {
+                    (m.ty == TypeId::PTR && m.flags.contains(ValueFlags::NON_NULL))
+                        || (!m.flags.contains(ValueFlags::IS_PARAM)
+                            && f.insts
+                                .get(m.def as usize)
+                                .is_some_and(|i| i.op == Opcode::AddrOfSlot))
+                })
+            });
+        let res_flags = if base_nonnull {
+            ValueFlags::NON_NULL
+        } else {
+            ValueFlags::NONE
+        };
         let (_, res) = self.emit_val_in(
             &mut st,
             Opcode::PtrOffset,
             InstFlags::NONE,
             TypeId::PTR,
-            ValueFlags::NONE,
+            res_flags,
             &[base.raw(), byte_off.raw()],
             0,
         );

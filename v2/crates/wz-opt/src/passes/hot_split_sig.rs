@@ -9,14 +9,16 @@
 //! hot fast-path parsers like `has_next_key` and `has_next_element` stay
 //! zero-frame leaf functions.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, CallTarget, FuncId, Function, Inst, Module, Opcode, ParamAttrs, ParamKind, Signature,
-    TypeId, ValueId,
+    BlockId, CallTarget, FuncId, Function, Inst, InstFlags, InstId, Module, Opcode, ParamAttrs,
+    ParamKind, Signature, TypeId, ValueFlags, ValueId,
 };
 use wz_runtime::ContentCache;
 use wz_target::CallingConv;
 
+use crate::analysis::{CfgInfo, DomTree, LoopForest};
+use crate::passes::util::for_each_inst_value_use;
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
 /// Thresholds `(min_region_insts, min_substantive_insts, min_net_saved)` for cold-region
@@ -265,6 +267,64 @@ pub(crate) fn build_helper_signature_and_order(
         propagate_sret = true;
     }
 
+    // For tail-eligible helpers, align non-SRet live-in caller GPR parameters to their original
+    // caller GPR argument slot (`x0`, `x1`, `x2`, ...) so parameters stay in their entry
+    // registers across all sibling tail-call trampolines without CSR moves or fixed-reg conflicts.
+    if tail_eligible && live_in.len() > usize::from(propagate_sret) + 1 {
+        let start = usize::from(propagate_sret);
+        let caller_sret_idx = caller
+            .sig
+            .param_attrs
+            .iter()
+            .position(|a| a.kind == ParamKind::SRet);
+        let mut param_gpr_slot: FxHashMap<ValueId, usize> = FxHashMap::default();
+        let mut slot_idx = 0usize;
+        for (i, &pv) in caller.params.iter().enumerate() {
+            if Some(i) == caller_sret_idx {
+                continue;
+            }
+            if let Some(ty) = caller.value_type(pv)
+                && !matches!(ty, TypeId::F32 | TypeId::F64)
+            {
+                param_gpr_slot.insert(pv, slot_idx);
+                slot_idx += 1;
+            }
+        }
+        let mut gpr_vals: Vec<ValueId> = Vec::new();
+        let mut fpr_vals: Vec<ValueId> = Vec::new();
+        for &v in &live_in[start..] {
+            if caller
+                .value_type(v)
+                .is_some_and(|ty| matches!(ty, TypeId::F32 | TypeId::F64))
+            {
+                fpr_vals.push(v);
+            } else {
+                gpr_vals.push(v);
+            }
+        }
+        let n_gpr = gpr_vals.len();
+        if n_gpr > 1 && gpr_vals.iter().any(|v| param_gpr_slot.contains_key(v)) {
+            let mut placed: Vec<Option<ValueId>> = vec![None; n_gpr];
+            let mut unplaced: Vec<ValueId> = Vec::new();
+            for v in gpr_vals {
+                if let Some(&want) = param_gpr_slot.get(&v)
+                    && want < n_gpr
+                    && placed[want].is_none()
+                {
+                    placed[want] = Some(v);
+                } else {
+                    unplaced.push(v);
+                }
+            }
+            let mut u_iter = unplaced.into_iter();
+            live_in.truncate(start);
+            for slot in placed {
+                live_in.push(slot.unwrap_or_else(|| u_iter.next().unwrap()));
+            }
+            live_in.extend(fpr_vals);
+        }
+    }
+
     let param_tys: Vec<TypeId> = live_in
         .iter()
         .map(|&v| caller.value_type(v).unwrap())
@@ -289,6 +349,447 @@ pub(crate) fn build_helper_signature_and_order(
         }
     }
     sig
+}
+
+/// Returns `true` when `entry_bb` roots a heavy post-loop tail-return fallback region
+/// (e.g., decimal/exponent tail arms after an integer digit loop):
+/// - `func` already executed a loop whose header dominates every outside predecessor of `R`,
+///   and every outside predecessor lies outside loops (`pred_max_loop_depth == 0`);
+/// - `R` exits via `TailReturn` or a trivial void-return merge (so `TailRecPass` can lower it
+///   to a zero-frame sibling tail call `b helper`);
+/// - `R` has `>= 20` instructions and contains an inner loop or a call, while every non-`R`
+///   sibling of its outside predecessors is non-cold, has no inner loop, and is strictly lighter
+///   (unless `R` itself contains an inner loop).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_post_loop_heavy_tail_fallback(
+    func: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    loops: &LoopForest,
+    outside_preds: &[BlockId],
+    entry_bb: BlockId,
+    merge_bb: Option<BlockId>,
+    has_return: bool,
+    region_insts: usize,
+    region_has_inner_loop: bool,
+    region_has_calls: bool,
+    subtree_insts: &[usize],
+    subtree_max_loop_depth: &[u16],
+) -> bool {
+    if loops.loops.is_empty()
+        || outside_preds.is_empty()
+        || !(region_has_inner_loop || region_has_calls)
+        || region_insts < if region_has_calls { 10 } else { 20 }
+    {
+        return false;
+    }
+    let is_tail_ret = (merge_bb.is_none() && has_return)
+        || merge_bb.is_some_and(|m| is_trivial_void_ret_merge(func, m));
+    if !is_tail_ret {
+        return false;
+    }
+    // Every outside predecessor must sit at loop depth 0 and be dominated by a loop header
+    // (protects pre-loop early-return guards like `if slice.is_empty() { return 0; } for ...`).
+    for &p in outside_preds {
+        if loops.loop_depth(p) != 0
+            || !loops.loops.iter().any(|lp| dom.dominates(lp.header, p))
+        {
+            return false;
+        }
+    }
+    let mut saw_hot_sibling = false;
+    for &p in outside_preds {
+        for &sib in cfg.succs(p) {
+            if sib == entry_bb || outside_preds.contains(&sib) {
+                continue;
+            }
+            if func.blocks[sib.index()].cold {
+                continue;
+            }
+            if subtree_max_loop_depth[sib.index()] > 0 {
+                return false;
+            }
+            if !region_has_inner_loop
+                && Some(sib) != merge_bb
+                && subtree_insts[sib.index()] >= region_insts
+            {
+                return false;
+            }
+            saw_hot_sibling = true;
+        }
+    }
+    saw_hot_sibling
+}
+
+/// Returns `true` iff `ex` is a small clonable void-return tail block (either a trivial
+/// void-return merge chain, or a `<= 12`-inst non-EH, call-free block containing only
+/// `Phi`s, pure ops, non-volatile `Store`s, and `LifetimeEnd`s that exits to `Return []`
+/// or a trivial void-return merge chain outside `R`).
+pub(super) fn is_clonable_void_ret_tail(
+    func: &Function,
+    ex: BlockId,
+    in_region: &[bool],
+) -> bool {
+    if !func.sig.returns.is_empty()
+        || ex.index() >= func.blocks.len()
+        || func.blocks[ex.index()].region.is_valid()
+    {
+        return false;
+    }
+    if is_trivial_void_ret_merge(func, ex) {
+        return true;
+    }
+    let last = func.blocks[ex.index()].last_inst;
+    if last.is_invalid() {
+        return false;
+    }
+    let term = func.insts[last.index()];
+    match term.op {
+        Opcode::Return if func.inst_raw_operands(&term).is_empty() => {}
+        Opcode::Jump => {
+            let Some(&raw_rbb) = func.inst_raw_operands(&term).first() else {
+                return false;
+            };
+            let rbb = BlockId::new(raw_rbb);
+            if rbb == ex
+                || rbb.index() >= in_region.len()
+                || in_region[rbb.index()]
+                || !is_trivial_void_ret_merge(func, rbb)
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    let mut count = 0usize;
+    let mut seen_non_phi = false;
+    for iid in func.block_insts(ex) {
+        count += 1;
+        if count > 12 {
+            return false;
+        }
+        if iid == last {
+            break;
+        }
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::Phi {
+            if seen_non_phi {
+                return false;
+            }
+            let mut has_r_inc = false;
+            func.for_each_phi_incoming(&inst, |p, _| {
+                if p.index() < in_region.len() && in_region[p.index()] {
+                    has_r_inc = true;
+                }
+            });
+            if !has_r_inc {
+                return false;
+            }
+            continue;
+        }
+        seen_non_phi = true;
+        let ok = match inst.op {
+            Opcode::LifetimeEnd => true,
+            Opcode::Store => !inst.flags.contains(InstFlags::VOLATILE),
+            Opcode::ConstInt
+            | Opcode::ConstFloat
+            | Opcode::ConstZero
+            | Opcode::ConstUndef
+            | Opcode::ConstPoison
+            | Opcode::AddrOfGlobal
+            | Opcode::PtrOffset
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::Not
+            | Opcode::Neg
+            | Opcode::Shl
+            | Opcode::LShr
+            | Opcode::AShr
+            | Opcode::ZExt
+            | Opcode::SExt
+            | Opcode::Trunc
+            | Opcode::Bitcast
+            | Opcode::Select
+            | Opcode::ICmp
+            | Opcode::FCmp => true,
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Calls `visit` on every external `ValueId` used by cloned void-return tail blocks
+/// (both `Phi` incoming values from inside `R` and operands of non-Phi instructions
+/// defined outside `ex`).
+pub(super) fn for_each_cloned_tail_use(
+    func: &Function,
+    cloned_tail_exits: &[BlockId],
+    in_region: &[bool],
+    mut visit: impl FnMut(ValueId) -> bool,
+) -> bool {
+    for &ex in cloned_tail_exits {
+        if is_trivial_void_ret_merge(func, ex) {
+            continue;
+        }
+        let last = func.blocks[ex.index()].last_inst;
+        for iid in func.block_insts(ex) {
+            if iid == last {
+                break;
+            }
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::LifetimeEnd {
+                continue;
+            }
+            if inst.op == Opcode::Phi {
+                let mut ok = true;
+                func.for_each_phi_incoming(&inst, |p, v| {
+                    if ok && p.index() < in_region.len() && in_region[p.index()] && !visit(v) {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    return false;
+                }
+                continue;
+            }
+            let mut ok = true;
+            for_each_inst_value_use(func, &inst, |v| {
+                if !ok {
+                    return;
+                }
+                let def_in_ex = func.value_meta(v).is_some_and(|m| {
+                    !m.flags.contains(ValueFlags::IS_PARAM)
+                        && func
+                            .inst_links
+                            .get(m.def as usize)
+                            .is_some_and(|lnk| lnk.block == ex)
+                });
+                if !def_in_ex && !visit(v) {
+                    ok = false;
+                }
+            });
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Creates helper blocks for each cloned void-return tail exit and records them in `block_map`.
+pub(super) fn alloc_cloned_tail_blocks(
+    caller: &Function,
+    helper: &mut Function,
+    cloned_tail_exits: &[BlockId],
+    is_cold: bool,
+    block_map: &mut FxHashMap<BlockId, BlockId>,
+) {
+    for &ex in cloned_tail_exits {
+        let tail_bb = helper.create_block();
+        helper.blocks[tail_bb.index()].cold = is_cold || caller.blocks[ex.index()].cold;
+        block_map.insert(ex, tail_bb);
+    }
+}
+
+/// Populates cloned void-return tail blocks in `helper` after all `region_blocks` values
+/// have been pre-allocated in `val_map`.
+pub(super) fn populate_cloned_tail_blocks(
+    caller: &Function,
+    helper: &mut Function,
+    cloned_tail_exits: &[BlockId],
+    in_region: &[bool],
+    block_map: &FxHashMap<BlockId, BlockId>,
+    val_map: &mut FxHashMap<ValueId, ValueId>,
+) {
+    for &ex in cloned_tail_exits {
+        let tail_bb = block_map[&ex];
+        if is_trivial_void_ret_merge(caller, ex) {
+            helper.append_inst(
+                tail_bb,
+                Inst {
+                    op: Opcode::Return,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: 0,
+                    ops_len: 0,
+                    aux: 0,
+                },
+            );
+            continue;
+        }
+        let last = caller.blocks[ex.index()].last_inst;
+        for iid in caller.block_insts(ex) {
+            if iid == last {
+                break;
+            }
+            let inst = caller.insts[iid.index()];
+            if inst.op == Opcode::LifetimeEnd {
+                continue;
+            }
+            if inst.result.is_valid() {
+                let old_meta = caller.values[inst.result.index()];
+                let new_v = helper.alloc_value(
+                    0,
+                    old_meta.ty,
+                    old_meta.flags.without(ValueFlags::IS_PARAM),
+                );
+                val_map.insert(inst.result, new_v);
+            }
+        }
+        for iid in caller.block_insts(ex) {
+            if iid == last {
+                break;
+            }
+            let old_inst = caller.insts[iid.index()];
+            if old_inst.op == Opcode::LifetimeEnd {
+                continue;
+            }
+            let new_res = if old_inst.result.is_valid() {
+                val_map[&old_inst.result]
+            } else {
+                ValueId::INVALID
+            };
+            let ops = caller.inst_raw_operands(&old_inst);
+            let cloned = match old_inst.op {
+                Opcode::Phi => {
+                    let mut words = Vec::with_capacity(ops.len());
+                    caller.for_each_phi_incoming(&old_inst, |pred, val| {
+                        if pred.index() < in_region.len() && in_region[pred.index()] {
+                            words.push(block_map[&pred].raw());
+                            words.push(val_map[&val].raw());
+                        }
+                    });
+                    let (ops_start, ops_len) = helper.push_operands(&words);
+                    Inst {
+                        op: Opcode::Phi,
+                        flags: old_inst.flags,
+                        result: new_res,
+                        ops_start,
+                        ops_len,
+                        aux: 0,
+                    }
+                }
+                Opcode::ConstInt | Opcode::ConstFloat | Opcode::ConstVec => {
+                    let cidx = helper.aux_consts.len() as u32;
+                    helper
+                        .aux_consts
+                        .push(caller.aux_consts[old_inst.ops_start as usize]);
+                    Inst {
+                        op: old_inst.op,
+                        flags: old_inst.flags,
+                        result: new_res,
+                        ops_start: cidx,
+                        ops_len: 0,
+                        aux: old_inst.aux,
+                    }
+                }
+                Opcode::ConstZero | Opcode::ConstUndef | Opcode::ConstPoison => Inst {
+                    op: old_inst.op,
+                    flags: old_inst.flags,
+                    result: new_res,
+                    ops_start: 0,
+                    ops_len: 0,
+                    aux: old_inst.aux,
+                },
+                Opcode::AddrOfGlobal => {
+                    let (ops_start, ops_len) = helper.push_operands(ops);
+                    Inst {
+                        op: Opcode::AddrOfGlobal,
+                        flags: old_inst.flags,
+                        result: new_res,
+                        ops_start,
+                        ops_len,
+                        aux: old_inst.aux,
+                    }
+                }
+                Opcode::Store => {
+                    let p = val_map[&ValueId::new(ops[0])];
+                    let v = val_map[&ValueId::new(ops[1])];
+                    let (ops_start, ops_len) = helper.push_operands(&[p.raw(), v.raw(), ops[2]]);
+                    Inst {
+                        op: Opcode::Store,
+                        flags: old_inst.flags,
+                        result: ValueId::INVALID,
+                        ops_start,
+                        ops_len,
+                        aux: old_inst.aux,
+                    }
+                }
+                _ => {
+                    let words: Vec<u32> = ops
+                        .iter()
+                        .map(|&raw| val_map[&ValueId::new(raw)].raw())
+                        .collect();
+                    let (ops_start, ops_len) = helper.push_operands(&words);
+                    Inst {
+                        op: old_inst.op,
+                        flags: old_inst.flags,
+                        result: new_res,
+                        ops_start,
+                        ops_len,
+                        aux: old_inst.aux,
+                    }
+                }
+            };
+            let actual_iid = helper.append_inst(tail_bb, cloned);
+            if new_res.is_valid() {
+                helper.values[new_res.index()].def = actual_iid.raw();
+            }
+        }
+        helper.append_inst(
+            tail_bb,
+            Inst {
+                op: Opcode::Return,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start: 0,
+                ops_len: 0,
+                aux: 0,
+            },
+        );
+    }
+}
+
+/// Strips incoming edges from outlined blocks `R` out of `Phi` nodes in cloned tail exits
+/// remaining in `caller` (before `prune_dead_blocks_and_eh_pads` deletes `R`).
+pub(super) fn strip_region_tail_exit_phis(
+    caller: &mut Function,
+    cloned_tail_exits: &[BlockId],
+    in_region: &[bool],
+) {
+    let mut new_words: Vec<u32> = Vec::new();
+    for &ex in cloned_tail_exits {
+        let phis: Vec<InstId> = caller
+            .block_insts(ex)
+            .take_while(|&iid| caller.insts[iid.index()].op == Opcode::Phi)
+            .collect();
+        for phi_iid in phis {
+            new_words.clear();
+            let ops = caller.inst_raw_operands(&caller.insts[phi_iid.index()]);
+            let mut i = 0;
+            while i + 1 < ops.len() {
+                let pred = BlockId::new(ops[i]);
+                if !pred.is_valid()
+                    || pred.index() >= in_region.len()
+                    || !in_region[pred.index()]
+                {
+                    new_words.push(ops[i]);
+                    new_words.push(ops[i + 1]);
+                }
+                i += 2;
+            }
+            let (ops_start, ops_len) = caller.push_operands(&new_words);
+            caller.insts[phi_iid.index()].ops_start = ops_start;
+            caller.insts[phi_iid.index()].ops_len = ops_len;
+        }
+    }
 }
 
 #[cfg(test)]

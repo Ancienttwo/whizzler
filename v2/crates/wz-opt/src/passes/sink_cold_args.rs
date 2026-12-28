@@ -11,14 +11,15 @@ pub(super) fn sink(
     cfg: &OptPipelineConfig,
     loops: &LoopForest,
 ) -> bool {
-    let Some(m) = module else { return false };
+    let mut changed = sink_cold_ptr_offsets(f, cfg);
+    let Some(m) = module else { return changed };
     if cfg.level != OptLevel::Aggressive
         || cfg.target.target.arch != wz_target::Arch::AArch64
         || f.meta.cold
         || loops.loops.is_empty()
         || m.data_objects.is_empty()
     {
-        return false;
+        return changed;
     }
 
     let mut first = FxHashMap::default();
@@ -73,8 +74,144 @@ pub(super) fn sink(
         let replaced = replace_use_in_inst(f, call, inst.result, duplicate);
         debug_assert!(replaced);
         move_inst_before(f, def, old);
+        changed = true;
     }
-    !pairs.is_empty()
+    changed
+}
+
+/// Sinks or clones constant-offset `PtrOffset(base, const)` instructions defined in non-cold
+/// blocks when every non-cold use is a foldable scalar `Load`/`Store` address and the remaining
+/// `1..=4` uses are arguments to cold `Call`/`Invoke`/`TailCall` instructions. Moving those cold
+/// uses onto cold-local clones lets instruction selection fold the hot `PtrOffset` completely
+/// into `[base, #imm]` addressing modes, freeing a live register across the entire hot path.
+fn sink_cold_ptr_offsets(f: &mut Function, cfg: &OptPipelineConfig) -> bool {
+    if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive) || f.meta.cold {
+        return false;
+    }
+    let mut uses_by_val: FxHashMap<ValueId, Vec<InstId>> = FxHashMap::default();
+    let mut cold_hits: FxHashMap<ValueId, u32> = FxHashMap::default();
+    let mut counts: Option<Vec<u32>> = None;
+    for (index, block) in f.blocks.iter().enumerate() {
+        let bb = BlockId::from_usize(index);
+        if !block.cold || block.region.is_valid() || !is_non_eh_block(f, bb) {
+            continue;
+        }
+        for call in f.block_insts(bb) {
+            let inst = &f.insts[call.index()];
+            if !matches!(inst.op, Opcode::Call | Opcode::Invoke | Opcode::TailCall) {
+                continue;
+            }
+            for_each_inst_value_use(f, inst, |v| {
+                let Some(meta) = f.value_meta(v) else { return };
+                if meta.flags.contains(ValueFlags::IS_PARAM) {
+                    return;
+                }
+                let id = InstId::new(meta.def);
+                let def = f.insts[id.index()];
+                if def.op != Opcode::PtrOffset {
+                    return;
+                }
+                let ops = f.inst_raw_operands(&def);
+                if ops.len() < 2 {
+                    return;
+                }
+                let Some((off, _)) = const_int_of(f, ValueId::new(ops[1])) else {
+                    return;
+                };
+                if off > 4095 {
+                    return;
+                }
+                let from = f.inst_links[id.index()].block;
+                if from.is_invalid() || f.blocks[from.index()].cold {
+                    return;
+                }
+                let _ = counts.get_or_insert_with(|| value_use_counts(f));
+                *cold_hits.entry(v).or_insert(0) += 1;
+                let list = uses_by_val.entry(v).or_default();
+                if !list.contains(&call) {
+                    list.push(call);
+                }
+            });
+        }
+    }
+    let Some(counts) = counts else { return false };
+    // Partition cold-call PtrOffset uses into:
+    // - cold-only (`ch == total && ch >= 2`): move def to calls[0], clone to calls[1..].
+    // - mixed (`ch < total`): verify in ONE O(I) pass over non-cold blocks that every
+    //   remaining use is a foldable scalar Load/Store base address (`ops[0]`).
+    let mut candidates: Vec<(ValueId, Vec<InstId>, bool)> = Vec::new();
+    let mut mixed: FxHashMap<ValueId, (Vec<InstId>, u32, u32, bool)> = FxHashMap::default();
+    for (v, calls) in uses_by_val {
+        let ch = cold_hits.get(&v).copied().unwrap_or(0);
+        if !(1..=4).contains(&ch) || calls.is_empty() {
+            continue;
+        }
+        let total = counts[v.index()];
+        if ch == total {
+            if ch >= 2 {
+                candidates.push((v, calls, false));
+            }
+        } else {
+            mixed.insert(v, (calls, total - ch, 0, false));
+        }
+    }
+    if !mixed.is_empty() {
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if blk.cold {
+                continue;
+            }
+            for iid in f.block_insts(BlockId::from_usize(bi)) {
+                let inst = &f.insts[iid.index()];
+                let ops = f.inst_raw_operands(inst);
+                let is_scalar_mem = matches!(inst.op, Opcode::Load | Opcode::Store)
+                    && !inst.flags.contains(InstFlags::VOLATILE);
+                for_each_inst_value_use(f, inst, |u| {
+                    if let Some(entry) = mixed.get_mut(&u) {
+                        if entry.3 {
+                            return;
+                        }
+                        let ok_mem = is_scalar_mem
+                            && ops.first() == Some(&u.raw())
+                            && (inst.op == Opcode::Load || ops.get(1) != Some(&u.raw()));
+                        if ok_mem {
+                            entry.2 += 1;
+                        } else {
+                            entry.3 = true;
+                        }
+                    }
+                });
+            }
+        }
+        for (v, (calls, need_mem, mem_uses, bad)) in mixed {
+            if !bad && mem_uses == need_mem {
+                candidates.push((v, calls, true));
+            }
+        }
+        // Keep deterministic transform order across FxHashMap iteration.
+        candidates.sort_by_key(|(v, _, _)| v.raw());
+    }
+
+    let mut changed = false;
+    for (v, calls, keep_hot_def) in candidates {
+        let def_id = InstId::new(f.values[v.index()].def);
+        let def_inst = f.insts[def_id.index()];
+        if keep_hot_def {
+            for &call in &calls {
+                let dup = clone_pure_inst_before(f, def_inst, call);
+                let replaced = replace_use_in_inst(f, call, v, dup);
+                debug_assert!(replaced);
+            }
+        } else {
+            for &call in &calls[1..] {
+                let dup = clone_pure_inst_before(f, def_inst, call);
+                let replaced = replace_use_in_inst(f, call, v, dup);
+                debug_assert!(replaced);
+            }
+            move_inst_before(f, def_id, calls[0]);
+        }
+        changed = true;
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -154,5 +291,65 @@ mod tests {
                 if expect { [0, 1, 1] } else { [1, 0, 0] }
             );
         }
+    }
+
+    #[test]
+    fn sinks_constant_ptr_offset_clones_into_cold_tail_calls() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let slow = mb.declare_extern(
+            "slow_tail",
+            Signature::new(vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Rust),
+        );
+        let fid = mb.declare_function(
+            "hot_load_cold_tails",
+            vec![TypeId::PTR, TypeId::I1, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let mut b = mb.build_function(fid);
+        let [entry, mid, cold1, cold2, done] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let c16 = b.const_int(TypeId::I64, 16);
+        let p16 = b.ptr_offset(b.param(0), c16);
+        let v = b.load(p16, TypeId::I64, 8);
+        b.branch(b.param(1), cold1, mid);
+        b.switch_to_block(mid);
+        b.branch(b.param(2), cold2, done);
+        b.switch_to_block(cold1);
+        b.set_block_cold(cold1, true);
+        b.tail_call(slow, &[p16], None);
+        b.switch_to_block(cold2);
+        b.set_block_cold(cold2, true);
+        b.tail_call(slow, &[p16], None);
+        b.switch_to_block(done);
+        b.ret(&[v]);
+        b.finish();
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let snapshot = module.clone();
+        SinkColdDefsPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                Some(&snapshot),
+                &cfg,
+                &mut FunctionAnalysisCache::new(),
+            )
+            .unwrap();
+        verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        let count_po = |bb| {
+            f.block_insts(bb)
+                .filter(|&i| f.insts[i.index()].op == Opcode::PtrOffset)
+                .count()
+        };
+        assert_eq!(
+            [count_po(entry), count_po(cold1), count_po(cold2)],
+            [1, 1, 1],
+            "cold TailCalls must receive cloned PtrOffsets while entry keeps foldable Load base"
+        );
     }
 }

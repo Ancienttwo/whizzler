@@ -2677,12 +2677,12 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                     .cx
                     .scalar_pair_element_backend_type(place.layout, 1, false);
                 let a_raw = self.load(a_ty, place.val.llval, place.val.align);
+                self.apply_scalar_nonnull(a_raw, a);
                 let a_imm = self.to_immediate_scalar(a_raw, a);
-
-                let b_ptr =
-                    self.inbounds_ptradd(place.val.llval, self.cx.const_usize(b_offset.bytes()));
+                let b_ptr = self.inbounds_ptradd(place.val.llval, self.cx.const_usize(b_offset.bytes()));
                 let b_align = place.val.align.restrict_for_offset(b_offset);
                 let b_raw = self.load(b_ty, b_ptr, b_align);
+                self.apply_scalar_nonnull(b_raw, b);
                 let b_imm = self.to_immediate_scalar(b_raw, b);
                 OperandValue::Pair(a_imm, b_imm)
             }
@@ -2833,19 +2833,16 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     fn gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
         self.gep_stride(stride, ptr, index)
     }
-
+    #[cfg(wz_rustc_1_101_plus)]
+    fn inbounds_ptradd(&mut self, ptr: Self::Value, offset: Self::Value) -> Self::Value {
+        self.gep_stride_with_inbounds(Size::from_bytes(1), ptr, offset, true)
+    }
     #[cfg(not(wz_rustc_1_101_plus))]
     fn gep(&mut self, ty: Self::Type, ptr: Self::Value, indices: &[Self::Value]) -> Self::Value {
         self.gep_ty_indices(ty, ptr, indices)
     }
-
     #[cfg(not(wz_rustc_1_101_plus))]
-    fn inbounds_gep(
-        &mut self,
-        ty: Self::Type,
-        ptr: Self::Value,
-        indices: &[Self::Value],
-    ) -> Self::Value {
+    fn inbounds_gep(&mut self, ty: Self::Type, ptr: Self::Value, indices: &[Self::Value]) -> Self::Value {
         self.gep_ty_indices(ty, ptr, indices)
     }
 
@@ -4467,18 +4464,16 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         &mut self,
         llty: Self::FunctionSignature,
         _caller_attrs: Option<&CodegenFnAttrs>,
-        _fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
+        fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         fn_val: Self::Value,
         return_slot: ReturnSlot<Self::Value>,
         args: &[Self::Value],
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
-        let sret = match return_slot {
-            ReturnSlot::Indirect(p) => Some(p),
-            ReturnSlot::Direct => None,
-        };
-        self.emit_call_or_invoke(llty, fn_val, sret, args, None, false, funclet, callee_instance)
+        let sret = match return_slot { ReturnSlot::Indirect(p) => Some(p), ReturnSlot::Direct => None };
+        let ret = self.emit_call_or_invoke(llty, fn_val, sret, args, None, false, funclet, callee_instance);
+        self.apply_call_return_nonnull(fn_abi, ret); ret
     }
 
     #[cfg(not(wz_rustc_1_100_plus))]
@@ -4486,13 +4481,14 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         &mut self,
         llty: Self::FunctionSignature,
         _caller_attrs: Option<&CodegenFnAttrs>,
-        _fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
+        fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         fn_val: Self::Value,
         args: &[Self::Value],
         funclet: Option<&Self::Funclet>,
         callee_instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
-        self.emit_call_or_invoke(llty, fn_val, None, args, None, false, funclet, callee_instance)
+        let ret = self.emit_call_or_invoke(llty, fn_val, None, args, None, false, funclet, callee_instance);
+        self.apply_call_return_nonnull(fn_abi, ret); ret
     }
 
     #[cfg(wz_rustc_1_100_plus)]

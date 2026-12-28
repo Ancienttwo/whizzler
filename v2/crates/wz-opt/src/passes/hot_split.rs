@@ -313,12 +313,12 @@ fn is_eh_opcode(op: Opcode) -> bool {
 }
 
 #[inline]
-fn is_abi_safe_type(ty: TypeId) -> bool {
+pub(super) fn is_abi_safe_type(ty: TypeId) -> bool {
     ty.is_valid() && (ty.is_int() || ty.is_ptr() || matches!(ty, TypeId::F32 | TypeId::F64))
 }
 
 #[inline]
-fn is_remat_const_or_global_op(op: Opcode) -> bool {
+pub(super) fn is_remat_const_or_global_op(op: Opcode) -> bool {
     matches!(
         op,
         Opcode::ConstInt
@@ -419,6 +419,8 @@ struct SplitPlan {
     r_local_slots: Vec<SlotId>,
     /// Exit transfer mode (`TailReturn`, `NoReturn`, or `SingleExit`).
     exit_mode: ExitMode,
+    /// Shared void-return tail exit blocks cloned into the outlined `TailReturn` helper.
+    cloned_tail_exits: Vec<BlockId>,
     /// `true` iff `R` is genuinely cold (explicit `ColdTierMap::Cold`, `block.cold`,
     /// `branch_weights < 1:10`, or unconditionally hits a cold/noreturn/growth slow-path callee).
     /// Heuristic fallback splits keep `is_cold = false` so `helper` gets `no_inline = true`
@@ -899,23 +901,31 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
             exit_bbs.push(b);
         }
     }
-    if exits.len() > 1 {
-        return None;
-    }
-
-    let merge_bb = exits.first().copied();
-    let has_return = pre.subtree_has_return[ei];
-    if merge_bb.is_some() && has_return {
-        // Mixed exit (both `Return` and jump to `merge_bb`): skip.
-        return None;
-    }
-    if merge_bb.is_none() && has_return {
-        // Tail-return region: verify caller return types are ABI-safe for our internal helper.
-        if func.sig.call_result_type().is_none()
-            || !func.sig.returns.iter().all(|&ty| is_abi_safe_type(ty))
+    let (merge_bb, has_return, cloned_tail_exits) = if exits.len() > 1 {
+        if exits.len() <= 3
+            && !pre.subtree_has_return[ei]
+            && func.sig.returns.is_empty()
+            && exits.iter().all(|&ex| super::hot_split_sig::is_clonable_void_ret_tail(func, ex, &in_region))
         {
+            (None, true, exits)
+        } else {
             return None;
         }
+    } else if exits.len() == 1
+        && !pre.subtree_has_return[ei]
+        && func.sig.returns.is_empty()
+        && !super::hot_split_sig::is_trivial_void_ret_merge(func, exits[0])
+        && super::hot_split_sig::is_clonable_void_ret_tail(func, exits[0], &in_region)
+    {
+        (None, true, exits)
+    } else {
+        (exits.first().copied(), pre.subtree_has_return[ei], Vec::new())
+    };
+    if merge_bb.is_some() && has_return { return None; }
+    if merge_bb.is_none() && has_return
+        && (func.sig.call_result_type().is_none() || !func.sig.returns.iter().all(|&ty| is_abi_safe_type(ty)))
+    {
+        return None;
     }
 
     // Check coldness & profitability criteria (100% general-purpose).
@@ -941,7 +951,7 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
 
     let cold_class = classify_cold_or_heavy(
         func, pre, entry_bb, &outside_preds, &in_region, merge_bb,
-        pred_max_loop_depth, region_insts, net_saved, leaf_tail,
+        pred_max_loop_depth, region_insts, net_saved, leaf_tail, has_return,
     )?;
 
     // Analyze `merge_bb` `Phi` nodes and live-out values (for `SingleExit`).
@@ -966,11 +976,13 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
     }
 
     let (live_in, remat_vals, r_local_slots) = analyze_live_in_and_slots(
-        func, pre, &region_blocks, &in_region, pred_max_loop_depth, &exit_mode,
+        func, pre, &region_blocks, &in_region, pred_max_loop_depth, &exit_mode, &cloned_tail_exits,
     )?;
     if live_in.len() > MAX_LIVE_IN { return None; }
-    // Keep inlinable helpers from heuristically escaping `&Struct` params into `no_inline` splits.
+    // Keep inlinable helpers from heuristically escaping `&Struct` params into `no_inline` splits
+    // (tail-return SRet splits stay allowed: `tramp_bb` is cold and lowers to a sibling tail call).
     if !cold_class.is_cold && pre.caller_live_insts <= 1200
+        && !(matches!(exit_mode, ExitMode::TailReturn) && func.sig.sret_index().is_some())
         && live_in.iter().any(|&v| func.value_meta(v).is_some_and(|m| m.flags.contains(ValueFlags::IS_PARAM) && m.ty == TypeId::PTR))
     {
         return None;
@@ -986,6 +998,7 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
         remat_vals,
         r_local_slots,
         exit_mode,
+        cloned_tail_exits,
         is_cold: cold_class.is_cold,
         score,
     })
@@ -1089,6 +1102,7 @@ fn classify_cold_or_heavy(
     region_insts: usize,
     net_saved: usize,
     leaf_tail: bool,
+    has_return: bool,
 ) -> Option<ColdClassification> {
     let ei = entry_bb.index();
 
@@ -1294,50 +1308,17 @@ fn classify_cold_or_heavy(
     if leaf_tail && (is_switch_default_safe || is_multi_pred_fallback_safe) {
         return Some(ColdClassification { bonus: 700, is_cold: true });
     }
-
+    if pred_max_loop_depth == 0 && super::hot_split_sig::is_post_loop_heavy_tail_fallback(func, &pre.cfg, &pre.dom, &pre.loops, outside_preds, entry_bb, merge_bb, has_return, region_insts, region_has_inner_loop, pre.subtree_call_blocks[ei] > 0, &pre.subtree_insts, &pre.subtree_max_loop_depth) {
+        return Some(ColdClassification { bonus: 650, is_cold: !region_has_inner_loop });
+    }
     // Criterion (b2): heavy loop/call fallback (`>= 24` insts) opposite lighter fast path(s).
     if region_insts >= HEAVY_FALLBACK_MIN_INSTS && region_has_call_or_loop {
         if pred_max_loop_depth > 0 {
-            // Inside a loop: NEVER outline opposite a trivial loop-bypass (`continue`/`break`/merge)!
-            // Require either a safe multi-pred/`Switch` fallback OR a 2-sided arm where:
-            // - if `R` contains an inner loop, its sibling ALSO contains a real fast-path loop
-            //   and is at least 2x lighter;
-            // - otherwise `R` contains a call, is `>= 48` insts, and its non-bypass sibling is 3x lighter.
-            let strong_in_loop_fallback = is_multi_pred_fallback_safe
-                || is_switch_default_safe
-                || (!sib_is_bypass
-                    && single_branch_sibling.is_some()
-                    && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
-                    && if region_has_inner_loop {
-                        sib_has_inner_loop && sib_insts.saturating_mul(2) <= region_insts
-                    } else {
-                        pre.subtree_call_blocks[ei] > 0
-                            && region_insts >= 48
-                            && sib_insts.saturating_mul(3) <= region_insts
-                    });
-            if strong_in_loop_fallback {
-                return Some(ColdClassification {
-                    bonus: 500,
-                    is_cold: false,
-                });
-            }
+            let strong_in_loop_fallback = is_multi_pred_fallback_safe || is_switch_default_safe || (!sib_is_bypass && single_branch_sibling.is_some() && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS && if region_has_inner_loop { sib_has_inner_loop && sib_insts.saturating_mul(2) <= region_insts } else { pre.subtree_call_blocks[ei] > 0 && region_insts >= 48 && sib_insts.saturating_mul(3) <= region_insts });
+            if strong_in_loop_fallback { return Some(ColdClassification { bonus: 500, is_cold: false }); }
         } else {
-            // Outside loops: safe multi-pred/`Switch` fallback or very heavy (>=160 insts, 8x+).
-            let outside_loop_fallback = is_multi_pred_fallback_safe
-                || is_switch_default_safe
-                || (region_insts >= 160
-                    && ((sib_is_direct_merge && !region_has_inner_loop)
-                        || (!sib_is_bypass
-                            && single_branch_sibling.is_some()
-                            && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
-                            && (!region_has_inner_loop || sib_has_inner_loop)
-                            && sib_insts.saturating_mul(8) <= region_insts)));
-            if outside_loop_fallback {
-                return Some(ColdClassification {
-                    bonus: 500,
-                    is_cold: false,
-                });
-            }
+            let outside_loop_fallback = is_multi_pred_fallback_safe || is_switch_default_safe || (region_insts >= 160 && ((sib_is_direct_merge && !region_has_inner_loop) || (!sib_is_bypass && single_branch_sibling.is_some() && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS && (!region_has_inner_loop || sib_has_inner_loop) && sib_insts.saturating_mul(8) <= region_insts)));
+            if outside_loop_fallback { return Some(ColdClassification { bonus: 500, is_cold: false }); }
         }
     }
 
@@ -1483,6 +1464,7 @@ fn analyze_live_in_and_slots(
     in_region: &[bool],
     pred_max_loop_depth: u16,
     exit_mode: &ExitMode,
+    cloned_tail_exits: &[BlockId],
 ) -> Option<(Vec<ValueId>, Vec<ValueId>, Vec<SlotId>)> {
     let n_slots = func.slots.len();
     let is_single_exit = matches!(exit_mode, ExitMode::SingleExit { .. });
@@ -1635,6 +1617,12 @@ fn analyze_live_in_and_slots(
         }
     }
 
+    if !cloned_tail_exits.is_empty()
+        && !super::hot_split_sig::for_each_cloned_tail_use(func, cloned_tail_exits, in_region, &mut classify_external_val)
+    {
+        return None;
+    }
+
     // If a `SingleExit` live-out `Phi` passes an external value on one of `R`'s exit edges,
     // the helper's synthesized `Return(v)` will read `v`, so classify it too.
     if let ExitMode::SingleExit {
@@ -1659,7 +1647,7 @@ fn analyze_live_in_and_slots(
 }
 
 /// Snapshots existing `.__wz_cold_` symbol names in `module` so fresh helper names never collide.
-fn collect_cold_symbol_names(module: &Module) -> FxHashSet<String> {
+pub(super) fn collect_cold_symbol_names(module: &Module) -> FxHashSet<String> {
     let mut used = FxHashSet::default();
     for f in &module.functions {
         if f.name.contains(".__wz_cold_") {
@@ -1795,6 +1783,7 @@ fn build_outlined_helper(
         helper.blocks[new_bb.index()].cold = plan.is_cold || caller.blocks[old_bb.index()].cold;
         block_map.insert(old_bb, new_bb);
     }
+    super::hot_split_sig::alloc_cloned_tail_blocks(caller, &mut helper, &plan.cloned_tail_exits, plan.is_cold, &mut block_map);
 
     // Clone `R`-local `StackSlot`s.
     let mut slot_map: FxHashMap<SlotId, SlotId> = FxHashMap::default();
@@ -2222,6 +2211,9 @@ fn build_outlined_helper(
     }
 
     // Populate any deferred `Return` exit blocks created for conditional exits to `merge_bb`.
+    if !plan.cloned_tail_exits.is_empty() {
+        super::hot_split_sig::populate_cloned_tail_blocks(caller, &mut helper, &plan.cloned_tail_exits, &plan.in_region, &block_map, &mut val_map);
+    }
     for (rbb, rval) in deferred_ret_blocks {
         let (ops_start, ops_len) = if let Some(rv) = rval {
             helper.push_operands(&[rv.raw()])
@@ -2429,6 +2421,10 @@ fn rewire_caller(
         tramp_bb,
         merge_bb_for_pgo,
     );
+
+    if !plan.cloned_tail_exits.is_empty() {
+        super::hot_split_sig::strip_region_tail_exit_phis(caller, &plan.cloned_tail_exits, &plan.in_region);
+    }
 
     // Prune all now-unreachable blocks of `R`, remap remaining blocks/metadata, and compact aux tables.
     prune_dead_blocks_and_eh_pads(caller);

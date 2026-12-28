@@ -497,6 +497,7 @@ impl FunctionPass for GvnPass {
             FxHashMap::default()
         };
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let mut pre_cfg_changed = false;
         let mut scratch_guard = GvnScratchGuard::take();
         let scratch = scratch_guard.get_mut();
         scratch.prepare(func.blocks.len(), func.values.len());
@@ -667,18 +668,15 @@ impl FunctionPass for GvnPass {
                                 *single_pred,
                             )
                         }
-                        _ if (2..=8).contains(&preds.len())
-                            && preds.iter().all(|&p| !dom.dominates(bb, p)) =>
-                        {
-                            intersect_pred_mem_states(
-                                func,
-                                dom,
-                                decomp_cache,
-                                bb,
-                                preds,
-                                mem_states,
-                                mem_consumers,
-                            )
+                        _ if (2..=12).contains(&preds.len()) && preds.iter().all(|&p| !dom.dominates(bb, p)) => {
+                            let pre = super::gvn_load_pre::try_merge_load_pre(
+                                func, module, cfg_info, dom, decomp_cache, ptr_bytes, bb, preds, mem_states, replacements, dead_insts, branches_to_fold, &mut pre_cfg_changed,
+                            );
+                            let mut st = intersect_pred_mem_states(
+                                func, dom, decomp_cache, bb, preds, mem_states, mem_consumers,
+                            );
+                            st.extend(pre);
+                            st
                         }
                         _ if preds.iter().any(|&p| dom.dominates(bb, p)) => {
                             if let Some(info) = super::gvn_loop_mem::analyze_loop_entry_mem(
@@ -848,6 +846,9 @@ impl FunctionPass for GvnPass {
                         // 2. Memory-versioned load forwarding & store/barrier invalidation.
                         match inst.op {
                             Opcode::Load => {
+                                if inst.result.is_valid() && replacements[inst.result.index()].is_some() {
+                                    continue;
+                                }
                                 if inst.flags.contains(InstFlags::VOLATILE) {
                                     mem_state.clear();
                                     continue;
@@ -1433,9 +1434,7 @@ impl FunctionPass for GvnPass {
                         for &s in cfg_info.succs(bb) {
                             let sp = cfg_info.preds(s);
                             if sp.iter().all(|&p| !dom.dominates(s, p)) {
-                                if (2..=8).contains(&sp.len()) {
-                                    consumers += 1;
-                                }
+                                if (2..=12).contains(&sp.len()) { consumers += 1; }
                             } else if !dom.dominates(s, bb)
                                 && let Some(info) = super::gvn_loop_mem::analyze_loop_entry_mem(
                                     func,
@@ -1494,9 +1493,7 @@ impl FunctionPass for GvnPass {
             }
         }
 
-        if dead_insts.is_empty()
-            && branches_to_fold.is_empty()
-            && rems_to_rewrite.is_empty()
+        if dead_insts.is_empty() && branches_to_fold.is_empty() && !pre_cfg_changed && rems_to_rewrite.is_empty()
             && !hoisted_div
             && eq_const_rewrites.is_empty()
             && phi_const_rewrites.is_empty()
@@ -1624,7 +1621,7 @@ impl FunctionPass for GvnPass {
             }
         }
 
-        if !branches_to_fold.is_empty() {
+        if !branches_to_fold.is_empty() || pre_cfg_changed {
             for (bb, term_iid, taken, not_taken) in branches_to_fold.drain(..) {
                 let (ops_start, ops_len) = func.push_operands(&[taken.raw()]);
                 func.insts[term_iid.index()] = Inst {

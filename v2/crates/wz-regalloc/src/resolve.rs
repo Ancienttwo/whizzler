@@ -409,6 +409,10 @@ pub(crate) fn resolve(
         }
     }
 
+    if !fast_o0 {
+        demote_dead_reg_islands(a, &mut pieces, &mut vslot, &lazy_spill, &mut slots);
+    }
+
     let mut rs = Resolver {
         a,
         al,
@@ -697,6 +701,387 @@ pub(crate) fn resolve(
     }
     out.edits = std::mem::take(&mut rs.edits);
     Ok(())
+}
+
+/// Demotes unused `Loc::Reg(r)` islands and dead pass-through latch Phis of
+/// non-lazy-spilled vregs back to `Loc::Stack(s)` before transition/edge-move generation.
+///
+/// Uses backward reachability over block-split pieces of each vreg so multi-block dead
+/// chains (e.g. a sibling switch arm whose `Block A -> Block B -> bl` never reads a
+/// spilled outer loop Phi) are demoted cleanly in one pass without adding any reload.
+/// Also demotes a dead register-allocated `live_phis[b]` header/latch Phi directly to its
+/// spill slot `s` when it has zero uses before leaving register state and `>= 2` incoming
+/// edges already hold their operand in the exact same slot `s` (eliminating `ldr` + latch
+/// `str` round-trips across all unchanged switch arms).
+fn demote_dead_reg_islands(
+    a: &Analysis,
+    pieces: &mut [Vec<Piece>],
+    vslot: &mut [u32],
+    lazy_spill: &[bool],
+    slots: &mut [SlotInfo],
+) {
+    let nv = a.vregs.len();
+    let nb = a.block_insts.len();
+
+    let mut def_block = vec![NONE; nv];
+    // Real machine-instruction operand points per vreg (excluding synthetic phi-def/phi-use
+    // weight entries in `a.vregs[v].occ`), automatically ascending in instruction order.
+    let mut real_ops: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for bi in 0..nb {
+        for &v in &a.live_phis[bi] {
+            def_block[v.index()] = bi as u32;
+        }
+        let (bs, be) = a.block_insts[bi];
+        for i in bs..be {
+            for plan in a.plans_of(i) {
+                match *plan {
+                    OpPlan::UseReg(v)
+                    | OpPlan::UseFixed(v, _)
+                    | OpPlan::UseTiedCopy(v, _) => {
+                        let pt = 2 * i;
+                        let ops = &mut real_ops[v.index()];
+                        if ops.last() != Some(&pt) {
+                            ops.push(pt);
+                        }
+                    }
+                    OpPlan::DefReg(v)
+                    | OpPlan::DefTiedNc(v)
+                    | OpPlan::DefFixed(v, _) => {
+                        def_block[v.index()] = bi as u32;
+                        let pt = 2 * i + 1;
+                        let ops = &mut real_ops[v.index()];
+                        if ops.last() != Some(&pt) {
+                            ops.push(pt);
+                        }
+                    }
+                    OpPlan::EcReg(v) | OpPlan::EcFixed(v, _) => {
+                        def_block[v.index()] = bi as u32;
+                        let pt = 2 * i;
+                        let ops = &mut real_ops[v.index()];
+                        if ops.last() != Some(&pt) {
+                            ops.push(pt);
+                        }
+                    }
+                    OpPlan::Clobber => {}
+                }
+            }
+        }
+    }
+
+    // Track outgoing phi edges `(pred_block, dst_phi, succ_block)` for each source vreg.
+    let mut phi_use_edges: Vec<Vec<(u32, VReg, u32)>> = vec![Vec::new(); nv];
+    for succ in 0..nb {
+        for (k, &pred) in a.preds[succ].iter().enumerate() {
+            for &(d, u) in &a.phi_edges[succ][k] {
+                phi_use_edges[u.index()].push((pred, d, succ as u32));
+            }
+        }
+    }
+
+    let sub_loc_at = |sub: &[Piece], pt: u32| -> Option<Loc> {
+        let i = sub.partition_point(|p| p.to <= pt);
+        sub.get(i).filter(|p| p.from <= pt).map(|p| p.loc)
+    };
+
+    // Lazily indexed map `slot -> [vregs]` so pass-through latch-Phi conflict checks run in
+    // O(|vregs on slot|) instead of O(nv) per Phi.
+    let mut slot_vregs: Option<Vec<Vec<usize>>> = None;
+
+    // Run fixed-point passes so demoting a dead loop-header Phi in pass 1 unlocks
+    // demoting its dead latch Phi in pass 2, which in turn unlocks demoting arm reloads.
+    for _pass in 0..6 {
+        let mut pass_changed = false;
+        for v in 0..nv {
+            if lazy_spill[v] || pieces[v].is_empty() {
+                continue;
+            }
+            let db = def_block[v];
+            let vreg = VReg(v as u32);
+            let s_raw = vslot[v];
+
+            // Pass-through single-block dead Phi with `vslot == NONE` (e.g. a 1-instruction
+            // switch-loop latch Phi): if it has zero register occurrences/requirements, is
+            // consumed only by outgoing Phi edges into its sole successor, has `>= 2` incoming
+            // edges already in the same `SpillSlot(cand)` (zero in any different slot), and no
+            // other vreg using `cand` is live during `db`, adopt `cand` directly.
+            if s_raw == NONE
+                && db != NONE
+                && pieces[v].len() == 1
+                && matches!(pieces[v][0].loc, Loc::Reg(_))
+                && real_ops[v].is_empty()
+                && a.vregs[v].req.is_empty()
+                && a.live_phis[db as usize].contains(&vreg)
+                && pieces[v][0].from == a.block_start_pt(db as usize)
+                && pieces[v][0].to == a.block_end_pt(db as usize)
+                && a.preds[db as usize].len() >= 2
+                && a.preds[db as usize]
+                    .iter()
+                    .all(|&p| a.succs[p as usize].len() == 1 && p != db)
+                && a.succs[db as usize].len() == 1
+            {
+                let dbi = db as usize;
+                let succ = a.succs[dbi][0] as usize;
+                let (db_start, db_end) = (a.block_start_pt(dbi), a.block_end_pt(dbi));
+                if succ != dbi
+                    && !a.liveness.live_in[succ].contains(v)
+                    && !phi_use_edges[v].is_empty()
+                {
+                    let mut cand: Option<SpillSlot> = None;
+                    let mut same_slot = 0usize;
+                    let mut other_slot = false;
+                    let mut matched = 0usize;
+                    for (k, &pred) in a.preds[dbi].iter().enumerate() {
+                        let pend = a.block_end_pt(pred as usize) - 1;
+                        for &(d, u) in &a.phi_edges[dbi][k] {
+                            if d != vreg {
+                                continue;
+                            }
+                            matched += 1;
+                            if u == vreg {
+                                other_slot = true;
+                                break;
+                            }
+                            if let Some(Loc::Stack(us)) = sub_loc_at(&pieces[u.index()], pend) {
+                                match cand {
+                                    None => {
+                                        cand = Some(us);
+                                        same_slot = 1;
+                                    }
+                                    Some(c) if c == us => same_slot += 1,
+                                    Some(_) => other_slot = true,
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cs) = cand
+                        && matched == a.preds[dbi].len()
+                        && same_slot >= 2
+                        && !other_slot
+                        && slots[cs.index()].class
+                            == a.vregs[v].class.unwrap_or(RegClass::Gpr64)
+                    {
+                        let out_ok = phi_use_edges[v].iter().all(|&(pb, dv, sb)| {
+                            pb == db
+                                && dv != vreg
+                                && !matches!(
+                                    sub_loc_at(&pieces[dv.index()], a.block_start_pt(sb as usize)),
+                                    Some(Loc::Stack(os)) if os != cs
+                                )
+                        });
+                        let sv = slot_vregs.get_or_insert_with(|| {
+                            let mut by_slot = vec![Vec::new(); slots.len()];
+                            for (w, &ws) in vslot.iter().enumerate() {
+                                if ws != NONE && (ws as usize) < by_slot.len() {
+                                    by_slot[ws as usize].push(w);
+                                }
+                            }
+                            by_slot
+                        });
+                        let no_conflict = out_ok
+                            && sv[cs.index()].iter().all(|&w| {
+                                if w == v {
+                                    return true;
+                                }
+                                let pw = &pieces[w];
+                                let pi = pw.partition_point(|p| p.to <= db_start);
+                                !pw.get(pi).is_some_and(|p| p.from < db_end)
+                            });
+                        if no_conflict {
+                            pieces[v][0].loc = Loc::Stack(cs);
+                            vslot[v] = cs.0;
+                            sv[cs.index()].push(v);
+                            let si = &mut slots[cs.index()];
+                            si.lo = si.lo.min(db_start);
+                            si.hi = si.hi.max(db_end);
+                            pass_changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if s_raw == NONE {
+                continue;
+            }
+            let s = SpillSlot(s_raw);
+            let ops = &real_ops[v];
+            let req = &a.vregs[v].req;
+
+            // Split pieces at block boundaries so each sub-piece belongs to a single block.
+            let mut sub: Vec<Piece> = Vec::with_capacity(pieces[v].len() + 8);
+            for &p in &pieces[v] {
+                let mut cur = p.from;
+                while cur < p.to {
+                    let b = a.block_of_point(cur);
+                    let b_end = a.block_end_pt(b);
+                    let seg_end = p.to.min(b_end);
+                    sub.push(Piece {
+                        from: cur,
+                        to: seg_end,
+                        loc: p.loc,
+                    });
+                    cur = seg_end;
+                }
+            }
+            let ns = sub.len();
+
+            // Record last sub-piece index ending at `block_end_pt(b)` for each block `b`.
+            let mut block_last: Vec<u32> = vec![NONE; nb];
+            for (idx, p) in sub.iter().enumerate() {
+                let b = a.block_of_point(p.from);
+                if p.to == a.block_end_pt(b) {
+                    block_last[b] = idx as u32;
+                }
+            }
+
+            // Check if `v` is a dead-phi candidate in its defining block `db`:
+            // all predecessors end in an unconditional edge into `db` (no critical edges),
+            // zero predecessors hold the incoming operand in a *different* stack slot, and
+            // either `>= 2` predecessors already hold `SpillSlot(s)` or at most 2 predecessors
+            // need an edge spill (e.g. a 2-predecessor loop header whose phi only `PhiSpill`s).
+            let can_demote_phi_def = if db != NONE
+                && a.live_phis[db as usize].contains(&vreg)
+                && a.preds[db as usize].len() >= 2
+                && a.preds[db as usize]
+                    .iter()
+                    .all(|&p| a.succs[p as usize].len() == 1 && p != db)
+            {
+                let mut same_slot = 0usize;
+                let mut non_same = 0usize;
+                let mut other_slot = false;
+                let mut matched = 0usize;
+                for (k, &pred) in a.preds[db as usize].iter().enumerate() {
+                    let pend = a.block_end_pt(pred as usize) - 1;
+                    for &(d, u) in &a.phi_edges[db as usize][k] {
+                        if d != vreg {
+                            continue;
+                        }
+                        matched += 1;
+                        let uloc = if u == vreg {
+                            sub_loc_at(&sub, pend)
+                        } else {
+                            sub_loc_at(&pieces[u.index()], pend)
+                        };
+                        match uloc {
+                            Some(Loc::Stack(us)) if us == s => same_slot += 1,
+                            Some(Loc::Stack(_)) => other_slot = true,
+                            _ => non_same += 1,
+                        }
+                    }
+                }
+                matched == a.preds[db as usize].len()
+                    && !other_slot
+                    && (same_slot >= 2 || non_same <= 2)
+            } else {
+                false
+            };
+
+            // Seed backward reachability with every `Loc::Reg(_)` sub-piece that truly
+            // needs a register (has an `occ`/`req`, is a non-demotable def/phi, or feeds
+            // an outgoing register-resident phi edge). Intra-block `Reg -> Reg` chains are
+            // propagated by the backward BFS below only when the successor actually needs one.
+            let mut needs_reg = vec![false; ns];
+            let mut queue: Vec<usize> = Vec::new();
+            for idx in 0..ns {
+                let p = sub[idx];
+                if !matches!(p.loc, Loc::Reg(_)) || p.from >= p.to {
+                    continue;
+                }
+                let b = a.block_of_point(p.from);
+                let b_end = a.block_end_pt(b);
+
+                let is_def_or_phi = b as u32 == db || a.live_phis[b].contains(&vreg);
+                let must_keep_def = is_def_or_phi
+                    && !(can_demote_phi_def
+                        && b as u32 == db
+                        && p.from == a.block_start_pt(b));
+                let has_real_op = {
+                    let oi = ops.partition_point(|&pt| pt < p.from);
+                    ops.get(oi).is_some_and(|&pt| pt < p.to)
+                };
+                let has_req = {
+                    let ri = req.partition_point(|r| r.to <= p.from);
+                    req.get(ri).is_some_and(|r| r.from < p.to)
+                };
+                let feeds_phi_reg = p.to == b_end
+                    && phi_use_edges[v].iter().any(|&(pb, dv, sb)| {
+                        pb == b as u32
+                            && !(dv == vreg && sb == db && can_demote_phi_def)
+                            && {
+                                let sstart = a.block_start_pt(sb as usize);
+                                let dloc = if dv == vreg {
+                                    sub_loc_at(&sub, sstart)
+                                } else {
+                                    sub_loc_at(&pieces[dv.index()], sstart)
+                                };
+                                matches!(dloc, Some(Loc::Reg(_)))
+                            }
+                    });
+                // Entry block (`b == 0`) has no predecessors, so never demote entry pieces.
+                if b == 0 || must_keep_def || has_real_op || has_req || feeds_phi_reg {
+                    needs_reg[idx] = true;
+                    queue.push(idx);
+                }
+            }
+
+            // Propagate `needs_reg` backward across any intra-block or CFG edge feeding a
+            // needed `Loc::Reg(_)` sub-piece, so demoting the complement never turns a
+            // register-to-register pass-through or `Move` into a `Reload`.
+            while let Some(idx) = queue.pop() {
+                let p = sub[idx];
+                let b = a.block_of_point(p.from);
+                let b_start = a.block_start_pt(b);
+                if p.from > b_start {
+                    if idx > 0
+                        && sub[idx - 1].to == p.from
+                        && matches!(sub[idx - 1].loc, Loc::Reg(_))
+                        && !needs_reg[idx - 1]
+                    {
+                        needs_reg[idx - 1] = true;
+                        queue.push(idx - 1);
+                    }
+                } else {
+                    for &pred in &a.preds[b] {
+                        let pidx = block_last[pred as usize];
+                        if pidx != NONE
+                            && matches!(sub[pidx as usize].loc, Loc::Reg(_))
+                            && !needs_reg[pidx as usize]
+                        {
+                            needs_reg[pidx as usize] = true;
+                            queue.push(pidx as usize);
+                        }
+                    }
+                }
+            }
+
+            let mut any_demoted = false;
+            for idx in 0..ns {
+                if !needs_reg[idx] && matches!(sub[idx].loc, Loc::Reg(_)) {
+                    sub[idx].loc = Loc::Stack(s);
+                    any_demoted = true;
+                }
+            }
+
+            if any_demoted {
+                let mut merged: Vec<Piece> = Vec::with_capacity(ns);
+                for p in sub {
+                    if let Some(last) = merged.last_mut()
+                        && last.to == p.from
+                        && last.loc == p.loc
+                    {
+                        last.to = p.to;
+                    } else {
+                        merged.push(p);
+                    }
+                }
+                pieces[v] = merged;
+                pass_changed = true;
+            }
+        }
+        if !pass_changed {
+            break;
+        }
+    }
 }
 
 /// Post-coloring per-block reload forwarding and redundant hoisted-edge-move elision.
@@ -1116,5 +1501,97 @@ mod tests {
         );
         out.edits = edits;
         crate::verify(&f, &env, &out).expect("peepholed output must verify");
+    }
+
+    #[test]
+    fn demote_dead_reg_islands_adopts_latch_phi_slot_and_avoids_arm_reloads() {
+        let env = single_reg_env();
+        let info = EnvInfo::new(&env);
+        let clob = caller_saved_set(&env);
+
+        let mut t = TFunc::new();
+        let entry = t.block(0);
+        let hdr = t.block(1);
+        let arm1 = t.block(1);
+        let arm2 = t.block(1);
+        let latch = t.block(1);
+        let exit = t.block(0);
+
+        let v_init = t.vreg(Gpr64);
+        let phi_hdr = t.vreg(Gpr64);
+        let phi_latch = t.vreg(Gpr64);
+        let u1 = t.vreg(Gpr64);
+        let u2 = t.vreg(Gpr64);
+
+        t.inst(entry, vec![Def(v_init, AnyReg)]);
+        t.inst(entry, vec![]);
+        t.call(hdr, vec![CallClobberSet(clob)]);
+        t.inst(hdr, vec![]);
+        t.inst(arm1, vec![Def(u1, AnyReg)]);
+        t.inst(arm1, vec![Use(u1, AnyReg)]);
+        t.inst(arm1, vec![]);
+        t.inst(arm2, vec![Def(u2, AnyReg)]);
+        t.inst(arm2, vec![Use(u2, AnyReg)]);
+        t.inst(arm2, vec![]);
+        t.inst(latch, vec![]);
+        t.inst(exit, vec![Use(phi_hdr, AnyReg)]);
+
+        t.edge(entry, hdr);
+        t.edge(hdr, arm1);
+        t.edge(hdr, arm2);
+        t.edge(hdr, exit);
+        t.edge(arm1, latch);
+        t.edge(arm2, latch);
+        t.edge(latch, hdr);
+
+        t.phi(hdr, phi_hdr, &[v_init, phi_latch]);
+        t.phi(latch, phi_latch, &[phi_hdr, phi_hdr]);
+
+        let f = t.finish();
+        let an = crate::analysis::analyze(&f, &info).unwrap();
+
+        // Direct unit check on `demote_dead_reg_islands`: `phi_hdr` lives in `SpillSlot(0)`
+        // across `hdr..arm2` and `exit` (not in `latch`), while pass-through `phi_latch`
+        // starts in `Loc::Reg(PReg(0))` with `vslot == NONE` -> must adopt `SpillSlot(0)`.
+        let mut pieces: Vec<Vec<Piece>> = vec![Vec::new(); an.vregs.len()];
+        pieces[phi_hdr.index()].push(Piece {
+            from: an.block_start_pt(hdr.index()),
+            to: an.block_end_pt(arm2.index()),
+            loc: Loc::Stack(SpillSlot(0)),
+        });
+        pieces[phi_hdr.index()].push(Piece {
+            from: an.block_start_pt(exit.index()),
+            to: an.block_end_pt(exit.index()),
+            loc: Loc::Stack(SpillSlot(0)),
+        });
+        pieces[phi_latch.index()].push(Piece {
+            from: an.block_start_pt(latch.index()),
+            to: an.block_end_pt(latch.index()),
+            loc: Loc::Reg(PReg(0)),
+        });
+        let mut vslot = vec![NONE; an.vregs.len()];
+        vslot[phi_hdr.index()] = 0;
+        let lazy_spill = vec![false; an.vregs.len()];
+        let mut slots = vec![SlotInfo {
+            class: Gpr64,
+            lo: an.block_start_pt(hdr.index()),
+            hi: an.block_end_pt(arm2.index()),
+        }];
+
+        demote_dead_reg_islands(&an, &mut pieces, &mut vslot, &lazy_spill, &mut slots);
+        assert_eq!(
+            vslot[phi_latch.index()],
+            0,
+            "pass-through dead latch Phi must adopt shared incoming SpillSlot(0)"
+        );
+        assert_eq!(
+            pieces[phi_latch.index()][0].loc,
+            Loc::Stack(SpillSlot(0)),
+            "latch Phi piece must be demoted to Loc::Stack(SpillSlot(0))"
+        );
+
+        // Full allocator + verifier end-to-end check on the same diamond loop CFG.
+        let out = crate::allocate(&f, &env).expect("diamond loop allocate");
+        crate::verify(&f, &env, &out).expect("diamond loop verify");
     }
 }
