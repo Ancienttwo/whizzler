@@ -16,6 +16,21 @@ pub fn epoch_micros() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
+/// Returns `true` when `WHIZZLER_OPT_TIME=1` is enabled in the current process environment.
+#[inline]
+pub fn opt_time_enabled() -> bool {
+    std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1")
+}
+
+/// Prints a single `WHIZZLER_OPT_TIME=1` stage timing row in the shared `OptTimer` format.
+pub fn print_stage_time(stage: &str, elapsed: std::time::Duration, runs: usize) {
+    eprintln!(
+        "  {stage:<22} {:8.3} ms {:6} runs  unchanged:    0.000 ms      0 runs",
+        elapsed.as_secs_f64() * 1000.0,
+        runs
+    );
+}
+
 fn timings_log_path() -> Option<PathBuf> {
     let raw = std::env::var_os("WHIZZLER_TIMINGS_LOG")?;
     if raw.is_empty() {

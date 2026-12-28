@@ -16,6 +16,10 @@ impl FunctionPass for RecordEffectsPass {
         self.name
     }
 
+    fn allow_fast_reject(&self) -> bool {
+        false
+    }
+
     fn run(
         &self,
         _func: &mut Function,
@@ -687,9 +691,9 @@ fn materialize_cold_blocks_marks_unlikely_and_panic_blocks_cold() {
 fn inline_threshold_tightens_aggressive_default_and_preserves_hot() {
     let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     let tm = TargetCostModel::from_target(arm64);
-    assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Default, 650), 150);
-    assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Hot, 650), 550);
-    assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Default, 220), 110);
+    assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Default, 650), 75);
+    assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Hot, 650), 340);
+    assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Default, 220), 65);
     assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Hot, 220), 220);
 }
 
@@ -703,6 +707,9 @@ fn clean_pass_tracking_skips_redundant_runs_and_invalidates_on_effects_or_mutati
     impl FunctionPass for CountingPass {
         fn name(&self) -> &'static str {
             self.name
+        }
+        fn allow_fast_reject(&self) -> bool {
+            false
         }
         fn run(
             &self,
@@ -804,5 +811,100 @@ fn clean_pass_tracking_skips_redundant_runs_and_invalidates_on_effects_or_mutati
         *dse_calls.lock().unwrap(),
         2,
         "dse-adce should run initially, skip repeat, and re-run after EFFECTS invalidation"
+    );
+}
+
+#[test]
+fn o1_pipelines_split_early_canon_from_late_icf_and_cold_materialize() {
+    use wz_ir::{FunctionMeta, ICmpPred, Linkage, Signature};
+
+    let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let stage_names = |pipe: &OptPipeline| -> Vec<&'static str> {
+        pipe.stages
+            .iter()
+            .map(|s| match s {
+                PipelineStage::Function(p) | PipelineStage::FunctionThenCleanup { pass: p, .. } => {
+                    p.name()
+                }
+                PipelineStage::Module(p) | PipelineStage::ModuleThenCleanup { pass: p, .. } => {
+                    p.name()
+                }
+            })
+            .collect()
+    };
+
+    let o0_late = OptPipeline::for_post_lto_late(OptLevel::None, arm64);
+    assert!(o0_late.stages.is_empty(), "-O0 post-LTO late must remain empty");
+
+    let early_names = stage_names(&OptPipeline::for_post_lto_early(OptLevel::Less, arm64));
+    let late_names = stage_names(&OptPipeline::for_post_lto_late(OptLevel::Less, arm64));
+    let full_names = stage_names(&OptPipeline::for_level(OptLevel::Less, arm64));
+    let post_names = stage_names(&OptPipeline::for_post_lto(OptLevel::Less, arm64));
+
+    assert!(
+        !early_names.contains(&"bisimulation-icf")
+            && !early_names.contains(&"materialize-cold-blocks"),
+        "-O1 post-LTO early must keep only canonicalization passes: {early_names:?}"
+    );
+    assert_eq!(
+        late_names,
+        vec!["bisimulation-icf", "materialize-cold-blocks"],
+        "-O1 post-LTO late must run ICF and cold block materialization"
+    );
+    let mut combined = early_names.clone();
+    combined.extend_from_slice(&late_names);
+    assert_eq!(full_names, combined, "-O1 for_level must match early + late without duplication");
+    assert_eq!(post_names, combined, "-O1 for_post_lto must match early + late without duplication");
+
+    // End-to-end check: `for_post_lto_late(OptLevel::Less)` actually folds duplicate
+    // unnamed-addr functions and materializes cold panic blocks at -O1.
+    let mut mb = ModuleBuilder::new(arm64);
+    let panic_fn = mb.declare_extern(
+        "core::panicking::panic",
+        Signature::new(Vec::new(), Vec::new(), CallingConv::C),
+    );
+    let mut build_checked = |name: &str| {
+        let mut meta = FunctionMeta::new(arm64.features);
+        meta.linkage = Linkage::External;
+        meta.address_significant = false;
+        let fid = mb.declare_function_with_meta(
+            name,
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            meta,
+        );
+        let mut fb = mb.build_function(fid);
+        let x = fb.param(0);
+        let entry = fb.create_block();
+        let cold_bb = fb.create_block();
+        let hot_bb = fb.create_block();
+        fb.switch_to_block(entry);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let is_bad = fb.icmp(ICmpPred::Eq, x, zero);
+        fb.set_branch_weight(entry, 1, 2000);
+        fb.branch(is_bad, cold_bb, hot_bb);
+        fb.switch_to_block(cold_bb);
+        let _ = fb.call(panic_fn, &[], TypeId::VOID, None, None);
+        fb.unreachable();
+        fb.switch_to_block(hot_bb);
+        let one = fb.const_int(TypeId::I64, 1);
+        let out = fb.add(x, one);
+        fb.ret(&[out]);
+        fb.finish();
+        (fid, cold_bb)
+    };
+    let (_f1, cold_bb) = build_checked("o1_dup_a");
+    let (_f2, _) = build_checked("o1_dup_b");
+    let mut m = mb.finish();
+
+    let mut late = OptPipeline::for_post_lto_late(OptLevel::Less, arm64);
+    late.config_mut().verify_each = true;
+    late.run_module(&mut m, None).unwrap();
+    wz_ir::verify_module(&m).unwrap();
+
+    assert_eq!(m.functions.len(), 1, "-O1 late pipeline must fold duplicate functions");
+    assert!(m.find_alias_by_name("o1_dup_b").is_some());
+    assert!(
+        m.functions[0].blocks[cold_bb.index()].cold,
+        "-O1 late pipeline must materialize cold panic blocks onto Block::cold"
     );
 }

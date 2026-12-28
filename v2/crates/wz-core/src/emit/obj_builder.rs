@@ -337,7 +337,7 @@ pub(crate) struct WzLinkMeta<'a> {
     fn_link_sections: &'a rustc_hash::FxHashMap<wz_ir::FuncId, String>,
     data_link_sections: &'a rustc_hash::FxHashMap<DataId, String>,
     fn_aligns: &'a rustc_hash::FxHashMap<wz_ir::FuncId, u32>,
-    data_aliases: &'a [(DataId, DataId, IrLinkage, IrVisibility)],
+    pub(crate) data_aliases: &'a [(DataId, DataId, IrLinkage, IrVisibility)],
     used_symbols: &'a [String],
 }
 
@@ -764,6 +764,12 @@ pub(crate) fn build_object_module_with_meta(
             for f in &mc.extra_functions {
                 mark_fn_relocs(&f.relocs, &mut disallow_cstring);
             }
+            for f in &mc.global_asm_functions {
+                mark_fn_relocs(&f.relocs, &mut disallow_cstring);
+            }
+            for d in &mc.global_asm_data {
+                mark_fn_relocs(&d.relocs, &mut disallow_cstring);
+            }
         }
     }
 
@@ -840,7 +846,7 @@ pub(crate) fn build_object_module_with_meta(
         let name =
             make_unique_name(&d.name, &mut seen_linker_names, obj_fmt, "__wz_data", id.0);
         let (linkage, visibility) = map_defined_linkage_visibility(d.linkage, d.visibility);
-        let align = d.align.max(1).next_power_of_two().min(4096);
+        let mut align = d.align.max(1).next_power_of_two().min(4096);
 
         let mut relocs = Vec::with_capacity(d.relocs.len());
         for r in &d.relocs {
@@ -935,6 +941,29 @@ pub(crate) fn build_object_module_with_meta(
                         d.bytes.clone(),
                         0,
                     )
+                } else if !disallow_cstring[idx] && !d.writable && is_anon_rodata {
+                    match (d.bytes.len(), align) {
+                        (4, a) if a <= 4 => {
+                            align = 4;
+                            (SectionKind::Literal4, SymbolKind::Data, d.bytes.clone(), 0)
+                        }
+                        (8, a) if a <= 8 => {
+                            align = 8;
+                            (SectionKind::Literal8, SymbolKind::Data, d.bytes.clone(), 0)
+                        }
+                        (16, a) if a <= 16 => {
+                            align = 16;
+                            (SectionKind::Literal16, SymbolKind::Data, d.bytes.clone(), 0)
+                        }
+                        _ => {
+                            let b = if d.bytes.is_empty() {
+                                vec![0u8]
+                            } else {
+                                d.bytes.clone()
+                            };
+                            (SectionKind::Rodata, SymbolKind::Data, b, 0)
+                        }
+                    }
                 } else {
                     let b = if d.bytes.is_empty() {
                         vec![0u8]
@@ -1010,7 +1039,12 @@ pub(crate) fn build_object_module_with_meta(
         };
         let is_safe_anon_rodata = matches!(
             section,
-            SectionKind::Rodata | SectionKind::RodataCString | SectionKind::DataRelRo
+            SectionKind::Rodata
+                | SectionKind::RodataCString
+                | SectionKind::Literal4
+                | SectionKind::Literal8
+                | SectionKind::Literal16
+                | SectionKind::DataRelRo
         ) && is_anon_rodata;
         if used_set.contains(d.name.as_str())
             || matches!(

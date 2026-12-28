@@ -905,3 +905,116 @@ fn wz_vtable_reloc_does_not_pin_local_addr_sig_as_addr_taken() {
     assert!(module.find_func_by_name("vt_c").is_some());
     assert!(module.find_func_by_name("vt_d").is_some());
 }
+
+#[test]
+fn bisimulation_icf_folds_unnamed_addr_and_large_addr_sig_at_o1_and_skips_o0() {
+    let build_module = || {
+        let mut mb = ModuleBuilder::new(test_target());
+        let u1 = build_add_const_fn(&mut mb, "o1_unnamed_a", 11, false, Linkage::External);
+        let u2 = build_add_const_fn(&mut mb, "o1_unnamed_b", 11, false, Linkage::External);
+        let s1 = build_add_const_fn(&mut mb, "o1_small_sig_a", 13, true, Linkage::External);
+        let s2 = build_add_const_fn(&mut mb, "o1_small_sig_b", 13, true, Linkage::External);
+
+        let build_large = |mb: &mut ModuleBuilder, name: &str| {
+            let mut meta = FunctionMeta::new(test_target().features);
+            meta.address_significant = true;
+            meta.linkage = Linkage::External;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c = fb.const_int(TypeId::I64, 2);
+            let mut acc = x;
+            for _ in 0..8 {
+                acc = fb.add(acc, c);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+            fid
+        };
+        let l1 = build_large(&mut mb, "o1_large_sig_a");
+        let l2 = build_large(&mut mb, "o1_large_sig_b");
+
+        let main_id = mb.declare_function(
+            "main",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(main_id);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let r1 = fb.call(u1, &[x], TypeId::I64, None, None).unwrap();
+            let r2 = fb.call(u2, &[r1], TypeId::I64, None, None).unwrap();
+            let ps1 = fb.addr_of_func(s1);
+            let ps2 = fb.addr_of_func(s2);
+            let s_cmp = fb.icmp(ICmpPred::Ne, ps1, ps2);
+            let s_neq = fb.cast(Opcode::ZExt, s_cmp, TypeId::I64);
+            let pl1 = fb.addr_of_func(l1);
+            let pl2 = fb.addr_of_func(l2);
+            let l_cmp = fb.icmp(ICmpPred::Ne, pl1, pl2);
+            let l_neq = fb.cast(Opcode::ZExt, l_cmp, TypeId::I64);
+            let r3 = fb.call(l2, &[r2], TypeId::I64, None, None).unwrap();
+            let out = fb.add(r3, s_neq);
+            let out = fb.add(out, l_neq);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        (mb.finish(), l2)
+    };
+
+    // -O0 must remain a no-op.
+    {
+        let (mut m_o0, _) = build_module();
+        let orig_count = m_o0.functions.len();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::None, test_target()));
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut m_o0, None).unwrap();
+        assert_eq!(m_o0.functions.len(), orig_count);
+        assert!(m_o0.aliases.is_empty());
+    }
+
+    // -O1 (OptLevel::Less) folds non-address-significant duplicates into aliases,
+    // keeps small address-significant duplicates distinct, and thunks large ones.
+    {
+        let (mut m_o1, _) = build_module();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Less, test_target());
+        cfg.verify_each = true;
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut m_o1, None).unwrap();
+        verify_module(&m_o1).unwrap();
+
+        let alias = m_o1.find_alias_by_name("o1_unnamed_b").unwrap();
+        let canon = m_o1.find_func_by_name("o1_unnamed_a").unwrap();
+        assert_eq!(alias.target, canon);
+
+        let small_b = m_o1.find_func_by_name("o1_small_sig_b").unwrap();
+        assert_eq!(
+            m_o1.defined_func(small_b)
+                .unwrap()
+                .block_insts(BlockId::new(0))
+                .count(),
+            3
+        );
+
+        let large_b = m_o1.find_func_by_name("o1_large_sig_b").unwrap();
+        let lb_fn = m_o1.defined_func(large_b).unwrap();
+        let lb_insts: Vec<_> = lb_fn.block_insts(BlockId::new(0)).collect();
+        assert_eq!(lb_insts.len(), 1);
+        assert_eq!(lb_fn.insts[lb_insts[0].index()].op, Opcode::TailCall);
+
+        let main_id = m_o1.find_func_by_name("main").unwrap();
+        let mut interp = Interpreter::new(&m_o1, InterpConfig::default());
+        let out = interp.run(main_id, &[InterpValue::int(5, 64)]).unwrap();
+        // 5 + 11 + 11 + 16 + 1 + 1 == 45
+        assert_eq!(out.status, InterpStatus::Returned(vec![InterpValue::int(45, 64)]));
+    }
+}

@@ -341,6 +341,32 @@ pub trait MonoBodyHook: Sync {
         compiled: &CompiledFunction,
         miss_token: Box<dyn std::any::Any>,
     );
+
+    /// Like [`Self::lookup`], returning persisted [`outline::OutlineFuncMeta`] alongside
+    /// the cached body so post-emission outlining still covers cache hits.
+    fn lookup_with_meta(
+        &self,
+        ctx: &MonoSymContext<'_>,
+        func: &wz_ir::Function,
+    ) -> MonoLookup<(CompiledFunction, outline::OutlineFuncMeta)> {
+        match self.lookup(ctx, func) {
+            MonoLookup::Hit(cf) => MonoLookup::Hit((cf, outline::OutlineFuncMeta::default())),
+            MonoLookup::Miss(tok) => MonoLookup::Miss(tok),
+        }
+    }
+
+    /// Like [`Self::store`], also persisting [`outline::OutlineFuncMeta`] alongside
+    /// the compiled body.
+    fn store_with_meta(
+        &self,
+        ctx: &MonoSymContext<'_>,
+        func: &wz_ir::Function,
+        compiled: &CompiledFunction,
+        _outline_meta: &outline::OutlineFuncMeta,
+        miss_token: Box<dyn std::any::Any>,
+    ) {
+        self.store(ctx, func, compiled, miss_token);
+    }
 }
 
 /// Compiles every defined function of `module` to AArch64 machine code on a single thread
@@ -453,8 +479,10 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
         Some(syms)
     };
     let nounwind_ref = nounwind_syms.as_ref();
-    let noreturn_panic_syms = if matches!(opt_level, OptLevel::Default | OptLevel::Aggressive)
-        && ctx.patchable_min_prefix == 0
+    let noreturn_panic_syms = if matches!(
+        opt_level,
+        OptLevel::Less | OptLevel::Default | OptLevel::Aggressive
+    ) && ctx.patchable_min_prefix == 0
     {
         let mut set = FxHashSet::default();
         for ext in &module.extern_funcs {
@@ -490,11 +518,10 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     };
     let noreturn_ref = noreturn_panic_syms.as_ref();
     let prepared_env = cached_prepared_env(module.target.os)?;
-    // Disable mono_cache when `-Os`/`-Oz` tail outlining is active so outlining always
-    // receives full per-function `OutlineFuncMeta`. At `-O2`/`-O3`, keep mono_cache active:
-    // cache hits carry `code_end = 0` so cold-tail outlining safely skips them while still
-    // outlining freshly compiled functions after `mono_cache.store`.
-    let active_hook = if ctx.outline_size_opt { None } else { mono_cache };
+    // Keep mono_cache active across `-O2`/`-O3`/`-Os`/`-Oz`: hooks implementing
+    // `lookup_with_meta`/`store_with_meta` persist `OutlineFuncMeta` across hits
+    // (while legacy hooks fall back to `code_end = 0`, which outlining safely skips).
+    let active_hook = mono_cache;
     let sym_ctx = MonoSymContext {
         module,
         func_syms: mi.func_syms,
@@ -521,10 +548,11 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
          asm_scratch: &mut enc::asm::AsmScratch|
          -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
             let miss_token = if let Some(hook) = active_hook {
-                match hook.lookup(&sym_ctx, f) {
-                    MonoLookup::Hit(mut cf) => {
+                match hook.lookup_with_meta(&sym_ctx, f) {
+                    MonoLookup::Hit((mut cf, mut meta)) => {
                         cf.func = f.id;
-                        return Ok((cf, outline::OutlineFuncMeta::default()));
+                        meta.is_cold = f.meta.cold;
+                        return Ok((cf, meta));
                     }
                     MonoLookup::Miss(tok) => tok,
                 }
@@ -546,7 +574,7 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
             )
             .map_err(|e| e.in_function(&f.name))?;
             if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
-                hook.store(&sym_ctx, f, &cf, tok);
+                hook.store_with_meta(&sym_ctx, f, &cf, &meta, tok);
             }
             Ok((cf, meta))
         };
@@ -1379,7 +1407,7 @@ fn compile_one(
         env
     };
     let lowered = isel::lower_function_with_opt_and_scratch(mi, f, opt_level, lower_scratch)?;
-    let is_o0 = matches!(opt_level, OptLevel::None | OptLevel::Less) || ctx.patchable_min_prefix > 0;
+    let is_o0 = opt_level == OptLevel::None || ctx.patchable_min_prefix > 0;
     let opts = wz_regalloc::RegallocOptions {
         fast_path: true,
         fast_o0: is_o0,
@@ -1405,6 +1433,7 @@ fn compile_one(
         opt_level,
         nounwind_syms,
         noreturn_syms,
+        f.meta.cold,
         asm_scratch,
     )?;
 
@@ -1440,19 +1469,10 @@ fn compile_one(
         }
     };
     let relocs = emitted.asm.obj_relocs_for(format);
-    // Keep large speed-optimized functions on a four-instruction boundary.
-    // At most three instructions of padding amortize over 128 or more.
-    // Leave explicit entry sequences and size-sensitive code alone.
-    let align = if opt_level == OptLevel::Aggressive
-        && !f.meta.cold
-        && !lowered.is_naked
-        && ctx.patchable_min_prefix == 0
-        && emitted.code_end >= 512
-    {
-        16
-    } else {
-        4
-    };
+    // Function-entry alignment follows `emitted.asm.align` (promoted to 16 bytes
+    // only when `align_hot_loop_headers_filtered` finds a compact hot inner loop);
+    // loop-free functions stay 4-byte aligned to avoid inter-function NOP padding.
+    let align = 4u32;
     let cf = CompiledFunction {
         func: f.id,
         bytes: emitted.asm.code,
@@ -1474,6 +1494,7 @@ fn compile_one(
             is_cold: f.meta.cold,
             non_code_ranges: emitted.asm.non_code_ranges,
             pc_rel_targets: emitted.asm.pc_rel_targets,
+            shrink_wrap: emitted.shrink_wrap_offsets,
         }
     };
     lower_scratch.recycle(lowered);

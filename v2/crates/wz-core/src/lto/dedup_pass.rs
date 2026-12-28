@@ -334,13 +334,19 @@ pub(super) fn canonicalize_rodata_relocs(
     Some(out)
 }
 
-/// Deduplicates identical local (`Internal`/`Private`) unnamed immutable `.rodata` and
-/// non-cyclic `DataRelRo` objects (`bytes.len() >= 8`) across ThinLTO partitions.
+/// Two-phase cross-partition deduplication of identical local (`Internal`/`Private`)
+/// unnamed immutable `.rodata` and acyclic `DataRelRo` objects across ThinLTO partitions.
 ///
-/// For `DataRelRo` objects (`!d.relocs.is_empty()`), only anonymous non-`address_significant`
-/// names (`__wz_*` prefixes) are eligible and every relocation must target a canonical
-/// non-local external/global symbol (never a local unpromoted symbol, alias, or self-ref),
-/// guaranteeing zero cycles and exact link-time identity.
+/// - **Phase 1 (Plain `.rodata`)**: deduplicates relocation-free anonymous immutable
+///   rodata (`len >= 1` when referenced by an eligible local `DataRelRo`, or `len >= 4`
+///   otherwise, skipping unreferenced 4/8/16-byte naturally aligned literals on Mach-O/ELF
+///   so `Literal4`/`Literal8`/`Literal16` lets the linker deduplicate them with zero
+///   external symbol or GOT cost).
+/// - **Phase 2 (`DataRelRo` fixpoint, up to 4 rounds)**: runs AFTER Phase 1 promotes
+///   referenced plain rodata to hidden `External` `__wz_shrod_*` symbols. Every `DataRelRo`
+///   relocation must target an already-external non-local symbol (never a local unpromoted
+///   symbol, alias, or self-ref), guaranteeing DAG induction (zero cycles) so multi-hop
+///   `panic::Location`, `&'static str`, and vtable chains collapse cleanly.
 ///
 /// The first partition's copy is promoted to a unique hidden `External` symbol
 /// `__wz_shrod_{hash16}` with `align = max_align`, while at most one matching copy in
@@ -351,6 +357,7 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
     if partitions.len() < 2 {
         return 0;
     }
+
     struct RodataCandidate {
         pi: usize,
         di: usize,
@@ -359,280 +366,332 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
         canon_relocs: Vec<CanonDataReloc>,
     }
 
-    let (promoted, replaced): (
-        Vec<(usize, usize, String, u32)>,
-        Vec<(usize, usize, String, u32)>,
-    ) = {
-        let parts_ref: &[(Module, WzModuleMeta)] = &*partitions;
-        // Only `__wz_shrod_*` names are synthesized here, so unrelated symbols can never
-        // collide. Populate `local_sym_names` lazily only when a `DataRelRo` candidate exists.
-        let mut reserved_names: FxHashSet<&str> = FxHashSet::default();
-        let mut need_local_sym_names = false;
-        for (ir, meta) in parts_ref.iter() {
-            for f in &ir.functions {
-                if f.name.starts_with("__wz_shrod_") {
-                    reserved_names.insert(f.name.as_str());
-                }
+    const MAX_RELRO_ROUNDS: usize = 4;
+
+    // Collect pre-existing `__wz_shrod_*` names once across all partitions so fresh
+    // synthesized names never collide across Phase 1 and Phase 2 rounds.
+    let mut reserved_names: FxHashSet<String> = FxHashSet::default();
+    let mut relro_ref_dids: Vec<FxHashSet<DataId>> = Vec::with_capacity(partitions.len());
+    let mut any_relro_candidate = false;
+    for (ir, meta) in partitions.iter() {
+        for f in &ir.functions {
+            if f.name.starts_with("__wz_shrod_") {
+                reserved_names.insert(f.name.clone());
             }
-            for a in &ir.aliases {
-                if a.name.starts_with("__wz_shrod_") {
-                    reserved_names.insert(a.name.as_str());
-                }
+        }
+        for a in &ir.aliases {
+            if a.name.starts_with("__wz_shrod_") {
+                reserved_names.insert(a.name.clone());
             }
-            for e in &ir.extern_funcs {
-                if e.name.starts_with("__wz_shrod_") {
-                    reserved_names.insert(e.name.as_str());
-                }
+        }
+        for e in &ir.extern_funcs {
+            if e.name.starts_with("__wz_shrod_") {
+                reserved_names.insert(e.name.clone());
             }
-            for (di, d) in ir.data_objects.iter().enumerate() {
-                if d.name.starts_with("__wz_shrod_") {
-                    reserved_names.insert(d.name.as_str());
-                }
-                if !need_local_sym_names
-                    && !d.relocs.is_empty()
-                    && is_local_linkage(d.linkage)
-                    && !d.writable
-                    && d.section == DataSection::Rodata
-                    && d.bytes.len() >= 8
-                    && is_safe_anon_rodata_name(&d.name)
-                    && !meta.extern_data.contains(&DataId::from_usize(di))
-                {
-                    need_local_sym_names = true;
+        }
+        let mut refs: FxHashSet<DataId> = FxHashSet::default();
+        for (di, d) in ir.data_objects.iter().enumerate() {
+            if d.name.starts_with("__wz_shrod_") {
+                reserved_names.insert(d.name.clone());
+            }
+            if !d.relocs.is_empty()
+                && is_local_linkage(d.linkage)
+                && !d.writable
+                && d.section == DataSection::Rodata
+                && d.bytes.len() >= 8
+                && is_safe_anon_rodata_name(&d.name)
+                && !meta.extern_data.contains(&DataId::from_usize(di))
+            {
+                any_relro_candidate = true;
+                for r in &d.relocs {
+                    if let GlobalRef::Data(target_did) = r.target {
+                        refs.insert(target_did);
+                    }
                 }
             }
         }
-        let mut local_sym_names: FxHashSet<&str> = FxHashSet::default();
-        if need_local_sym_names {
-            for (ir, meta) in parts_ref.iter() {
-                let alias_links: FxHashMap<DataId, Linkage> = meta
-                    .data_aliases
-                    .iter()
-                    .map(|&(aid, _, l, _)| (aid, l))
-                    .collect();
-                for f in &ir.functions {
-                    if is_local_linkage(f.meta.linkage) {
-                        local_sym_names.insert(f.name.as_str());
+        relro_ref_dids.push(refs);
+    }
+
+    let apply_round = |partitions: &mut [(Module, WzModuleMeta)],
+                       reserved_names: &mut FxHashSet<String>,
+                       relro_phase: bool,
+                       relro_refs: &[FxHashSet<DataId>]|
+     -> usize {
+        let (promoted, replaced): (
+            Vec<(usize, usize, String, u32)>,
+            Vec<(usize, usize, String, u32)>,
+        ) = {
+            let parts_ref: &[(Module, WzModuleMeta)] = &*partitions;
+            let mut local_sym_names: FxHashSet<&str> = FxHashSet::default();
+            if relro_phase {
+                for (ir, meta) in parts_ref.iter() {
+                    let alias_links: FxHashMap<DataId, Linkage> = meta
+                        .data_aliases
+                        .iter()
+                        .map(|&(aid, _, l, _)| (aid, l))
+                        .collect();
+                    for f in &ir.functions {
+                        if is_local_linkage(f.meta.linkage) {
+                            local_sym_names.insert(f.name.as_str());
+                        }
+                    }
+                    for a in &ir.aliases {
+                        if is_local_linkage(a.linkage) {
+                            local_sym_names.insert(a.name.as_str());
+                        }
+                    }
+                    for (di, d) in ir.data_objects.iter().enumerate() {
+                        let did = DataId::from_usize(di);
+                        let is_alias = alias_links.contains_key(&did);
+                        if meta.extern_data.contains(&did) && !is_alias {
+                            continue;
+                        }
+                        let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
+                        if is_local_linkage(eff_link) {
+                            local_sym_names.insert(d.name.as_str());
+                        }
                     }
                 }
-                for a in &ir.aliases {
-                    if is_local_linkage(a.linkage) {
-                        local_sym_names.insert(a.name.as_str());
-                    }
+            }
+
+            let local_sym_ref = &local_sym_names;
+            let collect_part = |pi: usize| -> Vec<RodataCandidate> {
+                let (ir, meta) = &parts_ref[pi];
+                let is_coff = ir.target.object_format() == wz_target::ObjectFormat::Coff;
+                let mut alias_ids: FxHashSet<DataId> = FxHashSet::default();
+                for &(aid, tid, _, _) in &meta.data_aliases {
+                    alias_ids.insert(aid);
+                    alias_ids.insert(tid);
                 }
+                let used_set: FxHashSet<&str> =
+                    meta.used_symbols.iter().map(String::as_str).collect();
+                let has_global_asm = !ir.global_asm.is_empty();
+                let mut cands: Vec<RodataCandidate> = Vec::new();
                 for (di, d) in ir.data_objects.iter().enumerate() {
                     let did = DataId::from_usize(di);
-                    let is_alias = alias_links.contains_key(&did);
-                    if meta.extern_data.contains(&did) && !is_alias {
+                    let has_relocs = !d.relocs.is_empty();
+                    if has_relocs != relro_phase {
                         continue;
                     }
-                    let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
-                    if is_local_linkage(eff_link) {
-                        local_sym_names.insert(d.name.as_str());
-                    }
-                }
-            }
-        }
-
-        let local_sym_ref = &local_sym_names;
-        let collect_part = |pi: usize| -> Vec<RodataCandidate> {
-            let (ir, meta) = &parts_ref[pi];
-            let mut alias_ids: FxHashSet<DataId> = FxHashSet::default();
-            for &(aid, tid, _, _) in &meta.data_aliases {
-                alias_ids.insert(aid);
-                alias_ids.insert(tid);
-            }
-            let used_set: FxHashSet<&str> = meta.used_symbols.iter().map(String::as_str).collect();
-            let has_global_asm = !ir.global_asm.is_empty();
-            let mut cands: Vec<RodataCandidate> = Vec::new();
-            for (di, d) in ir.data_objects.iter().enumerate() {
-                let did = DataId::from_usize(di);
-                let has_relocs = !d.relocs.is_empty();
-                let name_ok = if has_relocs {
-                    is_safe_anon_rodata_name(&d.name)
-                } else {
-                    is_unnamed_dedup_rodata_name(&d.name)
-                };
-                if !is_local_linkage(d.linkage)
-                    || d.writable
-                    || d.section != DataSection::Rodata
-                    || d.bytes.len() < 8
-                    || meta.extern_data.contains(&did)
-                    || alias_ids.contains(&did)
-                    || used_set.contains(d.name.as_str())
-                    || meta.data_link_sections.contains_key(&did)
-                    || !name_ok
-                    || (has_global_asm
-                        && ir.global_asm.iter().any(|asm| asm.contains(d.name.as_str())))
-                {
-                    continue;
-                }
-                let canon_relocs = if has_relocs {
-                    let Some(cr) = canonicalize_rodata_relocs(
-                        ir,
-                        meta,
-                        did,
-                        d,
-                        &alias_ids,
-                        local_sym_ref,
-                    ) else {
-                        continue;
+                    let len = d.bytes.len();
+                    let size_ok = if relro_phase {
+                        len >= 8
+                    } else if relro_refs[pi].contains(&did) {
+                        len >= 1
+                    } else {
+                        let is_linker_merged_literal =
+                            !is_coff && matches!(len, 4 | 8 | 16) && d.align <= len as u32;
+                        len >= 4 && !is_linker_merged_literal
                     };
-                    cr
-                } else {
-                    Vec::new()
-                };
-                let digest = if canon_relocs.is_empty() {
-                    *blake3::hash(&d.bytes).as_bytes()
-                } else {
-                    let mut h = blake3::Hasher::new();
-                    h.update(&[1u8]);
-                    h.update(&(d.bytes.len() as u64).to_le_bytes());
-                    h.update(&d.bytes);
-                    h.update(&(canon_relocs.len() as u64).to_le_bytes());
-                    for r in &canon_relocs {
-                        h.update(&r.offset.to_le_bytes());
-                        h.update(&[r.kind, u8::from(r.is_data)]);
-                        h.update(&r.addend.to_le_bytes());
-                        h.update(&(r.target_name.len() as u64).to_le_bytes());
-                        h.update(r.target_name.as_bytes());
-                    }
-                    *h.finalize().as_bytes()
-                };
-                cands.push(RodataCandidate {
-                    pi,
-                    di,
-                    len: d.bytes.len(),
-                    digest,
-                    canon_relocs,
-                });
-            }
-            cands
-        };
-
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8)
-            .min(parts_ref.len())
-            .max(1);
-        let chunk_size = parts_ref.len().div_ceil(workers);
-        let collect_part_ref = &collect_part;
-        let part_batches: Vec<Vec<RodataCandidate>> = if workers >= 2 {
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk_start in (0..parts_ref.len()).step_by(chunk_size) {
-                    let chunk_end = (chunk_start + chunk_size).min(parts_ref.len());
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        for pi in chunk_start..chunk_end {
-                            local.extend(collect_part_ref(pi));
-                        }
-                        local
-                    }));
-                }
-                let mut out = Vec::with_capacity(handles.len());
-                for h in handles {
-                    out.push(h.join().expect("rodata dedup hash worker panicked"));
-                }
-                out
-            })
-        } else {
-            vec![(0..parts_ref.len()).flat_map(collect_part_ref).collect()]
-        };
-
-        let mut hash_groups: FxHashMap<(usize, [u8; 32]), Vec<(usize, usize, Vec<CanonDataReloc>)>> =
-            FxHashMap::default();
-        let mut group_order: Vec<(usize, [u8; 32])> = Vec::new();
-        for batch in part_batches {
-            for c in batch {
-                let key = (c.len, c.digest);
-                if let Some(members) = hash_groups.get_mut(&key) {
-                    members.push((c.pi, c.di, c.canon_relocs));
-                } else {
-                    hash_groups.insert(key, vec![(c.pi, c.di, c.canon_relocs)]);
-                    group_order.push(key);
-                }
-            }
-        }
-
-        let mut allocated_names: FxHashSet<String> = FxHashSet::default();
-        let mut promoted: Vec<(usize, usize, String, u32)> = Vec::new();
-        let mut replaced: Vec<(usize, usize, String, u32)> = Vec::new();
-        for key in group_order {
-            let members = &hash_groups[&key];
-            if members.len() < 2 {
-                continue;
-            }
-            // Group strictly by exact bytes and canonicalized relocs so a hash collision
-            // could never merge distinct payloads or relocation targets.
-            let mut exact_clusters: Vec<Vec<(usize, usize, usize)>> = Vec::new();
-            for (mi, (pi, di, relocs)) in members.iter().enumerate() {
-                let bytes = parts_ref[*pi].0.data_objects[*di].bytes.as_slice();
-                if let Some(cluster) = exact_clusters.iter_mut().find(|c| {
-                    let (p0, d0, m0) = c[0];
-                    parts_ref[p0].0.data_objects[d0].bytes.as_slice() == bytes
-                        && members[m0].2 == *relocs
-                }) {
-                    cluster.push((*pi, *di, mi));
-                } else {
-                    exact_clusters.push(vec![(*pi, *di, mi)]);
-                }
-            }
-
-            let digest_hex = blake3::Hash::from_bytes(key.1).to_hex();
-            let hex16 = &digest_hex[..16];
-            for cluster in exact_clusters {
-                let (p_can, d_can, _) = cluster[0];
-                if !cluster.iter().any(|&(pi, _, _)| pi != p_can) {
-                    continue;
-                }
-                let max_align = cluster
-                    .iter()
-                    .map(|&(pi, di, _)| parts_ref[pi].0.data_objects[di].align)
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
-                let mut cand = format!("__wz_shrod_{hex16}");
-                let mut suffix = 1u32;
-                while reserved_names.contains(cand.as_str())
-                    || allocated_names.contains(cand.as_str())
-                {
-                    cand = format!("__wz_shrod_{hex16}_{suffix}");
-                    suffix += 1;
-                }
-                allocated_names.insert(cand.clone());
-                promoted.push((p_can, d_can, cand.clone(), max_align));
-                let mut redirected_parts: FxHashSet<usize> = FxHashSet::default();
-                for &(pi, di, _) in &cluster[1..] {
-                    if pi == p_can || !redirected_parts.insert(pi) {
+                    let name_ok = if relro_phase {
+                        is_safe_anon_rodata_name(&d.name)
+                    } else {
+                        is_unnamed_dedup_rodata_name(&d.name)
+                    };
+                    if !size_ok
+                        || !is_local_linkage(d.linkage)
+                        || d.writable
+                        || d.section != DataSection::Rodata
+                        || meta.extern_data.contains(&did)
+                        || alias_ids.contains(&did)
+                        || used_set.contains(d.name.as_str())
+                        || meta.data_link_sections.contains_key(&did)
+                        || !name_ok
+                        || (has_global_asm
+                            && ir.global_asm.iter().any(|asm| asm.contains(d.name.as_str())))
+                    {
                         continue;
                     }
-                    replaced.push((pi, di, cand.clone(), max_align));
+                    let canon_relocs = if relro_phase {
+                        let Some(cr) = canonicalize_rodata_relocs(
+                            ir,
+                            meta,
+                            did,
+                            d,
+                            &alias_ids,
+                            local_sym_ref,
+                        ) else {
+                            continue;
+                        };
+                        cr
+                    } else {
+                        Vec::new()
+                    };
+                    let digest = if canon_relocs.is_empty() {
+                        *blake3::hash(&d.bytes).as_bytes()
+                    } else {
+                        let mut h = blake3::Hasher::new();
+                        h.update(&[1u8]);
+                        h.update(&(d.bytes.len() as u64).to_le_bytes());
+                        h.update(&d.bytes);
+                        h.update(&(canon_relocs.len() as u64).to_le_bytes());
+                        for r in &canon_relocs {
+                            h.update(&r.offset.to_le_bytes());
+                            h.update(&[r.kind, u8::from(r.is_data)]);
+                            h.update(&r.addend.to_le_bytes());
+                            h.update(&(r.target_name.len() as u64).to_le_bytes());
+                            h.update(r.target_name.as_bytes());
+                        }
+                        *h.finalize().as_bytes()
+                    };
+                    cands.push(RodataCandidate {
+                        pi,
+                        di,
+                        len,
+                        digest,
+                        canon_relocs,
+                    });
+                }
+                cands
+            };
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(parts_ref.len())
+                .max(1);
+            let chunk_size = parts_ref.len().div_ceil(workers);
+            let collect_part_ref = &collect_part;
+            let part_batches: Vec<Vec<RodataCandidate>> = if workers >= 2 {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk_start in (0..parts_ref.len()).step_by(chunk_size) {
+                        let chunk_end = (chunk_start + chunk_size).min(parts_ref.len());
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::new();
+                            for pi in chunk_start..chunk_end {
+                                local.extend(collect_part_ref(pi));
+                            }
+                            local
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        out.push(h.join().expect("rodata dedup hash worker panicked"));
+                    }
+                    out
+                })
+            } else {
+                vec![(0..parts_ref.len()).flat_map(collect_part_ref).collect()]
+            };
+
+            let mut hash_groups: FxHashMap<
+                (usize, [u8; 32]),
+                Vec<(usize, usize, Vec<CanonDataReloc>)>,
+            > = FxHashMap::default();
+            let mut group_order: Vec<(usize, [u8; 32])> = Vec::new();
+            for batch in part_batches {
+                for c in batch {
+                    let key = (c.len, c.digest);
+                    if let Some(members) = hash_groups.get_mut(&key) {
+                        members.push((c.pi, c.di, c.canon_relocs));
+                    } else {
+                        hash_groups.insert(key, vec![(c.pi, c.di, c.canon_relocs)]);
+                        group_order.push(key);
+                    }
                 }
             }
+
+            let mut allocated_names: FxHashSet<String> = FxHashSet::default();
+            let mut promoted: Vec<(usize, usize, String, u32)> = Vec::new();
+            let mut replaced: Vec<(usize, usize, String, u32)> = Vec::new();
+            for key in group_order {
+                let members = &hash_groups[&key];
+                if members.len() < 2 {
+                    continue;
+                }
+                // Group strictly by exact bytes and canonicalized relocs so a hash collision
+                // could never merge distinct payloads or relocation targets.
+                let mut exact_clusters: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+                for (mi, (pi, di, relocs)) in members.iter().enumerate() {
+                    let bytes = parts_ref[*pi].0.data_objects[*di].bytes.as_slice();
+                    if let Some(cluster) = exact_clusters.iter_mut().find(|c| {
+                        let (p0, d0, m0) = c[0];
+                        parts_ref[p0].0.data_objects[d0].bytes.as_slice() == bytes
+                            && members[m0].2 == *relocs
+                    }) {
+                        cluster.push((*pi, *di, mi));
+                    } else {
+                        exact_clusters.push(vec![(*pi, *di, mi)]);
+                    }
+                }
+
+                let digest_hex = blake3::Hash::from_bytes(key.1).to_hex();
+                let hex16 = &digest_hex[..16];
+                for cluster in exact_clusters {
+                    let (p_can, d_can, _) = cluster[0];
+                    if !cluster.iter().any(|&(pi, _, _)| pi != p_can) {
+                        continue;
+                    }
+                    let max_align = cluster
+                        .iter()
+                        .map(|&(pi, di, _)| parts_ref[pi].0.data_objects[di].align)
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    let mut cand = format!("__wz_shrod_{hex16}");
+                    let mut suffix = 1u32;
+                    while reserved_names.contains(cand.as_str())
+                        || allocated_names.contains(cand.as_str())
+                    {
+                        cand = format!("__wz_shrod_{hex16}_{suffix}");
+                        suffix += 1;
+                    }
+                    allocated_names.insert(cand.clone());
+                    promoted.push((p_can, d_can, cand.clone(), max_align));
+                    let mut redirected_parts: FxHashSet<usize> = FxHashSet::default();
+                    for &(pi, di, _) in &cluster[1..] {
+                        if pi == p_can || !redirected_parts.insert(pi) {
+                            continue;
+                        }
+                        replaced.push((pi, di, cand.clone(), max_align));
+                    }
+                }
+            }
+            (promoted, replaced)
+        };
+
+        for (p_can, d_can, canon_name, max_align) in promoted {
+            reserved_names.insert(canon_name.clone());
+            let obj = &mut partitions[p_can].0.data_objects[d_can];
+            obj.name = canon_name;
+            obj.linkage = Linkage::External;
+            obj.visibility = Visibility::Hidden;
+            obj.align = max_align;
         }
-        (promoted, replaced)
+        let deduped = replaced.len();
+        for (pi, di, canon_name, max_align) in replaced {
+            let obj = &mut partitions[pi].0.data_objects[di];
+            obj.name = canon_name;
+            obj.linkage = Linkage::AvailableExternally;
+            obj.visibility = Visibility::Hidden;
+            obj.section = DataSection::Rodata;
+            obj.writable = false;
+            obj.align = max_align;
+            partitions[pi].1.extern_data.insert(DataId::from_usize(di));
+        }
+        deduped
     };
 
-    for (p_can, d_can, canon_name, max_align) in promoted {
-        let obj = &mut partitions[p_can].0.data_objects[d_can];
-        obj.name = canon_name;
-        obj.linkage = Linkage::External;
-        obj.visibility = Visibility::Hidden;
-        obj.align = max_align;
+    // Phase 1: plain relocation-free anonymous `.rodata`.
+    let mut total_deduped = apply_round(partitions, &mut reserved_names, false, &relro_ref_dids);
+
+    // Phase 2: bounded fixpoint over acyclic `DataRelRo` objects referencing promoted
+    // `__wz_shrod_*` or existing external/global targets.
+    if any_relro_candidate {
+        for _ in 0..MAX_RELRO_ROUNDS {
+            let round_deduped =
+                apply_round(partitions, &mut reserved_names, true, &relro_ref_dids);
+            if round_deduped == 0 {
+                break;
+            }
+            total_deduped += round_deduped;
+        }
     }
-    let deduped = replaced.len();
-    for (pi, di, canon_name, max_align) in replaced {
-        let obj = &mut partitions[pi].0.data_objects[di];
-        obj.name = canon_name;
-        obj.linkage = Linkage::AvailableExternally;
-        obj.visibility = Visibility::Hidden;
-        obj.section = DataSection::Rodata;
-        obj.writable = false;
-        obj.align = max_align;
-        partitions[pi].1.extern_data.insert(DataId::from_usize(di));
-    }
-    deduped
+
+    total_deduped
 }
 
 /// Cross-module structural deduplication of identical post-optimization

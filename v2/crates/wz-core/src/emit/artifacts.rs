@@ -68,10 +68,7 @@ pub struct CoreTargetMachine {
 impl CoreTargetMachine {
     /// Builds [`EmitOptions`] matching `wz-mir`'s `WzTargetMachine::emit_options`.
     pub fn emit_options(&self, opt_level: OptLevel) -> EmitOptions {
-        let fold_at_level = matches!(
-            opt_level,
-            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize
-        );
+        let fold_at_level = opt_level.is_optimized();
         EmitOptions {
             opt_level,
             pic: self.pic,
@@ -79,7 +76,7 @@ impl CoreTargetMachine {
             object_options: ObjectOptions {
                 fold_identical: fold_at_level,
                 fold_rodata: fold_at_level,
-                fold_relro: opt_level.is_optimized(),
+                fold_relro: fold_at_level,
                 cold_section_split: fold_at_level,
                 emit_per_symbol_comdats: true,
                 strip_local_symbols: self.strip_local_symbols,
@@ -323,15 +320,33 @@ pub fn emit_module_artifacts_core(
             .map_err(|e| format!("failed to write wz-ir `{}`: {e}", path.display()))?;
     }
 
-    if let Some(ref path) = paths.bc_path {
-        let file = fs::File::create(path)
-            .map_err(|e| format!("failed to create WZLT bitcode `{}`: {e}", path.display()))?;
-        let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-        let _ = encode_wzlt_bundle_full_to_writer(module, true, writer)
-            .map_err(|e| format!("failed to stream WZLT bitcode `{}`: {e}", path.display()))?;
-    }
+    let computed_lazy_wzlt: Option<Vec<u8>>;
+    let eff_wzir_for_obj = if artifact_kind == ObjectArtifactKind::LazyStubWithWzir
+        && let Some(ref path) = paths.bc_path
+    {
+        let buf: &[u8] = if let Some(b) = wzir_bytes {
+            b
+        } else {
+            computed_lazy_wzlt = Some(encode_wzlt_bundle_full(module, true)?);
+            computed_lazy_wzlt.as_deref().unwrap()
+        };
+        fs::write(path, buf)
+            .map_err(|e| format!("failed to write WZLT bitcode `{}`: {e}", path.display()))?;
+        Some(buf)
+    } else {
+        if let Some(ref path) = paths.bc_path {
+            let file = fs::File::create(path)
+                .map_err(|e| format!("failed to create WZLT bitcode `{}`: {e}", path.display()))?;
+            let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            let _ = encode_wzlt_bundle_full_to_writer(module, true, writer)
+                .map_err(|e| format!("failed to stream WZLT bitcode `{}`: {e}", path.display()))?;
+        }
+        wzir_bytes
+    };
 
-    if paths.asm_path.is_some() || paths.obj_path.is_some() {
+    if paths.asm_path.is_some()
+        || (paths.obj_path.is_some() && artifact_kind != ObjectArtifactKind::LazyStubWithWzir)
+    {
         demote_available_externally_in_place(&mut module.ir);
     }
 
@@ -349,7 +364,7 @@ pub fn emit_module_artifacts_core(
             opts,
             threads,
             artifact_kind,
-            wzir_bytes,
+            eff_wzir_for_obj,
             extern_nounwind,
         )?;
     }
@@ -372,8 +387,9 @@ pub fn emit_object_to_path_cached(
 ) -> Result<(), String> {
     let emitter = tm.emitter.as_ref();
     let computed_wzir: Option<Vec<u8>>;
-    let wzir_from_current_module =
-        wzir_bytes.is_none() && artifact_kind != ObjectArtifactKind::NativeOnly;
+    let wzir_from_current_module = (wzir_bytes.is_none()
+        || artifact_kind == ObjectArtifactKind::LazyStubWithWzir)
+        && artifact_kind != ObjectArtifactKind::NativeOnly;
     let eff_wzir = if let Some(b) = wzir_bytes {
         Some(b)
     } else if artifact_kind != ObjectArtifactKind::NativeOnly {

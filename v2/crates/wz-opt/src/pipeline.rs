@@ -12,17 +12,21 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, FuncId, Function, ICmpPred, LaneType, Module, Opcode, RegionKind, Signature, VecWidth,
+    FuncId, Function, ICmpPred, LaneType, Module, Opcode, Signature, VecWidth,
     verify_function, verify_module,
 };
 use wz_runtime::{ContentCache, WzPgoProfile};
 use wz_target::{Arch, CallingConv, CpuFeatures, OptLevel, SimdWidth, TargetSpec};
 
+use crate::analysis::func_features::{
+    FuncFeatures, can_skip_dse, can_skip_module_pass, can_skip_pass,
+};
 use crate::analysis::{
     CallGraph, CfgInfo, ColdTierMap, DomTree, FnEffectSummary, LoopForest, PostDomTree,
     ScevAnalysis, Tier,
 };
 use crate::optimize_for_size;
+use crate::passes::MaterializeColdBlocksPass;
 use crate::passes::heap_opt::HeapOptSummary;
 
 /// Optimization error returned by [`OptPipeline`].
@@ -122,12 +126,12 @@ impl TargetCostModel {
             (OptLevel::Size, _) => 20,
             (OptLevel::Less, _) => 25,
             (OptLevel::Default, Tier::Cold) => 15,
-            (OptLevel::Default, Tier::Default) => 110,
+            (OptLevel::Default, Tier::Default) => 65,
             (OptLevel::Default, Tier::Hot) => 220,
             // Under -O3 with cold_tier, ColdTier blocks demote to -Os budgets!
             (OptLevel::Aggressive, Tier::Cold) => 20,
-            (OptLevel::Aggressive, Tier::Default) => 150,
-            (OptLevel::Aggressive, Tier::Hot) => 550,
+            (OptLevel::Aggressive, Tier::Default) => 75,
+            (OptLevel::Aggressive, Tier::Hot) => 340,
         };
         if base > max_budget {
             max_budget
@@ -409,6 +413,8 @@ pub struct OptPipelineConfig {
     pub pgo_mode: PgoMode,
     /// Loaded `.wzpgo` v1 profile for `PgoMode::Use`.
     pub pgo_profile: Option<Arc<WzPgoProfile>>,
+    /// Enable IR-feature fast-reject guards on unchanged passes (default `true`).
+    pub enable_feature_fast_reject: bool,
 }
 
 /// Resolves the effective optimization level for a single function given the crate/pipeline
@@ -458,13 +464,14 @@ impl OptPipelineConfig {
             target: TargetCostModel::from_target(target),
             verify_each: cfg!(debug_assertions),
             enable_mono_cache: level != OptLevel::None,
-            cold_tier_enabled: matches!(level, OptLevel::Aggressive | OptLevel::Default),
+            cold_tier_enabled: matches!(level, OptLevel::Less | OptLevel::Default | OptLevel::Aggressive),
             max_inline_budget,
             allow_uninit_memcpy_scalarize: false,
             threads: 1,
             extern_nounwind: None,
             pgo_mode: PgoMode::Off,
             pgo_profile: None,
+            enable_feature_fast_reject: true,
         }
     }
 
@@ -493,7 +500,7 @@ impl OptPipelineConfig {
         } else {
             level_budget
         };
-        derived.cold_tier_enabled = matches!(eff, OptLevel::Aggressive | OptLevel::Default);
+        derived.cold_tier_enabled = matches!(eff, OptLevel::Less | OptLevel::Default | OptLevel::Aggressive);
         Some(Cow::Owned(derived))
     }
 
@@ -567,6 +574,8 @@ impl PreservedAnalyses {
 #[derive(Default)]
 pub struct FunctionAnalysisCache {
     cfg: Option<CfgInfo>,
+    has_rpo_back_edge: Option<bool>,
+    features: Option<FuncFeatures>,
     dom: Option<DomTree>,
     post_dom: Option<PostDomTree>,
     loops: Option<LoopForest>,
@@ -680,9 +689,13 @@ impl FunctionAnalysisCache {
         let keep_fresh = std::mem::take(&mut self.fresh_cfg_dom);
         if preserved != PreservedAnalyses::ALL {
             self.clean_passes = 0;
+            self.features = None;
         }
-        if !preserved.contains(PreservedAnalyses::CFG) && !keep_fresh {
-            self.cfg = None;
+        if !preserved.contains(PreservedAnalyses::CFG) {
+            self.has_rpo_back_edge = None;
+            if !keep_fresh {
+                self.cfg = None;
+            }
         }
         if !preserved.contains(PreservedAnalyses::DOM_TREE) && !keep_fresh {
             self.dom = None;
@@ -936,6 +949,40 @@ impl FunctionAnalysisCache {
     }
 
     #[inline]
+    pub(crate) fn features(&mut self, func: &Function) -> &FuncFeatures {
+        self.features
+            .get_or_insert_with(|| FuncFeatures::compute(func))
+    }
+
+    #[inline]
+    pub(crate) fn features_if_cached(&self) -> Option<&FuncFeatures> {
+        self.features.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn dse_can_skip(&mut self, func: &Function) -> bool {
+        can_skip_dse(self.features(func))
+    }
+
+    #[inline]
+    pub(crate) fn has_rpo_back_edge(&mut self, func: &Function) -> bool {
+        if let Some(has) = self.has_rpo_back_edge {
+            return has;
+        }
+        let cfg = self.cfg.get_or_insert_with(|| CfgInfo::compute(func));
+        let has = cfg_has_rpo_back_edge(cfg);
+        self.has_rpo_back_edge = Some(has);
+        has
+    }
+
+    #[inline]
+    pub(crate) fn cfg_is_all_reachable(&self, block_count: usize) -> bool {
+        self.cfg
+            .as_ref()
+            .is_some_and(|c| c.rpo().len() == block_count)
+    }
+
+    #[inline]
     pub(crate) fn has_cfg(&self) -> bool {
         self.cfg.is_some()
     }
@@ -962,6 +1009,7 @@ impl FunctionAnalysisCache {
     pub(crate) fn restore_fresh_cfg_and_dom(&mut self, cfg: Option<CfgInfo>, dom: Option<DomTree>) {
         self.cfg = cfg;
         self.dom = dom;
+        self.has_rpo_back_edge = None;
         self.fresh_cfg_dom = self.cfg.is_some() || self.dom.is_some();
     }
 
@@ -1142,6 +1190,11 @@ impl AnalysisCache {
         self.funcs.entry(fid).or_default()
     }
 
+    #[inline]
+    pub(crate) fn func_features_if_cached(&self, fid: FuncId) -> Option<&FuncFeatures> {
+        self.funcs.get(&fid).and_then(FunctionAnalysisCache::features_if_cached)
+    }
+
     pub fn call_graph(&mut self, module: &Module) -> &CallGraph {
         self.call_graph
             .get_or_insert_with(|| Arc::new(CallGraph::compute(module)))
@@ -1223,6 +1276,12 @@ impl AnalysisCache {
 /// Single-function optimization pass trait.
 pub trait FunctionPass: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Whether `OptPipeline` may apply IR-feature fast-reject guards before calling `run`.
+    /// Built-in passes default to `true`; custom/mock instrumentation passes may return `false`.
+    #[inline]
+    fn allow_fast_reject(&self) -> bool {
+        true
+    }
     fn run(
         &self,
         func: &mut Function,
@@ -1291,89 +1350,89 @@ impl OptPipeline {
             InstCombinePass, InvokeToCallPass, PgoApplyPass, PgoInstrumentPass, SroaMem2RegPass,
         };
 
+        if matches!(level, OptLevel::None | OptLevel::Less) {
+            return Self::for_post_lto(level, target);
+        }
         let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
-        match level {
-            OptLevel::None => {}
-            OptLevel::Less => {
-                // Fast compile core (-O1, also used for host proc-macros)
-                pipe.add_function_pass(CfgSimplifyPass);
-                pipe.add_function_pass(SroaMem2RegPass);
-                pipe.add_function_pass(InstCombinePass);
-                pipe.add_function_pass(DseAdcePass);
-                pipe.add_module_pass(PgoInstrumentPass);
-                pipe.add_module_pass(PgoApplyPass);
-            }
-            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
-                // Early canonicalization
-                pipe.add_function_pass(CfgSimplifyPass);
-                pipe.add_function_pass(SroaMem2RegPass);
-                pipe.add_function_pass(InstCombinePass);
-                pipe.add_function_pass(GvnPass);
-                pipe.add_function_pass(DseAdcePass);
-                pipe.add_module_pass(PgoInstrumentPass);
-                pipe.add_module_pass(PgoApplyPass);
-                if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-                    pipe.add_module_then_cleanup(
-                        HotFastPathSplitPass,
-                        vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-                    );
-                }
-                // Interprocedural bottom-up SCC inliner (Round 1); only functions modified
-                // by inlining need immediate re-SROA / re-InstCombine before TailRec/SCCP.
-                pipe.add_module_then_cleanup(
-                    InlinePass,
-                    vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
-                );
-                pipe.add_module_pass(InvokeToCallPass);
-                Self::add_post_lto_stages(&mut pipe, level, target);
-            }
+        // Early canonicalization
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(GvnPass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.add_module_pass(PgoInstrumentPass);
+        pipe.add_module_pass(PgoApplyPass);
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_module_then_cleanup(
+                HotFastPathSplitPass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+            );
+        }
+        // Interprocedural bottom-up SCC inliner (Round 1); only functions modified
+        // by inlining need immediate re-SROA / re-InstCombine before TailRec/SCCP.
+        pipe.add_module_then_cleanup(
+            InlinePass,
+            vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
+        );
+        pipe.add_module_pass(InvokeToCallPass);
+        Self::add_post_lto_stages(&mut pipe, level, target);
+        pipe
+    }
+
+    /// Post-LTO optimization pipeline for modules that already passed through [`Self::for_pre_lto`].
+    pub fn for_post_lto(level: OptLevel, target: TargetSpec) -> Self {
+        let mut pipe = Self::for_post_lto_early(level, target);
+        if level != OptLevel::None {
+            pipe.stages.extend(Self::for_post_lto_late(level, target).stages);
         }
         pipe
     }
 
-    /// Post-LTO optimization pipeline for modules that already passed through
-    /// [`Self::for_pre_lto`]. Skips duplicate early canonicalization and the redundant
-    /// round-1 inline pass while retaining `TailRec`, `ConstSpecialize`, cross-CGU
-    /// round-2 `Inline`, `HeapOpt`, the full main optimization loop, and late passes.
-    pub fn for_post_lto(level: OptLevel, target: TargetSpec) -> Self {
-        match level {
-            OptLevel::None | OptLevel::Less => Self::for_level(level, target),
-            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
-                let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
-                Self::add_post_lto_early_stages(&mut pipe, level);
-                Self::add_post_lto_late_stages(&mut pipe, level, target);
-                pipe
-            }
-        }
-    }
-
-    /// Early half of [`Self::for_post_lto`]: everything through `ConstSpecialize` and the
-    /// final `InlinePass` round. Callers with cross-CGU metadata (e.g. LTO partitions) can
-    /// demote `AvailableExternally` imports and GC dead internalized functions between
-    /// [`Self::for_post_lto_early`] and [`Self::for_post_lto_late`], avoiding 17 late passes
-    /// on discarded functions.
+    /// Early half of [`Self::for_post_lto`]; callers can demote `AvailableExternally`
+    /// imports and GC dead internalized functions before [`Self::for_post_lto_late`].
     pub fn for_post_lto_early(level: OptLevel, target: TargetSpec) -> Self {
+        let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
         match level {
-            OptLevel::None | OptLevel::Less => Self::for_level(level, target),
-            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
-                let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
-                Self::add_post_lto_early_stages(&mut pipe, level);
-                pipe
+            OptLevel::None => {}
+            OptLevel::Less => {
+                use crate::passes::{
+                    CfgSimplifyPass, DseAdcePass, InlinePass, InstCombinePass, PgoApplyPass,
+                    PgoInstrumentPass, SroaMem2RegPass,
+                };
+                pipe.add_function_pass(CfgSimplifyPass);
+                pipe.add_function_pass(SroaMem2RegPass);
+                pipe.add_function_pass(InstCombinePass);
+                pipe.add_function_pass(DseAdcePass);
+                pipe.add_module_then_cleanup(
+                    InlinePass,
+                    vec![
+                        Box::new(CfgSimplifyPass),
+                        Box::new(SroaMem2RegPass),
+                        Box::new(InstCombinePass),
+                        Box::new(DseAdcePass),
+                    ],
+                );
+                pipe.add_module_pass(PgoInstrumentPass);
+                pipe.add_module_pass(PgoApplyPass);
             }
+            _ => Self::add_post_lto_early_stages(&mut pipe, level),
         }
+        pipe
     }
 
     /// Late half of [`Self::for_post_lto`]: `HeapOpt`, main loop/scalar/vector passes,
-    /// `SwitchLut`, `BisimulationIcf`, `StackColoring`, and `SinkColdDefs`.
+    /// `SwitchLut`, `BisimulationIcf`, `StackColoring`, `SinkColdDefs`, and cold materialization.
     pub fn for_post_lto_late(level: OptLevel, target: TargetSpec) -> Self {
+        let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
         match level {
-            OptLevel::None | OptLevel::Less => Self::empty(OptPipelineConfig::for_level(level, target)),
-            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
-                let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
-                Self::add_post_lto_late_stages(&mut pipe, level, target);
-                pipe
+            OptLevel::None => {}
+            OptLevel::Less => {
+                pipe.add_module_pass(crate::passes::BisimulationIcfPass);
+                pipe.add_function_pass(MaterializeColdBlocksPass);
             }
+            _ => Self::add_post_lto_late_stages(&mut pipe, level, target),
         }
+        pipe
     }
 
     fn add_post_lto_early_stages(pipe: &mut Self, level: OptLevel) {
@@ -1934,6 +1993,13 @@ impl OptPipeline {
         while stage_idx < self.stages.len() {
             match &self.stages[stage_idx] {
                 PipelineStage::Module(pass) => {
+                    if self.config.enable_feature_fast_reject
+                        && can_skip_module_pass(pass.name(), module, &self.config, &cache)
+                    {
+                        last_module_changed = false;
+                        stage_idx += 1;
+                        continue;
+                    }
                     let t0 = timer.start();
                     let preserved = pass
                         .run(module, &self.config, &mut cache, wfc6_cache)
@@ -2037,7 +2103,10 @@ impl OptPipeline {
                     cleanup,
                     only_if_prev_changed,
                 } => {
-                    if *only_if_prev_changed && !last_module_changed {
+                    if (*only_if_prev_changed && !last_module_changed)
+                        || (self.config.enable_feature_fast_reject
+                            && can_skip_module_pass(pass.name(), module, &self.config, &cache))
+                    {
                         last_module_changed = false;
                         stage_idx += 1;
                         continue;
@@ -2229,166 +2298,6 @@ fn pass_needs_cold_or_noreturn(name: &str) -> bool {
     )
 }
 
-/// Late pass that materializes `ColdTierMap` cold classifications onto `func.blocks[b].cold`
-/// so native backend CFG layout (`wz-arm64` / `wz-x86`) sinks panic/error/unlikely blocks
-/// out of hot fallthrough paths.
-struct MaterializeColdBlocksPass;
-
-impl FunctionPass for MaterializeColdBlocksPass {
-    fn name(&self) -> &'static str {
-        "materialize-cold-blocks"
-    }
-
-    fn run(
-        &self,
-        func: &mut Function,
-        module: Option<&Module>,
-        cfg: &OptPipelineConfig,
-        analyses: &mut FunctionAnalysisCache,
-    ) -> Result<PreservedAnalyses, String> {
-        if !cfg.cold_tier_enabled
-            || !cfg.level.is_optimized()
-            || func.meta.cold
-            || func.blocks.len() <= 1
-        {
-            return Ok(PreservedAnalyses::ALL);
-        }
-        if !has_cold_tier_trigger(func) {
-            return Ok(PreservedAnalyses::ALL);
-        }
-        let tiers = analyses.cold_tiers(func, module).tiers.clone();
-        let mut changed = false;
-        for (bi, &tier) in tiers.iter().enumerate().skip(1) {
-            if tier == Tier::Cold && !func.blocks[bi].cold {
-                func.blocks[bi].cold = true;
-                changed = true;
-            }
-        }
-        if changed {
-            Ok(PreservedAnalyses::CFG_ONLY
-                .union(PreservedAnalyses::CALL_GRAPH)
-                .union(PreservedAnalyses::EFFECTS)
-                .union(PreservedAnalyses::COLD_TIER))
-        } else {
-            Ok(PreservedAnalyses::ALL)
-        }
-    }
-}
-
-/// Zero-allocation pre-scan matching `ColdTierMap::compute_with_cold_set`: returns `false`
-/// only when no block can possibly be classified `Tier::Cold` (no cold/EH metadata, no
-/// calls/traps/unreachable/EH ops, no branch weights, and every block reachable from `bb0`).
-fn has_cold_tier_trigger(func: &Function) -> bool {
-    let n = func.blocks.len();
-    for bi in 0..n {
-        let bb = BlockId::from_usize(bi);
-        let blk = &func.blocks[bi];
-        if blk.cold || func.branch_weight(bb).is_some() {
-            return true;
-        }
-        let mut region = blk.region;
-        for _ in 0..64 {
-            if region.is_invalid() {
-                break;
-            }
-            let Some(reg) = func.regions.get(region.index()) else {
-                break;
-            };
-            if matches!(reg.kind, RegionKind::Cold | RegionKind::EhScope { .. }) {
-                return true;
-            }
-            if reg.parent == region {
-                break;
-            }
-            region = reg.parent;
-        }
-        for iid in func.block_insts(bb) {
-            let inst = &func.insts[iid.index()];
-            if inst.op.is_eh_pad()
-                || matches!(
-                    inst.op,
-                    Opcode::Resume
-                        | Opcode::CatchRet
-                        | Opcode::CleanupRet
-                        | Opcode::Trap
-                        | Opcode::Unreachable
-                        | Opcode::Invoke
-                        | Opcode::CatchSwitch
-                        | Opcode::Call
-                        | Opcode::TailCall
-                )
-            {
-                return true;
-            }
-            if matches!(inst.op, Opcode::InlineAsm | Opcode::InlineAsmBr)
-                && func
-                    .aux_asm
-                    .get(inst.aux as usize)
-                    .is_some_and(|a| a.options.noreturn)
-            {
-                return true;
-            }
-        }
-    }
-    if n > 64 {
-        return true;
-    }
-    // Verify all blocks are reachable from `bb0` without allocating (otherwise `ColdTierMap`
-    // marks unreachable blocks `Tier::Cold`).
-    let mut seen: u64 = 1;
-    let mut queue = [0usize; 64];
-    let mut head = 0usize;
-    let mut tail = 1usize;
-    while head < tail {
-        let bi = queue[head];
-        head += 1;
-        let last = func.blocks[bi].last_inst;
-        if last.is_invalid() {
-            continue;
-        }
-        let term = &func.insts[last.index()];
-        let ops = func.inst_raw_operands(term);
-        let mut visit = |raw: u32| {
-            let t = BlockId::new(raw);
-            if t.is_valid() && t.index() < n {
-                let bit = 1u64 << t.index();
-                if (seen & bit) == 0 {
-                    seen |= bit;
-                    queue[tail] = t.index();
-                    tail += 1;
-                }
-            }
-        };
-        match term.op {
-            Opcode::Jump => {
-                if let Some(&t) = ops.first() {
-                    visit(t);
-                }
-            }
-            Opcode::Branch => {
-                if let Some(&t) = ops.get(1) {
-                    visit(t);
-                }
-                if let Some(&e) = ops.get(2) {
-                    visit(e);
-                }
-            }
-            Opcode::Switch => {
-                if let Some(&def) = ops.get(1) {
-                    visit(def);
-                }
-                if let Some(sw) = func.aux_switches.get(term.aux as usize) {
-                    for &(_, target) in &sw.cases {
-                        visit(target.raw());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (seen.count_ones() as usize) != n
-}
-
 #[inline]
 fn pass_needs_func_sigs(name: &str) -> bool {
     matches!(name, "tail_rec" | "sroa-mem2reg")
@@ -2513,9 +2422,10 @@ fn run_single_function_pass_seq(
     stats: &mut PassStats,
     track_dirty: bool,
 ) -> Result<Vec<usize>, OptError> {
+    let pass_name = pass.name();
     let effects_was_cached = cache.effects.is_some();
     let t_eff = timer.start();
-    let shared_effects = if pass_needs_module_effects(pass.name()) {
+    let shared_effects = if pass_needs_module_effects(pass_name) {
         Some(cache.effects_arc(module))
     } else {
         None
@@ -2525,30 +2435,20 @@ fn run_single_function_pass_seq(
     {
         timer.record("analysis:effects", t_eff.elapsed(), effects_was_cached);
     }
-
-    let shared_cold = if pass_needs_cold_or_noreturn(pass.name()) {
-        Some(cache.cold_or_noreturn_arc(module))
-    } else {
-        None
-    };
-    let shared_sigs = if pass_needs_func_sigs(pass.name()) {
-        Some(cache.func_sigs_arc(module))
-    } else {
-        None
-    };
-    let shared_ro = if pass_needs_readonly_funcs(pass.name()) {
-        Some(cache.readonly_funcs_arc(module))
-    } else {
-        None
-    };
-    let shared_heap_opt = if pass_needs_heap_opt_summary(pass.name()) {
+    let shared_heap_opt = if pass_needs_heap_opt_summary(pass_name) {
         Some(cache.heap_opt_summary_arc(module))
     } else {
         None
     };
+    let needs_cold = pass_needs_cold_or_noreturn(pass_name);
+    let needs_sigs = pass_needs_func_sigs(pass_name);
+    let needs_ro = pass_needs_readonly_funcs(pass_name);
+    let mut shared_cold: Option<Arc<FxHashSet<FuncId>>> = None;
+    let mut shared_sigs: Option<Arc<FxHashMap<FuncId, Signature>>> = None;
+    let mut shared_ro: Option<Arc<FxHashSet<FuncId>>> = None;
 
     let summary_gens = cache.summary_gens();
-    let pass_name = pass.name();
+    let fast_reject = config.enable_feature_fast_reject && pass.allow_fast_reject();
     let mut dirty_indices = Vec::new();
     for &fi in active_indices {
         let Some(fn_cfg) = config.for_function(module.functions[fi].meta.opt_level) else {
@@ -2561,6 +2461,20 @@ fn run_single_function_pass_seq(
             .is_some_and(|fc| fc.is_pass_clean(pass_name, &module.functions[fi], module, summary_gens))
         {
             continue;
+        }
+        if fast_reject
+            && can_skip_pass(pass_name, &module.functions[fi], cache.func_cache(fid), true, &fn_cfg)
+        {
+            continue;
+        }
+        if needs_cold && shared_cold.is_none() {
+            shared_cold = Some(cache.cold_or_noreturn_arc(module));
+        }
+        if needs_sigs && shared_sigs.is_none() {
+            shared_sigs = Some(cache.func_sigs_arc(module));
+        }
+        if needs_ro && shared_ro.is_none() {
+            shared_ro = Some(cache.readonly_funcs_arc(module));
         }
         placeholder.id = fid;
         placeholder.meta = module.functions[fi].meta.clone();
@@ -2829,6 +2743,15 @@ fn run_function_passes_parallel(
             for (pi, pass) in passes_ref.iter().enumerate() {
                 let pass_name = pass.name();
                 if fcache.is_pass_clean(pass_name, func, module_ref, summary_gens) {
+                    if gate_rest_on_first && pi == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if config.enable_feature_fast_reject
+                    && pass.allow_fast_reject()
+                    && can_skip_pass(pass_name, func, fcache, true, &fn_cfg)
+                {
                     if gate_rest_on_first && pi == 0 {
                         break;
                     }

@@ -23,6 +23,19 @@ use wz_target::ObjectFormat;
 use crate::enc::{A64Inst, Gpr, PairMode, PairOp, Size, SymRef, encode};
 use crate::{CompiledFunction, OutlinedFunction};
 
+#[path = "outline_compact.rs"]
+mod outline_compact;
+
+/// Returns `true` when `unwind` belongs to a framed (`stp x29, x30; mov x29, sp`)
+/// outlined stub rather than a frameless tail-jump stub.
+pub fn is_framed_outlined_unwind(unwind: &UnwindRecord) -> bool {
+    match unwind {
+        UnwindRecord::MachoCompact { encoding, .. } => *encoding == UNWIND_ARM64_MODE_FRAME,
+        UnwindRecord::DwarfCfi { cfi_ops, .. } => !cfi_ops.is_empty(),
+        _ => false,
+    }
+}
+
 /// Minimum tail length in 4-byte AArch64 instructions.
 const MIN_TAIL_INSTS: usize = 3;
 
@@ -378,7 +391,7 @@ fn written_gpr_mask(w: u32) -> u32 {
     u32::MAX
 }
 
-fn branch26_kind(format: ObjectFormat) -> RelocKind {
+pub(super) fn branch26_kind(format: ObjectFormat) -> RelocKind {
     match format {
         ObjectFormat::Coff => RelocKind::CoffArm64Branch26,
         ObjectFormat::MachO | ObjectFormat::Elf | ObjectFormat::Wasm => RelocKind::Arm64Branch26,
@@ -394,13 +407,16 @@ pub struct OutlineFuncMeta {
     pub has_shrink_wrap: bool,
     pub has_literal_pool: bool,
     pub has_out_args: bool,
-    pub(crate) is_cold: bool,
+    pub is_cold: bool,
     /// Byte ranges `[start, end)` of in-function non-code data (jump tables, literal pools,
     /// raw data blobs, `Abs64` slots). Candidate cuts overlapping any range are rejected.
     pub non_code_ranges: Vec<(u32, u32)>,
     /// Resolved byte offsets of intra-function PC-relative label anchors (jump-table targets
     /// and `adr` targets). Candidate cuts strictly before any target are rejected.
     pub pc_rel_targets: Vec<u32>,
+    /// Shrink-wrap PC ranges (`slow_prolog_offset`, `ret_bb_range`, `slow_epilog_ranges`)
+    /// when `has_shrink_wrap` is true.
+    pub shrink_wrap: Option<crate::unwind::ShrinkWrapOffsets>,
 }
 
 fn is_brk(w: u32) -> bool {
@@ -471,55 +487,6 @@ fn decode_internal_branch_target(w: u32, idx: usize) -> Option<isize> {
     }
 }
 
-fn decode_unrelocated_pc_rel_target_end(w: u32, idx: usize, n: usize) -> Option<usize> {
-    let sign_ext = |val: u32, bits: u32| -> isize {
-        let shift = 32 - bits;
-        (((val << shift) as i32) >> shift) as isize
-    };
-    if (w & 0x9F00_0000) == 0x1000_0000 {
-        // `adr` (21-bit signed byte offset).
-        let immhi = (w >> 5) & 0x7_FFFF;
-        let immlo = (w >> 29) & 3;
-        let off_bytes = sign_ext((immhi << 2) | immlo, 21);
-        let tgt_byte = (idx as isize) * 4 + off_bytes;
-        if tgt_byte < 0 || tgt_byte >= (n as isize) * 4 {
-            return None;
-        }
-        return Some(((tgt_byte as usize) / 4 + 1).min(n));
-    }
-    if (w & 0x3B00_0000) == 0x1800_0000 {
-        // `ldr (literal)` int/FP/SIMD (19-bit signed word offset; up to 16B `ldr q`).
-        let off_words = sign_ext((w >> 5) & 0x7_FFFF, 19);
-        let tgt_word = idx as isize + off_words;
-        if tgt_word < 0 || tgt_word >= n as isize {
-            return None;
-        }
-        let is_vec = (w & 0x0400_0000) != 0;
-        let opc = (w >> 30) & 3;
-        let span_words = if is_vec {
-            match opc {
-                0 => 1,
-                1 => 2,
-                2 => 4,
-                _ => return None,
-            }
-        } else {
-            match opc {
-                0 | 2 => 1,
-                1 => 2,
-                _ => return None,
-            }
-        };
-        let end_w = (tgt_word as usize).checked_add(span_words)?;
-        if end_w > n {
-            return None;
-        }
-        return Some(end_w);
-    }
-    // Unrelocated `adrp` (or anything else): fail closed.
-    None
-}
-
 fn is_unrelocated_pc_rel_data_ref(w: u32) -> bool {
     // `adr` / `adrp` or `ldr (literal)` (int & FP/SIMD).
     (w & 0x1F00_0000) == 0x1000_0000 || (w & 0x3B00_0000) == 0x1800_0000
@@ -554,7 +521,7 @@ fn is_shift_safe_reloc_kind(k: RelocKind) -> bool {
     )
 }
 
-fn reencode_internal_branch(
+pub(super) fn reencode_internal_branch(
     w: u32,
     old_src: usize,
     new_src: usize,
@@ -923,27 +890,52 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
 
     for (fi, cf) in functions.iter().enumerate() {
         let meta = &metas[fi];
-        // Never rewrite functions with shrink-wrapped CFI regions, non-instruction trailing data,
-        // or jump tables / literal pools missing range metadata.
-        if meta.code_end as usize != cf.bytes.len()
-            || meta.has_shrink_wrap
+        let code_end_bytes = meta.code_end as usize;
+        // Never rewrite functions with invalid code_end or jump tables / literal pools
+        // missing range metadata (e.g. soft-flushed pools without `non_code_ranges`).
+        if code_end_bytes > cf.bytes.len()
+            || !code_end_bytes.is_multiple_of(4)
             || ((meta.has_jump_table || meta.has_literal_pool) && meta.non_code_ranges.is_empty())
         {
             continue;
         }
-        let Some(words) = words_of(&cf.bytes) else {
+        // Shrink-wrapped functions are eligible for unwind-safe framed `bl` cold outlining
+        // on Mach-O/ELF inside `slow_bb`'s verified active frame region.
+        let sw_info = if meta.has_shrink_wrap {
+            if !matches!(format, ObjectFormat::MachO | ObjectFormat::Elf) {
+                continue;
+            }
+            let Some(info) = outline_compact::analyze_shrink_wrap_cfi(
+                &cf.unwind,
+                meta.code_end,
+                meta.shrink_wrap.as_ref(),
+            ) else {
+                continue;
+            };
+            Some(info)
+        } else {
+            None
+        };
+        let Some(words) = words_of(&cf.bytes[..code_end_bytes]) else {
             continue;
         };
         let n = words.len();
         if n <= MIN_TAIL_INSTS {
             continue;
         }
+        let has_trailing_pool = code_end_bytes < cf.bytes.len();
 
         // Index relocations per word once in `O(n + relocs.len())` (`usize::MAX` = multi-reloc).
         let mut reloc_by_word: Vec<Option<usize>> = vec![None; n];
         let mut all_relocs_aligned_and_shiftable = true;
+        let mut has_trailing_reloc = false;
         for (ri, r) in cf.relocs.iter().enumerate() {
-            if r.offset % 4 != 0 || (r.offset as usize / 4) >= n {
+            if (r.offset as usize) >= code_end_bytes {
+                has_trailing_reloc = true;
+                all_relocs_aligned_and_shiftable = false;
+                continue;
+            }
+            if r.offset % 4 != 0 {
                 all_relocs_aligned_and_shiftable = false;
                 continue;
             }
@@ -958,8 +950,15 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                 reloc_by_word[wi] = Some(ri);
             }
         }
+        if has_trailing_pool && has_trailing_reloc {
+            continue;
+        }
 
-        let cfi_min_cut = unwind_cfi_max_pc(&cf.unwind) as usize;
+        let cfi_min_cut = if let Some(ref sw) = sw_info {
+            sw.prolog_cfi_end as usize
+        } else {
+            unwind_cfi_max_pc(&cf.unwind) as usize
+        };
         let lsda_opt = match &cf.unwind {
             UnwindRecord::DwarfCfi { lsda: Some(l), .. }
             | UnwindRecord::MachoCompact { lsda: Some(l), .. } => Some(l),
@@ -988,10 +987,16 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
             }
             if is_unrelocated_pc_rel_data_ref(w) {
                 if has_pc_rel_meta
-                    && let Some(tgt_end) = decode_unrelocated_pc_rel_target_end(w, idx, n)
+                    && let Some(tgt) =
+                        outline_compact::decode_pc_rel_target(w, idx, cf.bytes.len())
                 {
-                    last_unrelocated_pc_rel_cut =
-                        last_unrelocated_pc_rel_cut.max(idx + 1).max(tgt_end);
+                    if tgt.target_byte < code_end_bytes {
+                        // In-code target (jump table or mid-function pool): never compact before it.
+                        last_unrelocated_pc_rel_cut =
+                            last_unrelocated_pc_rel_cut.max(idx + 1).max(tgt.end_byte.div_ceil(4));
+                    }
+                    // Trailing literal pool target (`>= code_end_bytes`): compaction shifts
+                    // the pool verbatim and re-encodes this instruction accurately.
                 } else {
                     bad_unrelocated_ref = true;
                 }
@@ -1023,8 +1028,15 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
         }
 
         // --- 1. Trailing tail discovery (`end == n`) ---
-        if let Some(lsda_min_cut) = lsda_min_cut_bytes(&cf.unwind, meta.code_end, cold_tails_only) {
-            let is_epilogue = (!cold_tails_only || meta.is_cold) && words[n - 1] == RET_WORD;
+        // When a trailing literal pool sits after `code_end`, require clean PC-rel/branch/reloc
+        // invariants so compaction can shift and re-encode trailing literal loads safely.
+        let trailing_pool_compact_ok =
+            !has_trailing_pool || (!bad_unrelocated_ref && !bad_internal_branch && all_relocs_aligned_and_shiftable);
+        if trailing_pool_compact_ok
+            && let Some(lsda_min_cut) = lsda_min_cut_bytes(&cf.unwind, meta.code_end, cold_tails_only)
+        {
+            let is_epilogue =
+                sw_info.is_none() && (!cold_tails_only || meta.is_cold) && words[n - 1] == RET_WORD;
             let ends_with_bl_trap = n >= 2 && is_noreturn_trap(words[n - 1]) && is_bl(words[n - 2]);
             let is_noreturn_bl_no_stack_args = ends_with_bl_trap
                 && reloc_by_word[n - 2].is_some_and(|ri| {
@@ -1035,14 +1047,15 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                 });
             let is_noreturn = !is_epilogue
                 && ends_with_bl_trap
-                && (!cold_tails_only
+                && ((!cold_tails_only && sw_info.is_none())
                     || (matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)
                         && (!meta.has_out_args || is_noreturn_bl_no_stack_args)));
-            let is_trap_tail = cold_tails_only
+            let is_trap_tail = sw_info.is_none()
+                && cold_tails_only
                 && !is_noreturn
                 && !ends_with_bl_trap
                 && is_noreturn_trap(words[n - 1]);
-            let framed_bl = cold_tails_only && is_noreturn;
+            let framed_bl = (cold_tails_only || sw_info.is_some()) && is_noreturn;
             let coff_epil_blocked = format == ObjectFormat::Coff
                 && is_epilogue
                 && matches!(
@@ -1142,10 +1155,15 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                         if branch_blocked[cut - cut_lo] {
                             continue;
                         }
+                        let cut_byte = (cut * 4) as u32;
+                        if let Some(ref sw) = sw_info
+                            && !sw.is_range_active(cut_byte, meta.code_end)
+                        {
+                            continue;
+                        }
                         if !page_pairs_valid(&words, &cf.relocs, &reloc_by_word, cut, n) {
                             continue;
                         }
-                        let cut_byte = (cut * 4) as u32;
                         let mut relocs = Vec::new();
                         let mut bad_reloc = false;
                         for &maybe_ri in &reloc_by_word[cut..n] {
@@ -1191,7 +1209,7 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
         //  (a) `...; bl sym; brk/udf` (`emit_brk = true`, replaced by `bl __wz_out_N; brk #1`),
         //  (b) `...; bl <noreturn_panic_sym>` without trailing trap (`emit_brk = false`,
         //      replaced by 4-byte `bl __wz_out_N`, stub appends `brk #1` so both forms deduplicate).
-        let allow_interior = cold_tails_only
+        let allow_interior = (cold_tails_only || sw_info.is_some())
             && matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)
             && !bad_unrelocated_ref
             && all_relocs_aligned_and_shiftable
@@ -1313,6 +1331,11 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                 let end_byte = (end * 4) as u32;
                 for cut in safe_start..=(end - min_len) {
                     let cut_byte = (cut * 4) as u32;
+                    if let Some(ref sw) = sw_info
+                        && !sw.is_range_active(cut_byte, end_byte)
+                    {
+                        continue;
+                    }
                     if let Some(lsda) = lsda_opt
                         && !lsda_site_covers(lsda, &sorted_lps, cut_byte, end_byte)
                     {
@@ -1477,12 +1500,18 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
         }
         edits.sort_unstable_by_key(|&(cut, end, _, _, _)| (cut, end));
         let cf = &mut functions[fi];
-        let Some(words) = words_of(&cf.bytes) else {
+        let meta = &metas[fi];
+        let code_end_bytes = meta.code_end as usize;
+        let Some(words) = words_of(&cf.bytes[..code_end_bytes]) else {
             continue;
         };
         let n = words.len();
-        // Fast path: single trailing tail edit (identical truncation behavior).
-        if edits.len() == 1 && edits[0].1 == n {
+        // Fast path: single trailing tail edit with no trailing literal pool and no shrink-wrap CFI.
+        if edits.len() == 1
+            && edits[0].1 == n
+            && code_end_bytes == cf.bytes.len()
+            && !meta.has_shrink_wrap
+        {
             let (cut, _end, sym, framed_bl, _emit_brk) = edits[0];
             let cut_byte = (cut * 4) as u32;
             let site_reloc_kind = if framed_bl {
@@ -1534,132 +1563,10 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
             continue;
         }
 
-        // General compaction path for interior and/or multi-site edits.
-        let mut word_remap = vec![0usize; n + 1];
-        let mut orig = 0usize;
-        let mut new_w = 0usize;
-        for &(cut, end, _, framed_bl, emit_brk) in edits.iter() {
-            for slot in &mut word_remap[orig..cut] {
-                *slot = new_w;
-                new_w += 1;
-            }
-            word_remap[cut] = new_w;
-            for slot in &mut word_remap[(cut + 1)..end] {
-                *slot = new_w;
-            }
-            new_w += if framed_bl && emit_brk { 2 } else { 1 };
-            orig = end;
-        }
-        for slot in &mut word_remap[orig..=n] {
-            *slot = new_w;
-            new_w += 1;
-        }
-        let mut has_reloc = vec![false; n];
-        for r in &cf.relocs {
-            has_reloc[(r.offset as usize) / 4] = true;
-        }
-        let mut is_non_code = vec![false; n];
-        for &(rs, re) in &metas[fi].non_code_ranges {
-            let sw = (rs as usize) / 4;
-            let ew = (re as usize).div_ceil(4).min(n);
-            for slot in &mut is_non_code[sw.min(n)..ew] {
-                *slot = true;
-            }
-        }
-        let mut new_bytes = Vec::with_capacity(word_remap[n] * 4);
-        let mut cursor = 0usize;
-        for &(cut, end, _, framed_bl, emit_brk) in edits.iter() {
-            for wi in cursor..cut {
-                let w = words[wi];
-                let out_w = if !has_reloc[wi] && !is_non_code[wi] {
-                    reencode_internal_branch(w, wi, word_remap[wi], &word_remap).unwrap_or(w)
-                } else {
-                    w
-                };
-                new_bytes.extend_from_slice(&out_w.to_le_bytes());
-            }
-            if framed_bl {
-                new_bytes.extend_from_slice(&bl_word.to_le_bytes());
-                if emit_brk {
-                    new_bytes.extend_from_slice(&brk_word.to_le_bytes());
-                }
-            } else {
-                new_bytes.extend_from_slice(&b_word.to_le_bytes());
-            }
-            cursor = end;
-        }
-        for wi in cursor..n {
-            let w = words[wi];
-            let out_w = if !has_reloc[wi] && !is_non_code[wi] {
-                reencode_internal_branch(w, wi, word_remap[wi], &word_remap).unwrap_or(w)
-            } else {
-                w
-            };
-            new_bytes.extend_from_slice(&out_w.to_le_bytes());
-        }
-        cf.bytes = new_bytes;
-
-        let in_any_edit = |wi: usize| -> bool {
-            edits
-                .iter()
-                .any(|&(cut, end, _, _, _)| wi >= cut && wi < end)
-        };
-        let mut new_relocs = Vec::with_capacity(cf.relocs.len() + edits.len());
-        for r in &cf.relocs {
-            let wi = (r.offset as usize) / 4;
-            if in_any_edit(wi) {
-                continue;
-            }
-            let mut nr = r.clone();
-            nr.offset = (word_remap[wi] * 4) as u32;
-            new_relocs.push(nr);
-        }
-        for &(cut, _end, sym, framed_bl, _emit_brk) in edits.iter() {
-            new_relocs.push(Relocation {
-                offset: (word_remap[cut] * 4) as u32,
-                symbol: ObjSymbolId(sym.0),
-                kind: if framed_bl {
-                    RelocKind::Arm64Call26
-                } else {
-                    branch26_kind(format)
-                },
-                addend: 0,
-            });
-        }
-        new_relocs.sort_by_key(|r| r.offset);
-        cf.relocs = new_relocs;
-
-        let byte_remap = |off: u32| -> u32 { (word_remap[(off as usize) / 4] * 4) as u32 };
-        match &mut cf.unwind {
-            UnwindRecord::DwarfCfi {
-                lsda: Some(lsda), ..
-            }
-            | UnwindRecord::MachoCompact {
-                lsda: Some(lsda), ..
-            } => {
-                for cs in &mut lsda.call_sites {
-                    let old_end = cs.start + cs.length;
-                    let new_start = byte_remap(cs.start);
-                    let new_end = byte_remap(old_end);
-                    cs.start = new_start;
-                    cs.length = new_end - new_start;
-                    if cs.landing_pad != 0 {
-                        cs.landing_pad = byte_remap(cs.landing_pad);
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        let mut new_inst_offsets: Vec<(u32, u32)> = Vec::with_capacity(cf.inst_offsets.len());
-        for &(ir, off) in &cf.inst_offsets {
-            let new_off = byte_remap(off);
-            if new_inst_offsets.last().is_some_and(|&(_, lo)| lo == new_off) {
-                continue;
-            }
-            new_inst_offsets.push((ir, new_off));
-        }
-        cf.inst_offsets = new_inst_offsets;
+        // General compaction path for interior, multi-site, trailing-pool, or shrink-wrap edits.
+        let _ = outline_compact::compact_function(
+            cf, meta, &words, edits, format, bl_word, brk_word, b_word,
+        );
     }
 
     outlined

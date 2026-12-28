@@ -38,6 +38,10 @@ use wz_target::{CallingConv, CpuFeatures, OptLevel, TargetSpec};
 use crate::analysis::CfgInfo;
 use crate::passes::util::mask_bits;
 
+#[path = "mono_cache_outline.rs"]
+mod outline_codec;
+pub use outline_codec::{CachedOutlineMeta, CachedShrinkWrapOffsets};
+
 /// `WFC6` cache namespace reserved for cross-crate canonicalized monomorphization bodies.
 pub const WFC6_NS_MONO_BODY: u32 = 2;
 
@@ -47,7 +51,7 @@ const DATA_ABI_DOMAIN: &[u8] = b"WZ_DATA_ABI_V2";
 const RODATA_CONTENT_DOMAIN: &[u8] = b"WZ_RODATA_V1";
 
 const MONO_BODY_MAGIC: [u8; 4] = *b"WZMB";
-const MONO_BODY_VERSION: u32 = 2;
+const MONO_BODY_VERSION: u32 = 3;
 const MAX_RODATA_RELOC_DEPTH: usize = 8;
 
 /// Debug-info fidelity mode governing cache eligibility and keying (`06-wz-opt.md` §5.8).
@@ -413,6 +417,8 @@ pub struct CachedMachineBody {
     pub funclets: Vec<CachedFunclet>,
     /// Canonical `(canon_inst_idx, byte_offset)` pairs for remapping `-O0 -g` debug line tables.
     pub inst_offsets: Vec<(u32, u32)>,
+    /// Optional backend outlining metadata (AArch64 `OutlineFuncMeta`) preserved across cache hits.
+    pub outline_meta: Option<CachedOutlineMeta>,
 }
 
 /// Strips crate-local mangling disambiguators and `DefPathHash` suffixes from a Rust symbol name.
@@ -2052,6 +2058,7 @@ fn encode_mono_body(body: &CachedMachineBody) -> Result<Vec<u8>, String> {
         enc.u32(canon_idx);
         enc.u32(byte_off);
     }
+    outline_codec::encode_opt_outline_meta(&mut enc, body.outline_meta.as_ref())?;
 
     Ok(enc.buf)
 }
@@ -2134,7 +2141,7 @@ fn decode_mono_body(bytes: &[u8]) -> Option<CachedMachineBody> {
             return None;
         }
     }
-    if !unwind_funclet_refs_valid(&unwind, funclet_count) {
+    if !outline_codec::unwind_funclet_refs_valid(&unwind, funclet_count) {
         return None;
     }
 
@@ -2146,6 +2153,7 @@ fn decode_mono_body(bytes: &[u8]) -> Option<CachedMachineBody> {
     for _ in 0..inst_off_count {
         inst_offsets.push((rd.read_u32()?, rd.read_u32()?));
     }
+    let outline_meta = outline_codec::decode_opt_outline_meta(&mut rd, code_bytes.len())?;
 
     if rd.remaining() != 0 {
         return None;
@@ -2158,56 +2166,8 @@ fn decode_mono_body(bytes: &[u8]) -> Option<CachedMachineBody> {
         unwind,
         funclets,
         inst_offsets,
+        outline_meta,
     })
-}
-
-fn unwind_funclet_refs_valid(unwind: &CachedUnwind, funclet_count: usize) -> bool {
-    match unwind {
-        CachedUnwind::None | CachedUnwind::RawBytes(_) => true,
-        CachedUnwind::Win64 {
-            handler,
-            seh_func_info,
-            chained_parent,
-            ..
-        } => {
-            handler
-                .as_ref()
-                .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                && chained_parent
-                    .as_ref()
-                    .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                && seh_func_info.as_ref().is_none_or(|info| {
-                    info.unwind_map.iter().all(|u| {
-                        u.action
-                            .as_ref()
-                            .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                    }) && info.try_blocks.iter().all(|tb| {
-                        tb.handlers.iter().all(|h| {
-                            h.type_desc
-                                .as_ref()
-                                .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                                && check_funclet_ref(&h.catch_handler, funclet_count)
-                        })
-                    })
-                })
-        }
-        CachedUnwind::DwarfCfi {
-            lsda, personality, ..
-        }
-        | CachedUnwind::MachoCompact {
-            lsda, personality, ..
-        } => {
-            personality
-                .as_ref()
-                .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                && lsda.as_ref().is_none_or(|l| {
-                    l.type_table.iter().all(|e| {
-                        e.as_ref()
-                            .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                    })
-                })
-        }
-    }
 }
 
 struct ByteReader<'a> {

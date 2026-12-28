@@ -166,16 +166,8 @@ pub fn emit_function_with_opt_and_nounwind(
 ) -> Result<EmitOutput, CodegenError> {
     let mut asm_scratch = AsmScratch::default();
     emit_function_with_opt_syms_and_scratch(
-        mi,
-        l,
-        alloc,
-        layout,
-        emit_debug,
-        patchable_min_prefix,
-        opt_level,
-        nounwind_syms,
-        None,
-        &mut asm_scratch,
+        mi, l, alloc, layout, emit_debug, patchable_min_prefix, opt_level, nounwind_syms, None,
+        false, &mut asm_scratch,
     )
 }
 
@@ -193,16 +185,8 @@ pub fn emit_function_with_opt_and_syms(
 ) -> Result<EmitOutput, CodegenError> {
     let mut asm_scratch = AsmScratch::default();
     emit_function_with_opt_syms_and_scratch(
-        mi,
-        l,
-        alloc,
-        layout,
-        emit_debug,
-        patchable_min_prefix,
-        opt_level,
-        nounwind_syms,
-        noreturn_syms,
-        &mut asm_scratch,
+        mi, l, alloc, layout, emit_debug, patchable_min_prefix, opt_level, nounwind_syms,
+        noreturn_syms, false, &mut asm_scratch,
     )
 }
 
@@ -217,12 +201,12 @@ pub fn emit_function_with_opt_syms_and_scratch(
     opt_level: OptLevel,
     nounwind_syms: Option<&NounwindSyms>,
     noreturn_syms: Option<&FxHashSet<u32>>,
+    func_is_cold: bool,
     asm_scratch: &mut AsmScratch,
 ) -> Result<EmitOutput, CodegenError> {
     let format = mi.m.target.object_format();
     let patchable_min_prefix = if l.is_naked { 0 } else { patchable_min_prefix };
-    let skip_opts =
-        matches!(opt_level, OptLevel::None | OptLevel::Less) || patchable_min_prefix > 0 || l.is_naked;
+    let skip_opts = opt_level == OptLevel::None || patchable_min_prefix > 0 || l.is_naked;
     let min_bytes = patchable_min_prefix.next_multiple_of(4) as u32;
     let mut pi_plan = if skip_opts {
         PostIndexPlan {
@@ -945,8 +929,10 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.a.peephole_size_and_bool_cleanup();
         e.a.peephole_extra();
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
-        if opt_level == OptLevel::Aggressive && !e.has_inline_asm {
-            e.a.align_hot_loop_headers();
+        if opt_level == OptLevel::Aggressive && !func_is_cold && !e.has_inline_asm {
+            e.a.align_hot_loop_headers_filtered(
+                (0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)),
+            );
         }
     }
 

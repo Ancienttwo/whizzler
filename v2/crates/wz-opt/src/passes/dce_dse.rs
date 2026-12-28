@@ -61,9 +61,9 @@ impl FunctionPass for DseAdcePass {
         }
 
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let skip_dse = cfg.enable_feature_fast_reject && analyses.dse_can_skip(func);
         let effects = analyses.module_effects();
-
-        let (dse_changed, live_insts, escapes_before) = run_dse(func, module, effects, ptr_bytes);
+        let (dse_changed, live_insts, escapes_before) = if skip_dse { (false, Vec::new(), Vec::new()) } else { run_dse(func, module, effects, ptr_bytes) };
         let mut changed = dse_changed;
         if run_adce(func, effects, &live_insts, dse_changed) {
             changed = true;
@@ -309,9 +309,7 @@ fn run_dse(
 ) -> (bool, Vec<InstId>, Vec<EscapeKind>) {
     let origins = compute_escape_map_and_origins(func, effects);
     let has_noescape = origins.escapes.contains(&EscapeKind::NoEscape);
-    let mut changed = false;
-
-    let _ = origins.saw_memset;
+    let (mut changed, _) = (false, origins.saw_memset);
     let mut extra_live_insts: Vec<InstId> = Vec::new();
     if has_noescape {
         // `forward_noescape_slot_copies` rewrites `Memset`/`Memcpy`/`Memmove` chains through

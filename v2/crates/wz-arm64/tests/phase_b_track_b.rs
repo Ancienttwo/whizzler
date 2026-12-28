@@ -1600,7 +1600,9 @@ fn outline_preserves_jump_tables_prologues_returning_bl_and_shrink_wrap() {
         }
     }
 
-    // C. Shrink-wrapped functions must NOT be truncated or have their DWARF CFI corrupted by outlining.
+    // C. Shrink-wrapped functions safely outline cold panic sites strictly inside `slow_bb`
+    //    with framed `bl __wz_out_*; brk #1` while keeping `entry`, `ret_bb`, prologue, and
+    //    DWARF CFI intact and within function bounds.
     {
         let mut m = Module::new(target);
         let helper_fn = m.declare_extern_func(
@@ -1646,12 +1648,23 @@ fn outline_preserves_jump_tables_prologues_returning_bl_and_shrink_wrap() {
 
         let no_out = compile_mod(&m, false, 0);
         let (with_out, obj_bytes) = compile_and_write_obj(&m, true);
+        assert_eq!(
+            with_out.outlined_functions.len(),
+            1,
+            "shrink-wrapped `slow_bb` panic tail must outline into 1 framed stub"
+        );
+        assert_eq!(with_out.outlined_functions[0].name, "__wz_out_0");
         assert!(
-            with_out.outlined_functions.is_empty(),
-            "shrink-wrapped functions must not be outlined"
+            wz_arm64::outline::is_framed_outlined_unwind(&with_out.outlined_functions[0].unwind),
+            "shrink-wrapped outlined stub must be framed for valid DWARF unwinding"
         );
         for (a, b) in no_out.functions.iter().zip(&with_out.functions) {
-            assert_eq!(a.bytes, b.bytes, "shrink-wrapped function bytes must stay intact");
+            assert_eq!(
+                a.bytes, b.bytes,
+                "-O2 cold-tail and -Os outlining must agree on shrink-wrapped `slow_bb` panic tail"
+            );
+            // Fast-path `entry` + `ok_bb` (`cmp`, `b.cc`, `ret`) stay completely untouched.
+            assert_eq!(words(&b.bytes)[2], 0xD65F_03C0, "fast-path early `ret` must stay intact");
             if let UnwindRecord::DwarfCfi { ref cfi_ops, .. } = b.unwind {
                 let cfi_pc: u32 = cfi_ops
                     .iter()
@@ -1667,7 +1680,7 @@ fn outline_preserves_jump_tables_prologues_returning_bl_and_shrink_wrap() {
                 );
             }
         }
-        object::File::parse(&*obj_bytes).expect("valid ELF with untouched shrink-wrapped functions");
+        object::File::parse(&*obj_bytes).expect("valid ELF with shrink-wrapped outlined functions");
     }
 }
 

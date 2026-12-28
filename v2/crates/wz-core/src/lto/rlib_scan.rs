@@ -1,15 +1,19 @@
 //! Pure `.rlib` (`ar`) scanning, reachability selection, and native-only archive rewriting.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{DataId, Linkage as IrLinkage};
 use wz_target::{ObjectFormat, TargetSpec};
 
 use crate::lto::{LtoInputModule, is_object_member_name};
-use crate::pre_lto::{WzSymbolSummary, decode_wzlt_bundle_full, decode_wzlt_reach_summary};
+use crate::pre_lto::{
+    WzSymbolSummary, decode_wzlt_bundle_full, decode_wzlt_reach_summary, unpack_owner_prio,
+};
 
 /// Returns the path for a generated LTO artifact by substituting `__WZ_PART__` in `template`.
 pub fn format_temp_artifact_path(template: &str, part_name: &str) -> PathBuf {
@@ -173,21 +177,66 @@ pub fn rlib_any_object_member(path: &std::path::Path, mut pred: impl FnMut(&[u8]
 /// member with an embedded non-alloc `.wzir` (`__WZIR,__wzir`) section.
 pub fn rlib_contains_wzir(rlib_path: &std::path::Path) -> bool {
     rlib_any_object_member(rlib_path, |bytes| {
-        wz_obj::read_embedded_wzir(bytes).is_some()
+        wz_obj::inspect_wzir_member_borrowed(bytes).is_ok_and(|info| info.wzir.is_some())
     })
 }
 
 pub fn rlib_contains_lazy_stub(path: &std::path::Path) -> bool {
     rlib_any_object_member(path, |bytes| {
-        wz_obj::inspect_wzir_member(bytes)
+        wz_obj::inspect_wzir_member_borrowed(bytes)
             .is_ok_and(|info| info.wzir.is_some() && info.is_deferred)
     })
 }
 
+/// Backing storage for a pending `.wzir` member payload.
+///
+/// `ArchiveRange` defers materializing `.wzir` bytes until a member survives
+/// `WZRS` reachability selection; `Owned` supports in-memory fixtures and tests.
+#[derive(Clone, Debug)]
+pub enum PendingWzirPayload {
+    Owned(Vec<u8>),
+    ArchiveRange {
+        path: Arc<PathBuf>,
+        offset: u64,
+        len: usize,
+    },
+}
+
+impl PendingWzirPayload {
+    pub fn load_bytes(&self) -> Result<Cow<'_, [u8]>, String> {
+        match self {
+            Self::Owned(bytes) => Ok(Cow::Borrowed(bytes.as_slice())),
+            Self::ArchiveRange { path, offset, len } => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = fs::File::open(path.as_ref())
+                    .map_err(|e| format!("failed to open rlib `{}`: {e}", path.display()))?;
+                file.seek(SeekFrom::Start(*offset)).map_err(|e| {
+                    format!("failed to seek rlib `{}` to {offset}: {e}", path.display())
+                })?;
+                let mut buf = vec![0u8; *len];
+                file.read_exact(&mut buf).map_err(|e| {
+                    format!(
+                        "failed to read {len} .wzir bytes from `{}`: {e}",
+                        path.display()
+                    )
+                })?;
+                Ok(Cow::Owned(buf))
+            }
+        }
+    }
+}
+
 pub struct PendingWzirMember {
     pub member_name: String,
-    pub bytes: Vec<u8>,
+    pub payload: PendingWzirPayload,
     pub summary: Option<WzSymbolSummary>,
+}
+
+impl PendingWzirMember {
+    /// Returns the materialized `.wzir` payload bytes for this member.
+    pub fn load_bytes(&self) -> Result<Cow<'_, [u8]>, String> {
+        self.payload.load_bytes()
+    }
 }
 
 pub struct ScannedLazyArchive {
@@ -248,7 +297,8 @@ pub fn scan_rlib_archive_lazy(
 
     let mut has_wzir = false;
     let mut all_wzir_lazy = true;
-    let mut raw_wzir_members: Vec<(String, Vec<u8>)> = Vec::new();
+    let shared_rlib_path = Arc::new(rlib_path.clone());
+    let mut pending_wzir_members: Vec<PendingWzirMember> = Vec::new();
     let mut native_spans: Vec<(String, u64, u64)> = Vec::new();
     let mut native_undefs = Vec::new();
 
@@ -376,21 +426,40 @@ pub fn scan_rlib_archive_lazy(
             if pad > 0 && reader.seek(SeekFrom::Current(pad as i64)).is_err() {
                 return Ok(empty());
             }
-            match wz_obj::inspect_wzir_member(&member_buf) {
+            match wz_obj::inspect_wzir_member_borrowed(&member_buf) {
                 Ok(info) => {
-                    if let Some(wzir_bytes) = info.wzir {
+                    if let Some(wzir_slice) = info.wzir {
                         has_wzir = true;
                         let is_lazy = info.is_deferred;
                         if !is_lazy {
                             all_wzir_lazy = false;
                             if !parse_wzir {
                                 // Mixed `[lazy, eager, ...]` archive under lazy-only mode: discard
-                                // earlier lazy payloads immediately since this archive will not be absorbed.
-                                raw_wzir_members.clear();
+                                // earlier lazy descriptors immediately since this archive will not be absorbed.
+                                pending_wzir_members.clear();
                             }
                         }
                         if parse_wzir || all_wzir_lazy {
-                            raw_wzir_members.push((name, wzir_bytes));
+                            let summary = decode_wzlt_reach_summary(wzir_slice);
+                            let base = member_buf.as_ptr() as usize;
+                            let ptr = wzir_slice.as_ptr() as usize;
+                            let end = ptr.checked_add(wzir_slice.len());
+                            let payload =
+                                if ptr >= base && end.is_some_and(|e| e <= base + member_buf.len())
+                                {
+                                    PendingWzirPayload::ArchiveRange {
+                                        path: Arc::clone(&shared_rlib_path),
+                                        offset: payload_off + (ptr - base) as u64,
+                                        len: wzir_slice.len(),
+                                    }
+                                } else {
+                                    PendingWzirPayload::Owned(wzir_slice.to_vec())
+                                };
+                            pending_wzir_members.push(PendingWzirMember {
+                                member_name: name,
+                                payload,
+                                summary,
+                            });
                         }
                     } else {
                         native_undefs.extend(info.undefined_symbols);
@@ -444,17 +513,7 @@ pub fn scan_rlib_archive_lazy(
         Vec::new()
     };
     let pending_wzir = if parse_wzir || all_wzir_lazy {
-        raw_wzir_members
-            .into_iter()
-            .map(|(member_name, wzir_bytes)| {
-                let summary = decode_wzlt_reach_summary(&wzir_bytes);
-                PendingWzirMember {
-                    member_name,
-                    bytes: wzir_bytes,
-                    summary,
-                }
-            })
-            .collect()
+        pending_wzir_members
     } else {
         Vec::new()
     };
@@ -478,7 +537,8 @@ pub fn scan_rlib_archive(
     let lazy = scan_rlib_archive_lazy(cnum, crate_name, rlib_path.clone(), parse_wzir)?;
     let mut wzir_modules = Vec::with_capacity(lazy.pending_wzir.len());
     for pending in lazy.pending_wzir {
-        let (ir, mut meta) = decode_wzlt_bundle_full(&pending.bytes).map_err(|e| {
+        let wzir_bytes = pending.load_bytes()?;
+        let (ir, mut meta) = decode_wzlt_bundle_full(&wzir_bytes).map_err(|e| {
             format!(
                 "failed to decode WZLT in `{}` member `{}`: {e}",
                 rlib_path.display(),
@@ -522,7 +582,18 @@ pub fn select_reachable_rlib_members<'a>(
     pending_summaries: &[&'a WzSymbolSummary],
     external_roots: &HashSet<String>,
 ) -> Vec<bool> {
-    select_rlib_definitions(local_summaries, pending_summaries, external_roots, false).0
+    let seeds: Vec<(&'a WzSymbolSummary, bool, usize)> = local_summaries
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s, true, i))
+        .collect();
+    let base = seeds.len();
+    let pending: Vec<(&'a WzSymbolSummary, bool, usize)> = pending_summaries
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, false, base + i))
+        .collect();
+    select_rlib_definitions(&seeds, &pending, external_roots, false).0
 }
 
 /// WZRS v1 numbers internal/private functions first in local_nodes. Its global
@@ -539,16 +610,17 @@ impl BodySelection {
         &self,
         member: &PendingWzirMember,
     ) -> Result<(wz_ir::Module, crate::pre_lto::WzModuleMeta, Vec<bool>), String> {
+        let bytes = member.load_bytes()?;
         let Some(summary) = member.summary.as_ref().filter(|_| {
             !self.globals.is_empty() || !self.locals.is_empty()
         }) else {
-            let (ir, meta) = decode_wzlt_bundle_full(&member.bytes)?;
+            let (ir, meta) = decode_wzlt_bundle_full(&bytes)?;
             return Ok((ir, meta, Vec::new()));
         };
         let (mut global, mut local) = (0, 0);
         let mut skipped = Vec::new();
         let (ir, meta) = crate::pre_lto::decode_wzlt_bundle_selective(
-            &member.bytes,
+            &bytes,
             &mut |name, linkage| {
                 let keep = match linkage {
                     IrLinkage::AvailableExternally => true,
@@ -572,45 +644,117 @@ impl BodySelection {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OwnerCand {
+    m: usize,
+    is_local: bool,
+    order: usize,
+    prio: Option<u8>,
+}
+
+fn dedup_owner_mods(cands: &[OwnerCand]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(cands.len());
+    for c in cands {
+        if !out.contains(&c.m) {
+            out.push(c.m);
+        }
+    }
+    out
+}
+
+/// Resolves the canonical owner matching `merge.rs:866-906` (`(is_local, is_external, non_empty)`
+/// with deterministic smallest-`order` tie-break) when every candidate carries priority bits
+/// and none is an alias; otherwise falls back to the conservative union of all candidates.
+fn resolve_canonical_owners(cands: &[OwnerCand], force_union: bool) -> Vec<usize> {
+    if cands.len() <= 1 {
+        return cands.iter().map(|c| c.m).collect();
+    }
+    if force_union {
+        return dedup_owner_mods(cands);
+    }
+    let mut best: Option<(usize, (bool, bool, bool), usize)> = None;
+    for &c in cands {
+        let Some(bits) = c.prio else {
+            return dedup_owner_mods(cands);
+        };
+        let (is_ext, non_empty, is_alias) = unpack_owner_prio(bits);
+        if is_alias {
+            return dedup_owner_mods(cands);
+        }
+        let key = (c.is_local, is_ext, non_empty);
+        match best {
+            None => best = Some((c.m, key, c.order)),
+            Some((_, prev_key, prev_order))
+                if key > prev_key || (key == prev_key && c.order < prev_order) =>
+            {
+                best = Some((c.m, key, c.order));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(m, _, _)| vec![m]).unwrap_or_default()
+}
+
 /// Reuse the same traversal for member selection and optional per-definition
-/// decoding. A shared symbol marks all candidate owners, leaving canonical
-/// linkage resolution to merge. No symbol strings survive the summary pass here.
+/// decoding. Each entry carries `(summary, is_local, order)` matching `merge.rs`.
+/// When all candidate owners for a non-alias symbol have `WZRS` priority bits,
+/// only the canonical winner `(is_local, is_external, non_empty)` + deterministic
+/// `order` is marked live and traversed; otherwise falls back to the union.
 pub(super) fn select_rlib_definitions<'a>(
-    local_summaries: &'a [WzSymbolSummary],
-    pending_summaries: &[&'a WzSymbolSummary],
+    seed_summaries: &[(&'a WzSymbolSummary, bool, usize)],
+    pending_summaries: &[(&'a WzSymbolSummary, bool, usize)],
     external_roots: &HashSet<String>,
     select_bodies: bool,
 ) -> (Vec<bool>, Vec<BodySelection>) {
-    let n_local = local_summaries.len();
-    let total = n_local + pending_summaries.len();
+    let n_seed = seed_summaries.len();
+    let total = n_seed + pending_summaries.len();
     if pending_summaries.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
-    let all_summaries: Vec<&'a WzSymbolSummary> = local_summaries
+    let all_entries: Vec<(&'a WzSymbolSummary, bool, usize)> = seed_summaries
         .iter()
-        .chain(pending_summaries.iter().copied())
+        .chain(pending_summaries.iter())
+        .copied()
         .collect();
 
-    let mut sym_owners: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
-    let mut sym_g_edges: FxHashMap<&'a str, Vec<&'a [String]>> = FxHashMap::default();
+    let mut fn_cands: FxHashMap<&'a str, Vec<OwnerCand>> = FxHashMap::default();
+    let mut data_cands: FxHashMap<&'a str, Vec<OwnerCand>> = FxHashMap::default();
+    let mut alias_mods: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+    let mut sym_g_edges: FxHashMap<&'a str, Vec<(usize, &'a [String])>> = FxHashMap::default();
     let mut sym_l_edges: FxHashMap<&'a str, Vec<(usize, &'a [u32])>> = FxHashMap::default();
 
-    for (m, &s) in all_summaries.iter().enumerate() {
-        for name in &s.defined_funcs {
-            sym_owners.entry(name.as_str()).or_default().push(m);
+    for (m, &(s, is_local, order)) in all_entries.iter().enumerate() {
+        for (i, name) in s.defined_funcs.iter().enumerate() {
+            fn_cands.entry(name.as_str()).or_default().push(OwnerCand {
+                m,
+                is_local,
+                order,
+                prio: s.func_prio(i),
+            });
         }
-        for name in &s.defined_data {
-            sym_owners.entry(name.as_str()).or_default().push(m);
+        for (i, name) in s.defined_data.iter().enumerate() {
+            data_cands
+                .entry(name.as_str())
+                .or_default()
+                .push(OwnerCand {
+                    m,
+                    is_local,
+                    order,
+                    prio: s.data_prio(i),
+                });
         }
         for (alias_name, _) in &s.aliases {
-            sym_owners.entry(alias_name.as_str()).or_default().push(m);
+            let list = alias_mods.entry(alias_name.as_str()).or_default();
+            if !list.contains(&m) {
+                list.push(m);
+            }
         }
         for (def_name, refs) in &s.def_refs {
             sym_g_edges
                 .entry(def_name.as_str())
                 .or_default()
-                .push(refs.as_slice());
+                .push((m, refs.as_slice()));
         }
         for (def_name, lrefs) in &s.def_local_refs {
             sym_l_edges
@@ -620,13 +764,49 @@ pub(super) fn select_rlib_definitions<'a>(
         }
     }
 
+    let mut fn_active_owners: FxHashMap<&'a str, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(fn_cands.len(), Default::default());
+    let mut sym_owners: FxHashMap<&'a str, Vec<usize>> = FxHashMap::with_capacity_and_hasher(
+        fn_cands.len() + data_cands.len(),
+        Default::default(),
+    );
+    for (name, cands) in &fn_cands {
+        let has_alias = alias_mods.contains_key(name);
+        let winners = resolve_canonical_owners(cands, has_alias);
+        let entry = sym_owners.entry(*name).or_default();
+        for &m in &winners {
+            if !entry.contains(&m) {
+                entry.push(m);
+            }
+        }
+        fn_active_owners.insert(*name, winners);
+    }
+    for (name, cands) in &data_cands {
+        let has_alias = alias_mods.contains_key(name);
+        let winners = resolve_canonical_owners(cands, has_alias);
+        let entry = sym_owners.entry(*name).or_default();
+        for &m in &winners {
+            if !entry.contains(&m) {
+                entry.push(m);
+            }
+        }
+    }
+    for (name, mods) in &alias_mods {
+        let entry = sym_owners.entry(*name).or_default();
+        for &m in mods {
+            if !entry.contains(&m) {
+                entry.push(m);
+            }
+        }
+    }
+
     let mut live = vec![false; total];
     let mut visited_g: FxHashSet<&'a str> = FxHashSet::default();
     // Local node IDs are dense WZRS ordinals. Mark them in place and pass the
     // same masks to the decoder, avoiding a hash table and a second local scan.
-    let mut visited_l: Vec<Vec<bool>> = all_summaries
+    let mut visited_l: Vec<Vec<bool>> = all_entries
         .iter()
-        .map(|s| vec![false; s.local_nodes.len()])
+        .map(|&(s, _, _)| vec![false; s.local_nodes.len()])
         .collect();
     let mut global_q: VecDeque<&'a str> = VecDeque::new();
     let mut local_q: VecDeque<(usize, u32)> = VecDeque::new();
@@ -656,7 +836,7 @@ pub(super) fn select_rlib_definitions<'a>(
     for root in external_roots {
         enqueue_global(root.as_str(), &mut visited_g, &mut global_q);
     }
-    for (m, &s) in all_summaries.iter().enumerate() {
+    for (m, &(s, _, _)) in all_entries.iter().enumerate() {
         if s.has_global_asm {
             live[m] = true;
         }
@@ -680,26 +860,30 @@ pub(super) fn select_rlib_definitions<'a>(
                 for &m in owners {
                     live[m] = true;
                 }
-            }
-            if let Some(g_lists) = sym_g_edges.get(sym) {
-                for &gs in g_lists {
-                    for g in gs {
-                        enqueue_global(g.as_str(), &mut visited_g, &mut global_q);
+                if let Some(g_lists) = sym_g_edges.get(sym) {
+                    for &(m, gs) in g_lists {
+                        if owners.contains(&m) {
+                            for g in gs {
+                                enqueue_global(g.as_str(), &mut visited_g, &mut global_q);
+                            }
+                        }
                     }
                 }
-            }
-            if let Some(l_lists) = sym_l_edges.get(sym) {
-                for &(m, ls) in l_lists {
-                    live[m] = true;
-                    for &lid in ls {
-                        enqueue_local(m, lid, &mut visited_l, &mut local_q);
+                if let Some(l_lists) = sym_l_edges.get(sym) {
+                    for &(m, ls) in l_lists {
+                        if owners.contains(&m) {
+                            live[m] = true;
+                            for &lid in ls {
+                                enqueue_local(m, lid, &mut visited_l, &mut local_q);
+                            }
+                        }
                     }
                 }
             }
         }
         while let Some((m, lid)) = local_q.pop_front() {
             live[m] = true;
-            if let Some((gs, ls)) = all_summaries[m].local_nodes.get(lid as usize) {
+            if let Some((gs, ls)) = all_entries[m].0.local_nodes.get(lid as usize) {
                 for g in gs {
                     enqueue_global(g.as_str(), &mut visited_g, &mut global_q);
                 }
@@ -710,20 +894,28 @@ pub(super) fn select_rlib_definitions<'a>(
         }
     }
 
-    let members = live.split_off(n_local);
+    let members = live.split_off(n_seed);
     let bodies = if select_bodies {
         pending_summaries
             .iter()
             .enumerate()
-            .map(|(i, s)| {
+            .map(|(i, &(s, _, _))| {
                 if !members[i] || s.has_global_asm {
                     return BodySelection::default();
                 }
+                let mod_idx = n_seed + i;
                 BodySelection {
-                    globals: s.defined_funcs.iter()
-                        .map(|name| visited_g.contains(name.as_str()))
+                    globals: s
+                        .defined_funcs
+                        .iter()
+                        .map(|name| {
+                            visited_g.contains(name.as_str())
+                                && fn_active_owners
+                                    .get(name.as_str())
+                                    .is_some_and(|owners| owners.contains(&mod_idx))
+                        })
                         .collect(),
-                    locals: std::mem::take(&mut visited_l[n_local + i]),
+                    locals: std::mem::take(&mut visited_l[mod_idx]),
                 }
             })
             .collect()

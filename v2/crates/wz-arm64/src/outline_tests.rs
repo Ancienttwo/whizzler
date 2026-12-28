@@ -34,6 +34,7 @@ fn skips_functions_with_soft_flushed_literal_pool_ending_in_ret_word() {
             is_cold: false,
             non_code_ranges: Vec::new(),
             pc_rel_targets: Vec::new(),
+            shrink_wrap: None,
         };
         2
     ];
@@ -129,6 +130,7 @@ fn cold_tails_outlines_panic_and_trap_tails_without_touching_hot_epilogues() {
             is_cold: false,
             non_code_ranges: Vec::new(),
             pc_rel_targets: Vec::new(),
+            shrink_wrap: None,
         })
         .collect();
 
@@ -435,6 +437,7 @@ fn cold_tails_outlines_adrp_pageoff_pairs_and_guards_splits_and_lsda() {
         is_cold: false,
         non_code_ranges: Vec::new(),
         pc_rel_targets: Vec::new(),
+        shrink_wrap: None,
     };
 
     // 1. Paired `adrp + add` panic sites with debug `inst_offsets` are outlined cleanly.

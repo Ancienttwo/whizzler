@@ -367,27 +367,31 @@ impl ThinImportBudget {
     /// Default budget for `Auto`/`Thin` partitioned ThinLTO (preserves compile-time parity
     /// across large multi-crate builds while extending `extern_nounwind` convergence to 6 rounds).
     pub fn for_opt_level(opt_level: OptLevel) -> Self {
-        let (max_always, max_hint, max_normal, max_funcs_per_cgu, max_insts_per_cgu) =
-            match opt_level {
-                OptLevel::Size => (400usize, 140usize, 80usize, 64usize, 3_000usize),
-                OptLevel::Aggressive => (900usize, 280usize, 135usize, 200usize, 12_000usize),
-                _ => {
-                    // In `ThinLocal` and cross-crate partitioned ThinLTO at `-O2`, keep import
-                    // budgets monotonic (<= `-O3`) and aligned with `wz-opt`'s inline thresholds
-                    // so hot cross-crate helpers inline without bloating compile time or `.text`.
-                    (600usize, 240usize, 120usize, 160usize, 10_000usize)
-                }
-            };
+        let (
+            max_always,
+            max_hint,
+            max_normal,
+            max_single_caller_insts,
+            max_funcs_per_cgu,
+            max_insts_per_cgu,
+            prioritize_single_caller,
+        ) = match opt_level {
+            OptLevel::Size => (400usize, 140usize, 80usize, 80usize, 64usize, 3_000usize, false),
+            OptLevel::Aggressive => {
+                (900usize, 140usize, 70usize, 180usize, 120usize, 6_500usize, true)
+            }
+            _ => (600usize, 140usize, 70usize, 150usize, 110usize, 6_000usize, true),
+        };
         Self {
             max_always,
             max_hint,
             max_normal,
-            max_single_caller_insts: max_normal,
+            max_single_caller_insts,
             max_funcs_per_cgu,
             max_insts_per_cgu,
             max_depth: 3,
             max_nounwind_rounds: 6,
-            prioritize_single_caller: false,
+            prioritize_single_caller,
         }
     }
 
@@ -410,11 +414,11 @@ impl ThinImportBudget {
         } else {
             Self {
                 max_always: 900,
-                max_hint: 360,
-                max_normal: 220,
+                max_hint: 150,
+                max_normal: 75,
                 max_single_caller_insts: 360,
-                max_funcs_per_cgu: 600,
-                max_insts_per_cgu: 40_000,
+                max_funcs_per_cgu: 220,
+                max_insts_per_cgu: 14_000,
                 max_depth: 3,
                 max_nounwind_rounds: 6,
                 prioritize_single_caller: true,
@@ -859,17 +863,14 @@ impl WzThinData {
 
                 let live_insts = count_import_insts(src_ir, func, cold_syms_ref);
                 let is_sole_caller = single_caller_tier(&sym_name) == 2;
-                let limit = if func.meta.always_inline {
-                    max_always
-                } else if func.meta.inline_hint {
-                    max_hint
-                } else if is_sole_caller {
-                    max_single_caller_insts.max(max_normal)
-                } else if max_normal >= 135 && func.sig.sret_index() == Some(0) {
-                    max_normal + 65
-                } else {
-                    max_normal
-                };
+                let limit = thin_import_size_limit(
+                    func,
+                    is_sole_caller,
+                    max_always,
+                    max_hint,
+                    max_normal,
+                    max_single_caller_insts,
+                );
                 if live_insts > limit || budget_insts + live_insts > max_insts_per_cgu {
                     continue;
                 }
@@ -1202,5 +1203,67 @@ fn data_ref_importable(
     }
     visiting.remove(&sdid);
     true
+}
+
+#[inline]
+fn thin_import_size_limit(
+    func: &wz_ir::Function,
+    is_sole_caller: bool,
+    max_always: usize,
+    max_hint: usize,
+    max_normal: usize,
+    max_single_caller_insts: usize,
+) -> usize {
+    if func.meta.always_inline {
+        max_always
+    } else if is_sole_caller {
+        let base = if func.meta.inline_hint { max_hint } else { max_normal };
+        max_single_caller_insts.max(base)
+    } else if func.meta.inline_hint {
+        max_hint
+    } else if max_normal >= 70 && func.sig.sret_index() == Some(0) {
+        max_normal + 25
+    } else {
+        max_normal
+    }
+}
+
+#[cfg(test)]
+mod thin_import_budget_tests {
+    use super::*;
+    use wz_ir::{FunctionMeta, ModuleBuilder, Signature, TypeId};
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn sole_caller_inline_hint_uses_single_caller_limit_and_o2_prioritizes_single_caller() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let mut meta = FunctionMeta::new(target.features);
+        meta.inline_hint = true;
+        let fid = mb.declare_function_with_meta(
+            "sole_hint_helper",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            meta,
+        );
+        let m = mb.finish();
+        let f = m.defined_func(fid).unwrap();
+
+        let fat = ThinImportBudget::for_fat_cgu1(OptLevel::Aggressive);
+        assert_eq!(
+            thin_import_size_limit(f, true, fat.max_always, fat.max_hint, fat.max_normal, fat.max_single_caller_insts),
+            360
+        );
+        assert_eq!(
+            thin_import_size_limit(f, false, fat.max_always, fat.max_hint, fat.max_normal, fat.max_single_caller_insts),
+            150
+        );
+
+        let o2 = ThinImportBudget::for_opt_level(OptLevel::Default);
+        assert!(o2.prioritize_single_caller);
+        assert_eq!(
+            thin_import_size_limit(f, true, o2.max_always, o2.max_hint, o2.max_normal, o2.max_single_caller_insts),
+            150
+        );
+    }
 }
 

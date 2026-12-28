@@ -197,147 +197,15 @@ pub(crate) fn prepare_module<'a>(
 
     // 4. Optional Safe Identical Code Folding (ICF).
     if options.fold_identical {
-        // Pre-filter eligible functions by `(align, bytes.len(), relocs.len())`:
-        // unique shapes can never fold, avoiding BLAKE3 hashing and map work when
-        // nothing matches.
-        let mut shape_buckets: FxHashMap<(u32, usize, usize), (u32, bool)> = FxHashMap::default();
-        let mut has_candidate_pair = false;
-        for func in functions.iter() {
-            if func.section_override.is_none()
-                && func.comdat.is_none()
-                && !func.bytes.is_empty()
-                && func.symbol.linkage != Linkage::Weak
-            {
-                let entry = shape_buckets
-                    .entry((func.align, func.bytes.len(), func.relocs.len()))
-                    .or_insert((0, false));
-                entry.0 += 1;
-                if !func.address_significant {
-                    entry.1 = true;
-                }
-                if entry.0 >= 2 && entry.1 {
-                    has_candidate_pair = true;
-                }
-            }
-        }
-
-        if has_candidate_pair {
-            // Functions referenced as a Win64 `UNW_FLAG_CHAININFO` parent must never be
-            // removed or folded into a `SymbolAlias`, so `.xdata` emission always has
-            // their exact parent length and parent `.xdata` offset.
-            let mut chained_parents: FxHashSet<ObjSymbolId> = FxHashSet::default();
-            for func in functions.iter() {
-                if let Some(UnwindRecord::Win64Unwind {
-                    chained_parent: Some(parent_id),
-                    ..
-                }) = func.unwind
-                {
-                    chained_parents.insert(parent_id);
-                }
-            }
-
-            let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-            let mut groups: FxHashMap<[u8; 32], Vec<usize>> = FxHashMap::default();
-
-            for (idx, func) in functions.iter().enumerate() {
-                if func.section_override.is_none()
-                    && func.comdat.is_none()
-                    && !func.bytes.is_empty()
-                    && func.symbol.linkage != Linkage::Weak
-                    && shape_buckets
-                        .get(&(func.align, func.bytes.len(), func.relocs.len()))
-                        .is_some_and(|&(count, has_non_addr_sig)| count >= 2 && has_non_addr_sig)
-                {
-                    let fp = fingerprint_function(func, options);
-                    groups.entry(fp).or_default().push(idx);
-                }
-            }
-
-            let mut removed = vec![false; functions.len()];
-            let mut alias_target_remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-            let mut merged_cold_updates: Vec<(usize, bool)> = Vec::new();
-            let mut new_aliases: Vec<SymbolAlias> = Vec::new();
-            for indices in groups.values() {
-                if indices.len() <= 1 {
-                    continue;
-                }
-                let canonical_idx = indices
-                    .iter()
-                    .copied()
-                    .find(|&i| functions[i].address_significant)
-                    .or_else(|| {
-                        indices
-                            .iter()
-                            .copied()
-                            .find(|&i| chained_parents.contains(&functions[i].symbol.id))
-                    })
-                    .or_else(|| {
-                        indices
-                            .iter()
-                            .copied()
-                            .find(|&i| functions[i].symbol.linkage == Linkage::Global)
-                    })
-                    .unwrap_or(indices[0]);
-                let canonical_id = functions[canonical_idx].symbol.id;
-                let mut merged_cold = functions[canonical_idx].cold;
-
-                for &idx in indices {
-                    if idx == canonical_idx
-                        || functions[idx].address_significant
-                        || chained_parents.contains(&functions[idx].symbol.id)
-                    {
-                        continue;
-                    }
-                    merged_cold = merged_cold && functions[idx].cold;
-                    removed[idx] = true;
-                    alias_target_remap.insert(functions[idx].symbol.id, canonical_id);
-                    if functions[idx].symbol.linkage == Linkage::Local {
-                        remap.insert(functions[idx].symbol.id, canonical_id);
-                    } else {
-                        new_aliases.push(SymbolAlias {
-                            symbol: functions[idx].symbol.clone(),
-                            target: canonical_id,
-                        });
-                    }
-                }
-                if merged_cold != functions[canonical_idx].cold {
-                    merged_cold_updates.push((canonical_idx, merged_cold));
-                }
-            }
-
-            if removed.iter().any(|&r| r) {
-                let mut any_cold_changed = false;
-                {
-                    let fns = functions.to_mut();
-                    for (canon_idx, merged_cold) in merged_cold_updates {
-                        if fns[canon_idx].cold != merged_cold {
-                            fns[canon_idx].cold = merged_cold;
-                            any_cold_changed = true;
-                        }
-                    }
-                    let mut keep_iter = removed.into_iter();
-                    fns.retain(|_| !keep_iter.next().unwrap_or(false));
-                    if any_cold_changed && options.cold_section_split {
-                        fns.sort_by(|a, b| cmp_function(a, b, options, format));
-                    }
-                }
-                if !new_aliases.is_empty() {
-                    function_aliases.to_mut().extend(new_aliases);
-                }
-                if !alias_target_remap.is_empty()
-                    && function_aliases
-                        .iter()
-                        .any(|a| alias_target_remap.contains_key(&a.target))
-                {
-                    for alias in function_aliases.to_mut() {
-                        alias.target = resolve_remap(&alias_target_remap, alias.target);
-                    }
-                }
-                if !remap.is_empty() {
-                    apply_symbol_remap(&remap, &mut functions, &mut data, &mut personality);
-                }
-            }
-        }
+        crate::fold_icf::fold_identical_functions(
+            target,
+            format,
+            options,
+            &mut functions,
+            &mut function_aliases,
+            &mut data,
+            &mut personality,
+        );
     }
 
     if !is_aliases_canonically_sorted(&data_aliases, format) {
@@ -379,7 +247,7 @@ fn cmp_linker_name(a: &SymbolDecl, b: &SymbolDecl, format: ObjectFormat) -> Orde
 }
 
 #[inline]
-fn cmp_function(
+pub(crate) fn cmp_function(
     a: &DefinedFunction,
     b: &DefinedFunction,
     options: &ObjectOptions,
@@ -838,7 +706,10 @@ fn data_fold_eq(
     ra == rb
 }
 
-fn resolve_remap(remap: &FxHashMap<ObjSymbolId, ObjSymbolId>, mut id: ObjSymbolId) -> ObjSymbolId {
+pub(crate) fn resolve_remap(
+    remap: &FxHashMap<ObjSymbolId, ObjSymbolId>,
+    mut id: ObjSymbolId,
+) -> ObjSymbolId {
     for _ in 0..64 {
         match remap.get(&id) {
             Some(&next) if next != id => id = next,
@@ -911,7 +782,7 @@ fn func_uses_any_remap(
     }
 }
 
-fn apply_symbol_remap(
+pub(crate) fn apply_symbol_remap(
     remap: &FxHashMap<ObjSymbolId, ObjSymbolId>,
     functions: &mut Cow<'_, [DefinedFunction]>,
     data: &mut Cow<'_, [DataObject]>,
@@ -1057,30 +928,6 @@ fn fingerprint_data(
     *h.finalize().as_bytes()
 }
 
-fn fingerprint_function(func: &DefinedFunction, options: &ObjectOptions) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"WZ_ICF_V1");
-    h.update(&func.align.to_le_bytes());
-    h.update(&(func.bytes.len() as u64).to_le_bytes());
-    h.update(&func.bytes);
-    h.update(&(func.relocs.len() as u64).to_le_bytes());
-    for r in &func.relocs {
-        h.update(&r.offset.to_le_bytes());
-        h.update(&(r.kind as u32).to_le_bytes());
-        let sym_key = if r.symbol == func.symbol.id {
-            u64::MAX
-        } else {
-            u64::from(r.symbol.0)
-        };
-        h.update(&sym_key.to_le_bytes());
-        h.update(&r.addend.to_le_bytes());
-    }
-    if options.unwind_info {
-        hash_opt_unwind(&mut h, func.unwind.as_ref(), func.symbol.id);
-    }
-    *h.finalize().as_bytes()
-}
-
 fn hash_opt_sym(h: &mut blake3::Hasher, sym: Option<ObjSymbolId>, self_id: ObjSymbolId) {
     match sym {
         None => {
@@ -1186,7 +1033,11 @@ fn hash_msvc_seh(h: &mut blake3::Hasher, seh: Option<&MsvcSehFuncInfo>, self_id:
     }
 }
 
-fn hash_opt_unwind(h: &mut blake3::Hasher, unwind: Option<&UnwindRecord>, self_id: ObjSymbolId) {
+pub(crate) fn hash_opt_unwind(
+    h: &mut blake3::Hasher,
+    unwind: Option<&UnwindRecord>,
+    self_id: ObjSymbolId,
+) {
     match unwind {
         None => {
             h.update(&[0]);

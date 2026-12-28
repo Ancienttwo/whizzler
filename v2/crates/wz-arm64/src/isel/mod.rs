@@ -474,7 +474,7 @@ pub fn lower_function_with_opt_and_scratch(
             }
         }
     };
-    let fast_o0 = matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less);
+    let fast_o0 = opt_level == wz_target::OptLevel::None;
     let mut cfg = std::mem::take(&mut scratch.cfg);
     if let Err(err) =
         cfg::build_with_opt_and_scratch(f, opt_level, &mut cfg, &mut scratch.cfg_scratch)

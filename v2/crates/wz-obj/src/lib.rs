@@ -16,6 +16,7 @@ mod dwarf;
 mod eh_frame;
 mod elf;
 mod fold;
+mod fold_icf;
 mod leb128;
 mod macho;
 mod macho_writer;
@@ -128,6 +129,18 @@ pub fn emit_object(module: &ObjectModule) -> Result<Vec<u8>, ObjectError> {
     write_object(&module.target, module, &module.options)
 }
 
+/// Single-pass borrowed metadata extracted from a relocatable ELF64, Mach-O 64, or PE/COFF 64
+/// object file (including COFF bigobj inputs) without cloning the embedded `.wzir` payload.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WzirMemberRef<'a> {
+    /// Borrowed embedded non-alloc `.wzir` (`__WZIR,__wzir` on Mach-O) payload, if non-empty.
+    pub wzir: Option<&'a [u8]>,
+    /// Whether any `__wz_deferred_*` marker symbol (allowing Mach-O's leading `_`) exists.
+    pub is_deferred: bool,
+    /// Undefined external symbol names (excluding section symbols).
+    pub undefined_symbols: Vec<String>,
+}
+
 /// Single-pass metadata extracted from a relocatable ELF64, Mach-O 64, or PE/COFF 64
 /// object file (including COFF bigobj inputs).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -140,10 +153,10 @@ pub struct WzirMemberInfo {
     pub undefined_symbols: Vec<String>,
 }
 
-/// Parses `obj_bytes` once with `object::File::parse` and extracts the embedded `.wzir`
-/// section bytes, whether any `__wz_deferred_*` marker symbol exists, and all undefined
-/// external symbol names.
-pub fn inspect_wzir_member(obj_bytes: &[u8]) -> Result<WzirMemberInfo, String> {
+/// Parses `obj_bytes` once with `object::File::parse` and borrows the embedded `.wzir`
+/// section bytes directly from `obj_bytes` without copying them, along with whether any
+/// `__wz_deferred_*` marker symbol exists and all undefined external symbol names.
+pub fn inspect_wzir_member_borrowed<'a>(obj_bytes: &'a [u8]) -> Result<WzirMemberRef<'a>, String> {
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let file = object::File::parse(obj_bytes)
         .map_err(|e| format!("failed to parse object file: {e}"))?;
@@ -155,11 +168,7 @@ pub fn inspect_wzir_member(obj_bytes: &[u8]) -> Result<WzirMemberInfo, String> {
             _ => false,
         };
         if is_wzir {
-            wzir = section
-                .data()
-                .ok()
-                .filter(|d| !d.is_empty())
-                .map(|d| d.to_vec());
+            wzir = section.data().ok().filter(|d| !d.is_empty());
             break;
         }
     }
@@ -186,7 +195,7 @@ pub fn inspect_wzir_member(obj_bytes: &[u8]) -> Result<WzirMemberInfo, String> {
             is_deferred = true;
             if wzir.is_some() {
                 // Callers never consume `undefined_symbols` for deferred `.wzir` stubs.
-                return Ok(WzirMemberInfo {
+                return Ok(WzirMemberRef {
                     wzir,
                     is_deferred: true,
                     undefined_symbols: Vec::new(),
@@ -197,10 +206,22 @@ pub fn inspect_wzir_member(obj_bytes: &[u8]) -> Result<WzirMemberInfo, String> {
             undefined_symbols.push(name.to_owned());
         }
     }
-    Ok(WzirMemberInfo {
+    Ok(WzirMemberRef {
         wzir,
         is_deferred,
         undefined_symbols,
+    })
+}
+
+/// Parses `obj_bytes` once with `object::File::parse` and extracts the embedded `.wzir`
+/// section bytes, whether any `__wz_deferred_*` marker symbol exists, and all undefined
+/// external symbol names.
+pub fn inspect_wzir_member(obj_bytes: &[u8]) -> Result<WzirMemberInfo, String> {
+    let info = inspect_wzir_member_borrowed(obj_bytes)?;
+    Ok(WzirMemberInfo {
+        wzir: info.wzir.map(<[u8]>::to_vec),
+        is_deferred: info.is_deferred,
+        undefined_symbols: info.undefined_symbols,
     })
 }
 
@@ -394,6 +415,20 @@ mod tests {
             module.embedded_wzir = Some(payload.clone());
 
             let bytes = emit_object(&module).unwrap_or_else(|e| panic!("{triple}: {e}"));
+            let borrowed =
+                inspect_wzir_member_borrowed(&bytes).unwrap_or_else(|e| panic!("{triple}: {e}"));
+            let borrowed_slice = borrowed.wzir.expect("borrowed wzir slice");
+            assert_eq!(borrowed_slice, payload.as_slice(), "{triple}");
+            let buf_start = bytes.as_ptr() as usize;
+            let buf_end = buf_start + bytes.len();
+            let slice_start = borrowed_slice.as_ptr() as usize;
+            assert!(
+                slice_start >= buf_start && slice_start + borrowed_slice.len() <= buf_end,
+                "{triple}: inspect_wzir_member_borrowed must borrow directly inside obj_bytes"
+            );
+            assert!(borrowed.is_deferred, "{triple}: expected deferred marker");
+            assert!(borrowed.undefined_symbols.is_empty(), "{triple}");
+
             let info = inspect_wzir_member(&bytes).unwrap_or_else(|e| panic!("{triple}: {e}"));
             assert_eq!(info.wzir.as_deref(), Some(payload.as_slice()), "{triple}");
             assert!(info.is_deferred, "{triple}: expected deferred marker");

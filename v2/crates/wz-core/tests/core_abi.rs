@@ -739,3 +739,131 @@ fn pgo_profile_cache_reloads_in_place_overwrite_and_resets() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn core_target_machine_emit_options_enables_folding_and_cold_split_at_o1() {
+    use std::sync::Arc;
+    use whizzler_core::emit::artifacts::CoreTargetMachine;
+    use whizzler_core::emit::{Arm64Emitter, SessionCodegenSettings, WzOptOptimizer};
+    use wz_target::OptLevel;
+
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let tm = CoreTargetMachine {
+        target,
+        opt_level: OptLevel::Less,
+        pic: true,
+        emit_debug: false,
+        strip_local_symbols: false,
+        is_lto: false,
+        codegen_units: 1,
+        embed_wzir: false,
+        lazy_rlib: false,
+        defer_local_codegen: false,
+        patchable_o0: false,
+        settings: SessionCodegenSettings::default(),
+        optimizer: Arc::new(WzOptOptimizer::default()),
+        emitter: Arc::new(Arm64Emitter),
+    };
+
+    let o0 = tm.emit_options(OptLevel::None).object_options;
+    assert!(!o0.fold_identical, "-O0 must keep fold_identical disabled");
+    assert!(!o0.fold_rodata, "-O0 must keep fold_rodata disabled");
+    assert!(!o0.fold_relro, "-O0 must keep fold_relro disabled");
+    assert!(!o0.cold_section_split, "-O0 must keep cold_section_split disabled");
+
+    for level in [
+        OptLevel::Less,
+        OptLevel::Default,
+        OptLevel::Aggressive,
+        OptLevel::Size,
+        OptLevel::MinSize,
+    ] {
+        let oo = tm.emit_options(level).object_options;
+        assert!(oo.fold_identical, "{level:?} must enable fold_identical");
+        assert!(oo.fold_rodata, "{level:?} must enable fold_rodata");
+        assert!(oo.fold_relro, "{level:?} must enable fold_relro");
+        assert!(oo.cold_section_split, "{level:?} must enable cold_section_split");
+    }
+}
+
+#[test]
+fn lazy_stub_artifacts_reuses_single_wzlt_for_bc_and_stub_obj() {
+    let dir = temp_dir("lazy-stub-bc-obj");
+    let bc_path = dir.join("unit.rcgu.bc");
+    let obj_path = dir.join("unit.rcgu.o");
+
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut cm = CoreModule::from_ir(
+        "lazy_unit".to_owned(),
+        build_sample_ir(target, "lazy_add", 7),
+    );
+    cm.is_deferred_lazy = true;
+    cm.pre_lto_only = true;
+    let wire = encode_core_module(&cm).unwrap();
+
+    let req = serde_json::json!({
+        "mode": "artifacts",
+        "artifact_kind": "lazy_stub_with_wzir",
+        "remaining_cgus": 1,
+        "finish_post_lto": false,
+        "tm": {
+            "target": "aarch64-apple-darwin",
+            "opt_level": "none",
+            "pic": true,
+            "emit_debug": false,
+            "strip_local_symbols": false,
+            "is_lto": false,
+            "codegen_units": 1,
+            "embed_wzir": true,
+            "lazy_rlib": true,
+            "defer_local_codegen": false,
+            "patchable_o0": false,
+            "optimizer": "wz-opt",
+            "emitter": "wz-arm64",
+            "settings": { "rustc_version": "1.101.0" }
+        },
+        "emit_options": { "opt_level": "none", "pic": true, "emit_debug": false },
+        "paths": {
+            "ir_path": null,
+            "bc_path": bc_path.to_string_lossy(),
+            "asm_path": null,
+            "obj_path": obj_path.to_string_lossy(),
+        }
+    })
+    .to_string();
+
+    let mut out = WzCoreBuf::empty();
+    let mut err = WzCoreBuf::empty();
+    let rc = unsafe {
+        wz_core_emit_object(
+            slice_of(&wire),
+            slice_of(req.as_bytes()),
+            &mut out,
+            &mut err,
+        )
+    };
+    let _ = unsafe { take_buf(out) };
+    let err_bytes = unsafe { take_buf(err) };
+    assert_eq!(
+        rc,
+        WZ_CORE_OK,
+        "lazy_stub_with_wzir artifacts failed: {}",
+        String::from_utf8_lossy(&err_bytes)
+    );
+
+    let bc_bytes = std::fs::read(&bc_path).expect("read .bc");
+    let obj_bytes = std::fs::read(&obj_path).expect("read .o");
+    let info = wz_obj::inspect_wzir_member_borrowed(&obj_bytes).expect("inspect stub .o");
+    assert!(info.is_deferred, "lazy stub must carry __wz_deferred_ marker");
+    let embedded = info.wzir.expect("lazy stub must carry embedded .wzir");
+    assert_eq!(
+        embedded,
+        bc_bytes.as_slice(),
+        "bc_path and stub .o must share exact single-encoded WZLT bytes"
+    );
+    let summary = whizzler_core::pre_lto::decode_wzlt_reach_summary(embedded)
+        .expect("WZLT must carry WZRS");
+    assert!(!summary.func_prios.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
