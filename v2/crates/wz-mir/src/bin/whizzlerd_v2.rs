@@ -51,6 +51,9 @@ extern crate rustc_session;
 extern crate rustc_span;
 #[path = "whizzlerd_v2/local_const.rs"]
 mod local_const;
+#[cfg(windows)]
+#[path = "whizzlerd_v2/win_mem.rs"]
+mod win_mem;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -170,30 +173,7 @@ fn total_host_ram_bytes() -> Option<u64> {
 
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            dw_length: u32,
-            dw_memory_load: u32,
-            ull_total_phys: u64,
-            ull_avail_phys: u64,
-            ull_total_page_file: u64,
-            ull_avail_page_file: u64,
-            ull_total_virtual: u64,
-            ull_avail_virtual: u64,
-            ull_avail_extended_virtual: u64,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-        }
-        // SAFETY: plain-old-data Win32 struct zeroed with `dw_length` set.
-        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
-        status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ull_total_phys > 0 {
-            Some(status.ull_total_phys)
-        } else {
-            None
-        }
+        win_mem::total_host_ram_bytes()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -283,7 +263,12 @@ fn current_rss_bytes() -> Option<u64> {
         rss_pages.checked_mul(page_size as u64)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        win_mem::current_rss_bytes()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
@@ -5296,10 +5281,10 @@ mod tests {
         drop(guard);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn current_rss_bytes_reports_positive_resident_size() {
-        let rss = current_rss_bytes().expect("current_rss_bytes must return Some on macOS/Linux");
+        let rss = current_rss_bytes().expect("current_rss_bytes must return Some on macOS/Linux/Windows");
         assert!(rss > 0, "expected positive RSS bytes, got {rss}");
     }
 

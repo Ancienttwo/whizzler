@@ -510,11 +510,32 @@ fn fd_sweep_cap() -> libc::c_int {
 
 #[cfg(windows)]
 fn cut_loose(cmd: &mut Command) {
-    std::os::windows::process::CommandExt::creation_flags(cmd, win::DETACHED_GROUP_FLAGS);
+    std::os::windows::process::CommandExt::creation_flags(cmd, win::DETACHED_BREAKAWAY_FLAGS);
 }
 
 #[cfg(not(any(unix, windows)))]
 fn cut_loose(_cmd: &mut Command) {}
+
+/// Spawns a detached recorder command; on Windows tries `CREATE_BREAKAWAY_FROM_JOB` first
+/// and falls back without breakaway if the parent Job Object denies it (`ERROR_ACCESS_DENIED`).
+fn spawn_detached_best_effort(cmd: &mut Command) -> std::io::Result<process::Child> {
+    #[cfg(windows)]
+    {
+        std::os::windows::process::CommandExt::creation_flags(cmd, win::DETACHED_BREAKAWAY_FLAGS);
+        match cmd.spawn() {
+            Ok(child) => Ok(child),
+            Err(err) if err.raw_os_error() == Some(win::ERROR_ACCESS_DENIED) => {
+                std::os::windows::process::CommandExt::creation_flags(cmd, win::DETACHED_GROUP_FLAGS);
+                cmd.spawn()
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()
+    }
+}
 
 #[cfg(windows)]
 mod win {
@@ -522,10 +543,14 @@ mod win {
     use std::sync::{Mutex, MutexGuard};
 
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    pub(super) const ERROR_ACCESS_DENIED: i32 = 5;
     /// No console window and its own process group (avoids combining mutually
     /// exclusive `DETACHED_PROCESS` and `CREATE_NO_WINDOW`).
     pub(super) const DETACHED_GROUP_FLAGS: u32 = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    /// Preferred detached flags so `__record-replay` survives CI/IDE Job Object closure.
+    pub(super) const DETACHED_BREAKAWAY_FLAGS: u32 = DETACHED_GROUP_FLAGS | CREATE_BREAKAWAY_FROM_JOB;
     const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
     const INVALID_HANDLE: isize = -1;
@@ -630,7 +655,7 @@ impl Depot {
         let mut cmd = recorder_command(program, &path, &plan.cargo_env, tracing);
         #[cfg(windows)]
         let _std_guard = win::ScopedStdInherit::pause(tracing);
-        match cmd.spawn() {
+        match spawn_detached_best_effort(&mut cmd) {
             Ok(child) => {
                 drop(child); // never waited for
                 trace(&cast_recorder_spawned(&job.yard));

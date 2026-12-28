@@ -8,7 +8,9 @@ use crate::cow::{reflink_or_fail, clones_switched_off, is_cross_device, wants_ha
 use crate::fault::{DepotError, DepotResult, IntegrityFault};
 #[cfg(unix)]
 use crate::fsguard::chmod_path;
-use crate::fsguard::{scratch_twin, refresh_mtime, refresh_mtime_if_unshared, InodeStamp};
+use crate::fsguard::{
+    refresh_mtime, refresh_mtime_if_unshared, replace_file_moving_locked_aside, scratch_twin, InodeStamp,
+};
 use crate::hexkey::digest_file;
 use crate::layout::Depot;
 use crate::ledger::UnitOutput;
@@ -132,22 +134,24 @@ impl Depot {
         } else {
             refresh_mtime(temp).map_err(|e| DepotError::io("stamp", temp, e))?;
         }
-        let before = std::fs::symlink_metadata(temp).map_err(|e| DepotError::io("inspect", temp, e))?;
+        let before = temp_identity(temp).map_err(|e| DepotError::io("inspect", temp, e))?;
         // `Duplication::Copied` already verified `bytes` via `read_object` right before writing
         // to the exclusive temp file, so skip redundant disk read-back unless explicitly requested.
         let must_hash = always_hash || self.verify_reads();
-        if must_hash {
+        let identity = if must_hash {
             let (found, len) = digest_file(temp).map_err(|e| DepotError::io("verify", temp, e))?;
             if found != out.key || len != out.size {
                 return Err(DepotError::integrity(temp, IntegrityFault::WrongHash));
             }
-        }
-        let after = std::fs::symlink_metadata(temp).map_err(|e| DepotError::io("inspect", temp, e))?;
-        let identity = InodeStamp::of(&after);
-        if cfg!(unix) && identity != InodeStamp::of(&before) {
-            return Err(DepotError::integrity(temp, IntegrityFault::ChangedUnderneath));
-        }
-        Ok(cfg!(unix).then_some(identity))
+            let after = temp_identity(temp).map_err(|e| DepotError::io("inspect", temp, e))?;
+            if after != before {
+                return Err(DepotError::integrity(temp, IntegrityFault::ChangedUnderneath));
+            }
+            after
+        } else {
+            before
+        };
+        Ok(identity)
     }
 
     /// Whether a restore clone is worth trying for `dest`'s device (capability memo).
@@ -200,19 +204,19 @@ impl PendingPlacement {
         let Some(temp) = self.temp.clone() else {
             return Err(DepotError::integrity(&self.dest, IntegrityFault::ChangedUnderneath));
         };
-        let now = std::fs::symlink_metadata(&temp).map_err(|e| DepotError::io("inspect", &temp, e))?;
-        if let Some(identity) = self.identity
-            && InodeStamp::of(&now) != identity
+        let now = temp_identity(&temp).map_err(|e| DepotError::io("inspect", &temp, e))?;
+        if let (Some(identity), Some(current)) = (self.identity, now)
+            && current != identity
         {
             return Err(DepotError::integrity(&temp, IntegrityFault::ChangedUnderneath));
         }
-        let same_inode = std::fs::symlink_metadata(&self.dest)
-            .ok()
-            .is_some_and(|d| {
-                let (a, b) = (InodeStamp::of(&d), InodeStamp::of(&now));
-                cfg!(unix) && a.dev == b.dev && a.ino == b.ino
-            });
-        std::fs::rename(&temp, &self.dest).map_err(|e| DepotError::io("publish", &self.dest, e))?;
+        let same_inode = now.is_some_and(|b| {
+            temp_identity(&self.dest)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.dev == b.dev && a.ino == b.ino && (cfg!(unix) || a.dev != 0 || a.ino != 0))
+        });
+        replace_file_moving_locked_aside(&temp, &self.dest).map_err(|e| DepotError::io("publish", &self.dest, e))?;
         if same_inode {
             // rename(2) between two names of one inode does nothing: drop the temp name.
             let _ = std::fs::remove_file(&temp);
@@ -220,6 +224,24 @@ impl PendingPlacement {
         self.temp = None;
         let meta = if want_meta { std::fs::symlink_metadata(&self.dest).ok() } else { None };
         Ok(Placed { path: self.dest.clone(), method: self.method, meta })
+    }
+}
+
+/// Captures file identity without following symlinks (zero-extra-syscall `Metadata` path on Unix,
+/// NTFS/ReFS `InodeStamp::at` on Windows).
+fn temp_identity(path: &Path) -> std::io::Result<Option<InodeStamp>> {
+    #[cfg(unix)]
+    {
+        Ok(Some(InodeStamp::of(&std::fs::symlink_metadata(path)?)))
+    }
+    #[cfg(windows)]
+    {
+        Ok(Some(InodeStamp::at(path)?))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = std::fs::symlink_metadata(path)?;
+        Ok(None)
     }
 }
 
@@ -321,7 +343,7 @@ mod tests {
         assert!(!target.join("sub/x").exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn restock_identity_change_is_integrity_error() {
         let (_root, depot) = scratch_depot("restock-ident");
@@ -329,7 +351,7 @@ mod tests {
         let out = stored(&depot, b"original", "x", false);
         let pending = depot.ready_placement(&out, &target.join("x")).unwrap();
         let temp = pending.temp.clone().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(30));
         std::fs::write(&temp, b"tampered").unwrap();
         let err = pending.publish(false).unwrap_err();
         assert!(matches!(err, DepotError::Integrity { fault: IntegrityFault::ChangedUnderneath, .. }), "{err:?}");

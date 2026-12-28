@@ -214,11 +214,12 @@ fn rejects_short_slot_and_unresolved_symbol_fail_closed() {
 
     let mut obj = Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
     let text_sec = obj.section_id(StandardSection::Text);
-    let fn_off = obj.append_section_data(text_sec, &[0xC3], 16);
+    // 6-byte body (> 3-byte `tiny_fn` slot) cannot fit in-place and needs a 5-byte trampoline.
+    let fn_off = obj.append_section_data(text_sec, &[0x90, 0x90, 0x90, 0x90, 0x90, 0xC3], 16);
     obj.add_symbol(Symbol {
         name: b"tiny_fn".to_vec(),
         value: fn_off,
-        size: 1,
+        size: 6,
         kind: SymbolKind::Text,
         scope: SymbolScope::Linkage,
         weak: false,
@@ -318,14 +319,17 @@ fn mixed_delta_and_nondelta_objects_both_trampoline_and_emit_pdata() {
     }
     fs::write(&delta_obj, obj1.write().unwrap()).unwrap();
 
-    // Object 2: non-delta object editing `other_fn`
+    // Object 2: non-delta object editing `other_fn` (17 bytes > 16B slot -> trampolines into `.wztxt`)
     let mut obj2 = Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
     let text2 = obj2.section_id(StandardSection::Text);
-    let fn2_off = obj2.append_section_data(text2, &[0xB8, 42, 0, 0, 0, 0xC3], 16);
+    let other_code = [
+        0xB8, 42, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3,
+    ];
+    let fn2_off = obj2.append_section_data(text2, &other_code, 16);
     obj2.add_symbol(Symbol {
         name: b"other_fn".to_vec(),
         value: fn2_off,
-        size: 6,
+        size: other_code.len() as u64,
         kind: SymbolKind::Text,
         scope: SymbolScope::Linkage,
         weak: false,
@@ -729,7 +733,12 @@ fn pe_patcher_packs_align1_rdata_and_handles_comdat_static_and_drectve() {
         section: SymbolSection::Undefined,
         flags: SymbolFlags::None,
     });
-    obj.add_symbol_data(root_sym, text_sec, &[0xC3], 16);
+    // 17-byte body (> 16B slot) forces `.wztxt` + `.wzdat` placement.
+    let root_code = [
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0xC3,
+    ];
+    obj.add_symbol_data(root_sym, text_sec, &root_code, 16);
     obj.add_comdat(object::write::Comdat {
         kind: object::ComdatKind::NoDuplicates,
         symbol: root_sym,
@@ -792,7 +801,7 @@ fn pe_patcher_packs_align1_rdata_and_handles_comdat_static_and_drectve() {
 }
 
 #[test]
-fn dead_stripped_roots_succeed_as_noop_when_allowed_and_fail_closed_by_default() {
+fn dead_stripped_roots_succeed_as_noop_by_default_and_fail_closed_when_strict() {
     let dir = std::env::temp_dir().join(format!("wz-pe-dead-root-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -855,13 +864,17 @@ fn dead_stripped_roots_succeed_as_noop_when_allowed_and_fail_closed_by_default()
     .unwrap();
     fs::write(&delta_obj, obj.write().unwrap()).unwrap();
 
-    // Default options stay strictly fail-closed.
+    // Strict mode (`allow_dead_stripped_roots: false`) stays fail-closed.
     fs::copy(&prep_exe, &work_exe).unwrap();
-    let strict = patch_pe_amd64_with_roots(
+    let strict = patch_pe_amd64_with_options(
         &work_exe,
         &[delta_obj.as_path()],
         &["dead_probe"],
         &symidx_path,
+        PePatchOptions {
+            allow_dead_stripped_roots: false,
+            ..PePatchOptions::default()
+        },
     )
     .unwrap();
     assert!(
@@ -869,19 +882,15 @@ fn dead_stripped_roots_succeed_as_noop_when_allowed_and_fail_closed_by_default()
         "{strict:?}"
     );
 
-    // With `allow_dead_stripped_roots: true`, dead-only edits return a clean 0-trampoline no-op
+    // Default options (`allow_dead_stripped_roots: true`) return a clean 0-trampoline no-op
     // before Phase 4 relocation resolution, leaving the prepared base image untouched.
     let orig = fs::read(&prep_exe).unwrap();
     fs::copy(&prep_exe, &work_exe).unwrap();
-    let lenient = patch_pe_amd64_with_options(
+    let lenient = patch_pe_amd64_with_roots(
         &work_exe,
         &[delta_obj.as_path()],
         &["dead_probe"],
         &symidx_path,
-        PePatchOptions {
-            allow_dead_stripped_roots: true,
-            ..PePatchOptions::default()
-        },
     )
     .unwrap();
     match lenient {
@@ -948,26 +957,23 @@ fn mixed_live_and_dead_stripped_roots_patch_live_root_only() {
     fs::write(&delta_obj, obj.write().unwrap()).unwrap();
 
     fs::copy(&prep_exe, &work_exe).unwrap();
-    let out = patch_pe_amd64_with_options(
+    let out = patch_pe_amd64_with_roots(
         &work_exe,
         &[delta_obj.as_path()],
         &["live_fn", "dead_fn"],
         &symidx_path,
-        PePatchOptions {
-            allow_dead_stripped_roots: true,
-            ..PePatchOptions::default()
-        },
     )
     .unwrap();
     match out {
         PatchOutcome::Patched(rep) => {
-            assert_eq!(rep.functions_trampolined, 1);
+            assert_eq!(rep.functions_patched_in_place, 1);
+            assert_eq!(rep.functions_trampolined, 0);
             assert_eq!(rep.functions_unchanged, 1);
         }
         PatchOutcome::Fallback(why) => panic!("unexpected fallback: {why}"),
     }
     let patched = fs::read(&work_exe).unwrap();
-    assert_eq!(patched[0x400], 0xE9);
+    assert_eq!(&patched[0x400..0x406], &[0xB8, 7, 0, 0, 0, 0xC3]);
 
     let _ = fs::remove_dir_all(&dir);
 }

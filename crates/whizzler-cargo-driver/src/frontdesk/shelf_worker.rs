@@ -1582,13 +1582,21 @@ mod tests {
         std::fs::write(&rlib, &rlib_bytes).unwrap();
         let rlib_key = digest_file(&rlib).unwrap().0;
 
+        // Small (< 4 KiB) output always takes the bare move-in-place path even with default LZ4 packing.
+        let rmeta = out_dir.join("libntfsdemo-1.rmeta");
+        let rmeta_bytes = vec![b'M'; 2048];
+        std::fs::write(&rmeta, &rmeta_bytes).unwrap();
+        let rmeta_key = digest_file(&rmeta).unwrap().0;
+
         // Stage into `ed1/dock/stage-*` via `duplicate_into` exactly like `try_async_shelve`,
         // and capture the staged NTFS file identity before handing it off to `ShelfWorker`.
         let stage_dir = depot.base().join("dock").join("stage-ntfs-inode-0");
         whizzler_depot::mint_owner_dirs(&stage_dir).unwrap();
         let staged_rlib = stage_dir.join("libntfsdemo-1.rlib");
-        let dup = whizzler_depot::duplicate_into(&rlib, &staged_rlib).unwrap();
-        let staged_stamp = whizzler_depot::InodeStamp::at(&staged_rlib).unwrap();
+        let _dup_rlib = whizzler_depot::duplicate_into(&rlib, &staged_rlib).unwrap();
+        let staged_rmeta = stage_dir.join("libntfsdemo-1.rmeta");
+        let dup = whizzler_depot::duplicate_into(&rmeta, &staged_rmeta).unwrap();
+        let staged_stamp = whizzler_depot::InodeStamp::at(&staged_rmeta).unwrap();
 
         let worker = ShelfWorker::start_for_depot(&run_dir, &depot_root).expect("windows shelf worker");
         let sock = worker.sock_path().to_path_buf();
@@ -1606,7 +1614,7 @@ mod tests {
             depinfo_text: "ntfsdemo-1.d: src/lib.rs\n".into(),
             stderr_text: String::new(),
             leak_needles: vec!["/never/present/workspace".into()],
-            outputs: vec![("libntfsdemo-1.rlib".into(), false)],
+            outputs: vec![("libntfsdemo-1.rlib".into(), false), ("libntfsdemo-1.rmeta".into(), false)],
             wzid_targets: vec![("libntfsdemo-1.rlib".into(), rlib.clone())],
             unit_id: Some(whizzler_depot::hash_of_bytes(b"ntfs-unit-id")),
             complete: true,
@@ -1615,18 +1623,20 @@ mod tests {
         assert!(enqueue_shelve(&sock, &payload), "authenticated NTFS shelve must be accepted");
         worker.drain();
 
-        // Stage dir must be removed, deferred `.wzid` written, and bare object intact.
+        // Stage dir must be removed, deferred `.wzid` written, and objects intact (packed or bare).
         assert!(!stage_dir.exists(), "stage_dir must be removed by shelf worker");
         assert!(crate::rustcwrap::wzid::read_wzid(&rlib).is_some(), "deferred .rlib.wzid must be written");
-        let bare_path = depot.bare_path(&rlib_key);
-        assert_eq!(std::fs::read(&bare_path).unwrap(), rlib_bytes);
+        assert_eq!(depot.read_object(&rlib_key, Some(rlib_bytes.len() as u64)).unwrap(), rlib_bytes);
+
+        let bare_path = depot.bare_path(&rmeta_key);
+        assert_eq!(std::fs::read(&bare_path).unwrap(), rmeta_bytes);
 
         if dup == whizzler_depot::Duplication::Copied {
             let bare_stamp = whizzler_depot::InodeStamp::at(&bare_path).unwrap();
             assert_eq!(
                 (bare_stamp.dev, bare_stamp.ino),
                 (staged_stamp.dev, staged_stamp.ino),
-                "Windows NTFS async shelving must move staged inode directly into ed1/bare with zero second file write"
+                "Windows NTFS async shelving must move staged bare inode directly into ed1/bare with zero second file write"
             );
         }
         assert!(depot.scan_units(&primary).next().is_some(), "unit ledger record must be stored");

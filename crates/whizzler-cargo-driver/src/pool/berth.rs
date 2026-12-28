@@ -208,31 +208,66 @@ pub fn take_berth(home: &Path, lane: Lane, order: &[u8]) -> Option<BerthHold> {
     try_lock_any(home, lane, order)
 }
 
-/// Returns whether `files` appears to host a live worker whose badge matches `mark`
-/// (caller already checked `files.rendezvous.exists()`).
-fn berth_has_live_worker_with_sock(files: &BerthFiles, mark: &str) -> bool {
-    let Some((found_mark, pid)) = read_badge(&files.badge) else {
-        return false;
-    };
-    if found_mark != mark {
-        return false;
-    }
+/// True when `pid` refers to a currently running process.
+/// On Windows uses `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+/// `GetExitCodeProcess == STILL_ACTIVE`, treating `ERROR_ACCESS_DENIED`
+/// conservatively as alive (matching `EPERM` on Unix).
+pub(super) fn pid_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        let Some(pid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()) else {
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
             return false;
         };
-        if pid <= 1 {
+        if raw <= 1 {
             return false;
         }
         // SAFETY: `kill(pid, 0)` only checks process liveness without delivering a signal.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if unsafe { libc::kill(raw, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        if pid == 0 {
             return false;
         }
+        // SAFETY: plain kernel32 call querying process liveness for a numeric pid.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is valid and closed immediately after querying.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && exit_code == STILL_ACTIVE
     }
-    #[cfg(not(unix))]
-    let _ = pid;
-    true
+    #[cfg(not(any(unix, windows)))]
+    {
+        pid > 0
+    }
+}
+
+/// Returns whether `files` appears to host a live worker whose badge matches `mark`
+/// (caller already checked `files.rendezvous.exists()`).
+fn berth_has_live_worker_with_sock(files: &BerthFiles, mark: &str) -> bool {
+    let Some((found_mark, Some(pid))) = read_badge(&files.badge) else {
+        return false;
+    };
+    found_mark == mark && pid_is_alive(pid)
 }
 
 /// Returns whether `files` appears to host a live worker whose badge matches `mark`.
@@ -591,16 +626,35 @@ impl CrewIdentity<'_> {
     }
 }
 
-/// `dev ino len mtime ctime` of a file (len and mtime only off Unix).
+/// `dev ino len mtime ctime` of a file (len and mtime only off Unix/Windows).
 pub fn inode_stamp(path: &Path) -> String {
-    let Ok(meta) = std::fs::metadata(path) else { return "missing".to_string() };
     #[cfg(unix)]
     {
+        let Ok(meta) = std::fs::metadata(path) else { return "missing".to_string() };
         use std::os::unix::fs::MetadataExt;
         format!("{} {} {} {}.{} {}.{}", meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let ntfs = whizzler_depot::InodeStamp::at(path).and_then(|s| {
+            if s.len == 0 && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                let real = std::fs::canonicalize(path)?;
+                whizzler_depot::InodeStamp::at(&real)
+            } else {
+                Ok(s)
+            }
+        });
+        if let Ok(s) = ntfs {
+            let fmt_ns = |ns: i128| format!("{}.{}", ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+            return format!("{} {} {} {} {}", s.dev, s.ino, s.len, fmt_ns(s.mtime_ns), fmt_ns(s.ctime_ns));
+        }
+        let Ok(meta) = std::fs::metadata(path) else { return "missing".to_string() };
+        let mtime = meta.modified().map_or(0, |t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        format!("{} {mtime}", meta.len())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let Ok(meta) = std::fs::metadata(path) else { return "missing".to_string() };
         let mtime = meta.modified().map_or(0, |t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         format!("{} {mtime}", meta.len())
     }
@@ -1016,6 +1070,63 @@ mod tests {
         assert_eq!(crate::poolmap::badge_pid(&badge), Some(42));
         std::fs::write(&badge, "crew-badge 1\nshort\n").unwrap();
         assert_eq!(badge_fingerprint(&badge), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn pid_is_alive_distinguishes_running_process_from_exited_child() {
+        assert!(pid_is_alive(std::process::id()), "current process must be alive");
+        assert!(!pid_is_alive(0), "pid 0 must not count as a live worker");
+
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        assert!(!pid_is_alive(dead_pid), "exited child pid {dead_pid} must be reported dead");
+
+        let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let home = crate::chores::burrow::scratch_den_in(&base, "pool-pid-liveness");
+        ready_quarters(&home).unwrap();
+        let mark = "f".repeat(64);
+        let f = berth_files(&home, Lane::One, 0);
+        std::fs::write(&f.rendezvous, b"").unwrap();
+        std::fs::write(&f.badge, badge_text(&mark, std::process::id())).unwrap();
+        assert!(berth_has_live_worker(&f, &mark));
+        std::fs::write(&f.badge, badge_text(&mark, dead_pid)).unwrap();
+        assert!(!berth_has_live_worker(&f, &mark), "stale badge with dead pid must not count as live");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn inode_stamp_populates_dev_ino_ctime_and_catches_same_size_mtime_overwrite() {
+        let dir = crate::chores::burrow::scratch_den("berth-inode-stamp");
+        let file = dir.join("plugin.bin");
+        assert_eq!(inode_stamp(&file), "missing");
+        std::fs::write(&file, b"payload-v1").unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let before = inode_stamp(&file);
+        let parts: Vec<&str> = before.split(' ').collect();
+        assert_eq!(parts.len(), 5, "expected 5-field stamp (dev ino len mtime ctime), got {before:?}");
+        assert_ne!(parts[0].parse::<u64>().unwrap(), 0, "dev must be non-zero: {before:?}");
+        assert_ne!(parts[1].parse::<u64>().unwrap(), 0, "ino must be non-zero: {before:?}");
+        assert_eq!(parts[2].parse::<u64>().unwrap(), 10);
+
+        std::thread::sleep(Duration::from_millis(35));
+        std::fs::write(&file, b"payload-v2").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(orig_mtime).unwrap();
+        let after = inode_stamp(&file);
+        let after_parts: Vec<&str> = after.split(' ').collect();
+        assert_eq!(after_parts.len(), 5);
+        assert_eq!(after_parts[2], parts[2], "same byte length");
+        assert_eq!(after_parts[3], parts[3], "same spoofed mtime");
+        assert_ne!(after_parts[4], parts[4], "ctime must change on in-place overwrite");
+        assert_ne!(after, before);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -153,21 +153,21 @@ fn weigh_small(path: &Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
 /// the root goes.
 fn remove_released_mode(path: &Path, names: &mut HashMap<(u64, u64), u32>, dry_run: bool) -> Option<u64> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    let mut members = Vec::new();
+    let mut members: Vec<(Option<(u64, u64)>, u64)> = Vec::new();
     if meta.file_type().is_dir() {
         walk_tree(path, &mut |entry| {
             if !entry.names_plain_dir() {
-                members.push(entry.meta.clone());
+                members.push((inode_of(&entry.path, &entry.meta), allocated_of(&entry.meta)));
             }
             true
         });
     } else {
-        members.push(meta);
+        members.push((inode_of(path, &meta), allocated_of(&meta)));
     }
     remove_counted_mode(path, dry_run)?;
     let mut released = 0u64;
-    for member in members {
-        let last = match inode_of(&member).and_then(|id| names.get_mut(&id)) {
+    for (inode, alloc) in members {
+        let last = match inode.and_then(|id| names.get_mut(&id)) {
             Some(count) => {
                 *count = count.saturating_sub(1);
                 *count == 0
@@ -175,7 +175,7 @@ fn remove_released_mode(path: &Path, names: &mut HashMap<(u64, u64), u32>, dry_r
             None => true,
         };
         if last {
-            released += allocated_of(&member);
+            released += alloc;
         }
     }
     Some(released)

@@ -33,9 +33,11 @@ pub mod jit_patch_bundle;
 pub mod patch_error;
 pub mod symbols;
 pub mod x86_64_elf;
+pub(crate) mod x86_64_elf_ext;
 pub mod x86_64_leaf_functions;
 pub mod x86_64_macho;
 pub mod x86_64_pe;
+pub(crate) mod x86_64_pe_ext;
 
 pub use arm64_macho::{PatchOutcome, PatchReport, prepared_base_matches_source};
 pub use patch_error::PatchError;

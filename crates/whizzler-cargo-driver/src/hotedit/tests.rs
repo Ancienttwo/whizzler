@@ -1779,14 +1779,15 @@ fn hotedit_allows_edit_in_file_with_untouched_macro_rules_and_rejects_macro_edit
     assert_eq!(holdback(tree.verdict(&ctx, &tree.plan())), miss("src/lib.rs changed and defines macros"));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn meta_changed_at_or_after_catches_mid_build_same_size_mtime_edit_via_ctime() {
     let tree = Tree::new("ctime-guard");
     let orig_mtime = std::fs::metadata(&tree.lib_rs).unwrap().modified().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    let tick = if cfg!(windows) { std::time::Duration::from_millis(25) } else { std::time::Duration::from_millis(10) };
+    std::thread::sleep(tick);
     let build_started = SystemTime::now();
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    std::thread::sleep(tick);
 
     // Overwrite with same size and roll back mtime to before `build_started`: ctime is still >= build_started!
     std::fs::write(&tree.lib_rs, b"pub fn v() -> u32 { 2 }\n").unwrap();
@@ -1800,7 +1801,7 @@ fn meta_changed_at_or_after_catches_mid_build_same_size_mtime_edit_via_ctime() {
     let meta = std::fs::metadata(&tree.lib_rs).unwrap();
     assert!(meta.modified().unwrap() < build_started, "mtime was spoofed back to before build_started");
     assert!(
-        meta_changed_at_or_after(&meta, build_started),
+        meta_changed_at_or_after(&tree.lib_rs, &meta, build_started),
         "ctime >= build_started must catch mid-build same-size-mtime edits"
     );
 }

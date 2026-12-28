@@ -334,7 +334,7 @@ fn core_file_state(plugin: &Path, home: &Path) -> (Option<PathBuf>, String, Opti
         return (None, "-".to_string(), None);
     };
     let canonical = std::fs::canonicalize(&core_path).unwrap_or(core_path);
-    let mark = std::fs::metadata(&canonical).ok().map(|m| FileMark::of(&m));
+    let mark = std::fs::metadata(&canonical).ok().map(|m| FileMark::of_path(&canonical, &m));
     let esc = memo_escape(&canonical);
     (Some(canonical), esc, mark)
 }
@@ -342,7 +342,7 @@ fn core_file_state(plugin: &Path, home: &Path) -> (Option<PathBuf>, String, Opti
 fn load_or_compute_memo(plugin: &Path, home: &Path, remember: Remember, reference: SystemTime) -> Option<MemoState> {
     let canonical = std::fs::canonicalize(plugin).ok()?;
     let slot = memo_slot(home, &canonical);
-    let mark = FileMark::of(&std::fs::metadata(&canonical).ok()?);
+    let mark = FileMark::of_path(&canonical, &std::fs::metadata(&canonical).ok()?);
     let (core_path, core_esc, core_mark) = core_file_state(&canonical, home);
     if let Some((known, sysroot)) = std::fs::read_to_string(&slot)
         .ok()
@@ -371,7 +371,7 @@ fn load_or_compute_memo(plugin: &Path, home: &Path, remember: Remember, referenc
 
 fn sysroot_dir_mark(path: &Path) -> Option<(FileMark, std::fs::Metadata)> {
     let meta = std::fs::metadata(path).ok()?;
-    meta.is_dir().then(|| (FileMark::of(&meta), meta))
+    meta.is_dir().then(|| (FileMark::of_path(path, &meta), meta))
 }
 
 fn sysroot_tags_for(sysroot: &Path, memo: &MemoState, remember: Remember, reference: SystemTime) -> Vec<String> {
@@ -412,7 +412,7 @@ fn sysroot_tags_for(sysroot: &Path, memo: &MemoState, remember: Remember, refere
 fn hash_core_blake3_settled(core: &Path, reference: SystemTime) -> Option<(String, FileMark, bool)> {
     for _ in 0..TORN_READ_TRIES {
         let before_meta = std::fs::metadata(core).ok()?;
-        let before = FileMark::of(&before_meta);
+        let before = FileMark::of_path(core, &before_meta);
         let mut file = std::fs::File::open(core).ok()?;
         let mut hasher = wz_runtime::hash::Blake3Hasher::new();
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
@@ -425,7 +425,7 @@ fn hash_core_blake3_settled(core: &Path, reference: SystemTime) -> Option<(Strin
         }
         let hex = hasher.finalize_hex();
         let after_meta = std::fs::metadata(core).ok()?;
-        if FileMark::of(&after_meta) == before {
+        if FileMark::of_path(core, &after_meta) == before {
             let settled = whizzler_depot::has_quiesced(&after_meta, reference);
             return Some((hex, before, settled));
         }
@@ -443,10 +443,10 @@ fn fresh_recall(
 ) -> Option<(Recall, FileMark, Option<FileMark>, bool)> {
     for _ in 0..TORN_READ_TRIES {
         let before_meta = std::fs::metadata(canonical).ok()?;
-        let before = FileMark::of(&before_meta);
+        let before = FileMark::of_path(canonical, &before_meta);
         let (digest, blake3, driver) = file_digest_and_driver(canonical)?;
         let after_meta = std::fs::metadata(canonical).ok()?;
-        if FileMark::of(&after_meta) == before {
+        if FileMark::of_path(canonical, &after_meta) == before {
             let mut settled = whizzler_depot::has_quiesced(&after_meta, reference);
             let (core_blake3, core_mark) = match core_path {
                 Some(core) => {
@@ -943,7 +943,7 @@ mod tests {
         // Even a custom-named plugin file produces the canonical v2 engine ID prefix.
         assert_eq!(super::super::engine_id_of(&plugin, &home), Some(format!("whizzler-v2:{}", first.digest)));
 
-        let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
+        let mark = FileMark::of_path(&canonical, &std::fs::metadata(&canonical).unwrap());
         let planted = Recall {
             digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "b".repeat(64)),
             blake3: "d".repeat(64),
@@ -1128,7 +1128,7 @@ mod tests {
 
         // Planted memo v3 returns memoized blake3 without re-hashing the file.
         let canonical = std::fs::canonicalize(&plugin).unwrap();
-        let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
+        let mark = FileMark::of_path(&canonical, &std::fs::metadata(&canonical).unwrap());
         let slot = memo_slot(&home, &canonical);
         let sentinel = "f".repeat(64);
         let planted = Recall {
@@ -1157,7 +1157,7 @@ mod tests {
         std::fs::create_dir_all(sysroot.join("bin")).unwrap();
         std::fs::write(&plugin, b"plugin payload for blake3 handoff").unwrap();
         let canonical = std::fs::canonicalize(&plugin).unwrap();
-        let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
+        let mark = FileMark::of_path(&canonical, &std::fs::metadata(&canonical).unwrap());
         let slot = memo_slot(&home, &canonical);
         let sentinel = "e".repeat(64);
         let planted = Recall {
@@ -1181,5 +1181,21 @@ mod tests {
             other => panic!("expected Ready with memoized blake3, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_engine_accepts_linux_musl_and_windows_arm64_hosts() {
+        let facts = FakeFacts::agreeable();
+        for host in [
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let verdict = rule_engine(&facts, &stance(host), &pick_with("/tc", Some("abc")), Some(Path::new(PLUGIN)), &[]);
+            assert!(
+                matches!(verdict, EngineVerdict::Ready { .. }),
+                "expected Ready for host {host}, got {verdict:?}"
+            );
+        }
     }
 }

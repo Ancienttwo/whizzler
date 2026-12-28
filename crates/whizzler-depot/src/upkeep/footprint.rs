@@ -25,7 +25,7 @@ pub fn measure_footprint(dir: &Path) -> std::io::Result<Footprint> {
         figures.files += 1;
         figures.apparent += meta.len();
         let allocated = allocated_of(meta);
-        if inode_of(meta).is_some_and(|id| !seen.insert(id)) {
+        if inode_of(path, meta).is_some_and(|id| !seen.insert(id)) {
             figures.shared += allocated;
             return;
         }
@@ -131,9 +131,10 @@ mod tests {
         assert_eq!(one.files, 2);
         assert_eq!(one.apparent, 10_005);
         assert!(one.on_disk > 0);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             std::fs::hard_link(dir.join("a"), dir.join("sub").join("a2")).unwrap();
+            #[cfg(unix)]
             std::os::unix::fs::symlink("/", dir.join("escape")).unwrap();
             let two = measure_footprint(&dir).unwrap();
             assert_eq!(two.files, 3);

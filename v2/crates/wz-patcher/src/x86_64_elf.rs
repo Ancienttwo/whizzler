@@ -44,19 +44,25 @@ use object::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::PatchError;
-use crate::arm64_macho::{PatchOutcome, PatchReport, file_source_stamp, fnv1a_64};
+use crate::arm64_macho::{PatchOutcome, PatchReport, file_source_stamp};
 pub use crate::eh_frame::EhFrameDeltaInfo;
 use crate::eh_frame::{
     DW_EH_PE_ABSPTR, DW_EH_PE_PCREL, EH_FRAME_TRAILER_LEN, ParsedEhFrame, parse_eh_frame,
     patch_fde_cie_ptr, patch_fde_pc_begin,
+};
+use crate::x86_64_elf_ext::{
+    ElfTlsInfo, PieRelaPatchPlan, apply_elf_tls_reloc, build_elf_symbol_index,
+    build_pie_rela_patch, commit_pie_rela_dynamic_entries, dt_rela_lives_in_wz_data,
+    existing_dt_rela_size, is_elf_tls_reloc, parse_elf_got_and_plt, parse_elf_tls_info,
+    parse_elf64_with_symidx,
 };
 
 const ELF_PAGE_SIZE: u64 = 0x1000;
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
 const ELF64_SHDR_SIZE: usize = 64;
-const ELF64_SYM_SIZE: usize = 24;
-const ELF64_RELA_SIZE: usize = 24;
+pub(crate) const ELF64_SYM_SIZE: usize = 24;
+pub(crate) const ELF64_RELA_SIZE: usize = 24;
 
 /// Default RX slack capacity reserved in `.wz.patch` (1 MiB).
 pub const ELF_PATCH_TEXT_SIZE: usize = 1024 * 1024;
@@ -79,7 +85,7 @@ pub(crate) const ELF_SYM_FLAG_ALIASED_TEXT: u16 = 1 << 1;
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn read_le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
+pub(crate) fn read_le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
     let b: [u8; 2] = buf
         .get(off..off + 2)
         .ok_or_else(|| format!("ELF64 out-of-bounds u16 read at {off:#x}"))?
@@ -89,7 +95,7 @@ fn read_le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
 }
 
 #[inline]
-fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
+pub(crate) fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
     let b: [u8; 4] = buf
         .get(off..off + 4)
         .ok_or_else(|| format!("ELF64 out-of-bounds u32 read at {off:#x}"))?
@@ -99,7 +105,7 @@ fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
 }
 
 #[inline]
-fn read_le_u64(buf: &[u8], off: usize) -> Result<u64, String> {
+pub(crate) fn read_le_u64(buf: &[u8], off: usize) -> Result<u64, String> {
     let b: [u8; 8] = buf
         .get(off..off + 8)
         .ok_or_else(|| format!("ELF64 out-of-bounds u64 read at {off:#x}"))?
@@ -119,12 +125,12 @@ fn write_le_u32(buf: &mut [u8], off: usize, val: u32) {
 }
 
 #[inline]
-fn write_le_u64(buf: &mut [u8], off: usize, val: u64) {
+pub(crate) fn write_le_u64(buf: &mut [u8], off: usize, val: u64) {
     buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }
 
 #[inline]
-fn align_up_u64(v: u64, align: u64) -> u64 {
+pub(crate) fn align_up_u64(v: u64, align: u64) -> u64 {
     if align <= 1 {
         return v;
     }
@@ -143,7 +149,7 @@ fn align_up_usize(v: usize, align: usize) -> usize {
     (v + mask) & !mask
 }
 
-fn cstr_at(buf: &[u8], off: usize) -> &str {
+pub(crate) fn cstr_at(buf: &[u8], off: usize) -> &str {
     let Some(slice) = buf.get(off..) else {
         return "";
     };
@@ -311,6 +317,17 @@ impl Elf64Info {
     /// when `require_x86_64` is `false`, so [`crate::BaseBinarySymbols`] can inspect
     /// both Linux architectures).
     pub(crate) fn parse(buf: &[u8], require_x86_64: bool) -> Result<Self, String> {
+        Self::parse_inner(buf, require_x86_64, true)
+    }
+
+    pub(crate) fn parse_headers_and_plt_got(
+        buf: &[u8],
+        require_x86_64: bool,
+    ) -> Result<Self, String> {
+        Self::parse_inner(buf, require_x86_64, false)
+    }
+
+    fn parse_inner(buf: &[u8], require_x86_64: bool, scan_symtab: bool) -> Result<Self, String> {
         if buf.len() < ELF64_EHDR_SIZE {
             return Err("ELF64 binary shorter than 64-byte header".into());
         }
@@ -427,67 +444,70 @@ impl Elf64Info {
         let text_end = text.sh_addr.saturating_add(text.sh_size);
         let text_fileoff = text.sh_offset as usize;
 
-        // Parse `.symtab` (primary) and defined symbols in `.dynsym` (fallback / dynamic defs).
+        // Parse `.symtab` (primary) and defined symbols in `.dynsym` (fallback / dynamic defs),
+        // unless skipped in favor of an O(K log N) `WZELFSY1` sidecar / `.wz.symidx` lookup.
         let mut sym_addrs: FxHashMap<String, (u64, u64)> = FxHashMap::default();
         let mut text_defs: Vec<(String, u64, u64)> = Vec::new();
         let mut seen_text_pairs: FxHashSet<(String, u64)> = FxHashSet::default();
 
-        for sym_sh_type in [elf::SHT_SYMTAB, elf::SHT_DYNSYM] {
-            for sh in &shdrs {
-                if sh.sh_type != sym_sh_type {
-                    continue;
-                }
-                let str_idx = sh.sh_link as usize;
-                if str_idx >= shdrs.len() {
-                    continue;
-                }
-                let str_sh = &shdrs[str_idx];
-                let str_off = str_sh.sh_offset as usize;
-                let str_sz = str_sh.sh_size as usize;
-                if str_off.saturating_add(str_sz) > buf.len() {
-                    continue;
-                }
-                let str_slice = &buf[str_off..str_off + str_sz];
-                let sym_off = sh.sh_offset as usize;
-                let sym_sz = sh.sh_size as usize;
-                let entsize = if sh.sh_entsize == 0 {
-                    ELF64_SYM_SIZE
-                } else {
-                    sh.sh_entsize as usize
-                };
-                if entsize < ELF64_SYM_SIZE || sym_off.saturating_add(sym_sz) > buf.len() {
-                    continue;
-                }
-                let count = sym_sz / entsize;
-                for i in 0..count {
-                    let o = sym_off + i * entsize;
-                    let st_name = read_le_u32(buf, o)? as usize;
-                    let st_info = buf[o + 4];
-                    let st_shndx = read_le_u16(buf, o + 6)?;
-                    let st_value = read_le_u64(buf, o + 8)?;
-                    let st_size = read_le_u64(buf, o + 16)?;
-                    let st_type = st_info & 0x0F;
-                    if st_shndx == elf::SHN_UNDEF
-                        || st_type == elf::STT_FILE
-                        || st_type == elf::STT_SECTION
-                    {
+        if scan_symtab {
+            for sym_sh_type in [elf::SHT_SYMTAB, elf::SHT_DYNSYM] {
+                for sh in &shdrs {
+                    if sh.sh_type != sym_sh_type {
                         continue;
                     }
-                    if st_name >= str_slice.len() {
+                    let str_idx = sh.sh_link as usize;
+                    if str_idx >= shdrs.len() {
                         continue;
                     }
-                    let name = cstr_at(str_slice, st_name);
-                    if name.is_empty() {
+                    let str_sh = &shdrs[str_idx];
+                    let str_off = str_sh.sh_offset as usize;
+                    let str_sz = str_sh.sh_size as usize;
+                    if str_off.saturating_add(str_sz) > buf.len() {
                         continue;
                     }
-                    sym_addrs
-                        .entry(name.to_string())
-                        .or_insert((st_value, st_size));
-                    let in_text = (st_shndx as usize == text_shndx)
-                        && st_value >= text_vaddr
-                        && st_value < text_end;
-                    if in_text && seen_text_pairs.insert((name.to_string(), st_value)) {
-                        text_defs.push((name.to_string(), st_value, st_size));
+                    let str_slice = &buf[str_off..str_off + str_sz];
+                    let sym_off = sh.sh_offset as usize;
+                    let sym_sz = sh.sh_size as usize;
+                    let entsize = if sh.sh_entsize == 0 {
+                        ELF64_SYM_SIZE
+                    } else {
+                        sh.sh_entsize as usize
+                    };
+                    if entsize < ELF64_SYM_SIZE || sym_off.saturating_add(sym_sz) > buf.len() {
+                        continue;
+                    }
+                    let count = sym_sz / entsize;
+                    for i in 0..count {
+                        let o = sym_off + i * entsize;
+                        let st_name = read_le_u32(buf, o)? as usize;
+                        let st_info = buf[o + 4];
+                        let st_shndx = read_le_u16(buf, o + 6)?;
+                        let st_value = read_le_u64(buf, o + 8)?;
+                        let st_size = read_le_u64(buf, o + 16)?;
+                        let st_type = st_info & 0x0F;
+                        if st_shndx == elf::SHN_UNDEF
+                            || st_type == elf::STT_FILE
+                            || st_type == elf::STT_SECTION
+                        {
+                            continue;
+                        }
+                        if st_name >= str_slice.len() {
+                            continue;
+                        }
+                        let name = cstr_at(str_slice, st_name);
+                        if name.is_empty() {
+                            continue;
+                        }
+                        sym_addrs
+                            .entry(name.to_string())
+                            .or_insert((st_value, st_size));
+                        let in_text = (st_shndx as usize == text_shndx)
+                            && st_value >= text_vaddr
+                            && st_value < text_end;
+                        if in_text && seen_text_pairs.insert((name.to_string(), st_value)) {
+                            text_defs.push((name.to_string(), st_value, st_size));
+                        }
                     }
                 }
             }
@@ -525,133 +545,7 @@ impl Elf64Info {
             );
         }
 
-        // Parse GOT slots (`.rela.dyn` / `.rela.plt`) and verified PLT stubs (`.plt` / `.plt.sec`).
-        let mut got_addrs: FxHashMap<String, u64> = FxHashMap::default();
-        let mut plt_addrs: FxHashMap<String, u64> = FxHashMap::default();
-        let mut jump_slots: Vec<(String, u64)> = Vec::new();
-
-        for sh in &shdrs {
-            if sh.sh_type != elf::SHT_RELA {
-                continue;
-            }
-            let sym_shndx = sh.sh_link as usize;
-            if sym_shndx >= shdrs.len() {
-                continue;
-            }
-            let sym_sh = &shdrs[sym_shndx];
-            if sym_sh.sh_type != elf::SHT_DYNSYM && sym_sh.sh_type != elf::SHT_SYMTAB {
-                continue;
-            }
-            let str_shndx = sym_sh.sh_link as usize;
-            if str_shndx >= shdrs.len() {
-                continue;
-            }
-            let str_sh = &shdrs[str_shndx];
-            let str_off = str_sh.sh_offset as usize;
-            let str_sz = str_sh.sh_size as usize;
-            let sym_off = sym_sh.sh_offset as usize;
-            let sym_sz = sym_sh.sh_size as usize;
-            let sym_entsize = if sym_sh.sh_entsize == 0 {
-                ELF64_SYM_SIZE
-            } else {
-                sym_sh.sh_entsize as usize
-            };
-            let rela_off = sh.sh_offset as usize;
-            let rela_sz = sh.sh_size as usize;
-            let rela_entsize = if sh.sh_entsize == 0 {
-                ELF64_RELA_SIZE
-            } else {
-                sh.sh_entsize as usize
-            };
-            if str_off.saturating_add(str_sz) > buf.len()
-                || sym_off.saturating_add(sym_sz) > buf.len()
-                || rela_off.saturating_add(rela_sz) > buf.len()
-                || sym_entsize < ELF64_SYM_SIZE
-                || rela_entsize < ELF64_RELA_SIZE
-            {
-                continue;
-            }
-            let str_slice = &buf[str_off..str_off + str_sz];
-            let sym_count = sym_sz / sym_entsize;
-            let rela_count = rela_sz / rela_entsize;
-            for i in 0..rela_count {
-                let ro = rela_off + i * rela_entsize;
-                let r_offset = read_le_u64(buf, ro)?;
-                let r_info = read_le_u64(buf, ro + 8)?;
-                let r_type = (r_info & 0xFFFF_FFFF) as u32;
-                let r_sym = (r_info >> 32) as usize;
-                if r_sym == 0 || r_sym >= sym_count {
-                    continue;
-                }
-                let so = sym_off + r_sym * sym_entsize;
-                let st_name = read_le_u32(buf, so)? as usize;
-                if st_name >= str_slice.len() {
-                    continue;
-                }
-                let name = cstr_at(str_slice, st_name);
-                if name.is_empty() {
-                    continue;
-                }
-                if e_machine == elf::EM_X86_64 {
-                    if r_type == elf::R_X86_64_GLOB_DAT || r_type == elf::R_X86_64_JUMP_SLOT {
-                        got_addrs.entry(name.to_string()).or_insert(r_offset);
-                    }
-                    if r_type == elf::R_X86_64_JUMP_SLOT {
-                        jump_slots.push((name.to_string(), r_offset));
-                    }
-                } else if e_machine == elf::EM_AARCH64
-                    && (r_type == elf::R_AARCH64_GLOB_DAT || r_type == elf::R_AARCH64_JUMP_SLOT)
-                {
-                    got_addrs.entry(name.to_string()).or_insert(r_offset);
-                }
-            }
-        }
-
-        // Verify x86-64 PLT stubs by decoding `jmp [rip + disp32]` (with optional `endbr64`)
-        // against the exact `R_X86_64_JUMP_SLOT` GOT address.
-        if e_machine == elf::EM_X86_64 && !jump_slots.is_empty() {
-            let got_to_name: FxHashMap<u64, &str> = jump_slots
-                .iter()
-                .map(|(name, got)| (*got, name.as_str()))
-                .collect();
-            for plt_name in [".plt.sec", ".plt"] {
-                if let Some(plt_sh) = shdrs.iter().find(|s| s.name == plt_name) {
-                    let off = plt_sh.sh_offset as usize;
-                    let sz = plt_sh.sh_size as usize;
-                    if off.saturating_add(sz) > buf.len() {
-                        continue;
-                    }
-                    let slice = &buf[off..off + sz];
-                    let mut cur = 0usize;
-                    while cur + 6 <= slice.len() {
-                        let stub_vaddr = plt_sh.sh_addr + cur as u64;
-                        let jmp_pos = if cur + 10 <= slice.len()
-                            && slice[cur..cur + 4] == [0xF3, 0x0F, 0x1E, 0xFA]
-                            && slice[cur + 4] == 0xFF
-                            && slice[cur + 5] == 0x25
-                        {
-                            Some(cur + 4)
-                        } else if slice[cur] == 0xFF && slice[cur + 1] == 0x25 {
-                            Some(cur)
-                        } else {
-                            None
-                        };
-                        if let Some(jp) = jmp_pos {
-                            let disp = i32::from_le_bytes(
-                                slice[jp + 2..jp + 6].try_into().unwrap(),
-                            ) as i64;
-                            let next_rip = plt_sh.sh_addr + (jp + 6) as u64;
-                            if let Ok(target_got) = u64::try_from((next_rip as i128) + (disp as i128))
-                                && let Some(&sym_name) = got_to_name.get(&target_got)
-                            {
-                                plt_addrs.entry(sym_name.to_string()).or_insert(stub_vaddr);
-                            }
-                        }
-                        cur += 16;
-                    }
-                }
-            }
-        }
+        let (got_addrs, plt_addrs) = parse_elf_got_and_plt(buf, e_machine, &shdrs)?;
 
         Ok(Self {
             e_type,
@@ -682,84 +576,6 @@ impl Elf64Info {
     pub(crate) fn wz_data_section(&self) -> Option<&ElfShdr> {
         self.wz_data_shndx.map(|idx| &self.shdrs[idx])
     }
-}
-
-// ---------------------------------------------------------------------------
-// `WZELFSY1` Compact Sorted-Hash Symbol Index Builder
-// ---------------------------------------------------------------------------
-
-fn build_elf_symbol_index(info: &Elf64Info) -> Result<Vec<u8>, String> {
-    struct RawEntry {
-        hash: u64,
-        str_off: u32,
-        str_len: u16,
-        flags: u16,
-        vaddr: u64,
-        st_size: u32,
-        slot_size: u32,
-    }
-
-    let mut strtab: Vec<u8> = Vec::with_capacity(info.sym_addrs.len() * 32);
-    let mut entries: Vec<RawEntry> = Vec::with_capacity(info.sym_addrs.len());
-
-    // Deterministic order before hash sort.
-    let mut sorted_names: Vec<&String> = info.sym_addrs.keys().collect();
-    sorted_names.sort_unstable();
-
-    for name in sorted_names {
-        let &(vaddr, st_size) = &info.sym_addrs[name];
-        let nb = name.as_bytes();
-        let Ok(str_len) = u16::try_from(nb.len()) else {
-            continue;
-        };
-        let Ok(str_off) = u32::try_from(strtab.len()) else {
-            break;
-        };
-        strtab.extend_from_slice(nb);
-        let mut flags = 0u16;
-        let slot_size = if let Some(slot) = info.text_slots.get(name) {
-            flags |= ELF_SYM_FLAG_IN_TEXT;
-            if slot.aliased {
-                flags |= ELF_SYM_FLAG_ALIASED_TEXT;
-            }
-            slot.slot_size.min(u32::MAX as usize) as u32
-        } else {
-            0
-        };
-        entries.push(RawEntry {
-            hash: fnv1a_64(nb),
-            str_off,
-            str_len,
-            flags,
-            vaddr,
-            st_size: st_size.min(u32::MAX as u64) as u32,
-            slot_size,
-        });
-    }
-
-    entries.sort_unstable_by_key(|e| e.hash);
-    let count =
-        u32::try_from(entries.len()).map_err(|_| "ELF symbol index exceeds u32 count".to_string())?;
-    let strtab_off = (ELF_SYMIDX_HEADER_LEN + entries.len() * ELF_SYMIDX_ENTRY_LEN) as u64;
-    let text_vaddr = info.text_section().sh_addr;
-
-    let mut out = Vec::with_capacity(strtab_off as usize + strtab.len());
-    out.extend_from_slice(ELF_SYMIDX_MAGIC);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&text_vaddr.to_le_bytes());
-    out.extend_from_slice(&strtab_off.to_le_bytes());
-    for e in &entries {
-        out.extend_from_slice(&e.hash.to_le_bytes());
-        out.extend_from_slice(&e.str_off.to_le_bytes());
-        out.extend_from_slice(&e.str_len.to_le_bytes());
-        out.extend_from_slice(&e.flags.to_le_bytes());
-        out.extend_from_slice(&e.vaddr.to_le_bytes());
-        out.extend_from_slice(&e.st_size.to_le_bytes());
-        out.extend_from_slice(&e.slot_size.to_le_bytes());
-    }
-    out.extend_from_slice(&strtab);
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -860,7 +676,16 @@ pub fn prepare_patchable_elf_base_with_sizes(
     };
 
     let patch_code_size = align_up_u64(patch_text_size as u64, ELF_PAGE_SIZE).max(ELF_PAGE_SIZE);
-    let data_seg_size = align_up_u64(patch_data_size as u64, ELF_PAGE_SIZE).max(ELF_PAGE_SIZE);
+    let extra_rela_sz = if info.e_type == elf::ET_DYN {
+        existing_dt_rela_size(&buf, &info.phdrs)
+    } else {
+        0
+    };
+    let data_seg_size = align_up_u64(
+        (patch_data_size as u64).saturating_add(extra_rela_sz),
+        ELF_PAGE_SIZE,
+    )
+    .max(ELF_PAGE_SIZE);
 
     let append_base = align_up_u64(buf.len() as u64, ELF_PAGE_SIZE);
     let patch_seg_fileoff = append_base;
@@ -1122,6 +947,8 @@ fn is_rodata_elf_section(name: &str, kind: SectionKind) -> bool {
 fn is_relro_elf_section(name: &str, kind: SectionKind) -> bool {
     name == ".data.rel.ro"
         || name.starts_with(".data.rel.ro.")
+        || name == ".gcc_except_table"
+        || name.starts_with(".gcc_except_table.")
         || kind == SectionKind::ReadOnlyDataWithRel
 }
 
@@ -1584,6 +1411,7 @@ fn resolve_elf_symbol(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_x86_64_elf_relocs(
     bytes: &mut [u8],
     base_vaddr: u64,
@@ -1591,10 +1419,31 @@ fn apply_x86_64_elf_relocs(
     exe: &Elf64Info,
     local_sec_addrs: &FxHashMap<SectionIndex, u64>,
     placed_func_addrs: &FxHashMap<String, u64>,
+    tls: Option<&ElfTlsInfo>,
+    mut pie_relatives: Option<&mut Vec<(u64, u64)>>,
 ) -> Result<(), String> {
     let is_pie = exe.e_type == elf::ET_DYN;
     for r in relocs {
         if r.r_type == elf::R_X86_64_NONE {
+            continue;
+        }
+        if is_elf_tls_reloc(r.r_type) {
+            let sym_name = match &r.target {
+                ElfObjRelocTarget::Symbol(name) => name.as_str(),
+                ElfObjRelocTarget::LocalSection { .. } => {
+                    return Err("TLS relocation targeting local section is unsupported".into());
+                }
+            };
+            let tls_info = tls.ok_or_else(|| "base ELF TLS metadata unavailable".to_string())?;
+            apply_elf_tls_reloc(
+                bytes,
+                base_vaddr,
+                r.offset,
+                r.r_type,
+                sym_name,
+                r.addend,
+                tls_info,
+            )?;
             continue;
         }
         let (target_addr, relax_got_to_lea) =
@@ -1641,12 +1490,6 @@ fn apply_x86_64_elf_relocs(
                 bytes[r.offset..r.offset + 4].copy_from_slice(&disp32.to_le_bytes());
             }
             elf::R_X86_64_64 => {
-                if is_pie {
-                    return Err(
-                        "R_X86_64_64 absolute relocation unsupported in PIE without dynamic reloc update"
-                            .into(),
-                    );
-                }
                 if r.offset.checked_add(8).is_none_or(|end| end > bytes.len()) {
                     return Err("R_X86_64_64 relocation out of bounds".into());
                 }
@@ -1654,6 +1497,18 @@ fn apply_x86_64_elf_relocs(
                 let Ok(val64) = u64::try_from(val) else {
                     return Err(format!("R_X86_64_64 address overflow: {val}"));
                 };
+                if is_pie {
+                    let Some(rel_out) = pie_relatives.as_deref_mut() else {
+                        return Err(
+                            "R_X86_64_64 absolute relocation unsupported in PIE without dynamic reloc update"
+                                .into(),
+                        );
+                    };
+                    let p = base_vaddr.checked_add(r.offset as u64).ok_or_else(|| {
+                        "R_X86_64_64 relocation virtual address overflow".to_string()
+                    })?;
+                    rel_out.push((p, val64));
+                }
                 bytes[r.offset..r.offset + 8].copy_from_slice(&val64.to_le_bytes());
             }
             elf::R_X86_64_32 => {
@@ -1777,6 +1632,7 @@ pub fn read_elf_eh_frame_delta(binary: &[u8]) -> Result<Option<EhFrameDeltaInfo>
     EhFrameDeltaInfo::decode_trailer(binary, wz_patch.sh_addr, wz_patch.sh_offset, wz_patch.sh_size)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_extra_elf_eh_reloc(
     record: &mut [u8],
     rel_off: usize,
@@ -1785,6 +1641,7 @@ fn apply_extra_elf_eh_reloc(
     exe: &Elf64Info,
     local_sec_addrs: &FxHashMap<SectionIndex, u64>,
     patched_func_vaddrs: &FxHashMap<String, u64>,
+    pie_relatives: Option<&mut Vec<(u64, u64)>>,
 ) -> Result<(), String> {
     let is_pie = exe.e_type == elf::ET_DYN;
     let target_vaddr = match &reloc.target {
@@ -1847,15 +1704,18 @@ fn apply_extra_elf_eh_reloc(
             Ok(())
         }
         elf::R_X86_64_64 => {
-            if is_pie {
-                return Err(".eh_frame R_X86_64_64 relocation unsupported in PIE".into());
-            }
             if rel_off.checked_add(8).is_none_or(|end| end > record.len()) {
                 return Err(".eh_frame R_X86_64_64 relocation out of record bounds".into());
             }
             let val = (target_vaddr as i128) + (reloc.addend as i128);
             let val64 = u64::try_from(val)
                 .map_err(|_| format!(".eh_frame R_X86_64_64 overflow: {val}"))?;
+            if is_pie {
+                let Some(rel_out) = pie_relatives else {
+                    return Err(".eh_frame R_X86_64_64 relocation unsupported in PIE".into());
+                };
+                rel_out.push((p, val64));
+            }
             record[rel_off..rel_off + 8].copy_from_slice(&val64.to_le_bytes());
             Ok(())
         }
@@ -1873,6 +1733,7 @@ fn build_relocated_elf_eh_frame(
     local_sec_addrs: &[FxHashMap<SectionIndex, u64>],
     patched_func_vaddrs: &FxHashMap<String, u64>,
     is_pie: bool,
+    mut pie_relatives: Option<&mut Vec<(u64, u64)>>,
 ) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
     let mut eh_out: Vec<u8> = Vec::new();
     let mut cie_count = 0u32;
@@ -1920,6 +1781,7 @@ fn build_relocated_elf_eh_frame(
                             exe,
                             &local_sec_addrs[obj_idx],
                             patched_func_vaddrs,
+                            pie_relatives.as_deref_mut(),
                         )?;
                     }
                 }
@@ -1978,6 +1840,7 @@ fn build_relocated_elf_eh_frame(
                         exe,
                         &local_sec_addrs[obj_idx],
                         patched_func_vaddrs,
+                        pie_relatives.as_deref_mut(),
                     )?;
                 }
             }
@@ -2062,9 +1925,61 @@ pub fn patch_elf_x86_64_with_options(
 
     let mut binary = fs::read(binary_path)
         .map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
-    let exe = match Elf64Info::parse(&binary, true) {
-        Ok(info) => info,
-        Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+
+    // Collect every symbol name needed by delta objects & roots so `WZELFSY1` sidecar /
+    // `.wz.symidx` lookup resolves them in O(K log N) without scanning `.symtab`.
+    let mut needed_names: FxHashSet<String> = FxHashSet::default();
+    let mut has_any_tls_reloc = false;
+    for &root in required_roots {
+        if !root.is_empty() {
+            needed_names.insert(root.to_string());
+        }
+    }
+    for obj in &parsed_objs {
+        for f in &obj.funcs {
+            needed_names.insert(f.name.clone());
+            for r in &f.relocs {
+                if is_elf_tls_reloc(r.r_type) {
+                    has_any_tls_reloc = true;
+                }
+                if let ElfObjRelocTarget::Symbol(name) = &r.target {
+                    needed_names.insert(name.clone());
+                }
+            }
+        }
+        for s in obj.rodata_sects.iter().chain(obj.relro_sects.iter()) {
+            for r in &s.relocs {
+                if is_elf_tls_reloc(r.r_type) {
+                    has_any_tls_reloc = true;
+                }
+                if let ElfObjRelocTarget::Symbol(name) = &r.target {
+                    needed_names.insert(name.clone());
+                }
+            }
+        }
+        if let Some(ref eh) = obj.eh_frame {
+            for r in &eh.relocs {
+                match &r.target {
+                    ElfEhRelocTarget::FuncName(n) | ElfEhRelocTarget::Symbol(n) => {
+                        needed_names.insert(n.clone());
+                    }
+                    ElfEhRelocTarget::LocalSection { .. } => {}
+                }
+            }
+        }
+    }
+    let (exe, _symidx) =
+        match parse_elf64_with_symidx(&binary, true, Some(binary_path), None, Some(&needed_names)) {
+            Ok(parsed) => parsed,
+            Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+        };
+    let tls_info: Option<ElfTlsInfo> = if has_any_tls_reloc {
+        match parse_elf_tls_info(&binary, &exe) {
+            Ok(t) => Some(t),
+            Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+        }
+    } else {
+        None
     };
 
     // Index all functions defined by delta objects.
@@ -2144,7 +2059,11 @@ pub fn patch_elf_x86_64_with_options(
                 )));
             }
 
+            let is_pie = exe.e_type == elf::ET_DYN;
+            let has_pie_abs64 =
+                is_pie && func.relocs.iter().any(|r| r.r_type == elf::R_X86_64_64);
             if !options.wide_mode
+                && !has_pie_abs64
                 && !func.uses_local_data
                 && !elf_func_refs_new_func(func, &new_func_names)
                 && func.code.len() <= slot.slot_size
@@ -2157,6 +2076,8 @@ pub fn patch_elf_x86_64_with_options(
                     &exe,
                     &empty_secs,
                     &empty_funcs,
+                    tls_info.as_ref(),
+                    None,
                 ) {
                     Ok(()) => {
                         let existing = &binary[slot.fileoff..slot.fileoff + relocated.len()];
@@ -2198,6 +2119,7 @@ pub fn patch_elf_x86_64_with_options(
     let mut patch_seg_write: Option<(usize, Vec<u8>)> = None;
     let mut data_seg_write: Option<(usize, Vec<u8>)> = None;
     let mut eh_trailer_write: Option<(usize, [u8; EH_FRAME_TRAILER_LEN])> = None;
+    let mut pie_rela_commit: Option<(PieRelaPatchPlan, u64)> = None;
     let mut trampolines: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut patch_segment_bytes = 0u64;
 
@@ -2215,6 +2137,15 @@ pub fn patch_elf_x86_64_with_options(
         for p in &placed {
             if parsed_objs[p.obj_idx].funcs[p.func_idx].uses_local_data {
                 needed_objs[p.obj_idx] = true;
+            }
+        }
+        for (obj_idx, pobj) in parsed_objs.iter().enumerate() {
+            if pobj.eh_frame.as_ref().is_some_and(|eh| {
+                eh.relocs
+                    .iter()
+                    .any(|r| matches!(r.target, ElfEhRelocTarget::LocalSection { .. }))
+            }) {
+                needed_objs[obj_idx] = true;
             }
         }
 
@@ -2298,7 +2229,9 @@ pub fn patch_elf_x86_64_with_options(
             }
         }
 
-        // Resolve relocations inside `.wz.data` sections.
+        // Resolve relocations inside `.wz.data` sections (including `.gcc_except_table`).
+        let is_pie = exe.e_type == elf::ET_DYN;
+        let mut pie_relatives: Vec<(u64, u64)> = Vec::new();
         for &(obj_idx, r_idx, off, vaddr) in &placed_relro {
             let dsect = &parsed_objs[obj_idx].relro_sects[r_idx];
             let slice = &mut data_buf[off..off + dsect.bytes.len()];
@@ -2308,7 +2241,9 @@ pub fn patch_elf_x86_64_with_options(
                 &dsect.relocs,
                 &exe,
                 &local_sec_addrs[obj_idx],
-                &placed_func_addrs,
+                &all_patched_func_vaddrs,
+                tls_info.as_ref(),
+                is_pie.then_some(&mut pie_relatives),
             ) {
                 return Ok(PatchOutcome::Fallback(format!(
                     "relocatable data section: {reason}"
@@ -2317,7 +2252,6 @@ pub fn patch_elf_x86_64_with_options(
         }
 
         // Resolve relocations for every placed function and compute entry trampolines.
-        let is_pie = exe.e_type == elf::ET_DYN;
         for (idx, p) in placed.iter().enumerate() {
             let func = &parsed_objs[p.obj_idx].funcs[p.func_idx];
             let off = func_offsets[idx];
@@ -2330,6 +2264,8 @@ pub fn patch_elf_x86_64_with_options(
                 &exe,
                 &local_sec_addrs[p.obj_idx],
                 &placed_func_addrs,
+                tls_info.as_ref(),
+                is_pie.then_some(&mut pie_relatives),
             ) {
                 return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
             }
@@ -2359,6 +2295,7 @@ pub fn patch_elf_x86_64_with_options(
                 &local_sec_addrs,
                 &all_patched_func_vaddrs,
                 is_pie,
+                is_pie.then_some(&mut pie_relatives),
             ) {
                 Ok(Some((eh_bytes, cie_count, fde_count))) => {
                     let needed_end = eh_start_off
@@ -2388,6 +2325,33 @@ pub fn patch_elf_x86_64_with_options(
             }
         }
 
+        // Update PIE (`ET_DYN`) `DT_RELA` / `DT_RELASZ` / `DT_RELACOUNT` in `.wz.data`
+        // whenever `R_X86_64_64` emitted `R_X86_64_RELATIVE` entries (or prior `DT_RELA`
+        // already lives inside `.wz.data`).
+        if is_pie && (!pie_relatives.is_empty() || dt_rela_lives_in_wz_data(&binary, &exe)) {
+            let Some(wz_data) = exe.wz_data_section() else {
+                return Ok(PatchOutcome::Fallback(
+                    "PIE binary is not prepared with .wz.data for DT_RELA update".into(),
+                ));
+            };
+            let plan = match build_pie_rela_patch(&binary, &exe, &pie_relatives) {
+                Ok(p) => p,
+                Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+            };
+            let rela_off = align_up_usize(data_buf.len(), 8);
+            if rela_off
+                .checked_add(plan.rela_bytes.len())
+                .is_none_or(|end| end > wz_data.sh_size as usize)
+            {
+                return Ok(PatchOutcome::Fallback(
+                    "PIE .rela.dyn update exceeds .wz.data slack capacity".into(),
+                ));
+            }
+            data_buf.resize(rela_off, 0);
+            data_buf.extend_from_slice(&plan.rela_bytes);
+            pie_rela_commit = Some((plan, wz_data.sh_addr + rela_off as u64));
+        }
+
         patch_segment_bytes = (patch_buf.len() + data_buf.len()) as u64;
         if !patch_buf.is_empty() {
             patch_seg_write = Some((patch_fileoff, patch_buf));
@@ -2413,6 +2377,9 @@ pub fn patch_elf_x86_64_with_options(
     }
     if let Some((off, seg_bytes)) = data_seg_write {
         binary[off..off + seg_bytes.len()].copy_from_slice(&seg_bytes);
+    }
+    if let Some((plan, new_rela_vaddr)) = pie_rela_commit {
+        commit_pie_rela_dynamic_entries(&mut binary, &plan, new_rela_vaddr);
     }
     if let Some((off, trailer)) = eh_trailer_write {
         binary[off..off + trailer.len()].copy_from_slice(&trailer);
@@ -3752,6 +3719,8 @@ mod tests {
                 &exe,
                 &empty_secs,
                 &empty_funcs,
+                None,
+                None,
             )
             .expect_err("out-of-bounds / overflowing relocation must fail cleanly");
             assert!(
