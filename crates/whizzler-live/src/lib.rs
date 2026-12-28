@@ -3,16 +3,19 @@
 //! Keep application state in the caller. Each call takes a snapshot of the
 //! current module so a save can never replace code halfway through a call.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 mod functions;
 pub use functions::Scalar;
 
-#[cfg(unix)]
-mod channel;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub mod channel;
+#[cfg(any(unix, windows))]
+pub use channel::{LiveListener, LiveStream};
+#[cfg(any(unix, windows))]
 mod session;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[doc(hidden)]
 pub use session::Session;
 
@@ -38,7 +41,7 @@ pub use rich::LiveModule;
 #[macro_export]
 macro_rules! hot {
     ($( $vis:vis fn $name:ident ( $( $arg:ident : $ty:ident ),* $(,)? ) -> $ret:ident $body:block )+) => {
-        #[cfg(all(unix, debug_assertions))]
+        #[cfg(all(any(unix, windows), debug_assertions))]
         static __WHIZZLER_LIVE: $crate::Session = $crate::Session::new(
             ::core::env!("CARGO_MANIFEST_DIR"),
             ::core::file!(),
@@ -56,7 +59,7 @@ macro_rules! hot {
 
             #[forbid(unsafe_code)]
             $vis fn $name( $( $arg: $ty ),* ) -> $ret {
-                #[cfg(all(unix, debug_assertions))]
+                #[cfg(all(any(unix, windows), debug_assertions))]
                 if let ::core::option::Option::Some(value) = __WHIZZLER_LIVE.call::<$ret>(
                     ::core::concat!("__wz_live.", ::core::stringify!($name), ".", ::core::stringify!($vis),
                         $(".", ::core::stringify!($ty),)* ".to.", ::core::stringify!($ret)),

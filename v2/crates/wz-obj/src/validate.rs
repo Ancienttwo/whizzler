@@ -9,10 +9,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wz_target::{Arch, ObjectFormat, TargetSpec};
 
 use crate::model::{
-    CfiOp, DataObject, DebugFormat, DebugInfo, DebugType, DebugTypeId, DefinedFunction,
-    ItaniumLsda, Linkage, MsvcSehFuncInfo, ObjSymbolId, ObjectError, ObjectModule, ObjectOptions,
-    RelocKind, Relocation, SectionKind, SymbolDecl, SymbolKind, UnwindRecord, Visibility,
-    Win64UnwindCode, WinArm64UnwindData,
+    CfiOp, CoffGccUnwindBase, DataObject, DebugFormat, DebugInfo, DebugType, DebugTypeId,
+    DefinedFunction, ItaniumLsda, Linkage, MsvcSehFuncInfo, ObjSymbolId, ObjectError, ObjectModule,
+    ObjectOptions, RelocKind, Relocation, SectionKind, SymbolDecl, SymbolKind, UnwindRecord,
+    Visibility, Win64UnwindCode,
 };
 
 /// Maximum alignment permitted on ELF64 and Mach-O 64 (1 MiB).
@@ -1217,23 +1217,10 @@ fn validate_reloc_addend(
         }
 
         // PE/COFF addend bounds.
-        (
-            ObjectFormat::Coff,
-            Arch::AArch64,
-            RelocKind::Arm64Branch26 | RelocKind::Arm64Call26 | RelocKind::Arm64Page21
-            | RelocKind::Arm64PageOff12 | RelocKind::Arm64PageOff12LdSt1
-            | RelocKind::Arm64PageOff12LdSt2 | RelocKind::Arm64PageOff12LdSt4
-            | RelocKind::Arm64PageOff12LdSt8 | RelocKind::Arm64PageOff12LdSt16
-            | RelocKind::CoffArm64Branch26 | RelocKind::CoffArm64PageBaseRel21
-            | RelocKind::CoffArm64PageOffset12A | RelocKind::CoffArm64PageOffset12L
-            | RelocKind::CoffArm64SecRelHigh12A | RelocKind::CoffArm64SecRelLow12A,
-        ) if reloc.addend != 0 => {
-            return Err(ObjectError::InvalidRelocationAddend {
-                symbol: owner,
-                kind: reloc.kind,
-                addend: reloc.addend,
-                reason: "COFF ARM64 instruction relocation requires zero explicit addend".into(),
-            });
+        (ObjectFormat::Coff, Arch::AArch64, kind)
+            if kind.requires_arm64_align4() =>
+        {
+            crate::coff_arm64_unwind::validate_coff_arm64_reloc_addend(owner, kind, reloc.addend)?;
         }
         (ObjectFormat::Coff, _, RelocKind::CoffSection) if reloc.addend != 0 => {
             return Err(ObjectError::InvalidRelocationAddend {
@@ -1551,25 +1538,11 @@ fn validate_unwind(
                 seh_func_info,
             },
         ) => {
-            if !func.bytes.len().is_multiple_of(4) {
-                return Err(ObjectError::InvalidUnwindRecord {
-                    symbol: owner,
-                    reason: format!(
-                        "WinArm64 function length {} must be a multiple of 4 bytes",
-                        func.bytes.len()
-                    ),
-                });
-            }
-            if func.bytes.len() > 0x3_ffff * 4 {
-                return Err(ObjectError::InvalidUnwindRecord {
-                    symbol: owner,
-                    reason: format!(
-                        "WinArm64 function length {} exceeds 18-bit word maximum ({} bytes)",
-                        func.bytes.len(),
-                        0x3_ffff * 4
-                    ),
-                });
-            }
+            crate::coff_arm64_unwind::validate_win_arm64_unwind_data(
+                owner,
+                code_len,
+                packed_or_xdata,
+            )?;
             if let Some(h) = handler
                 && !declared_ids.contains(h)
             {
@@ -1588,64 +1561,67 @@ fn validate_unwind(
                 }
                 validate_msvc_seh(owner, code_len, seh, declared_ids)?;
             }
-            match packed_or_xdata {
-                WinArm64UnwindData::Packed(w) => {
-                    if (w & 0x3) == 0 {
+        }
+        (
+            ObjectFormat::Coff,
+            arch @ (Arch::X86_64 | Arch::AArch64),
+            UnwindRecord::CoffGccSeh { base, handler, lsda },
+        ) => {
+            match (arch, base) {
+                (
+                    Arch::X86_64,
+                    CoffGccUnwindBase::Win64 {
+                        frame_reg,
+                        frame_offset,
+                        codes,
+                        ..
+                    },
+                ) => {
+                    if *frame_reg > 15 {
                         return Err(ObjectError::InvalidUnwindRecord {
                             symbol: owner,
-                            reason: format!(
-                                "WinArm64 Packed unwind word 0x{w:08x} must have non-zero Flag bits [1:0]"
-                            ),
+                            reason: format!("Win64 frame_reg {frame_reg} exceeds 4-bit range 0..=15"),
                         });
                     }
+                    if *frame_offset > 15 {
+                        return Err(ObjectError::InvalidUnwindRecord {
+                            symbol: owner,
+                            reason: format!("Win64 frame_offset {frame_offset} exceeds 4-bit scaled range 0..=15"),
+                        });
+                    }
+                    validate_win64_codes(owner, codes)?;
                 }
-                WinArm64UnwindData::Extended {
-                    epilog_scopes,
-                    unwind_codes,
-                    ..
-                } => {
-                    if unwind_codes.len() > 1020 {
-                        return Err(ObjectError::InvalidUnwindRecord {
-                            symbol: owner,
-                            reason: format!(
-                                "WinArm64 unwind_codes length {} exceeds 1020-byte maximum (255 code words)",
-                                unwind_codes.len()
-                            ),
-                        });
-                    }
-                    if epilog_scopes.len() > usize::from(u16::MAX) {
-                        return Err(ObjectError::InvalidUnwindRecord {
-                            symbol: owner,
-                            reason: format!(
-                                "WinArm64 epilog_scopes count {} exceeds 65535 maximum",
-                                epilog_scopes.len()
-                            ),
-                        });
-                    }
-                    for scope in epilog_scopes {
-                        if scope.start_index > 1023 {
-                            return Err(ObjectError::InvalidUnwindRecord {
-                                symbol: owner,
-                                reason: format!(
-                                    "WinArm64 epilog start_index {} exceeds 10-bit maximum 1023",
-                                    scope.start_index
-                                ),
-                            });
-                        }
-                        if !scope.start_offset.is_multiple_of(4)
-                            || (scope.start_offset / 4) > 0x3_ffff
-                            || u64::from(scope.start_offset) > code_len
-                        {
-                            return Err(ObjectError::InvalidUnwindRecord {
-                                symbol: owner,
-                                reason: format!(
-                                    "WinArm64 epilog start_offset {} must be 4-byte aligned, <= 0x3ffff words, and within function length {code_len}",
-                                    scope.start_offset
-                                ),
-                            });
-                        }
-                    }
+                (Arch::AArch64, CoffGccUnwindBase::WinArm64(packed_or_xdata)) => {
+                    crate::coff_arm64_unwind::validate_win_arm64_unwind_data(
+                        owner,
+                        code_len,
+                        packed_or_xdata,
+                    )?;
                 }
+                _ => {
+                    return Err(ObjectError::InvalidUnwindRecord {
+                        symbol: owner,
+                        reason: format!("CoffGccSeh base variant is incompatible with {format}/{arch}"),
+                    });
+                }
+            }
+            if let Some(h) = handler
+                && !declared_ids.contains(h)
+            {
+                return Err(ObjectError::UnresolvedSymbol {
+                    symbol: *h,
+                    context: format!("COFF GCC SEH handler in {:?}", func.symbol.name),
+                });
+            }
+            if let Some(lsda) = lsda {
+                if (*handler).or(module_personality).is_none() {
+                    return Err(ObjectError::InvalidUnwindRecord {
+                        symbol: owner,
+                        reason: "CoffGccSeh Itanium LSDA requires a handler or module.personality"
+                            .into(),
+                    });
+                }
+                validate_itanium_lsda(owner, code_len, lsda, declared_ids)?;
             }
         }
         _ => {

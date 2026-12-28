@@ -72,6 +72,13 @@ impl Lower<'_> {
             match def.op {
                 Opcode::AddrOfSlot => {
                     let slot = self.f.inst_raw_operands(def)[0];
+                    if let Some((pfp, fp_off)) = self.seh_parent_slot_addr(slot) {
+                        return Ok(Addr {
+                            base: MBase::Reg,
+                            reg: Some(pfp),
+                            off: fp_off.wrapping_add(off),
+                        });
+                    }
                     return Ok(Addr {
                         base: MBase::Frame(slot),
                         reg: None,
@@ -1216,8 +1223,8 @@ impl Lower<'_> {
             o.raw(Operand::EarlyClobber(lo, Constraint::AnyReg));
             o.raw(Operand::EarlyClobber(hi, Constraint::AnyReg));
             o.raw(Operand::Use(p, Constraint::AnyReg));
-            if self.mi.m.target.os == wz_target::Os::MacOs {
-                // Apple Silicon guarantees FEAT_LSE2 single-copy atomic 16-byte `ldp`.
+            if self.features.lse2 {
+                // FEAT_LSE2 guarantees single-copy atomic 16-byte `ldp`.
                 self.emit(MKind::AtomicLoad128Lse2 { order }, o);
             } else {
                 let acquire = order != AtomicOrder::Relaxed;

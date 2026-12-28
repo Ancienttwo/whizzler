@@ -6,23 +6,18 @@
 //! `whizzler-cc-id` probe ccache calls through `CCACHE_COMPILERCHECK`.
 
 pub mod alias;
-#[cfg(unix)]
 pub mod answerbook;
-#[cfg(unix)]
 pub mod argscan;
 #[cfg(unix)]
 pub(crate) mod async_shelve;
 #[cfg(unix)]
 pub mod ccache;
-#[cfg(unix)]
+pub(crate) mod hdr_memo;
 pub mod headers;
-#[cfg(unix)]
 pub mod keying;
-#[cfg(unix)]
+pub mod msvc;
 pub mod screen;
-#[cfg(unix)]
 mod shim;
-#[cfg(unix)]
 pub mod toolid;
 #[cfg(unix)]
 pub mod workbench;
@@ -33,22 +28,20 @@ use self::shim::{scan_sysroot_args, should_bypass_cache, SysrootArgKind};
 use self::shim::{bypass_apple_cc_shim_if_safe, is_apple_cc_shim, should_skip_probe_dsymutil};
 #[cfg(all(test, target_os = "macos"))]
 use self::shim::{is_executable_file, maybe_bypass_apple_cc_shim};
-#[cfg(unix)]
-use self::shim::should_bypass_cache_for;
+use self::shim::should_bypass_cache_for_driver;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::envplan::child::ConductorEnv;
-#[cfg(unix)]
 use crate::envplan::names;
 use crate::seams::{Ctx, RunCode};
 use crate::voice::{Voice, lines};
 
-/// The alias leaf of argv[0] (`/x/cc-alias-…/c++` → `c++`).
+/// The alias leaf of argv[0] (`/x/cc-alias-…/c++` → `c++`, `C:\…\CL.EXE` → `cl`).
 fn driver_leaf(argv0: &OsString) -> String {
-    Path::new(argv0).file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_else(|| "cc".into())
+    msvc::normalize_driver_leaf(argv0.as_os_str())
 }
 
 /// Replaces this process with `program pre… args…` (Unix), or runs it and returns its code.
@@ -76,7 +69,6 @@ fn hand_over(program: &Path, pre: &[OsString], args: &[OsString], env: &Conducto
 }
 
 /// Records an uncacheable passthrough note when `WHIZZLER_EXPLAIN=1` is set.
-#[cfg(unix)]
 fn murmur_passthrough(env: &ConductorEnv, args: &[OsString], why: &str) {
     if !wz_runtime::conductor::env_registry::flag_is_on(env.get(names::EXPLAIN)) {
         return;
@@ -85,7 +77,7 @@ fn murmur_passthrough(env: &ConductorEnv, args: &[OsString], why: &str) {
         .iter()
         .rev()
         .map(|a| a.to_string_lossy())
-        .find(|a| !a.starts_with('-'))
+        .find(|a| !a.starts_with('-') && (!cfg!(windows) || !a.starts_with('/')))
         .unwrap_or_default();
     murmur_to_session(env, &file, &format!("uncacheable ({why})"));
 }
@@ -160,7 +152,6 @@ fn try_serve_cached_line(
 
 /// Replaces this process directly while inheriting the parent environment and applying
 /// only optional `PATH`/`SDKROOT` overrides and an optional trailing flag (e.g. `-g0`).
-#[cfg(unix)]
 fn hand_over_with_overrides(
     program: &Path,
     args: &[OsString],
@@ -168,9 +159,9 @@ fn hand_over_with_overrides(
     path_override: Option<&std::ffi::OsStr>,
     sdkroot_override: Option<&std::ffi::OsStr>,
 ) -> RunCode {
-    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(program);
     cmd.args(args);
+    cmd.env_remove(crate::routing::CC_ARGV0_HANDOFF);
     if let Some(flag) = extra_arg {
         cmd.arg(flag);
     }
@@ -180,27 +171,45 @@ fn hand_over_with_overrides(
     if let Some(sdk) = sdkroot_override {
         cmd.env(names::SDKROOT, sdk);
     }
-    let err = cmd.exec();
-    Voice::for_stderr().say_error(&lines::compiler_unrunnable(program, &err.to_string()));
-    RunCode::TOOL_MISSING
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Voice::for_stderr().say_error(&lines::compiler_unrunnable(program, &err.to_string()));
+        RunCode::TOOL_MISSING
+    }
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(status) => RunCode::from_child_exit(status),
+            Err(err) => {
+                Voice::for_stderr().say_error(&lines::compiler_unrunnable(program, &err.to_string()));
+                RunCode::TOOL_MISSING
+            }
+        }
+    }
 }
 
 /// The compiler role: find the real compiler, then ccache, the built-in cache, or
 /// the real compiler unchanged.
 pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
-    let driver = driver_leaf(&argv0);
+    let effective_argv0 = std::env::var_os(crate::routing::CC_ARGV0_HANDOFF)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(argv0);
+    let driver = driver_leaf(&effective_argv0);
     let me = std::env::current_exe().unwrap_or_default();
-    #[cfg(unix)]
-    if should_bypass_cache_for(
-        &args,
-        std::env::var_os(names::CC_CCACHE).as_deref().is_some_and(|v| !v.is_empty()),
-    ) {
+    let ccache_active = cfg!(unix)
+        && std::env::var_os(names::CC_CCACHE)
+            .as_deref()
+            .is_some_and(|v| !v.is_empty());
+    if should_bypass_cache_for_driver(&driver, &args, ccache_active) {
         let path_var = std::env::var_os(names::PATH);
+        let pathext_var = std::env::var_os(names::PATHEXT);
         let native_wrappers = std::env::var_os(names::NATIVE_WRAPPERS);
         let Some(real) = alias::seek_real_tool_in(
             &driver,
             path_var.as_deref(),
-            None,
+            pathext_var.as_deref(),
             native_wrappers.as_deref(),
             &me,
         ) else {
@@ -242,13 +251,33 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
         return hand_over_with_overrides(&real, &args, extra_arg, path_override, sdkroot_override.as_deref());
     }
     let mut env = ConductorEnv::inherit();
+    env.remove(crate::routing::CC_ARGV0_HANDOFF);
     let Some(real) = alias::seek_real_tool(&driver, &env, &me) else {
         Voice::for_stderr().say_error(&lines::real_tool_missing(&driver));
         return RunCode::TOOL_MISSING;
     };
     // The real compiler (and any shim standing in for it) never sees the aliases.
     if let Some(path) = alias::path_past_shim_dens(&env) {
-        env.set(crate::envplan::names::PATH, path);
+        env.set(names::PATH, path);
+    }
+    if msvc::is_msvc_driver(&driver)
+        && let Some(root) = env.present_value(names::CC_OBJDIR).map(PathBuf::from)
+    {
+        let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+        let call = msvc::CcCall {
+            driver,
+            real,
+            args,
+            env,
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            stderr_tty,
+        };
+        let depot = whizzler_depot::Depot::natives_at(&root);
+        let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        if let Some(code) = serve_msvc_cached(&call, &depot, &mut msvc::CcStreams { out: &mut out, err: &mut err }) {
+            return code;
+        }
+        return hand_over(&call.real, &[], &call.args, &call.env);
     }
     #[cfg(unix)]
     {
@@ -291,6 +320,20 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
     hand_over(&real, &[], &args, &env)
 }
 
+fn serve_msvc_cached(
+    call: &msvc::CcCall,
+    depot: &whizzler_depot::Depot,
+    streams: &mut msvc::CcStreams<'_>,
+) -> Option<RunCode> {
+    match msvc::drive_msvc_cached(call, depot, streams) {
+        msvc::CcOutcome::Passthrough(why) => {
+            murmur_passthrough(&call.env, &call.args, &why);
+            None
+        }
+        outcome => Some(log_outcome(&call.env, outcome)),
+    }
+}
+
 /// One call through the built-in cache: `Some(exit code)` when it was served, `None`
 /// when the real compiler must run unchanged. `streams` get the compiler's own
 /// output and nothing else.
@@ -316,7 +359,6 @@ fn serve_cached_with_line(
 }
 
 /// The session log named by the call's environment (absolute paths only).
-#[cfg(unix)]
 fn session_journal_of(env: &ConductorEnv) -> Option<crate::seams::RunJournal> {
     let path = PathBuf::from(env.present_value(names::SESSION)?);
     path.is_absolute().then_some(crate::seams::RunJournal { path })
@@ -326,7 +368,6 @@ fn session_journal_of(env: &ConductorEnv) -> Option<crate::seams::RunJournal> {
 /// end echoes after the build, and never to stderr: inside a compiler call stderr is
 /// the compiler's, and build scripts read it (the `cc` crate's flag checks do).
 /// Outside a whizzler build there is no session log and the note is dropped.
-#[cfg(unix)]
 fn murmur_to_session(env: &ConductorEnv, file: &str, outcome: &str) {
     if !wz_runtime::conductor::env_registry::flag_is_on(env.get(names::EXPLAIN)) {
         return;
@@ -339,21 +380,20 @@ fn murmur_to_session(env: &ConductorEnv, file: &str, outcome: &str) {
 }
 
 /// Session-log and timing-log rows (§3.7, §3.8) and the exit code of a cached call.
-#[cfg(unix)]
-fn log_outcome(env: &ConductorEnv, outcome: workbench::CcOutcome) -> RunCode {
+fn log_outcome(env: &ConductorEnv, outcome: msvc::CcOutcome) -> RunCode {
     use crate::seams::{ClockLog, ClockRow, JournalEntry};
     let (file, hit, start_us, end_us, code, said, identity) = match outcome {
-        workbench::CcOutcome::Hit { file, kind, start_us, end_us, identity } => {
+        msvc::CcOutcome::Hit { file, kind, start_us, end_us, identity } => {
             (file, true, start_us, end_us, RunCode::OK, format!("hit ({})", kind.label()), identity)
         }
-        workbench::CcOutcome::Compiled { file, code, stored, start_us, end_us, identity } => {
+        msvc::CcOutcome::Compiled { file, code, stored, start_us, end_us, identity } => {
             let said = match stored {
                 Ok(kind) => format!("miss (stored, {})", kind.label()),
                 Err(why) => format!("miss (not stored: {why})"),
             };
             (file, false, start_us, end_us, code, said, identity)
         }
-        workbench::CcOutcome::Passthrough(_) => return RunCode::FAILED,
+        msvc::CcOutcome::Passthrough(_) => return RunCode::FAILED,
     };
     if let Some(journal) = session_journal_of(env) {
         journal.append(&JournalEntry::Cc { hit, file: &file });
@@ -373,25 +413,18 @@ pub fn run_identity_probe(args: Vec<OsString>) -> RunCode {
         Voice::for_stderr().say_error(&lines::compiler_unidentified("", "no compiler path was given"));
         return RunCode::FAILED;
     };
-    #[cfg(unix)]
-    {
-        let env = ConductorEnv::inherit();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        match toolid::sight_tool_print(&compiler, &env, None, &cwd) {
-            Ok(sighting) => {
-                crate::voice::put_out(&sighting.print.text);
-                RunCode::OK
-            }
-            Err(why) => {
-                Voice::for_stderr().say_error(&lines::compiler_unidentified(&compiler.display().to_string(), &why));
-                RunCode::FAILED
-            }
+    let mut env = ConductorEnv::inherit();
+    env.remove(crate::routing::CC_ARGV0_HANDOFF);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match toolid::sight_tool_print(&compiler, &env, None, &cwd) {
+        Ok(sighting) => {
+            crate::voice::put_out(&sighting.print.text);
+            RunCode::OK
         }
-    }
-    #[cfg(not(unix))]
-    {
-        Voice::for_stderr().say_error(&lines::compiler_unidentified(&compiler.display().to_string(), "the C/C++ cache is Unix only"));
-        RunCode::FAILED
+        Err(why) => {
+            Voice::for_stderr().say_error(&lines::compiler_unidentified(&compiler.display().to_string(), &why));
+            RunCode::FAILED
+        }
     }
 }
 
@@ -549,7 +582,6 @@ fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
 }
 
 /// Known external C/C++ caching or distributed compiler wrappers.
-#[cfg(unix)]
 const EXTERNAL_CC_WRAPPERS: &[&str] = &["kache", "sccache", "ccache", "distcc", "icecc"];
 
 /// True when `env` (or Cargo's `[env]` config layers) already configures an external
@@ -561,7 +593,6 @@ pub(crate) fn external_cc_wrapper_configured(env: &ConductorEnv) -> bool {
     external_cc_wrapper_configured_with_layers(env, None)
 }
 
-#[cfg(unix)]
 pub(crate) fn external_cc_wrapper_configured_with_layers(
     env: &ConductorEnv,
     layers: Option<&crate::frontdesk::config_layers::ConfigLayers>,
@@ -582,7 +613,15 @@ pub(crate) fn external_cc_wrapper_configured_with_layers(
                 Path::new(first)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|leaf| EXTERNAL_CC_WRAPPERS.contains(&leaf))
+                    .is_some_and(|leaf| {
+                        if cfg!(windows) {
+                            let lower = leaf.to_ascii_lowercase();
+                            let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+                            EXTERNAL_CC_WRAPPERS.contains(&stem)
+                        } else {
+                            EXTERNAL_CC_WRAPPERS.contains(&leaf)
+                        }
+                    })
             })
         })
     })
@@ -598,7 +637,7 @@ pub(crate) fn prepare_with_layers(
     ctx: &Ctx,
     depot: Option<&whizzler_depot::Depot>,
     env: &mut ConductorEnv,
-    #[cfg_attr(not(unix), allow(unused_variables))]
+    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
     layers: Option<&crate::frontdesk::config_layers::ConfigLayers>,
 ) {
     #[cfg(unix)]
@@ -657,7 +696,38 @@ pub(crate) fn prepare_with_layers(
             _ => env.remove(names::CC_CCACHE),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if ctx.knobs.cc_off
+            || (!ctx.knobs.cc_builtin && external_cc_wrapper_configured_with_layers(env, layers))
+        {
+            return;
+        }
+        let Some(depot) = depot else { return };
+        let Ok(aliases) = alias::ready_alias_dir(&ctx.home, &ctx.self_exe) else { return };
+        let aliases_str = aliases.to_string_lossy().into_owned();
+        let mut dirs = vec![aliases.clone()];
+        if let Some(path) = env.get(names::PATH) {
+            dirs.extend(
+                std::env::split_paths(path)
+                    .filter(|d| !d.to_string_lossy().eq_ignore_ascii_case(&aliases_str)),
+            );
+        }
+        let Ok(path) = std::env::join_paths(dirs) else { return };
+        env.set(names::PATH, path);
+        env.set(names::NATIVE_WRAPPERS, aliases.as_os_str());
+        env.set(names::ROLE_CC, "1");
+        let driver_exe = msvc::strip_short_verbatim(ctx.self_exe.clone());
+        env.set(names::CC_DRIVER, driver_exe.as_os_str());
+        let root = msvc::strip_short_verbatim(
+            std::fs::canonicalize(depot.root()).unwrap_or_else(|_| depot.root().to_path_buf()),
+        );
+        env.set(names::CC_OBJDIR, root.as_os_str());
+        env.remove(names::CC_CCACHE);
+        env.remove(names::CC_SDK);
+        env.remove(names::CC_DEVDIR);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (ctx, depot, env);
     }

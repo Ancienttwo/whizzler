@@ -684,6 +684,7 @@ pub enum RelocKind {
 
     // x86-64 PC-relative / Call / GOT / TLS
     PcRel32,
+    PcRel64,
     PcRel32Off1,
     PcRel32Off2,
     PcRel32Off3,
@@ -698,6 +699,7 @@ pub enum RelocKind {
     Dtpoff32X86,
     TlsIeX86,
     TlsLeX86,
+    TlsLe64X86,
     TlsTlvX86,
 
     // AArch64 Branch / Page / GOT / TLS
@@ -717,6 +719,10 @@ pub enum RelocKind {
     Arm64TlsGdPageOff12,
     Arm64TlsGdAddLo12,
     Arm64TlsGdCall,
+    Arm64TlsLdPage21,
+    Arm64TlsLdPageOff12,
+    Arm64TlsLdDtpoffHi12,
+    Arm64TlsLdDtpoffLo12,
     Arm64TlsIePage21,
     Arm64TlsIePageOff12,
     Arm64TlsLeHi12,
@@ -741,13 +747,18 @@ pub enum RelocKind {
     CoffArm64PageOffset12L,
     CoffArm64SecRelHigh12A,
     CoffArm64SecRelLow12A,
+    CoffArm64SecRelLow12L,
 }
 
 impl RelocKind {
     /// Returns the byte width patched by this relocation in the payload.
     pub const fn byte_width(self) -> u32 {
         match self {
-            Self::Subtractor64 | Self::Abs64 | Self::CoffAddr64 => 8,
+            Self::Subtractor64
+            | Self::Abs64
+            | Self::PcRel64
+            | Self::TlsLe64X86
+            | Self::CoffAddr64 => 8,
             Self::CoffSection => 2,
             Self::Abs32
             | Self::Abs32Signed
@@ -783,6 +794,10 @@ impl RelocKind {
             | Self::Arm64TlsGdPageOff12
             | Self::Arm64TlsGdAddLo12
             | Self::Arm64TlsGdCall
+            | Self::Arm64TlsLdPage21
+            | Self::Arm64TlsLdPageOff12
+            | Self::Arm64TlsLdDtpoffHi12
+            | Self::Arm64TlsLdDtpoffLo12
             | Self::Arm64TlsIePage21
             | Self::Arm64TlsIePageOff12
             | Self::Arm64TlsLeHi12
@@ -801,8 +816,9 @@ impl RelocKind {
             | Self::CoffArm64PageBaseRel21
             | Self::CoffArm64PageOffset12A
             | Self::CoffArm64PageOffset12L
+            | Self::CoffArm64SecRelLow12A
             | Self::CoffArm64SecRelHigh12A
-            | Self::CoffArm64SecRelLow12A => 4,
+            | Self::CoffArm64SecRelLow12L => 4,
         }
     }
 
@@ -825,6 +841,10 @@ impl RelocKind {
                 | Self::Arm64TlsGdPageOff12
                 | Self::Arm64TlsGdAddLo12
                 | Self::Arm64TlsGdCall
+                | Self::Arm64TlsLdPage21
+                | Self::Arm64TlsLdPageOff12
+                | Self::Arm64TlsLdDtpoffHi12
+                | Self::Arm64TlsLdDtpoffLo12
                 | Self::Arm64TlsIePage21
                 | Self::Arm64TlsIePageOff12
                 | Self::Arm64TlsLeHi12
@@ -835,8 +855,9 @@ impl RelocKind {
                 | Self::CoffArm64PageBaseRel21
                 | Self::CoffArm64PageOffset12A
                 | Self::CoffArm64PageOffset12L
-                | Self::CoffArm64SecRelHigh12A
                 | Self::CoffArm64SecRelLow12A
+                | Self::CoffArm64SecRelHigh12A
+                | Self::CoffArm64SecRelLow12L
         )
     }
 
@@ -848,6 +869,7 @@ impl RelocKind {
                 Self::Abs64
                     | Self::Abs32
                     | Self::PcRel32
+                    | Self::PcRel64
                     | Self::Arm64Branch26
                     | Self::Arm64Call26
                     | Self::Arm64Page21
@@ -863,6 +885,10 @@ impl RelocKind {
                     | Self::Arm64TlsGdPageOff12
                     | Self::Arm64TlsGdAddLo12
                     | Self::Arm64TlsGdCall
+                    | Self::Arm64TlsLdPage21
+                    | Self::Arm64TlsLdPageOff12
+                    | Self::Arm64TlsLdDtpoffHi12
+                    | Self::Arm64TlsLdDtpoffLo12
                     | Self::Arm64TlsIePage21
                     | Self::Arm64TlsIePageOff12
                     | Self::Arm64TlsLeHi12
@@ -874,6 +900,7 @@ impl RelocKind {
                     | Self::Abs32
                     | Self::Abs32Signed
                     | Self::PcRel32
+                    | Self::PcRel64
                     | Self::PcRel32Off1
                     | Self::PcRel32Off2
                     | Self::PcRel32Off3
@@ -888,6 +915,7 @@ impl RelocKind {
                     | Self::Dtpoff32X86
                     | Self::TlsIeX86
                     | Self::TlsLeX86
+                    | Self::TlsLe64X86
             ),
             (ObjectFormat::MachO, Arch::AArch64) => matches!(
                 self,
@@ -969,8 +997,9 @@ impl RelocKind {
                     | Self::CoffArm64PageBaseRel21
                     | Self::CoffArm64PageOffset12A
                     | Self::CoffArm64PageOffset12L
-                    | Self::CoffArm64SecRelHigh12A
                     | Self::CoffArm64SecRelLow12A
+                    | Self::CoffArm64SecRelHigh12A
+                    | Self::CoffArm64SecRelLow12L
             ),
             (ObjectFormat::Wasm, _) | (_, Arch::Wasm32) => false,
         }
@@ -1227,6 +1256,25 @@ pub enum UnwindRecord {
         handler: Option<ObjSymbolId>,
         seh_func_info: Option<MsvcSehFuncInfo>,
     },
+    /// Windows GNU / `gnullvm` `.pdata` + `.xdata` unwind descriptor with GCC SEH
+    /// (`__gcc_personality_seh0`) and an Itanium DWARF LSDA stored inline in `.xdata`.
+    CoffGccSeh {
+        base: CoffGccUnwindBase,
+        handler: Option<ObjSymbolId>,
+        lsda: Option<ItaniumLsda>,
+    },
+}
+
+/// Base Windows `.pdata`/`.xdata` frame unwind descriptor for [`UnwindRecord::CoffGccSeh`].
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum CoffGccUnwindBase {
+    Win64 {
+        prolog_size: u8,
+        frame_reg: u8,
+        frame_offset: u8,
+        codes: Vec<Win64UnwindCode>,
+    },
+    WinArm64(WinArm64UnwindData),
 }
 
 /// DWARF format version selection.

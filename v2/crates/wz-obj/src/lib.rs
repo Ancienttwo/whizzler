@@ -691,7 +691,7 @@ mod tests {
                 let eh = parsed
                     .section_by_name(".eh_frame")
                     .expect("ELF .eh_frame section present");
-                assert_eq!(eh.align(), 4, "{triple}: ELF .eh_frame alignment must be 4B");
+                assert_eq!(eh.align(), 8, "{triple}: ELF .eh_frame alignment must be 8B");
             }
         }
     }

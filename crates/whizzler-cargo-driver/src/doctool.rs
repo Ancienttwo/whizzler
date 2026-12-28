@@ -118,9 +118,14 @@ pub fn dress_doc_words(words: &[String], setting: &DocSetting) -> (Vec<String>, 
     }
     let foreign = target != setting.host;
     if doctests && foreign {
-        if target == "x86_64-pc-windows-msvc" && !setting.host.contains("-windows-") {
+        if matches!(target.as_str(), "x86_64-pc-windows-msvc" | "aarch64-pc-windows-msvc")
+            && !setting.host.contains("-windows-")
+        {
             extra.push("-Clinker=rust-lld".to_string());
-        } else if target.contains("-linux-musl") {
+        } else if ((target.ends_with("-windows-gnu") || target.ends_with("-windows-gnullvm"))
+            && !setting.host.contains("-windows-"))
+            || target.contains("-linux-musl")
+        {
             extra.extend(["-Clinker=rust-lld".to_string(), "-Clinker-flavor=ld.lld".to_string()]);
         }
     }
@@ -239,6 +244,19 @@ mod tests {
         assert!(v2_setting.msvc_unwind, "v2 enables native MSVC SEH unwinding for doctests");
         let (words, _) = dress(&["--test", "src/lib.rs"], &v2_setting);
         assert!(words.iter().any(|w| w == "-Zcodegen-backend=/p/rustc_codegen_whizzler_v2.dll"));
+
+        // Windows GNU and gnullvm doctests use the plugin with unwinding without MSVC SEH gating
+        // and never inject `lld-link` or `/OPT:REF`.
+        for gnu_host in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            let gnu = DocSetting { host: gnu_host.into(), ..nightly() };
+            let (words, _) = dress(&["--test", "src/lib.rs"], &gnu);
+            assert!(words.iter().any(|w| w == "-Zcodegen-backend=/p/plugin.dylib"), "{gnu_host}: {words:?}");
+            assert!(!words.iter().any(|w| w.contains("lld-link") || w.contains("OPT:REF")), "{gnu_host}: {words:?}");
+        }
     }
 
     #[test]
@@ -258,8 +276,12 @@ mod tests {
     fn doctool_adds_cross_linkers() {
         let mac = DocSetting { codegen: None, ..nightly() };
         // (target words, linker flags appended); native doctests need nothing.
-        let cases: [(&[&str], &[&str]); 3] = [
+        let cases: [(&[&str], &[&str]); 7] = [
             (&["--target", "x86_64-pc-windows-msvc"], &["-Clinker=rust-lld"]),
+            (&["--target", "aarch64-pc-windows-msvc"], &["-Clinker=rust-lld"]),
+            (&["--target", "x86_64-pc-windows-gnu"], &["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"]),
+            (&["--target", "x86_64-pc-windows-gnullvm"], &["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"]),
+            (&["--target", "aarch64-pc-windows-gnullvm"], &["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"]),
             (&["--target=x86_64-unknown-linux-musl"], &["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"]),
             (&["--target", "aarch64-apple-darwin"], &[]),
         ];
@@ -267,6 +289,14 @@ mod tests {
             let asked = [&["--test", "src/lib.rs"], target].concat();
             let (words, _) = dress(&asked, &mac);
             assert_eq!(words, [asked.as_slice(), appended].concat(), "{target:?}");
+            assert!(!words.iter().any(|w| w.contains("lld-link") || w.contains("OPT:REF")), "{target:?}: {words:?}");
+        }
+        // Windows host targeting ARM64 Windows or Windows GNU/gnullvm keeps the native linker (no `lld-link`).
+        let win = DocSetting { host: "x86_64-pc-windows-msvc".into(), codegen: None, ..nightly() };
+        for target in ["aarch64-pc-windows-msvc", "x86_64-pc-windows-gnu", "aarch64-pc-windows-gnullvm"] {
+            let asked = ["--test", "src/lib.rs", "--target", target];
+            let (words, _) = dress(&asked, &win);
+            assert_eq!(words, s(&asked), "{target}");
         }
     }
 

@@ -379,7 +379,15 @@ pub fn assemble_global_asm(
 
         // Consume leading labels (`foo: bar: inst`).
         while let Some(colon) = stmt.find(':') {
-            let head = stmt[..colon].trim();
+            // A relocation operand in ".4byte :imgrel:symbol" is not a label.
+            let prefix = &stmt[..colon];
+            if prefix.ends_with(char::is_whitespace)
+                && let Some((modifier, _)) = stmt[colon + 1..].split_once(':')
+                && RelocModifier::from_colon_prefix(modifier).is_some()
+            {
+                break;
+            }
+            let head = prefix.trim();
             if head.is_empty() || head.contains(char::is_whitespace) || head.starts_with('"') {
                 break;
             }
@@ -917,6 +925,11 @@ pub fn assemble_global_asm(
                                 } => {
                                     let imgrel = is_rva
                                         || matches!(modifier, Some(RelocModifier::ImgRel));
+                                    if imgrel && obj_fmt != ObjectFormat::Coff {
+                                        return Err(AsmError::unsupported(
+                                            "image-relative data requires PE/COFF",
+                                        ));
+                                    }
                                     cur.items.push(DataItem::Reloc32 {
                                         sym: name,
                                         addend,
@@ -1032,6 +1045,15 @@ pub fn assemble_global_asm(
                     let bytes = parse_string_data_directive(&dir, arg)?;
                     cur.items.push(DataItem::Bytes(bytes));
                 }
+                // The section declaration already supplies the COFF selection group.
+                ".linkonce"
+                    if obj_fmt == ObjectFormat::Coff
+                        && arg.trim().eq_ignore_ascii_case("discard")
+                        && matches!(
+                            &current_section,
+                            SectionState::Text { comdat: Some(_), .. }
+                                | SectionState::Data { comdat: Some(_), .. }
+                        ) => {}
                 ".subsections_via_symbols" => {
                     directives.push(GlobalAsmDirective::SubsectionsViaSymbols);
                 }

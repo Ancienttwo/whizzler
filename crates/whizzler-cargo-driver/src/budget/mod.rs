@@ -245,9 +245,50 @@ fn running_on_battery() -> bool {
     {
         battery_only_under(Path::new("/sys/class/power_supply"))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        win_power::on_battery()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         false
+    }
+}
+
+/// Windows power-source probe via Win32 `GetSystemPowerStatus`.
+#[cfg(windows)]
+mod win_power {
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct SystemPowerStatus {
+        pub(super) ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
+    /// `ACLineStatus == 0` means offline (running on battery); `1` = AC, `255` = unknown.
+    const AC_LINE_OFFLINE: u8 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    }
+
+    pub(super) fn ac_line_is_battery(ac_line_status: u8) -> bool {
+        ac_line_status == AC_LINE_OFFLINE
+    }
+
+    pub(super) fn on_battery() -> bool {
+        let mut status = SystemPowerStatus::default();
+        // SAFETY: `status` is a valid, zero-initialized Win32 `SYSTEM_POWER_STATUS` out-buffer.
+        if unsafe { GetSystemPowerStatus(&raw mut status) } == 0 {
+            return false;
+        }
+        ac_line_is_battery(status.ac_line_status)
     }
 }
 
@@ -888,5 +929,16 @@ mod tests {
             true,
         );
         assert_eq!((ten_conc3.seats, ten_conc3.jobs, ten_conc3.frontend_threads), (8, 8, 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_battery_status_probe_and_ac_line_decoding() {
+        assert_eq!(std::mem::size_of::<win_power::SystemPowerStatus>(), 12);
+        assert!(win_power::ac_line_is_battery(0), "0 = offline (battery)");
+        assert!(!win_power::ac_line_is_battery(1), "1 = online (AC)");
+        assert!(!win_power::ac_line_is_battery(255), "255 = unknown");
+        // Live Win32 `GetSystemPowerStatus` smoke check (must never panic).
+        let _ = running_on_battery();
     }
 }

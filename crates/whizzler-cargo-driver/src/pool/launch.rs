@@ -290,8 +290,63 @@ pub struct Launched {
     pub pid: u32,
 }
 
+/// Maximum bytes read from a Windows daemon's startup diagnostic file on failure.
+#[cfg(any(windows, test))]
+const STARTUP_DIAG_READ_LIMIT: usize = 4096;
+/// Maximum characters kept in a single-line startup diagnostic summary.
+#[cfg(any(windows, test))]
+const STARTUP_DIAG_SUMMARY_MAX_CHARS: usize = 512;
+
+/// Extracts a concise startup error message from a daemon's captured startup output.
+/// Prefers an explicit `ERROR <reason>` protocol line when present; otherwise joins
+/// non-empty lines other than `READY` into a bounded single-line summary.
+#[cfg(any(windows, test))]
+fn format_startup_diagnostic(raw: &[u8]) -> Option<String> {
+    let slice = &raw[..raw.len().min(STARTUP_DIAG_READ_LIMIT)];
+    let text = String::from_utf8_lossy(slice);
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "READY" {
+            continue;
+        }
+        if let Some(reason) = trimmed.strip_prefix("ERROR ") {
+            let reason = reason.trim();
+            if !reason.is_empty() {
+                return Some(truncate_diag(reason, STARTUP_DIAG_SUMMARY_MAX_CHARS));
+            }
+        }
+        lines.push(trimmed);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(truncate_diag(&lines.join("; "), STARTUP_DIAG_SUMMARY_MAX_CHARS))
+}
+
+#[cfg(any(windows, test))]
+fn truncate_diag(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(any(windows, test))]
+fn format_early_exit_error(code: u32, diag: Option<&str>) -> String {
+    match diag {
+        Some(msg) => format!("whizzlerd exited with code {code} before listening: {msg}"),
+        None if code >= 0x8000_0000 => {
+            format!("whizzlerd exited with code {code} (0x{code:08x}) before listening")
+        }
+        None => format!("whizzlerd exited with code {code} before listening"),
+    }
+}
+
 /// Stepped backoff for Windows readiness polling (`1 ms -> 2 ms -> 5 ms -> 10 ms`),
-/// keeping detached `CreateProcessW` with `bInheritHandles = FALSE` so no pipes leak.
+/// keeping detached `CreateProcessW` isolated from caller pipes.
 #[cfg(any(windows, test))]
 fn next_ready_poll_delay(current: Duration) -> Duration {
     if current <= Duration::from_millis(1) {
@@ -326,16 +381,18 @@ pub fn launch_worker_with_idle(
     if cfg!(windows) {
         #[cfg(windows)]
         {
-            let proc = win_spawn::spawn_detached_no_inherit(whizzlerd, rendezvous, env, idle_secs)?;
+            let mut proc = win_spawn::spawn_detached_no_inherit(whizzlerd, rendezvous, env, idle_secs)?;
             let pid = proc.pid();
             let deadline = Instant::now() + READY_WAIT;
             let mut delay = Duration::from_millis(1);
             while Instant::now() < deadline {
                 if super::wire::CrewLine::reach(rendezvous, Duration::from_millis(200)).is_ok() {
+                    proc.discard_diag_log();
                     return Ok(Launched { pid });
                 }
                 if let Some(code) = proc.try_exit_code() {
-                    return Err(format!("whizzlerd exited with code {code} before listening"));
+                    let diag = proc.take_startup_diagnostic();
+                    return Err(format_early_exit_error(code, diag.as_deref()));
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -345,7 +402,11 @@ pub fn launch_worker_with_idle(
                 delay = next_ready_poll_delay(delay);
             }
             proc.terminate();
-            return Err(format!("whizzlerd did not listen within {} s", READY_WAIT.as_secs()));
+            let diag = proc.take_startup_diagnostic();
+            return Err(match diag {
+                Some(msg) => format!("whizzlerd did not listen within {} s: {msg}", READY_WAIT.as_secs()),
+                None => format!("whizzlerd did not listen within {} s", READY_WAIT.as_secs()),
+            });
         }
     }
     cmd.stdout(Stdio::piped());
@@ -458,26 +519,15 @@ pub(crate) fn detach(cmd: &mut Command) {
     std::os::windows::process::CommandExt::creation_flags(cmd, WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG);
 }
 
-/// Spawns a detached helper guaranteed to outlive the current process.
+/// Spawns a detached helper meant to outlive the current process.
 ///
-/// On Windows, sets `CREATE_BREAKAWAY_FROM_JOB` so the child escapes any parent Job Object
-/// with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When the host Job Object forbids breakaway
-/// (`ERROR_ACCESS_DENIED`), returns `Err` so callers like `hotedit::note_build_async` run
-/// synchronously instead of spawning a helper that gets terminated before writing state.
+/// On Windows, tries `CREATE_BREAKAWAY_FROM_JOB` so the child escapes any parent Job Object
+/// with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and falls back to retrying without breakaway
+/// when the host Job Object returns `ERROR_ACCESS_DENIED` (common in CI runners and VS Code
+/// terminals) so callers like `hotedit::note_build_async` stay asynchronous instead of
+/// stalling synchronously in the foreground.
 pub(crate) fn spawn_detached_surviving_parent(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    #[cfg(windows)]
-    {
-        std::os::windows::process::CommandExt::creation_flags(
-            cmd,
-            WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | WORKER_BREAKAWAY_JOB_FLAG,
-        );
-        cmd.spawn()
-    }
-    #[cfg(not(windows))]
-    {
-        detach(cmd);
-        cmd.spawn()
-    }
+    spawn_detached_best_effort(cmd)
 }
 
 /// Spawns a detached helper, attempting `CREATE_BREAKAWAY_FROM_JOB` on Windows and falling
@@ -509,14 +559,22 @@ pub(crate) fn spawn_detached_best_effort(cmd: &mut Command) -> std::io::Result<s
 mod win_spawn {
     use std::ffi::{OsStr, OsString, c_void};
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
         WIN_ERROR_ACCESS_DENIED, WORKER_BREAKAWAY_JOB_FLAG, WORKER_NO_CONSOLE_FLAG, WORKER_OWN_GROUP_FLAG,
     };
 
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
     const WAIT_OBJECT_0: u32 = 0;
+
+    static DIAG_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[repr(C)]
     struct StartupInfoW {
@@ -538,6 +596,13 @@ mod win_spawn {
         std_input: *mut c_void,
         std_output: *mut c_void,
         std_error: *mut c_void,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        attribute_list: *mut c_void,
     }
 
     #[repr(C)]
@@ -562,17 +627,145 @@ mod win_spawn {
             startup_info: *const StartupInfoW,
             process_info: *mut ProcessInformation,
         ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
         fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
         fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    /// Handle to a detached `whizzlerd` spawned with `bInheritHandles = FALSE` so it
-    /// never inherits Cargo's or a parent runner's stdout/stderr pipes.
+    struct ProcThreadAttrList {
+        // `usize` backing guarantees pointer alignment required by Win32 attribute lists.
+        _buf: Vec<usize>,
+        ptr: *mut c_void,
+    }
+
+    impl ProcThreadAttrList {
+        fn new_single() -> Option<Self> {
+            let mut byte_len: usize = 0;
+            // SAFETY: passing null queries the required attribute-list byte count.
+            unsafe {
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut byte_len);
+            }
+            if byte_len == 0 {
+                return None;
+            }
+            let words = byte_len.div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; words];
+            let ptr = buf.as_mut_ptr().cast::<c_void>();
+            // SAFETY: `buf` is pointer-aligned with at least `byte_len` bytes.
+            if unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &raw mut byte_len) } == 0 {
+                return None;
+            }
+            Some(Self { _buf: buf, ptr })
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut c_void {
+            self.ptr
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was initialized by `InitializeProcThreadAttributeList`.
+            unsafe {
+                DeleteProcThreadAttributeList(self.ptr);
+            }
+        }
+    }
+
+    struct DiagStdio {
+        path: PathBuf,
+        _nul_in: std::fs::File,
+        _err_out: std::fs::File,
+        handles: [*mut c_void; 2],
+    }
+
+    fn diag_log_path(rendezvous: &Path) -> PathBuf {
+        let seq = DIAG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let leaf = rendezvous
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "whizzlerd".to_string());
+        let name = format!(".{leaf}.{}.{seq}.err", std::process::id());
+        match rendezvous.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+            _ => std::env::temp_dir().join(name),
+        }
+    }
+
+    fn open_diag_stdio(rendezvous: &Path) -> Option<DiagStdio> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        let path = diag_log_path(rendezvous);
+        let err_out = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open(&path)
+            .ok()?;
+        let nul_in = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open("NUL")
+            .ok()?;
+        let nul_raw = nul_in.as_raw_handle();
+        let err_raw = err_out.as_raw_handle();
+        // SAFETY: both handles are valid open file handles owned by `nul_in` and `err_out`.
+        let ok_nul = unsafe { SetHandleInformation(nul_raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        let ok_err = unsafe { SetHandleInformation(err_raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        if ok_nul == 0 || ok_err == 0 {
+            drop(err_out);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(DiagStdio {
+            path,
+            _nul_in: nul_in,
+            _err_out: err_out,
+            handles: [nul_raw, err_raw],
+        })
+    }
+
+    fn read_bounded(path: &Path, limit: usize) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open(path)
+            .ok()?;
+        let mut buf = Vec::new();
+        file.take(limit as u64).read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    /// Handle to a detached `whizzlerd` spawned so it never inherits Cargo's or a parent
+    /// runner's stdout/stderr pipes (using `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` scoped only
+    /// to `NUL` + a temporary startup log file, falling back to `bInheritHandles = FALSE`).
     pub(super) struct DetachedProc {
         handle: *mut c_void,
         pid: u32,
+        diag_log: Option<PathBuf>,
     }
 
     impl DetachedProc {
@@ -594,12 +787,27 @@ mod win_spawn {
             // SAFETY: `self.handle` is a live process handle owned by `Self`.
             unsafe {
                 TerminateProcess(self.handle, 1);
+                WaitForSingleObject(self.handle, 200);
             }
+        }
+
+        pub(super) fn discard_diag_log(&mut self) {
+            if let Some(path) = self.diag_log.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        pub(super) fn take_startup_diagnostic(&mut self) -> Option<String> {
+            let path = self.diag_log.take()?;
+            let raw = read_bounded(&path, super::STARTUP_DIAG_READ_LIMIT);
+            let _ = std::fs::remove_file(&path);
+            raw.and_then(|bytes| super::format_startup_diagnostic(&bytes))
         }
     }
 
     impl Drop for DetachedProc {
         fn drop(&mut self) {
+            self.discard_diag_log();
             // SAFETY: `self.handle` is closed exactly once on drop.
             unsafe {
                 CloseHandle(self.handle);
@@ -672,25 +880,16 @@ mod win_spawn {
         block
     }
 
-    pub(super) fn spawn_detached_no_inherit(
-        whizzlerd: &Path,
-        rendezvous: &Path,
+    pub(super) fn spawn_detached_command(
+        exe: &Path,
+        args: &[&OsStr],
+        cwd: Option<&Path>,
         env: &[(OsString, OsString)],
-        idle_secs: u32,
+        rendezvous: &Path,
     ) -> Result<DetachedProc, String> {
-        let app = to_wide_nul(whizzlerd.as_os_str());
-        let idle = idle_secs.to_string();
+        let app = to_wide_nul(exe.as_os_str());
         let mut cmdline = Vec::new();
-        for (idx, arg) in [
-            whizzlerd.as_os_str(),
-            OsStr::new("--sock"),
-            rendezvous.as_os_str(),
-            OsStr::new("--idle-secs"),
-            OsStr::new(&idle),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (idx, arg) in std::iter::once(exe.as_os_str()).chain(args.iter().copied()).enumerate() {
             if idx > 0 {
                 cmdline.push(b' ' as u16);
             }
@@ -699,27 +898,115 @@ mod win_spawn {
         cmdline.push(0);
 
         let mut env_block = build_env_block(env);
-        let cwd = rendezvous.parent().map(|d| to_wide_nul(d.as_os_str()));
-        let cwd_ptr = cwd.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        let cwd_wide = cwd.map(|d| to_wide_nul(d.as_os_str()));
+        let cwd_ptr = cwd_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        let base_flags = WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | CREATE_UNICODE_ENVIRONMENT;
 
+        if let Some(diag) = open_diag_stdio(rendezvous) {
+            if let Some(mut attr_list) = ProcThreadAttrList::new_single() {
+                // SAFETY: `diag.handles` stays alive and stationary until after `attr_list` drops.
+                let ok_attr = unsafe {
+                    UpdateProcThreadAttribute(
+                        attr_list.as_mut_ptr(),
+                        0,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                        diag.handles.as_ptr().cast::<c_void>(),
+                        std::mem::size_of_val(&diag.handles),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok_attr != 0 {
+                    // SAFETY: plain-old-data Win32 structs, zero-initialized with `cb` set.
+                    let mut si_ex: StartupInfoExW = unsafe { std::mem::zeroed() };
+                    si_ex.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+                    si_ex.startup_info.flags = STARTF_USESTDHANDLES;
+                    si_ex.startup_info.std_input = diag.handles[0];
+                    si_ex.startup_info.std_output = diag.handles[1];
+                    si_ex.startup_info.std_error = diag.handles[1];
+                    si_ex.attribute_list = attr_list.as_mut_ptr();
+
+                    let flags_ex = base_flags | EXTENDED_STARTUPINFO_PRESENT;
+                    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+                    let mut cmd_buf = cmdline.clone();
+                    // SAFETY: `bInheritHandles = TRUE` is strictly scoped by
+                    // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` to `[nul_in, err_out]`.
+                    let mut ok = unsafe {
+                        CreateProcessW(
+                            app.as_ptr(),
+                            cmd_buf.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            1,
+                            flags_ex | WORKER_BREAKAWAY_JOB_FLAG,
+                            env_block.as_mut_ptr().cast(),
+                            cwd_ptr,
+                            (&raw const si_ex).cast::<StartupInfoW>(),
+                            &raw mut pi,
+                        )
+                    };
+                    if ok == 0 && std::io::Error::last_os_error().raw_os_error() == Some(WIN_ERROR_ACCESS_DENIED) {
+                        pi = unsafe { std::mem::zeroed() };
+                        cmd_buf = cmdline.clone();
+                        ok = unsafe {
+                            CreateProcessW(
+                                app.as_ptr(),
+                                cmd_buf.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                1,
+                                flags_ex,
+                                env_block.as_mut_ptr().cast(),
+                                cwd_ptr,
+                                (&raw const si_ex).cast::<StartupInfoW>(),
+                                &raw mut pi,
+                            )
+                        };
+                    }
+                    // Destroy attribute list BEFORE `diag` (which owns `diag.handles`) is dropped.
+                    drop(attr_list);
+                    let diag_path = diag.path.clone();
+                    drop(diag);
+                    if ok == 0 {
+                        let err = std::io::Error::last_os_error();
+                        let _ = std::fs::remove_file(&diag_path);
+                        return Err(format!("cannot start {} ({err})", exe.display()));
+                    }
+                    // SAFETY: thread handle is not needed and closed immediately.
+                    unsafe {
+                        CloseHandle(pi.thread);
+                    }
+                    return Ok(DetachedProc {
+                        handle: pi.process,
+                        pid: pi.process_id,
+                        diag_log: Some(diag_path),
+                    });
+                }
+            }
+            let path = diag.path.clone();
+            drop(diag);
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Fallback: no diagnostic log file, spawn with `bInheritHandles = FALSE`.
         // SAFETY: plain-old-data Win32 structs, zero-initialised with `cb` set.
         let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
         si.cb = std::mem::size_of::<StartupInfoW>() as u32;
         let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
-        let base_flags = WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | CREATE_UNICODE_ENVIRONMENT;
         let mut try_create = |flags: u32, pi: &mut ProcessInformation| -> i32 {
+            let mut cmd_buf = cmdline.clone();
             // SAFETY: null-terminated UTF-16 buffers, valid Win32 structs, `bInheritHandles = FALSE`.
             unsafe {
                 CreateProcessW(
                     app.as_ptr(),
-                    cmdline.as_mut_ptr(),
+                    cmd_buf.as_mut_ptr(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     0, // bInheritHandles = FALSE
                     flags,
                     env_block.as_mut_ptr().cast(),
                     cwd_ptr,
-                    &si,
+                    &raw const si,
                     pi,
                 )
             }
@@ -731,13 +1018,29 @@ mod win_spawn {
         }
         if ok == 0 {
             let err = std::io::Error::last_os_error();
-            return Err(format!("cannot start {} ({err})", whizzlerd.display()));
+            return Err(format!("cannot start {} ({err})", exe.display()));
         }
         // SAFETY: thread handle is not needed and closed immediately.
         unsafe {
             CloseHandle(pi.thread);
         }
-        Ok(DetachedProc { handle: pi.process, pid: pi.process_id })
+        Ok(DetachedProc { handle: pi.process, pid: pi.process_id, diag_log: None })
+    }
+
+    pub(super) fn spawn_detached_no_inherit(
+        whizzlerd: &Path,
+        rendezvous: &Path,
+        env: &[(OsString, OsString)],
+        idle_secs: u32,
+    ) -> Result<DetachedProc, String> {
+        let idle = idle_secs.to_string();
+        let args = [
+            OsStr::new("--sock"),
+            rendezvous.as_os_str(),
+            OsStr::new("--idle-secs"),
+            OsStr::new(&idle),
+        ];
+        spawn_detached_command(whizzlerd, &args, rendezvous.parent(), env, rendezvous)
     }
 }
 
@@ -887,5 +1190,120 @@ mod tests {
         assert!(dir_looks_like_rustc_lib(&driver_lib));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_diagnostic_formatting_extracts_error_and_caps_length() {
+        assert_eq!(format_startup_diagnostic(b"ERROR bind failed\n").as_deref(), Some("bind failed"));
+        assert_eq!(format_startup_diagnostic(b"READY\nERROR late boom\n").as_deref(), Some("late boom"));
+        assert_eq!(
+            format_startup_diagnostic(b"whizzlerd-v2 fatal error: access denied\n").as_deref(),
+            Some("whizzlerd-v2 fatal error: access denied")
+        );
+        assert_eq!(format_startup_diagnostic(b"READY\n"), None);
+        assert_eq!(format_startup_diagnostic(b"   \r\n"), None);
+
+        let long = format!("whizzlerd-v2: {}", "x".repeat(1000));
+        let capped = format_startup_diagnostic(long.as_bytes()).unwrap();
+        assert!(capped.chars().count() <= STARTUP_DIAG_SUMMARY_MAX_CHARS);
+        assert!(capped.ends_with("..."));
+
+        let nt = format_early_exit_error(0xC000_0135, None);
+        assert!(nt.contains("0xc0000135"), "{nt}");
+        let with_diag = format_early_exit_error(2, Some("missing --sock"));
+        assert!(with_diag.contains("code 2") && with_diag.contains("missing --sock"), "{with_diag}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detached_spawn_captures_startup_error_and_never_leaks_pipes() {
+        use std::ffi::{OsStr, c_void};
+        use std::os::windows::io::FromRawHandle;
+
+        let dir = crate::chores::burrow::scratch_den("win-launch-diag");
+        let rendezvous = dir.join("one-00.rv");
+        let cmd_exe = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+
+        // 1. Failing daemon reports its `ERROR <reason>` startup stderr cleanly.
+        let mut failing = win_spawn::spawn_detached_command(
+            &cmd_exe,
+            &[OsStr::new("/C"), OsStr::new("echo ERROR missing rustc_driver 1>&2 & exit /b 42")],
+            Some(&dir),
+            &base_env,
+            &rendezvous,
+        )
+        .expect("spawn failing helper");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let code = loop {
+            if let Some(c) = failing.try_exit_code() {
+                break c;
+            }
+            assert!(Instant::now() < deadline, "failing helper did not exit in time");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(code, 42);
+        assert_eq!(failing.take_startup_diagnostic().as_deref(), Some("missing rustc_driver"));
+        drop(failing);
+
+        // 2. An inheritable caller pipe is NEVER inherited by the detached child.
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct SecurityAttributes {
+            n_length: u32,
+            lp_security_descriptor: *mut c_void,
+            b_inherit_handle: i32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreatePipe(
+                read_pipe: *mut *mut c_void,
+                write_pipe: *mut *mut c_void,
+                attrs: *const SecurityAttributes,
+                size: u32,
+            ) -> i32;
+        }
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let mut read_raw: *mut c_void = std::ptr::null_mut();
+        let mut write_raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid stack out-pointers and initialized `SecurityAttributes`.
+        assert_ne!(unsafe { CreatePipe(&raw mut read_raw, &raw mut write_raw, &raw const sa, 0) }, 0);
+        // SAFETY: `CreatePipe` succeeded and returned two distinct owned handles.
+        let mut reader = unsafe { std::fs::File::from_raw_handle(read_raw) };
+        let writer = unsafe { std::fs::File::from_raw_handle(write_raw) };
+
+        let sleeper = win_spawn::spawn_detached_command(
+            &cmd_exe,
+            &[OsStr::new("/C"), OsStr::new("ping -n 3 127.0.0.1 >nul")],
+            Some(&dir),
+            &base_env,
+            &rendezvous,
+        )
+        .expect("spawn detached sleeper");
+        drop(writer);
+        let read_start = Instant::now();
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).expect("pipe EOF");
+        assert!(
+            read_start.elapsed() < Duration::from_millis(800),
+            "pipe read blocked for {:?}; detached child leaked caller pipe!",
+            read_start.elapsed()
+        );
+        sleeper.terminate();
+        drop(sleeper);
+
+        // 3. `spawn_detached_surviving_parent` succeeds even inside non-breakaway Job Objects.
+        let mut cmd = Command::new(&cmd_exe);
+        cmd.args(["/C", "exit 0"]);
+        let mut child = spawn_detached_surviving_parent(&mut cmd).expect("detached helper must spawn");
+        assert!(child.wait().unwrap().success());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

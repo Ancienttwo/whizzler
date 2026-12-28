@@ -2,11 +2,9 @@
 use crate::channel::attach;
 type Dispatch = crate::channel::Dispatch<Module>;
 #[cfg(test)]
-use crate::channel::serve;
+use crate::channel::{LiveStream, serve};
 #[cfg(test)]
 use std::io::{self, Read, Write};
-#[cfg(test)]
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use wz_ir::{
@@ -53,8 +51,11 @@ impl Session {
     fn connect(&self) -> Option<Arc<Dispatch>> {
         let socket = std::env::var_os("WHIZZLER_LIVE_SOCKET")?;
         let root = std::env::var_os("WHIZZLER_LIVE_ROOT")?;
-        if !Path::new(self.file).ends_with("src/hot.rs")
-            || Path::new(self.manifest).canonicalize().ok()? != Path::new(&root)
+        let expected_root = Path::new(&root)
+            .canonicalize()
+            .unwrap_or_else(|_| Path::new(&root).to_path_buf());
+        if !Path::new(self.file).ends_with(Path::new("src").join("hot.rs"))
+            || Path::new(self.manifest).canonicalize().ok()? != expected_root
         {
             return None;
         }

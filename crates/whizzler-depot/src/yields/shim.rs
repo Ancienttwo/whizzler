@@ -1,31 +1,36 @@
-//! The two-line build-script shim (§2.7, §11.9.1, D3.7): text, recognition and the
-//! rename-aside rule with rollback.
+//! The build-script shim (§2.7, §11.9.1, D3.7): Unix symlink+sidecar (falling back to
+//! a two-line POSIX `#!/bin/sh` shim), Windows hard-linked/copied `whizzler.exe`+sidecar,
+//! recognition, and the rename-aside rule with rollback.
 
-use std::io::{self, Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use wz_runtime::conductor::env_registry::default_on_flag_is_on;
 
 use super::ShimOutcome;
 use crate::edition::{inspect_root, RootState};
-use crate::fsguard::{chmod_path, next_seq, open_unfollowed};
+#[cfg(unix)]
+use crate::fsguard::{chmod_path, next_seq};
+use crate::fsguard::{open_unfollowed, InodeStamp};
 
 /// The internal mode word the shim passes (hard contract, §3.0).
 pub(super) const SHIM_MODE_ARG: &str = "--whizzler-build-script";
 /// `WHIZZLER_BUILD_SCRIPT_CACHE`: default-on switch of the build-script cache.
 pub(super) const ENV_BUILD_SCRIPT_CACHE: &str = "WHIZZLER_BUILD_SCRIPT_CACHE";
-/// The running executable must carry exactly this file name (§3.1).
+/// The running executable must carry this file name (§3.1; `.exe` on Windows).
 const SELF_EXE_NAME: &str = "whizzler";
 const SHIM_PREFIX: &[u8] = b"#!/bin/sh\nexec '";
 const SHIM_MARK: &[u8] = b"' --whizzler-build-script '";
 const SHIM_LIMIT_BYTES: u64 = 64 * 1024;
-/// The real executable is renamed aside to `<leaf>.wz-inner`.
+/// The real executable is renamed aside to `<leaf>.wz-inner` (or `<stem>.wz-inner.exe` on Windows).
 const INNER_SUFFIX: &str = ".wz-inner";
-/// On macOS, symlink build-script shims store `<real>\n<root>\n` in `<leaf>.wz-shim`
-/// so execution reuses `whizzler`'s already-evaluated code signature instead of triggering
-/// a fresh ~260 ms serialized `syspolicyd` evaluation for every `#!/bin/sh` script.
+/// Sidecar `<leaf>.wz-shim` storing `<real>\n<root>\n` (plus optional `shim <stamp>` on Windows)
+/// so Unix symlink shims and Windows PE shims dispatch straight into `whizzler` without spawning `/bin/sh`.
 const SIDECAR_SUFFIX: &str = ".wz-shim";
-const SYMLINK_SHIM_HEADER: &str = "whizzler-build-script-shim 1";
+pub(super) const SYMLINK_SHIM_HEADER: &str = "whizzler-build-script-shim 1";
+#[cfg(unix)]
 const SHIM_MODE: u32 = 0o755;
 
 /// The cache switch, read with the default-on rule.
@@ -33,12 +38,55 @@ pub(super) fn cache_switched_on() -> bool {
     default_on_flag_is_on(std::env::var_os(ENV_BUILD_SCRIPT_CACHE).as_deref())
 }
 
+fn is_self_exe(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        name.eq_ignore_ascii_case("whizzler.exe") || name.eq_ignore_ascii_case(SELF_EXE_NAME)
+    }
+    #[cfg(not(windows))]
+    {
+        name == SELF_EXE_NAME
+    }
+}
+
+fn strip_exe_suffix(name: &str) -> Option<(&str, &str)> {
+    if name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        let split = name.len() - 4;
+        Some((&name[..split], &name[split..]))
+    } else {
+        None
+    }
+}
+
+fn is_inner_name(name: &str) -> bool {
+    name.ends_with(INNER_SUFFIX)
+        || strip_exe_suffix(name).is_some_and(|(stem, _)| stem.ends_with(INNER_SUFFIX))
+}
+
+fn is_sibling_bin_name(name: &str) -> bool {
+    if is_inner_name(name) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if let Some((stem, _)) = strip_exe_suffix(name) {
+            return !stem.contains('.');
+        }
+    }
+    !name.contains('.')
+}
+
 /// Single-quotes `text` for POSIX `sh`, embedding `'` as `'\''`.
+#[cfg(any(unix, test))]
 pub(super) fn quote_sh(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// Exactly the §2.7 two lines.
+#[cfg(any(unix, test))]
 pub(super) fn shim_text(whizzler: &str, real: &str, root: &str) -> String {
     format!(
         "#!/bin/sh\nexec {} {SHIM_MODE_ARG} {} {} \"$@\"\n",
@@ -54,7 +102,26 @@ pub(super) fn sidecar_path(exe: &Path) -> Option<PathBuf> {
     Some(exe.with_file_name(format!("{leaf}{SIDECAR_SUFFIX}")))
 }
 
-fn read_sidecar_file(sidecar: &Path) -> Option<(PathBuf, PathBuf)> {
+struct ParsedSidecar {
+    real: PathBuf,
+    root: PathBuf,
+    shim_stamp: Option<InodeStamp>,
+}
+
+fn parse_shim_stamp_line(line: &str) -> Option<InodeStamp> {
+    let mut fields = line.strip_prefix("shim ")?.split(' ');
+    let dev: u64 = fields.next()?.parse().ok()?;
+    let ino: u64 = fields.next()?.parse().ok()?;
+    let len: u64 = fields.next()?.parse().ok()?;
+    let mtime_ns: i128 = fields.next()?.parse().ok()?;
+    let ctime_ns: i128 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(InodeStamp { dev, ino, len, mtime_ns, ctime_ns })
+}
+
+fn read_sidecar_parsed(sidecar: &Path) -> Option<ParsedSidecar> {
     let file = open_unfollowed(sidecar).ok()?;
     match file.metadata() {
         Ok(meta) if meta.is_file() && meta.len() <= SHIM_LIMIT_BYTES => {}
@@ -71,17 +138,72 @@ fn read_sidecar_file(sidecar: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     let real = lines.next()?;
     let root = lines.next()?;
-    if real.is_empty() || root.is_empty() || lines.next().is_some() || real.contains('\0') || root.contains('\0') {
+    let shim_stamp = match lines.next() {
+        None => None,
+        Some(extra) => {
+            if lines.next().is_some() {
+                return None;
+            }
+            Some(parse_shim_stamp_line(extra)?)
+        }
+    };
+    if real.is_empty() || root.is_empty() || real.contains('\0') || root.contains('\0') {
         return None;
     }
-    Some((PathBuf::from(real), PathBuf::from(root)))
+    Some(ParsedSidecar { real: PathBuf::from(real), root: PathBuf::from(root), shim_stamp })
 }
 
-/// Resolves the sibling `<underscored>-*.wz-shim` when an older Cargo hardlinks or copies
-/// a symlinked `build_script_build-<hash>` to `build-script-build` without its sidecar.
-fn find_uplifted_sidecar(path: &Path) -> Option<PathBuf> {
+fn stamp_matches_exe(exe: &Path, expected: Option<InodeStamp>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    // Compare `(dev, ino, len, mtime_ns)` rather than `ctime_ns`: Cargo uplifts
+    // `build_script_build-<hash>.exe` to `build-script-build.exe` via `hard_link`,
+    // which bumps NTFS ChangeTime (`ctime_ns`) on the shared file record.
+    InodeStamp::at(exe).ok().is_some_and(|cur| {
+        cur.dev == expected.dev
+            && cur.ino == expected.ino
+            && cur.len == expected.len
+            && cur.mtime_ns == expected.mtime_ns
+    })
+}
+
+fn read_verified_sidecar(exe: &Path, sidecar: &Path) -> Option<(PathBuf, PathBuf)> {
+    let parsed = read_sidecar_parsed(sidecar)?;
+    if !stamp_matches_exe(exe, parsed.shim_stamp) {
+        return None;
+    }
+    Some((parsed.real, parsed.root))
+}
+
+fn node_id_of(path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        InodeStamp::at(path).ok().filter(|s| s.dev != 0 || s.ino != 0).map(|s| (s.dev, s.ino))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        None
+    }
+}
+
+/// Resolves the sibling `<underscored>-*.wz-shim` when Cargo hardlinks or copies
+/// a wrapped `build_script_build-<hash>[.exe]` to `build-script-build[.exe]` without its sidecar.
+fn find_uplifted_sidecar(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let leaf = path.file_name()?.to_str()?;
-    if !leaf.starts_with("build-script-") {
+    #[cfg(windows)]
+    let leaf_stem = strip_exe_suffix(leaf).map_or(leaf, |(stem, _)| stem);
+    #[cfg(not(windows))]
+    let leaf_stem = leaf;
+    if !leaf_stem.starts_with("build-script-") {
         return None;
     }
     let meta = std::fs::symlink_metadata(path).ok()?;
@@ -90,14 +212,10 @@ fn find_uplifted_sidecar(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let parent = path.parent()?;
-    let prefix = format!("{}-", leaf.replace('-', "_"));
+    let prefix = format!("{}-", leaf_stem.replace('-', "_"));
     let path_target = if is_symlink { std::fs::read_link(path).ok() } else { None };
-    #[cfg(unix)]
-    let target_id = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    let mut unique: Option<PathBuf> = None;
+    let target_id = node_id_of(path, &meta);
+    let mut unique: Option<(PathBuf, PathBuf)> = None;
     let mut multiple_sidecars = false;
     let mut sibling_bins = 0usize;
     for entry in std::fs::read_dir(parent).ok()? {
@@ -111,27 +229,25 @@ fn find_uplifted_sidecar(path: &Path) -> Option<PathBuf> {
             let sidecar = entry.path();
             let sibling_exe = parent.join(stem);
             if let Ok(sib_meta) = std::fs::symlink_metadata(&sibling_exe) {
-                #[cfg(unix)]
+                if let (Some(tid), Some(sid)) = (target_id, node_id_of(&sibling_exe, &sib_meta))
+                    && sid == tid
                 {
-                    use std::os::unix::fs::MetadataExt;
-                    if (sib_meta.dev(), sib_meta.ino()) == target_id {
-                        return Some(sidecar);
-                    }
+                    return Some((sibling_exe, sidecar));
                 }
                 if is_symlink
                     && sib_meta.file_type().is_symlink()
                     && path_target.is_some()
                     && std::fs::read_link(&sibling_exe).ok() == path_target
                 {
-                    return Some(sidecar);
+                    return Some((sibling_exe, sidecar));
                 }
             }
             if unique.is_some() {
                 multiple_sidecars = true;
             } else {
-                unique = Some(sidecar);
+                unique = Some((sibling_exe, sidecar));
             }
-        } else if !name_str.ends_with(INNER_SUFFIX) && !name_str.contains('.') {
+        } else if is_sibling_bin_name(name_str) {
             sibling_bins += 1;
         }
     }
@@ -218,26 +334,47 @@ pub(super) fn read_shim(path: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Reads `(real, depot_root)` from `<path>.wz-shim` when valid (falling back to the
-/// sibling sidecar for Cargo-uplifted `build-script-*` symlinks). Fail-closed: never
-/// follows a symlink, enforces the size cap, and checks the exact header.
+/// sibling sidecar for Cargo-uplifted `build-script-*` shims, and on Windows also
+/// probing `<path>.exe` when `argv[0]` omits the extension). Fail-closed: never follows
+/// a symlink, enforces the size cap, checks the exact header, and verifies the optional
+/// installed shim stamp when present.
 pub(super) fn read_symlink_shim(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if let Some(pair) = read_sidecar_for_path(path) {
+        return Some(pair);
+    }
+    #[cfg(windows)]
+    if let Some(leaf) = path.file_name().and_then(|n| n.to_str())
+        && strip_exe_suffix(leaf).is_none()
+    {
+        let mut with_exe = path.as_os_str().to_os_string();
+        with_exe.push(".exe");
+        return read_sidecar_for_path(Path::new(&with_exe));
+    }
+    None
+}
+
+fn read_sidecar_for_path(path: &Path) -> Option<(PathBuf, PathBuf)> {
     if let Some(sidecar) = sidecar_path(path)
-        && let Some(parsed) = read_sidecar_file(&sidecar)
+        && let Some(parsed) = read_verified_sidecar(path, &sidecar)
     {
         return Some(parsed);
     }
-    let uplifted = find_uplifted_sidecar(path)?;
-    read_sidecar_file(&uplifted)
+    let (sibling_exe, uplifted) = find_uplifted_sidecar(path)?;
+    read_verified_sidecar(&sibling_exe, &uplifted)
 }
 
-/// A shim: either a symlink paired with a valid `<path>.wz-shim` sidecar, or a regular
+/// A shim: either a symlink paired with a valid `<path>.wz-shim` sidecar, on Windows
+/// a regular PE binary paired with a verified `<path>.wz-shim` sidecar, or a regular
 /// file of at most 64 KiB starting with `#!/bin/sh\nexec '` whose second line contains
 /// `' --whizzler-build-script '`.
 pub(super) fn wears_shim(path: &Path) -> bool {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if meta.file_type().is_symlink() {
         return read_symlink_shim(path).is_some();
+    }
+    #[cfg(windows)]
+    if meta.is_file() && read_symlink_shim(path).is_some() {
+        return true;
     }
     let Ok(file) = open_unfollowed(path) else { return false };
     match file.metadata() {
@@ -255,21 +392,25 @@ pub(super) fn wears_shim(path: &Path) -> bool {
     second.windows(SHIM_MARK.len()).any(|w| w == SHIM_MARK)
 }
 
-/// `<dir>/<leaf>.wz-inner`.
+/// `<dir>/<leaf>.wz-inner` on Unix; `<dir>/<stem>.wz-inner.exe` (preserving `.exe`) on Windows.
 pub(super) fn inner_path(exe: &Path) -> Option<PathBuf> {
     let leaf = exe.file_name()?.to_str()?;
+    #[cfg(windows)]
+    if let Some((stem, ext)) = strip_exe_suffix(leaf) {
+        return Some(exe.with_file_name(format!("{stem}{INNER_SUFFIX}{ext}")));
+    }
     Some(exe.with_file_name(format!("{leaf}{INNER_SUFFIX}")))
 }
 
 /// §11.9.1 with the running executable given explicitly (tests inject it).
 pub(super) fn wrap_as(self_exe: &Path, exe: &Path, depot_root: &Path) -> ShimOutcome {
-    if !cfg!(unix) {
+    if !cfg!(any(unix, windows)) {
         return ShimOutcome::Skipped("not supported on this platform");
     }
     if !cache_switched_on() {
         return ShimOutcome::Skipped("the build-script cache is off");
     }
-    if self_exe.file_name().and_then(|n| n.to_str()) != Some(SELF_EXE_NAME) {
+    if !is_self_exe(self_exe) {
         return ShimOutcome::Skipped("the running executable is not named whizzler");
     }
     if inspect_root(depot_root) != RootState::Ready {
@@ -291,11 +432,24 @@ pub(super) fn wrap_as(self_exe: &Path, exe: &Path, depot_root: &Path) -> ShimOut
         return ShimOutcome::Skipped("cannot resolve the build script directory");
     };
     let Some(inner_leaf) = inner.file_name() else { return ShimOutcome::Skipped("the path is not UTF-8") };
+    #[cfg(windows)]
+    let real = super::win_shim::strip_short_verbatim(real_dir.join(inner_leaf));
+    #[cfg(not(windows))]
     let real = real_dir.join(inner_leaf);
     let root = if depot_root.is_absolute() {
-        depot_root.to_path_buf()
+        #[cfg(windows)]
+        {
+            super::win_shim::strip_short_verbatim(depot_root.to_path_buf())
+        }
+        #[cfg(not(windows))]
+        {
+            depot_root.to_path_buf()
+        }
     } else {
         match std::fs::canonicalize(depot_root) {
+            #[cfg(windows)]
+            Ok(root) => super::win_shim::strip_short_verbatim(root),
+            #[cfg(not(windows))]
             Ok(root) => root,
             Err(_) => return ShimOutcome::Skipped("cannot resolve the depot root"),
         }
@@ -303,15 +457,38 @@ pub(super) fn wrap_as(self_exe: &Path, exe: &Path, depot_root: &Path) -> ShimOut
     let (Some(me), Some(real), Some(root)) = (self_exe.to_str(), real.to_str(), root.to_str()) else {
         return ShimOutcome::Skipped("the path is not UTF-8");
     };
-    #[cfg(target_os = "macos")]
-    if !real.contains('\n') && !root.contains('\n') && let Some(sidecar) = sidecar_path(exe) {
-        let meta_text = format!("{SYMLINK_SHIM_HEADER}\n{real}\n{root}\n");
-        return install_symlink(exe, &inner, &sidecar, &meta_text, self_exe);
+    #[cfg(unix)]
+    {
+        if !real.contains('\n')
+            && !root.contains('\n')
+            && let Some(sidecar) = sidecar_path(exe)
+        {
+            let meta_text = format!("{SYMLINK_SHIM_HEADER}\n{real}\n{root}\n");
+            if install_symlink(exe, &inner, &sidecar, &meta_text, self_exe) == ShimOutcome::Wrapped {
+                return ShimOutcome::Wrapped;
+            }
+        }
+        install(exe, &inner, &shim_text(me, real, root), &write_shim_file)
     }
-    install(exe, &inner, &shim_text(me, real, root), &write_shim_file)
+    #[cfg(windows)]
+    {
+        let _ = me;
+        if real.contains('\n') || root.contains('\n') {
+            return ShimOutcome::Skipped("the path contains a newline");
+        }
+        let Some(sidecar) = sidecar_path(exe) else {
+            return ShimOutcome::Skipped("the path is not UTF-8");
+        };
+        super::win_shim::install_win_shim(exe, &inner, &sidecar, real, root, self_exe)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (me, real, root);
+        ShimOutcome::Skipped("not supported on this platform")
+    }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn install_symlink(exe: &Path, inner: &Path, sidecar: &Path, meta_text: &str, self_exe: &Path) -> ShimOutcome {
     if std::fs::rename(exe, inner).is_err() {
         return ShimOutcome::Skipped("cannot rename the build script aside");
@@ -341,12 +518,14 @@ fn install_symlink(exe: &Path, inner: &Path, sidecar: &Path, meta_text: &str, se
     }
 }
 
-/// Replaces a macOS symlink build-script shim with the standard regular `#!/bin/sh` shim
+/// Replaces a Unix symlink build-script shim with the standard regular `#!/bin/sh` shim
 /// carrying `real`'s original compile mtime, then removes the `.wz-shim` sidecar.
 ///
 /// Called right after the symlinked shim runs so Cargo's subsequent `stat(build_script_build)`
 /// freshness checks (during whole-tree cast listing and incremental rebuilds) see a regular
 /// file with the build script's own compile timestamp instead of `whizzler`'s older mtime.
+/// No-op on Windows, where `whizzler.exe` + `.wz-shim` must stay in place.
+#[cfg(unix)]
 pub(super) fn materialize_symlink_shim(path: &Path, real: &Path, root: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return };
     if !meta.file_type().is_symlink() {
@@ -365,14 +544,12 @@ pub(super) fn materialize_symlink_shim(path: &Path, real: &Path, root: &Path) {
     let replaced = (|| -> io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(SHIM_MODE).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
         let mut file = opts.open(&temp)?;
         file.write_all(text.as_bytes())?;
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(SHIM_MODE))?;
@@ -392,8 +569,12 @@ pub(super) fn materialize_symlink_shim(path: &Path, real: &Path, root: &Path) {
     }
 }
 
+#[cfg(not(unix))]
+pub(super) fn materialize_symlink_shim(_path: &Path, _real: &Path, _root: &Path) {}
+
 /// Renames `exe` aside to `inner`, writes the shim at `exe`, and renames the real
 /// executable back if writing fails.
+#[cfg(unix)]
 pub(super) fn install(
     exe: &Path,
     inner: &Path,
@@ -416,10 +597,10 @@ pub(super) fn install(
 
 /// Creates the shim exclusively (never through a symlink) and makes it 0755.
 /// Ephemeral under `target/`: omits `sync_all` (`F_FULLFSYNC` on macOS).
+#[cfg(unix)]
 fn write_shim_file(path: &Path, text: &str) -> io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(SHIM_MODE).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
@@ -434,7 +615,7 @@ fn write_shim_file(path: &Path, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::testkit::scratch_dir;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use crate::testkit::{scratch_depot, EnvGuard};
 
     #[test]
@@ -499,31 +680,20 @@ mod tests {
         let inner = build.join("build-script-build.wz-inner");
         assert_eq!(std::fs::read(&inner).unwrap(), b"real binary");
         assert!(wears_shim(&exe));
-        #[cfg(target_os = "macos")]
-        {
-            assert_eq!(std::fs::read_link(&exe).unwrap(), me);
-            let (got_real, got_root) = read_symlink_shim(&exe).expect("valid symlink shim sidecar");
-            assert_eq!(got_real, std::fs::canonicalize(&build).unwrap().join("build-script-build.wz-inner"));
-            assert_eq!(got_root, root);
-            let inner_mtime = std::fs::symlink_metadata(&inner).unwrap().modified().unwrap();
-            materialize_symlink_shim(&exe, &got_real, &got_root);
-            let mat_meta = std::fs::symlink_metadata(&exe).unwrap();
-            assert!(mat_meta.is_file() && !mat_meta.file_type().is_symlink());
-            assert_eq!(mat_meta.modified().unwrap(), inner_mtime);
-            assert!(wears_shim(&exe));
-            assert!(!sidecar_path(&exe).unwrap().exists());
-            // A concurrent build-script process execve'd through the symlink before
-            // materialization still resolves `(real, root)` after `.wz-shim` is removed.
-            assert_eq!(read_shim(&exe), Some((got_real, got_root)));
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let text = std::fs::read_to_string(&exe).unwrap();
-            assert!(text.contains(&format!("'{}'", inner.display())), "{text}");
-            assert!(text.contains(&format!("'{}'", root.display())), "{text}");
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
-        }
+        assert_eq!(std::fs::read_link(&exe).unwrap(), me);
+        let (got_real, got_root) = read_symlink_shim(&exe).expect("valid symlink shim sidecar");
+        assert_eq!(got_real, std::fs::canonicalize(&build).unwrap().join("build-script-build.wz-inner"));
+        assert_eq!(got_root, root);
+        let inner_mtime = std::fs::symlink_metadata(&inner).unwrap().modified().unwrap();
+        materialize_symlink_shim(&exe, &got_real, &got_root);
+        let mat_meta = std::fs::symlink_metadata(&exe).unwrap();
+        assert!(mat_meta.is_file() && !mat_meta.file_type().is_symlink());
+        assert_eq!(mat_meta.modified().unwrap(), inner_mtime);
+        assert!(wears_shim(&exe));
+        assert!(!sidecar_path(&exe).unwrap().exists());
+        // A concurrent build-script process execve'd through the symlink before
+        // materialization still resolves `(real, root)` after `.wz-shim` is removed.
+        assert_eq!(read_shim(&exe), Some((got_real, got_root)));
         assert_eq!(wrap_as(me, &exe, &root), ShimOutcome::Skipped("already wrapped"));
 
         // Rollback when writing the shim fails.
@@ -617,5 +787,67 @@ mod tests {
         let link = dir.join("link");
         std::os::unix::fs::symlink(&exe, &link).unwrap();
         assert_eq!(read_shim(&link), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn yields_windows_wrap_hardlinks_resolves_uplifted_and_detects_relink() {
+        let _env = EnvGuard::set(ENV_BUILD_SCRIPT_CACHE, None);
+        let (root, _depot) = scratch_depot("yields-win-wrap");
+        let build = scratch_dir("yields-win-wrap-target");
+        let fake_wz = build.join("whizzler.exe");
+        std::fs::write(&fake_wz, b"MZfake-whizzler-pe-payload").unwrap();
+
+        let hashed = build.join("build_script_build-abcd1234.exe");
+        std::fs::write(&hashed, b"MZreal-build-script-v1").unwrap();
+
+        // Non-whizzler self exe is skipped cleanly.
+        assert!(matches!(wrap_as(&build.join("cargo.exe"), &hashed, &root), ShimOutcome::Skipped(_)));
+
+        // Wrapping moves real binary to `<stem>.wz-inner.exe`, hard-links `whizzler.exe`, writes sidecar.
+        assert_eq!(wrap_as(&fake_wz, &hashed, &root), ShimOutcome::Wrapped);
+        let inner = build.join("build_script_build-abcd1234.wz-inner.exe");
+        assert_eq!(inner_path(&hashed), Some(inner.clone()));
+        assert_eq!(std::fs::read(&inner).unwrap(), b"MZreal-build-script-v1");
+        assert_eq!(std::fs::read(&hashed).unwrap(), b"MZfake-whizzler-pe-payload");
+        assert!(crate::fsguard::same_file_identity(&fake_wz, &hashed));
+        assert!(wears_shim(&hashed));
+        assert_eq!(wrap_as(&fake_wz, &hashed, &root), ShimOutcome::Skipped("already wrapped"));
+
+        let (got_real, got_root) = read_shim(&hashed).expect("direct Windows shim resolves");
+        assert_eq!(got_real.file_name(), inner.file_name());
+        assert_eq!(std::fs::canonicalize(&got_real).unwrap(), std::fs::canonicalize(&inner).unwrap());
+        assert_eq!(std::fs::canonicalize(&got_root).unwrap(), std::fs::canonicalize(&root).unwrap());
+
+        // Extensionless `argv[0]` also resolves on Windows.
+        assert_eq!(read_shim(&build.join("build_script_build-abcd1234")), Some((got_real.clone(), got_root.clone())));
+
+        // `materialize_symlink_shim` is a no-op on Windows (PE binary and `.wz-shim` stay intact).
+        materialize_symlink_shim(&hashed, &got_real, &got_root);
+        assert_eq!(std::fs::read(&hashed).unwrap(), b"MZfake-whizzler-pe-payload");
+        assert!(sidecar_path(&hashed).unwrap().is_file());
+
+        // Cargo-uplifted `build-script-build.exe` (hard-linked to hashed shim) resolves sibling sidecar.
+        let uplifted = build.join("build-script-build.exe");
+        std::fs::hard_link(&hashed, &uplifted).unwrap();
+        assert!(wears_shim(&uplifted));
+        assert_eq!(read_shim(&uplifted), Some((got_real.clone(), got_root.clone())));
+        assert_eq!(read_shim(&build.join("build-script-build")), Some((got_real.clone(), got_root.clone())));
+
+        // Even with a second un-sidecared sibling binary, NTFS `(dev, ino)` still matches the exact hard-linked shim!
+        let extra_bin = build.join("build_script_build-9999ffff.exe");
+        std::fs::write(&extra_bin, b"MZother-build-script").unwrap();
+        assert_eq!(read_shim(&uplifted), Some((got_real, got_root)));
+        std::fs::remove_file(&extra_bin).unwrap();
+
+        // If rustc/link.exe replaces `hashed` with a freshly compiled build script, `wears_shim`
+        // and `read_shim` fail closed so `wrap_as` re-wraps the new binary cleanly.
+        std::fs::remove_file(&uplifted).unwrap();
+        std::fs::remove_file(&hashed).unwrap();
+        std::fs::write(&hashed, b"MZreal-build-script-v2-recompiled").unwrap();
+        assert!(!wears_shim(&hashed));
+        assert_eq!(read_shim(&hashed), None);
+        assert_eq!(wrap_as(&fake_wz, &hashed, &root), ShimOutcome::Wrapped);
+        assert_eq!(std::fs::read(&inner).unwrap(), b"MZreal-build-script-v2-recompiled");
     }
 }

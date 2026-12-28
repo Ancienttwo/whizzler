@@ -414,7 +414,7 @@ fn cc_supports_fuse_ld_in(
 /// - macOS: `"ld64"` (`auto`/`ld64`), `"lld"` (if `ld64.lld` found), or `"system"`
 /// - Linux: `wild` -> `mold` -> `lld` (`ld.lld` / `lld`), each verified via `cc -fuse-ld=<ld>`, -> `"system"`
 /// - Windows MSVC (`*-windows-msvc`): `"auto:lld-link"` (`auto`) / `"lld-link"` (explicit `lld`) -> `"system"` (`link.exe`)
-/// - Windows GNU (`*-windows-gnu`, MinGW): `"system"` (never forces MSVC `lld-link`)
+/// - Windows GNU / `gnullvm` (`*-windows-gnu`, `*-windows-gnullvm`): `"system"` (`auto`) or `"lld"` (explicit `lld` when `ld.lld`/`rust-lld` found; never forces MSVC `lld-link`)
 pub fn resolve_fast_linker(
     choice: crate::seams::LinkerChoice,
     host: &str,
@@ -457,6 +457,12 @@ where
                 find_on_path("lld-link", path_var, pathext).map(|_| "lld-link")
             } else if effective_target.contains("-apple-darwin") {
                 find_on_path("ld64.lld", path_var, pathext).map(|_| "lld")
+            } else if effective_target.ends_with("-windows-gnu")
+                || effective_target.ends_with("-windows-gnullvm")
+            {
+                find_on_path("ld.lld", path_var, pathext)
+                    .or_else(|| find_on_path("rust-lld", path_var, pathext))
+                    .map(|_| "lld")
             } else if !effective_target.contains("-windows-") {
                 find_on_path("ld.lld", path_var, pathext)
                     .or_else(|| find_on_path("lld", path_var, pathext))
@@ -516,9 +522,11 @@ pub fn dev_dylib_eligible_for_build(inputs: &DevDylibBuildInputs<'_>) -> bool {
     if inputs.env_dev_dylib != Some(true) {
         return false;
     }
-    // Native Linux glibc or macOS only (never Windows, musl, wasm, or cross-compilation).
-    let native_os_ok =
-        inputs.host.contains("-apple-darwin") || inputs.host.ends_with("-unknown-linux-gnu");
+    // Native macOS, Linux (glibc/musl), or Windows MSVC only (never wasm, MinGW, or cross-compilation).
+    let native_os_ok = inputs.host.contains("-apple-darwin")
+        || inputs.host.ends_with("-unknown-linux-gnu")
+        || inputs.host.ends_with("-unknown-linux-musl")
+        || inputs.host.ends_with("-windows-msvc");
     native_os_ok && inputs.targets.iter().all(|target| target == inputs.host)
 }
 
@@ -614,9 +622,9 @@ pub fn hand_depot(env: &mut ConductorEnv, real_root: Option<&Path>, user_generic
     }
 }
 
-/// Hosts where host macros default to whizzler (Appendix A §2).
+/// Hosts where host macros default to whizzler (Appendix A §2): every engine-capable host.
 pub fn host_macros_by_default(host: &str) -> bool {
-    host == "aarch64-apple-darwin" || host.ends_with("-unknown-linux-gnu")
+    crate::toolfacts::host_loads_plugin(host)
 }
 
 /// `PATH` with `dir` first.
@@ -708,7 +716,8 @@ mod tests {
             Some("system")
         );
 
-        // Dev-dylib build-level eligibility fails closed on release, --no-dev-dylib, custom linker, cross, musl, Windows.
+        // Dev-dylib build-level eligibility allows native macOS, Linux (glibc/musl), and Windows MSVC,
+        // while failing closed on release, --no-dev-dylib, custom linker, cross, MinGW, wasm, or opt-out.
         let ok_build = DevDylibBuildInputs {
             host: "aarch64-apple-darwin",
             targets: &[],
@@ -719,11 +728,25 @@ mod tests {
             publishes_rlib: false,
         };
         assert!(dev_dylib_eligible_for_build(&ok_build));
+        for host in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            assert!(
+                dev_dylib_eligible_for_build(&DevDylibBuildInputs { host, ..ok_build.clone() }),
+                "expected dev-dylib eligible on {host}"
+            );
+        }
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { no_dev_dylib_flag: true, ..ok_build.clone() }));
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { release: true, ..ok_build.clone() }));
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { has_custom_linker: true, ..ok_build.clone() }));
-        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-pc-windows-msvc", ..ok_build.clone() }));
-        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-unknown-linux-musl", ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-pc-windows-gnu", ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "wasm32-unknown-unknown", ..ok_build.clone() }));
+        let cross = vec!["x86_64-unknown-linux-gnu".to_string()];
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { targets: &cross, ..ok_build.clone() }));
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { env_dev_dylib: Some(false), ..ok_build }));
 
         // Unit-level eligibility allows only -O0 third-party registry lib/rlib crates.
@@ -861,10 +884,23 @@ mod tests {
 
     #[test]
     fn host_macro_defaults() {
-        assert!(host_macros_by_default("aarch64-apple-darwin"));
-        assert!(host_macros_by_default("x86_64-unknown-linux-gnu"));
-        assert!(!host_macros_by_default("x86_64-apple-darwin"));
-        assert!(!host_macros_by_default("x86_64-unknown-linux-musl"));
+        for host in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-unknown-linux-musl",
+            "aarch64-pc-windows-msvc",
+            "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            assert!(host_macros_by_default(host), "expected host_macros_by_default({host})");
+        }
+        assert!(!host_macros_by_default("riscv64gc-unknown-linux-gnu"));
+        assert!(!host_macros_by_default("wasm32-unknown-unknown"));
     }
 
     #[test]
@@ -929,15 +965,45 @@ mod tests {
             Some("lld-link")
         );
         assert_eq!(LinkerChoice::parse("lld-link"), Some(LinkerChoice::Lld));
-        // MinGW (`windows-gnu`) NEVER selects MSVC `lld-link`, even when `lld-link` is on PATH.
-        assert_eq!(
-            resolve_fast_linker(LinkerChoice::Auto, "x86_64-pc-windows-gnu", &[], Some(&path_var), Some(pathext)),
-            Some("system")
-        );
-        assert_eq!(
-            resolve_fast_linker(LinkerChoice::Lld, "x86_64-pc-windows-gnu", &[], Some(&path_var), Some(pathext)),
-            None
-        );
+        // MinGW (`windows-gnu`) and `windows-gnullvm` NEVER select MSVC `lld-link`, even when `lld-link` is on PATH.
+        for gnu_host in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Auto, gnu_host, &[], Some(&path_var), Some(pathext)),
+                Some("system"),
+                "{gnu_host}"
+            );
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Lld, gnu_host, &[], Some(&path_var), Some(pathext)),
+                None,
+                "{gnu_host} must not pick lld-link"
+            );
+        }
+        // Explicit `--linker lld` on Windows GNU / gnullvm selects GNU `"lld"` when `ld.lld` is on PATH.
+        let gnu_lld_dir = dir.join("gnu-lld");
+        let ld_lld_leaf = if cfg!(windows) { "ld.lld.exe" } else { "ld.lld" };
+        crate::chores::burrow::plant_files(&gnu_lld_dir, &[(ld_lld_leaf, b"stub")]);
+        #[cfg(unix)]
+        crate::chores::burrow::chmod(&gnu_lld_dir.join(ld_lld_leaf), 0o755);
+        for gnu_host in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Lld, gnu_host, &[], Some(gnu_lld_dir.as_os_str()), Some(pathext)),
+                Some("lld"),
+                "{gnu_host}"
+            );
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Auto, gnu_host, &[], Some(gnu_lld_dir.as_os_str()), Some(pathext)),
+                Some("system"),
+                "{gnu_host} auto keeps default linker"
+            );
+        }
         // Cross-compiling from MSVC to MinGW stays untouched (`None`).
         assert_eq!(
             resolve_fast_linker(

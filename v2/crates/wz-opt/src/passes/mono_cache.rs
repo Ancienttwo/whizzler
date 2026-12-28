@@ -26,6 +26,10 @@
 //!    persist, retrieve, and invertibly rebind cached machine-code bodies to
 //!    each crate's concrete symbols.
 
+#[path = "mono_cache_ext.rs"]
+mod ext;
+pub use ext::{CachedCoffGccUnwindBase, CachedWinArm64EpilogScope, CachedWinArm64UnwindData};
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AbiExt, AsmOperandKind, BlockId, CallTarget, ConstData, DataId, DataSection, EhAux, EhClause,
@@ -154,7 +158,7 @@ define_wire_reloc_kinds!(
         Abs32Signed: 0x0003,
     },
     x86_64: {
-        PcRel32: 0x0100,
+        PcRel32: 0x0100, PcRel64: 0x0110,
         PcRel32Off1: 0x0101,
         PcRel32Off2: 0x0102,
         PcRel32Off3: 0x0103,
@@ -166,7 +170,7 @@ define_wire_reloc_kinds!(
         GotLoadPcRel32: 0x0109,
         TlsGdX86: 0x010A,
         TlsIeX86: 0x010B,
-        TlsLeX86: 0x010C,
+        TlsLeX86: 0x010C, TlsLe64X86: 0x0111,
         TlsTlvX86: 0x010D, TlsLdX86: 0x010E, Dtpoff32X86: 0x010F,
     },
     arm64: {
@@ -182,10 +186,10 @@ define_wire_reloc_kinds!(
         Arm64GotLoadPage21: 0x0209,
         Arm64GotLoadPageOff12: 0x020A,
         Arm64PointerToGot: 0x020B,
-        Arm64TlsGdPage21: 0x020C,
-        Arm64TlsGdPageOff12: 0x020D,
-        Arm64TlsGdAddLo12: 0x020E,
-        Arm64TlsGdCall: 0x020F,
+        Arm64TlsGdPage21: 0x020C, Arm64TlsLdPage21: 0x0216,
+        Arm64TlsGdPageOff12: 0x020D, Arm64TlsLdPageOff12: 0x0217,
+        Arm64TlsGdAddLo12: 0x020E, Arm64TlsLdDtpoffHi12: 0x0218,
+        Arm64TlsGdCall: 0x020F, Arm64TlsLdDtpoffLo12: 0x0219,
         Arm64TlsIePage21: 0x0210,
         Arm64TlsIePageOff12: 0x0211,
         Arm64TlsLeHi12: 0x0212,
@@ -210,6 +214,7 @@ define_wire_reloc_kinds!(
         CoffArm64PageOffset12L: 0x030D,
         CoffArm64SecRelHigh12A: 0x030E,
         CoffArm64SecRelLow12A: 0x030F,
+        CoffArm64SecRelLow12L: 0x0310,
     },
 );
 
@@ -393,6 +398,16 @@ pub enum CachedUnwind {
         fallback_cfi: Option<Vec<CachedCfiOp>>,
         lsda: Option<CachedItaniumLsda>,
         personality: Option<RelocTarget>,
+    },
+    WinArm64 {
+        packed_or_xdata: CachedWinArm64UnwindData,
+        handler: Option<RelocTarget>,
+        seh_func_info: Option<CachedMsvcSehFuncInfo>,
+    },
+    CoffGccSeh {
+        base: CachedCoffGccUnwindBase,
+        handler: Option<RelocTarget>,
+        lsda: Option<CachedItaniumLsda>,
     },
 }
 
@@ -1661,100 +1676,11 @@ fn encode_unwind(enc: &mut ByteEncoder, unwind: &CachedUnwind) -> Result<(), Str
             enc.u8(*prolog_size);
             enc.u8(*frame_reg);
             enc.u8(*frame_offset);
-            let c_count = u32::try_from(codes.len())
-                .map_err(|_| "Win64 unwind codes exceed u32::MAX".to_owned())?;
-            enc.u32(c_count);
-            for c in codes {
-                enc.u8(c.prolog_offset);
-                match c.op {
-                    CachedWin64UnwindOp::PushNonVol(reg) => {
-                        enc.u8(0);
-                        enc.u8(reg);
-                    }
-                    CachedWin64UnwindOp::AllocLarge(size) => {
-                        enc.u8(1);
-                        enc.u32(size);
-                    }
-                    CachedWin64UnwindOp::AllocSmall(size) => {
-                        enc.u8(2);
-                        enc.u32(size);
-                    }
-                    CachedWin64UnwindOp::SetFpReg => enc.u8(3),
-                    CachedWin64UnwindOp::SaveNonVol { reg, stack_offset } => {
-                        enc.u8(4);
-                        enc.u8(reg);
-                        enc.u32(stack_offset);
-                    }
-                    CachedWin64UnwindOp::SaveNonVolFar { reg, stack_offset } => {
-                        enc.u8(5);
-                        enc.u8(reg);
-                        enc.u32(stack_offset);
-                    }
-                    CachedWin64UnwindOp::SaveXmm128 { reg, stack_offset } => {
-                        enc.u8(6);
-                        enc.u8(reg);
-                        enc.u32(stack_offset);
-                    }
-                    CachedWin64UnwindOp::SaveXmm128Far { reg, stack_offset } => {
-                        enc.u8(7);
-                        enc.u8(reg);
-                        enc.u32(stack_offset);
-                    }
-                    CachedWin64UnwindOp::PushMachFrame(error_code) => {
-                        enc.u8(8);
-                        enc.bool(error_code);
-                    }
-                }
-            }
+            ext::encode_win64_codes(enc, codes)?;
             encode_opt_reloc_target(enc, handler)?;
             enc.bool(*eh_handler);
             enc.bool(*unwind_handler);
-            match seh_func_info {
-                None => enc.u8(0),
-                Some(info) => {
-                    enc.u8(1);
-                    enc.u32(info.magic_number);
-                    enc.u32(info.max_state as u32);
-                    enc.u32(
-                        u32::try_from(info.unwind_map.len())
-                            .map_err(|_| "SEH unwind_map exceeds u32::MAX".to_owned())?,
-                    );
-                    for u in &info.unwind_map {
-                        enc.u32(u.to_state as u32);
-                        encode_opt_reloc_target(enc, &u.action)?;
-                    }
-                    enc.u32(
-                        u32::try_from(info.try_blocks.len())
-                            .map_err(|_| "SEH try_blocks exceeds u32::MAX".to_owned())?,
-                    );
-                    for tb in &info.try_blocks {
-                        enc.u32(tb.try_low as u32);
-                        enc.u32(tb.try_high as u32);
-                        enc.u32(tb.catch_high as u32);
-                        enc.u32(
-                            u32::try_from(tb.handlers.len())
-                                .map_err(|_| "SEH handlers exceed u32::MAX".to_owned())?,
-                        );
-                        for h in &tb.handlers {
-                            enc.u32(h.adjectives);
-                            encode_opt_reloc_target(enc, &h.type_desc)?;
-                            enc.u32(h.catch_obj_disp as u32);
-                            encode_reloc_target(enc, &h.catch_handler)?;
-                            enc.u32(h.disp_frame);
-                        }
-                    }
-                    enc.u32(
-                        u32::try_from(info.ip_to_state.len())
-                            .map_err(|_| "SEH ip_to_state exceeds u32::MAX".to_owned())?,
-                    );
-                    for ip in &info.ip_to_state {
-                        enc.u32(ip.ip_offset);
-                        enc.u32(ip.state as u32);
-                    }
-                    enc.u32(info.disp_unwind_help as u32);
-                    enc.u32(info.eh_flags);
-                }
-            }
+            ext::encode_opt_msvc_seh(enc, seh_func_info)?;
             encode_opt_reloc_target(enc, chained_parent)?;
         }
         CachedUnwind::DwarfCfi {
@@ -1797,6 +1723,32 @@ fn encode_unwind(enc: &mut ByteEncoder, unwind: &CachedUnwind) -> Result<(), Str
             }
             encode_opt_reloc_target(enc, personality)?;
         }
+        CachedUnwind::WinArm64 {
+            packed_or_xdata,
+            handler,
+            seh_func_info,
+        } => {
+            enc.u8(5);
+            ext::encode_win_arm64_data(enc, packed_or_xdata)?;
+            encode_opt_reloc_target(enc, handler)?;
+            ext::encode_opt_msvc_seh(enc, seh_func_info)?;
+        }
+        CachedUnwind::CoffGccSeh {
+            base,
+            handler,
+            lsda,
+        } => {
+            enc.u8(6);
+            ext::encode_coff_gcc_base(enc, base)?;
+            encode_opt_reloc_target(enc, handler)?;
+            match lsda {
+                None => enc.u8(0),
+                Some(l) => {
+                    enc.u8(1);
+                    encode_itanium_lsda(enc, l)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1816,139 +1768,16 @@ fn decode_unwind(rd: &mut ByteReader<'_>, funclet_count: usize) -> Option<Cached
             let prolog_size = rd.read_u8()?;
             let frame_reg = rd.read_u8()?;
             let frame_offset = rd.read_u8()?;
-            let c_count = rd.read_u32()? as usize;
-            if c_count.checked_mul(2)? > rd.remaining() {
-                return None;
-            }
-            let mut codes = Vec::with_capacity(c_count);
-            for _ in 0..c_count {
-                let prolog_offset = rd.read_u8()?;
-                let op = match rd.read_u8()? {
-                    0 => CachedWin64UnwindOp::PushNonVol(rd.read_u8()?),
-                    1 => CachedWin64UnwindOp::AllocLarge(rd.read_u32()?),
-                    2 => CachedWin64UnwindOp::AllocSmall(rd.read_u32()?),
-                    3 => CachedWin64UnwindOp::SetFpReg,
-                    4 => CachedWin64UnwindOp::SaveNonVol {
-                        reg: rd.read_u8()?,
-                        stack_offset: rd.read_u32()?,
-                    },
-                    5 => CachedWin64UnwindOp::SaveNonVolFar {
-                        reg: rd.read_u8()?,
-                        stack_offset: rd.read_u32()?,
-                    },
-                    6 => CachedWin64UnwindOp::SaveXmm128 {
-                        reg: rd.read_u8()?,
-                        stack_offset: rd.read_u32()?,
-                    },
-                    7 => CachedWin64UnwindOp::SaveXmm128Far {
-                        reg: rd.read_u8()?,
-                        stack_offset: rd.read_u32()?,
-                    },
-                    8 => CachedWin64UnwindOp::PushMachFrame(rd.read_bool()?),
-                    _ => return None,
-                };
-                codes.push(CachedWin64UnwindCode { prolog_offset, op });
-            }
+            let codes = ext::decode_win64_codes(rd)?;
             let handler = decode_opt_reloc_target(rd)?;
-            if let Some(ref t) = handler
-                && !check_funclet_ref(t, funclet_count)
-            {
+            if !ext::opt_target_valid(&handler, funclet_count) {
                 return None;
             }
             let eh_handler = rd.read_bool()?;
             let unwind_handler = rd.read_bool()?;
-            let seh_func_info = match rd.read_u8()? {
-                0 => None,
-                1 => {
-                    let magic_number = rd.read_u32()?;
-                    let max_state = rd.read_u32()? as i32;
-                    let um_count = rd.read_u32()? as usize;
-                    if um_count.checked_mul(5)? > rd.remaining() {
-                        return None;
-                    }
-                    let mut unwind_map = Vec::with_capacity(um_count);
-                    for _ in 0..um_count {
-                        let to_state = rd.read_u32()? as i32;
-                        let action = decode_opt_reloc_target(rd)?;
-                        if let Some(ref t) = action
-                            && !check_funclet_ref(t, funclet_count)
-                        {
-                            return None;
-                        }
-                        unwind_map.push(CachedMsvcUnwindMapEntry { to_state, action });
-                    }
-                    let tb_count = rd.read_u32()? as usize;
-                    if tb_count.checked_mul(16)? > rd.remaining() {
-                        return None;
-                    }
-                    let mut try_blocks = Vec::with_capacity(tb_count);
-                    for _ in 0..tb_count {
-                        let try_low = rd.read_u32()? as i32;
-                        let try_high = rd.read_u32()? as i32;
-                        let catch_high = rd.read_u32()? as i32;
-                        let h_count = rd.read_u32()? as usize;
-                        if h_count.checked_mul(14)? > rd.remaining() {
-                            return None;
-                        }
-                        let mut handlers = Vec::with_capacity(h_count);
-                        for _ in 0..h_count {
-                            let adjectives = rd.read_u32()?;
-                            let type_desc = decode_opt_reloc_target(rd)?;
-                            let catch_obj_disp = rd.read_u32()? as i32;
-                            let catch_handler = decode_reloc_target(rd)?;
-                            if let Some(ref t) = type_desc
-                                && !check_funclet_ref(t, funclet_count)
-                            {
-                                return None;
-                            }
-                            if !check_funclet_ref(&catch_handler, funclet_count) {
-                                return None;
-                            }
-                            let disp_frame = rd.read_u32()?;
-                            handlers.push(CachedMsvcHandlerType {
-                                adjectives,
-                                type_desc,
-                                catch_obj_disp,
-                                catch_handler,
-                                disp_frame,
-                            });
-                        }
-                        try_blocks.push(CachedMsvcTryBlockMapEntry {
-                            try_low,
-                            try_high,
-                            catch_high,
-                            handlers,
-                        });
-                    }
-                    let ip_count = rd.read_u32()? as usize;
-                    if ip_count.checked_mul(8)? > rd.remaining() {
-                        return None;
-                    }
-                    let mut ip_to_state = Vec::with_capacity(ip_count);
-                    for _ in 0..ip_count {
-                        ip_to_state.push(CachedMsvcIpToStateEntry {
-                            ip_offset: rd.read_u32()?,
-                            state: rd.read_u32()? as i32,
-                        });
-                    }
-                    let disp_unwind_help = rd.read_u32()? as i32;
-                    let eh_flags = rd.read_u32()?;
-                    Some(CachedMsvcSehFuncInfo {
-                        magic_number,
-                        max_state,
-                        unwind_map,
-                        try_blocks,
-                        ip_to_state,
-                        disp_unwind_help,
-                        eh_flags,
-                    })
-                }
-                _ => return None,
-            };
+            let seh_func_info = ext::decode_opt_msvc_seh(rd, funclet_count)?;
             let chained_parent = decode_opt_reloc_target(rd)?;
-            if let Some(ref t) = chained_parent
-                && !check_funclet_ref(t, funclet_count)
-            {
+            if !ext::opt_target_valid(&chained_parent, funclet_count) {
                 return None;
             }
             Some(CachedUnwind::Win64 {
@@ -2005,6 +1834,36 @@ fn decode_unwind(rd: &mut ByteReader<'_>, funclet_count: usize) -> Option<Cached
                 fallback_cfi,
                 lsda,
                 personality,
+            })
+        }
+        5 => {
+            let packed_or_xdata = ext::decode_win_arm64_data(rd)?;
+            let handler = decode_opt_reloc_target(rd)?;
+            if !ext::opt_target_valid(&handler, funclet_count) {
+                return None;
+            }
+            let seh_func_info = ext::decode_opt_msvc_seh(rd, funclet_count)?;
+            Some(CachedUnwind::WinArm64 {
+                packed_or_xdata,
+                handler,
+                seh_func_info,
+            })
+        }
+        6 => {
+            let base = ext::decode_coff_gcc_base(rd)?;
+            let handler = decode_opt_reloc_target(rd)?;
+            if !ext::opt_target_valid(&handler, funclet_count) {
+                return None;
+            }
+            let lsda = match rd.read_u8()? {
+                0 => None,
+                1 => Some(decode_itanium_lsda(rd, funclet_count)?),
+                _ => return None,
+            };
+            Some(CachedUnwind::CoffGccSeh {
+                base,
+                handler,
+                lsda,
             })
         }
         _ => None,
@@ -2339,12 +2198,12 @@ impl ByteEncoder {
         match feat {
             CpuFeatures::AArch64(wz_target::Arm64Features {
                 neon, dotprod, lse, fp16, crc, sha2, rcpc,
-                sve, sve2, f32mm, f64mm, i8mm, sve2_aes, sve2_sm4, sve2_sha3, sve2_bitperm,
+                sve, sve2, f32mm, f64mm, i8mm, sve2_aes, sve2_sm4, sve2_sha3, sve2_bitperm, lse2,
             }) => {
                 self.u8(0);
                 for b in [
                     neon, dotprod, lse, fp16, crc, sha2, rcpc,
-                    sve, sve2, f32mm, f64mm, i8mm, sve2_aes, sve2_sm4, sve2_sha3, sve2_bitperm,
+                    sve, sve2, f32mm, f64mm, i8mm, sve2_aes, sve2_sm4, sve2_sha3, sve2_bitperm, lse2,
                 ] { self.bool(b); }
             }
             CpuFeatures::X86_64(wz_target::X86_64Features {

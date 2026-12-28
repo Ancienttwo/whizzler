@@ -53,6 +53,7 @@ impl Parser {
                         "neon" => f.neon = true,
                         "dotprod" => f.dotprod = true,
                         "lse" => f.lse = true,
+                        "lse2" => f.lse2 = true,
                         "fp16" => f.fp16 = true,
                         "crc" => f.crc = true,
                         "sha2" => f.sha2 = true,

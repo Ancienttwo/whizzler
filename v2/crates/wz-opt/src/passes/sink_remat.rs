@@ -1,6 +1,6 @@
-//! Post-GVN AArch64 rematerialization of cross-call `ICmp` and immediate
-//! `Add`/`Sub` expressions when live GPRs across calls approach ARM64's
-//! 10-register callee-saved cap (`x19..x28`).
+//! Post-GVN rematerialization of cross-call `ICmp` and immediate `Add`/`Sub`
+//! expressions when live GPRs across calls approach the target's callee-saved
+//! GPR cap (AArch64: 10 `x19..x28`; Win64: 7; SysV64: 5).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{BlockId, Function, ICmpPred, Inst, InstId, Opcode, TypeId, ValueFlags, ValueId};
@@ -17,6 +17,21 @@ const MAX_INSTS: usize = 2048;
 const MAX_CALLS: usize = 64;
 const PRESSURE_MIN: usize = 9; // AArch64 has 10 callee-saved GPRs (x19..x28).
 const ADD_SUB_PRESSURE_MIN: usize = 8;
+const X64_SYSV_PRESSURE_MIN: usize = 5; // SysV64 has 5 allocatable callee-saved GPRs (rbx, r12..r15).
+const X64_SYSV_ADD_SUB_PRESSURE_MIN: usize = 4;
+const X64_WIN_PRESSURE_MIN: usize = 6; // Win64 has 7 allocatable callee-saved GPRs (rbx, rsi, rdi, r12..r15).
+const X64_WIN_ADD_SUB_PRESSURE_MIN: usize = 5;
+
+fn pressure_thresholds(target: wz_target::TargetSpec) -> Option<(usize, usize)> {
+    match target.arch {
+        wz_target::Arch::AArch64 => Some((PRESSURE_MIN, ADD_SUB_PRESSURE_MIN)),
+        wz_target::Arch::X86_64 if target.os == wz_target::Os::Windows => {
+            Some((X64_WIN_PRESSURE_MIN, X64_WIN_ADD_SUB_PRESSURE_MIN))
+        }
+        wz_target::Arch::X86_64 => Some((X64_SYSV_PRESSURE_MIN, X64_SYSV_ADD_SUB_PRESSURE_MIN)),
+        _ => None,
+    }
+}
 const MAX_CLONES_PER_DEF: usize = 6;
 const MAX_BFS_VISITS: usize = 64;
 const MAX_LIVENESS_ITERS: usize = 32;
@@ -145,7 +160,11 @@ struct UseSite {
 // Number the calls in RPO and use one bit per call. A shared base is
 // cheap to keep when offset values already need it at the same call.
 // Count phi inputs on the incoming edge, before killing phi results.
-fn compute_call_liveness(func: &Function, cfg: &CfgInfo) -> Option<CallLiveness> {
+fn compute_call_liveness(
+    func: &Function,
+    cfg: &CfgInfo,
+    pressure_min: usize,
+) -> Option<CallLiveness> {
     let nb = func.blocks.len();
     let mut block_has_call = vec![false; nb];
     let mut num_calls = 0usize;
@@ -181,7 +200,7 @@ fn compute_call_liveness(func: &Function, cfg: &CfgInfo) -> Option<CallLiveness>
         }
     }
     // Even if every integer were live together this would not spill.
-    if num_bits < PRESSURE_MIN {
+    if num_bits < pressure_min {
         return None;
     }
     let words = num_bits.div_ceil(64);
@@ -535,30 +554,32 @@ pub(super) fn remat_across_calls(
     loops: &LoopForest,
     opt_cfg: &crate::pipeline::OptPipelineConfig,
 ) -> bool {
-    if opt_cfg.target.target.arch != wz_target::Arch::AArch64
-        || func.meta.cold
+    let Some((pressure_min, add_sub_min)) = pressure_thresholds(opt_cfg.target.target) else {
+        return false;
+    };
+    if func.meta.cold
         || func.blocks.len() > MAX_BLOCKS
         || func.insts.len() > MAX_INSTS
-        || func.values.len() < PRESSURE_MIN
+        || func.values.len() < pressure_min
         || !func.insts.iter().any(|i| is_call_op(i.op))
     {
         return false;
     }
-    let Some(mut liveness) = compute_call_liveness(func, cfg) else {
+    let Some(mut liveness) = compute_call_liveness(func, cfg, pressure_min) else {
         return false;
     };
-    if liveness.max_pressure < PRESSURE_MIN {
+    if liveness.max_pressure < pressure_min {
         return false;
     }
     let mut bfs = BfsScratch::new(func.blocks.len());
     let mut changed = remat_icmps(func, cfg, dom, loops, &liveness, &mut bfs);
     if changed {
-        let Some(updated) = compute_call_liveness(func, cfg) else {
+        let Some(updated) = compute_call_liveness(func, cfg, pressure_min) else {
             return true;
         };
         liveness = updated;
     }
-    if liveness.max_pressure >= ADD_SUB_PRESSURE_MIN
+    if liveness.max_pressure >= add_sub_min
         && remat_add_subs(func, cfg, dom, loops, &liveness, &mut bfs)
     {
         changed = true;
@@ -1139,11 +1160,11 @@ mod tests {
         let f_before = before.defined_func(id).unwrap();
         let f_after = after.defined_func(id).unwrap();
         let mut ac = FunctionAnalysisCache::default();
-        let p_before = compute_call_liveness(f_before, ac.cfg(f_before))
+        let p_before = compute_call_liveness(f_before, ac.cfg(f_before), PRESSURE_MIN)
             .unwrap()
             .max_pressure;
         let mut ac2 = FunctionAnalysisCache::default();
-        let p_after = compute_call_liveness(f_after, ac2.cfg(f_after))
+        let p_after = compute_call_liveness(f_after, ac2.cfg(f_after), PRESSURE_MIN)
             .unwrap()
             .max_pressure;
         // The second call still needs both bases, next_k, k1, k2, acc1
@@ -1170,19 +1191,34 @@ mod tests {
         let pipe = OptPipeline::for_level(OptLevel::Aggressive, a64);
         let o3 = diff_check_pipeline(&before, &pipe, id, &args, InterpConfig::default()).unwrap();
         assert_eq!(fused_i1_or_count(o3.defined_func(id).unwrap()), (4, 4));
-        // Guards: x86_64, cold target, region target.
-        let x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let (bx, ix, _) = build_dispatch(x64, false, false);
-        let ax = diff_check_pass(
-            &bx,
+        // x86-64 (Linux SysV64 and Windows Win64) also rematerialize cross-call comparisons.
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let x64 = TargetSpec::parse(triple).unwrap();
+            let (bx, ix, _) = build_dispatch(x64, false, false);
+            let ax = diff_check_pass(
+                &bx,
+                &SinkColdDefsPass,
+                ix,
+                &args,
+                OptPipelineConfig::for_level(OptLevel::Aggressive, x64),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(fused_i1_or_count(ax.defined_func(ix).unwrap()), (4, 4));
+        }
+        // Guards: non-native arch (wasm32), cold target, region target.
+        let wasm = TargetSpec::parse("wasm32-unknown-unknown").unwrap();
+        let (bw, iw, _) = build_dispatch(wasm, false, false);
+        let aw = diff_check_pass(
+            &bw,
             &SinkColdDefsPass,
-            ix,
+            iw,
             &args,
-            OptPipelineConfig::for_level(OptLevel::Aggressive, x64),
+            OptPipelineConfig::for_level(OptLevel::Aggressive, wasm),
             InterpConfig::default(),
         )
         .unwrap();
-        assert_eq!(fused_i1_or_count(ax.defined_func(ix).unwrap()), (4, 0));
+        assert_eq!(fused_i1_or_count(aw.defined_func(iw).unwrap()), (4, 0));
         for (cold, region) in [(true, false), (false, true)] {
             let (bg, ig, _) = build_dispatch(a64, cold, region);
             let ag = diff_check_pass(

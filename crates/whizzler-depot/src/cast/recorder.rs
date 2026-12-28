@@ -1239,7 +1239,6 @@ impl Depot {
         span: ListingSpan,
         allow_index_refresh: bool,
         lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
-        #[cfg_attr(not(unix), allow(unused_variables))]
         blob_cache_now: SystemTime,
     ) -> Result<usize, CaptureStop> {
         if !allow_index_refresh && !listing_is_fresh(listing) {
@@ -1259,7 +1258,6 @@ impl Depot {
             return Err(CaptureStop::Aborted("outputs"));
         }
         let artifacts = self.publish_cast(scene, gathered, stored)?;
-        #[cfg(unix)]
         if !self.verify_reads()
             && let Some(place) = discover(&scene.checkout_top)
         {

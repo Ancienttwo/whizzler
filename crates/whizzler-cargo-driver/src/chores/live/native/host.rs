@@ -12,7 +12,11 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::net::TcpStream as ControlStream;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as ControlStream;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -46,11 +50,7 @@ fn load(spec: &str, counters: &[*mut usize]) -> Option<Generation> {
     let mut entries = Generation::new();
     let mut bindings = Vec::new();
     for (index, group) in groups.iter().enumerate() {
-        let image = loader::Image::open(format!(
-            "{}/v{version}_{index}.{}",
-            session::DIR,
-            std::env::consts::DLL_EXTENSION
-        ))?;
+        let image = loader::Image::open(loader::image_filename(session::DIR, version, index))?;
         if !counters.is_empty() {
             let ptr = image.symbol(format!("wz_{}_bind", session::KEY))?;
             // SAFETY: the session-specific export has the generated Bind ABI.
@@ -114,7 +114,7 @@ pub fn start_with_counters(collect: fn(&mut Statics)) {
         Err(error) => {
             // Only the already released, still-unpatched original may run
             // after a startup timeout. Never bypass a replacement's grant.
-            if std::fs::read(format!("{}/expired", session::DIR))
+            if std::fs::read(Path::new(session::DIR).join("expired"))
                 .is_ok_and(|original| original == hello)
             {
                 eprintln!("native reload unavailable after startup timeout");
@@ -134,9 +134,37 @@ pub fn start_with_counters(collect: fn(&mut Statics)) {
         })
         .expect("native reload listener");
 }
-fn connect(hello: &[u8]) -> io::Result<UnixStream> {
-    let mut channel = UnixStream::connect(format!("{}/control", session::DIR))?;
+fn connect(hello: &[u8]) -> io::Result<ControlStream> {
+    let endpoint = Path::new(session::DIR).join("control");
+    #[cfg(unix)]
+    let mut channel = ControlStream::connect(&endpoint)?;
+    #[cfg(windows)]
+    let mut channel = {
+        let raw = std::fs::read_to_string(&endpoint)?;
+        let mut lines = raw.lines();
+        let addr_str = lines
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing control address"))?;
+        let token = lines
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing control token"))?;
+        let addr: std::net::SocketAddr = addr_str
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid control address"))?;
+        if !addr.ip().is_loopback() || addr.port() == 0 || token.len() != 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid control endpoint",
+            ));
+        }
+        let mut stream = ControlStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        stream.write_all(format!("{token}\n").as_bytes())?;
+        stream.flush()?;
+        stream
+    };
     channel.write_all(hello)?;
+    channel.flush()?;
     // Stay out of main and stdin until the driver has checked the approved
     // inputs and, for a replacement, retired the previous application.
     let mut allow = [0];
@@ -146,7 +174,7 @@ fn connect(hello: &[u8]) -> io::Result<UnixStream> {
     }
     Ok(channel)
 }
-fn listen(channel: UnixStream, counters: &[*mut usize]) -> io::Result<()> {
+fn listen(channel: ControlStream, counters: &[*mut usize]) -> io::Result<()> {
     let mut input = BufReader::new(channel);
     let mut publication = migration::Publication::default();
     loop {

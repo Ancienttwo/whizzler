@@ -685,6 +685,11 @@ pub fn compile_module_with_mono_cache_threads_and_dllimport(
             }
             | UnwindRecord::MachoCompact {
                 personality, lsda, ..
+            }
+            | UnwindRecord::CoffGccSeh {
+                handler: personality,
+                lsda,
+                ..
             } => {
                 personality.is_some_and(|p| p.0 == sym_id)
                     || lsda.as_ref().is_some_and(|l| {

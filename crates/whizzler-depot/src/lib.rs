@@ -4,6 +4,7 @@
 
 mod cast;
 mod cow;
+mod cow_dir;
 mod edition;
 mod fault;
 mod fsguard;

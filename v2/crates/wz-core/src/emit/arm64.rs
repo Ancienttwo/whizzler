@@ -54,11 +54,11 @@ use super::*;
 pub struct Arm64Emitter;
 
 impl Arm64Emitter {
-    /// Whether `target` is supported (`aarch64` macOS, Linux ELF64, or Windows MSVC).
+    /// Whether `target` is supported (`aarch64` macOS, Linux ELF64, or Windows MSVC/GNU).
     pub fn supports(target: &TargetSpec) -> bool {
         target.arch == Arch::AArch64
             && (matches!(target.os, Os::MacOs | Os::Linux)
-                || (target.os == Os::Windows && target.abi == Abi::Msvc))
+                || (target.os == Os::Windows && matches!(target.abi, Abi::Msvc | Abi::Gnu)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -80,7 +80,7 @@ impl Arm64Emitter {
         if !Self::supports(target) {
             return Err(format!(
                 "wz-arm64: unsupported target `{target}` (planned); supported: \
-                 aarch64-apple-darwin, aarch64-unknown-linux-gnu/musl, aarch64-pc-windows-msvc"
+                 aarch64-apple-darwin, aarch64-unknown-linux-gnu/musl, aarch64-pc-windows-msvc/gnullvm"
             ));
         }
         if (cfg!(debug_assertions) || std::env::var_os("WHIZZLER_VERIFY_IR").is_some())
@@ -133,7 +133,13 @@ impl Arm64Emitter {
             demote_available_externally(module)
         };
         let module: &IrModule = &module;
-        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled_for(opts.opt_level) {
+        let has_coff_dllimport = target.object_format() == ObjectFormat::Coff
+            && wz_meta
+                .is_some_and(|m| !m.dllimport_funcs.is_empty() || !m.dllimport_data.is_empty());
+        let mono_cache_handle = if !has_coff_dllimport
+            && mono_info.is_some()
+            && is_mono_cache_enabled_for(opts.opt_level)
+        {
             active_content_cache()
         } else {
             None
@@ -185,15 +191,36 @@ impl Arm64Emitter {
             let hook_ref = mono_hook
                 .as_ref()
                 .map(|h| h as &dyn wz_arm64::MonoBodyHook);
-            let compiled = wz_arm64::compile_module_with_opt_mono_cache_threads_and_nounwind(
-                module,
-                &ctx,
-                opts.opt_level,
-                hook_ref,
-                threads,
-                extern_nounwind,
-            )
-            .map_err(|e| e.to_string())?;
+            let dllimport_func_syms: FxHashMap<FuncId, wz_arm64::enc::SymRef> = map
+                .dllimport_imp_func_syms
+                .iter()
+                .map(|(&fid, &sym)| (fid, wz_arm64::enc::SymRef(sym)))
+                .collect();
+            let dllimport_data_syms: FxHashMap<DataId, wz_arm64::enc::SymRef> = map
+                .dllimport_imp_data_syms
+                .iter()
+                .map(|(&did, &sym)| (did, wz_arm64::enc::SymRef(sym)))
+                .collect();
+            let dllimport = if dllimport_func_syms.is_empty() && dllimport_data_syms.is_empty() {
+                None
+            } else {
+                Some(wz_arm64::DllImportMap {
+                    func_imp_syms: &dllimport_func_syms,
+                    data_imp_syms: &dllimport_data_syms,
+                })
+            };
+            let compiled =
+                wz_arm64::compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
+                    module,
+                    &ctx,
+                    opts.opt_level,
+                    hook_ref,
+                    threads,
+                    extern_nounwind,
+                    wz_arm64::ElfTlsModel::Auto,
+                    dllimport,
+                )
+                .map_err(|e| e.to_string())?;
             let mut functions: Vec<Option<MachineFunctionCode>> =
                 vec![None; module.func_index.len()];
             for cf in compiled.functions {

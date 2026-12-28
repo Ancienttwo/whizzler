@@ -13,7 +13,7 @@ pub use run::run_bounded;
 pub use trust::{trust_verdict, Trust};
 
 /// Hosts whose rustc can load the plugin (§4.1).
-pub const ENGINE_CAPABLE_HOSTS: [&str; 8] = [
+pub const ENGINE_CAPABLE_HOSTS: [&str; 11] = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu",
@@ -22,6 +22,9 @@ pub const ENGINE_CAPABLE_HOSTS: [&str; 8] = [
     "x86_64-unknown-linux-musl",
     "aarch64-pc-windows-msvc",
     "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-gnullvm",
+    "aarch64-pc-windows-gnullvm",
 ];
 
 /// The target triple this binary was built for.
@@ -49,6 +52,9 @@ mod tests {
             "x86_64-unknown-linux-musl",
             "aarch64-pc-windows-msvc",
             "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
         ] {
             assert!(ENGINE_CAPABLE_HOSTS.contains(&host), "missing host {host}");
             assert!(host_loads_plugin(host), "host_loads_plugin({host}) must be true");

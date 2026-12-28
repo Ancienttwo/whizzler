@@ -441,6 +441,8 @@ pub struct Arm64Features {
     pub sve2_sha3: bool,
     /// SVE2 bit permutation extension (`FEAT_SVE_BitPerm`).
     pub sve2_bitperm: bool,
+    /// Large System Extensions 2 single-copy atomic 16-byte loads/stores (`LDP`/`STP`, FEAT_LSE2).
+    pub lse2: bool,
 }
 
 impl Arm64Features {
@@ -463,6 +465,7 @@ impl Arm64Features {
             sve2_sm4: false,
             sve2_sha3: false,
             sve2_bitperm: false,
+            lse2: false,
         }
     }
 
@@ -485,6 +488,7 @@ impl Arm64Features {
             sve2_sm4: false,
             sve2_sha3: false,
             sve2_bitperm: false,
+            lse2: true,
         }
     }
 
@@ -507,6 +511,7 @@ impl Arm64Features {
             sve2_sm4,
             sve2_sha3,
             sve2_bitperm,
+            lse2,
         } = *self;
         (!neon || superset.neon)
             && (!dotprod || superset.dotprod)
@@ -524,6 +529,7 @@ impl Arm64Features {
             && (!sve2_sm4 || superset.sve2_sm4)
             && (!sve2_sha3 || superset.sve2_sha3)
             && (!sve2_bitperm || superset.sve2_bitperm)
+            && (!lse2 || superset.lse2)
     }
 
     /// Returns a feature set containing every feature enabled in either `self` or `other`.
@@ -545,6 +551,7 @@ impl Arm64Features {
             sve2_sm4,
             sve2_sha3,
             sve2_bitperm,
+            lse2,
         } = *self;
         Self {
             neon: neon || other.neon,
@@ -563,10 +570,11 @@ impl Arm64Features {
             sve2_sm4: sve2_sm4 || other.sve2_sm4,
             sve2_sha3: sve2_sha3 || other.sve2_sha3,
             sve2_bitperm: sve2_bitperm || other.sve2_bitperm,
+            lse2: lse2 || other.lse2,
         }
     }
 
-    /// Returns a feature set containing only features enabled in both `self` and `other`.
+    /// Returns a feature set containing only features enabled in both `self` or `other`.
     pub const fn intersection(&self, other: &Self) -> Self {
         let Self {
             neon,
@@ -585,6 +593,7 @@ impl Arm64Features {
             sve2_sm4,
             sve2_sha3,
             sve2_bitperm,
+            lse2,
         } = *self;
         Self {
             neon: neon && other.neon,
@@ -603,6 +612,7 @@ impl Arm64Features {
             sve2_sm4: sve2_sm4 && other.sve2_sm4,
             sve2_sha3: sve2_sha3 && other.sve2_sha3,
             sve2_bitperm: sve2_bitperm && other.sve2_bitperm,
+            lse2: lse2 && other.lse2,
         }
     }
 
@@ -638,6 +648,7 @@ impl Arm64Features {
                 sve2_sm4: std::arch::is_aarch64_feature_detected!("sve2-sm4"),
                 sve2_sha3: std::arch::is_aarch64_feature_detected!("sve2-sha3"),
                 sve2_bitperm: std::arch::is_aarch64_feature_detected!("sve2-bitperm"),
+                lse2: std::arch::is_aarch64_feature_detected!("lse2"),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -1480,7 +1491,7 @@ impl TargetSpec {
                 });
             }
             (Os::Windows, Some("msvc")) => Abi::Msvc,
-            (Os::Windows, Some("gnu")) => Abi::Gnu,
+            (Os::Windows, Some("gnu" | "gnullvm")) => Abi::Gnu,
             (Os::Windows, Some(other)) => {
                 return Err(TargetParseError::InvalidAbi {
                     abi: other.to_owned(),
@@ -1597,6 +1608,16 @@ impl TargetSpec {
     /// Returns `true` if the target uses Windows SEH (`.pdata` / `.xdata`) unwind tables.
     pub const fn uses_seh(&self) -> bool {
         matches!(self.os, Os::Windows)
+    }
+
+    /// Returns `true` if the target uses MSVC C++ SEH (`__CxxFrameHandler3` funclets + `FuncInfo`).
+    pub const fn uses_msvc_seh(&self) -> bool {
+        matches!((self.os, self.abi), (Os::Windows, Abi::Msvc))
+    }
+
+    /// Returns `true` if the target uses MinGW/GCC SEH (`__gcc_personality_seh0` + Itanium LSDA in `.xdata`).
+    pub const fn uses_gcc_seh(&self) -> bool {
+        matches!((self.os, self.abi), (Os::Windows, Abi::Gnu))
     }
 
     /// Returns `true` if the target uses Apple Mach-O `__compact_unwind` tables.

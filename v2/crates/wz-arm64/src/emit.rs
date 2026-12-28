@@ -59,6 +59,10 @@ pub struct EmitOutput {
     pub has_shrink_wrap: bool,
     /// Whether this function emitted any inline or trailing literal-pool islands.
     pub has_literal_pool: bool,
+    /// Per-machine-block byte offsets (populated when `VCode::record_block_offsets` is true).
+    pub block_offsets: Vec<u32>,
+    /// Resolved `(start_byte, end_byte, seh_state)` spans for MSVC SEH `Invoke` calls.
+    pub seh_invoke_spans: Vec<(u32, u32, i32)>,
 }
 
 struct PostIndexPlan {
@@ -110,6 +114,8 @@ struct Emitter<'a> {
     /// Per-block spill-slot reload cache `(sp_offset, byte_size, reg)` exclusively for
     /// dedicated regalloc `Edit::Spill` / `Edit::Reload` edits (never user stack slots).
     sp_reload_cache: [Option<(i32, u8, PReg)>; 8],
+    seh_invoke_map: FxHashMap<u32, i32>,
+    seh_invoke_labels: Vec<(Label, Label, i32)>,
 }
 
 #[allow(dead_code)]
@@ -237,7 +243,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
         let mut empty_jump_target: Vec<Option<usize>> = vec![None; nb];
         let mut empty_edit_cursor = 0usize;
         for (b, slot) in empty_jump_target.iter_mut().enumerate().skip(1) {
-            if l.landing_pads.iter().any(|&(m, _)| m as usize == b) {
+            if l.landing_pads.iter().any(|&(m, _)| m as usize == b)
+                || l.vcode.pinned_mblocks.contains(&(b as u32))
+            {
                 continue;
             }
             if let Some(sw) = layout.shrink_wrap
@@ -516,7 +524,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 seen_lp.insert(sig, b);
             }
         }
-        if layout.shrink_wrap.is_none() && !l.has_inline_asm {
+        if layout.shrink_wrap.is_none() && !l.has_inline_asm && !l.vcode.record_block_offsets {
             l.vcode.skip_unreachable_returns(&mut skip_block, &mut resolved_target);
         }
     }
@@ -563,6 +571,8 @@ pub fn emit_function_with_opt_syms_and_scratch(
         gpr_imm_cache: [None; 31],
         edit_cursor: 0,
         sp_reload_cache: [None; 8],
+        seh_invoke_map: l.vcode.seh_invoke_states.iter().copied().collect(),
+        seh_invoke_labels: Vec::new(),
     };
     let mut raw_labels: Vec<Label> = (0..nb).map(|_| e.a.new_label()).collect();
     let mut trap_tail_labels: Vec<Option<Label>> = vec![None; nb];
@@ -576,6 +586,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
             }
             let blk = &l.vcode.blocks[b];
             let is_special = l.landing_pads.iter().any(|&(m, _)| m as usize == b)
+                || l.vcode.pinned_mblocks.contains(&(b as u32))
                 || layout
                     .shrink_wrap
                     .is_some_and(|sw| b == sw.slow_bb as usize || b == sw.ret_bb as usize);
@@ -756,6 +767,10 @@ pub fn emit_function_with_opt_syms_and_scratch(
             }
         }
         for &(m_blk, _) in &l.landing_pads {
+            pred_blocked[m_blk as usize] = true;
+            pred_blocked[resolved_target[m_blk as usize]] = true;
+        }
+        for &m_blk in &l.vcode.pinned_mblocks {
             pred_blocked[m_blk as usize] = true;
             pred_blocked[resolved_target[m_blk as usize]] = true;
         }
@@ -942,6 +957,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
 
     let labels = e.labels;
     let pending_invokes = e.invoke_sites;
+    let pending_seh_invokes = e.seh_invoke_labels;
     let non_invoke_call_labels = e.non_invoke_call_labels;
     let epilog_labels = e.epilog_labels;
     let slow_epilog_spans = e.slow_epilog_spans;
@@ -1003,9 +1019,17 @@ pub fn emit_function_with_opt_syms_and_scratch(
             slow_epilog_ranges,
         }
     });
-    asm_scratch.recycle_output(&mut asm);
-
     let has_literal_pool = asm.pool_islands > 0;
+    let block_offsets = if l.vcode.record_block_offsets {
+        labels.iter().map(|&lbl| asm.label_offset(lbl).unwrap_or(0)).collect()
+    } else {
+        Vec::new()
+    };
+    let seh_invoke_spans = pending_seh_invokes
+        .into_iter()
+        .map(|(s, e_lbl, st)| (asm.label_offset(s).unwrap_or(0), asm.label_offset(e_lbl).unwrap_or(0), st))
+        .collect();
+    asm_scratch.recycle_output(&mut asm);
     Ok(EmitOutput {
         asm,
         invoke_sites,
@@ -1019,6 +1043,8 @@ pub fn emit_function_with_opt_syms_and_scratch(
         has_jump_table,
         has_shrink_wrap: layout.shrink_wrap.is_some(),
         has_literal_pool,
+        block_offsets,
+        seh_invoke_spans,
     })
 }
 
@@ -2066,17 +2092,16 @@ impl Emitter<'_> {
             self.gpr_imm_cache[rd.index() as usize] = None;
         }
         self.sp_reload_cache_clear_gpr(rd);
-        if got && self.format != ObjectFormat::Coff {
+        if got && self.format == ObjectFormat::Coff {
+            crate::emit_win::emit_coff_iat_load(&mut self.a, rd, sym);
+            if addend != 0 { self.add_off(rd, rd, addend); }
+        } else if got {
             self.a.sym_addr(rd, sym, 0, SymAccess::Got);
-            if addend != 0 {
-                self.add_off(rd, rd, addend);
-            }
+            if addend != 0 { self.add_off(rd, rd, addend); }
         } else if self.format == ObjectFormat::Coff {
             // COFF ARM64 instruction relocations require zero explicit addend.
             self.a.sym_addr(rd, sym, 0, SymAccess::Direct);
-            if addend != 0 {
-                self.add_off(rd, rd, addend);
-            }
+            if addend != 0 { self.add_off(rd, rd, addend); }
         } else {
             self.a.sym_addr(rd, sym, addend, SymAccess::Direct);
         }
@@ -2573,7 +2598,7 @@ impl Emitter<'_> {
             }
             MKind::Tlv { sym } => {
                 self.x17_base = None;
-                let call_lbl = emit_variadic::emit_macho_tlv(&mut self.a, *sym);
+                let call_lbl = crate::emit_win::emit_darwin_tlv(&mut self.a, *sym);
                 self.non_invoke_call_labels.push(call_lbl);
             }
             MKind::TlsElfLe { sym } => {
@@ -2595,7 +2620,7 @@ impl Emitter<'_> {
             MKind::TlsWinArm64 { sym, tls_index } => {
                 self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
-                self.a.tls_win_arm64(d, *sym, *tls_index);
+                self.a.tls_win_arm64(d, X17, *tls_index, *sym);
             }
             MKind::VaStart => {
                 self.x17_base = None;
@@ -2673,52 +2698,35 @@ impl Emitter<'_> {
             MKind::Call { tgt } => {
                 self.x17_base = None;
                 self.last_was_call = true;
-                match tgt {
-                    CallTgt::Sym(s) => {
-                        if !self.is_nounwind_sym(*s) {
-                            self.record_non_invoke_call();
-                        }
-                        self.a.bl_sym(*s, 0);
-                    }
-                    CallTgt::Reg => {
-                        self.record_non_invoke_call();
-                        let r = gpr(self.op_reg(i, 0));
-                        self.a.emit(A64Inst::Blr { rn: r });
-                    }
+                let seh_state = self.seh_invoke_map.get(&(i as u32)).copied();
+                let is_nw = matches!(tgt, CallTgt::Sym(s) if self.is_nounwind_sym(*s));
+                if !is_nw { self.record_non_invoke_call(); }
+                let reg_tgt = matches!(tgt, CallTgt::Reg).then(|| gpr(self.op_reg(i, 0)));
+                if let Some((s_lbl, e_lbl)) = crate::emit_win::emit_call_with_optional_seh_span(&mut self.a, *tgt, reg_tgt, seh_state.is_some()) {
+                    self.seh_invoke_labels.push((s_lbl, e_lbl, seh_state.unwrap()));
                 }
             }
             MKind::TailCall { tgt } => {
                 self.x17_base = None;
                 let sw_ep_lbl = self.epilogue_teardown(b);
-                match tgt {
-                    CallTgt::Sym(s) => self.a.b_sym(*s, 0),
-                    CallTgt::Reg => {
-                        let r = gpr(self.op_reg(i, 0));
-                        self.a.emit(A64Inst::Br { rn: r });
-                    }
-                }
+                let reg_tgt = matches!(tgt, CallTgt::Reg).then(|| gpr(self.op_reg(i, 0)));
+                crate::emit_win::emit_tail_call_target(&mut self.a, *tgt, reg_tgt);
                 if let Some(ep_lbl) = sw_ep_lbl {
                     let ep_end = self.a.new_label();
                     self.a.bind(ep_end);
                     self.slow_epilog_spans.push((ep_lbl, ep_end));
                 }
             }
-            MKind::Invoke {
-                tgt,
-                normal,
-                unwind,
-                unwind_ir,
-            } => {
+            MKind::Invoke { tgt, normal, unwind, unwind_ir } => {
                 self.x17_base = None;
-                let (start_lbl, end_lbl) = match tgt {
-                    CallTgt::Sym(s) => self.a.bl_sym_span(*s, 0),
-                    CallTgt::Reg => {
-                        let r = gpr(self.op_reg(i, 0));
-                        self.a.emit_span(A64Inst::Blr { rn: r })
-                    }
-                };
-                self.invoke_sites
-                    .push((start_lbl, end_lbl, *unwind_ir, *unwind));
+                let seh_state = self.seh_invoke_map.get(&(i as u32)).copied();
+                let reg_tgt = matches!(tgt, CallTgt::Reg).then(|| gpr(self.op_reg(i, 0)));
+                let (start_lbl, end_lbl) = crate::emit_win::emit_invoke_target(&mut self.a, *tgt, reg_tgt, seh_state.is_some());
+                if let Some(st) = seh_state {
+                    self.seh_invoke_labels.push((start_lbl, end_lbl, st));
+                } else {
+                    self.invoke_sites.push((start_lbl, end_lbl, *unwind_ir, *unwind));
+                }
                 self.jump(b, *normal);
             }
             MKind::Ret => self.epilogue(b),
@@ -5082,7 +5090,8 @@ fn is_post_index_barrier(kind: &MKind) -> bool {
             | MKind::InlineCopy { .. } | MKind::InlineCopyDyn { .. } | MKind::InlineCopySmall { .. }
             | MKind::InlineFill { .. }
             | MKind::InlineFillDyn { .. }
-            | MKind::Tlv { .. } | MKind::TlsElfGd { .. } | MKind::TlsWinArm64 { .. } | MKind::VaStart
+            | MKind::Tlv { .. } | MKind::TlsElfGd { .. }
+            | MKind::TlsWinArm64 { .. } | MKind::VaStart
             | MKind::AtomicRmwLlsc { .. }
             | MKind::AtomicCasLlsc { .. }
             | MKind::AtomicCas128Lse { .. }
@@ -6347,7 +6356,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             noreturn_syms: None,
-            has_inline_asm: false,
+            has_inline_asm: false, seh_invoke_labels: Vec::new(), seh_invoke_map: Default::default(),
             is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6459,7 +6468,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             noreturn_syms: None,
-            has_inline_asm: false,
+            has_inline_asm: false, seh_invoke_labels: Vec::new(), seh_invoke_map: Default::default(),
             is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6709,7 +6718,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             noreturn_syms: None,
-            has_inline_asm: false,
+            has_inline_asm: false, seh_invoke_labels: Vec::new(), seh_invoke_map: Default::default(),
             is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6885,7 +6894,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             noreturn_syms: None,
-            has_inline_asm: false,
+            has_inline_asm: false, seh_invoke_labels: Vec::new(), seh_invoke_map: Default::default(),
             is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -7096,7 +7105,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             noreturn_syms: None,
-            has_inline_asm: false,
+            has_inline_asm: false, seh_invoke_labels: Vec::new(), seh_invoke_map: Default::default(),
             is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -7141,7 +7150,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             noreturn_syms: None,
-            has_inline_asm: false,
+            has_inline_asm: false, seh_invoke_labels: Vec::new(), seh_invoke_map: Default::default(),
             is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,

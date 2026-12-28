@@ -89,8 +89,8 @@ pub const SWEEP_REMOVE_LIMIT_COUNT: usize = 64;
 pub const SWEEP_INTERVAL_SECS: u64 = 600;
 /// Rate-limit stamp file under `$WHIZZLER_HOME/cache/`.
 const SWEEP_STAMP_LEAF: &str = "tmp-sweep.stamp";
-/// Without a liveness check (non-Unix) a leftover must be this old.
-#[cfg(not(unix))]
+/// Without a liveness check (neither Unix nor Windows) a leftover must be this old.
+#[cfg(not(any(unix, windows)))]
 const LEFTOVER_AGE_NO_PID_SECS: u64 = 24 * 3600;
 
 fn sweep_stamp_path(home: &Path) -> PathBuf {
@@ -174,29 +174,75 @@ fn leftover_is_abandoned(path: &Path, now: SystemTime) -> bool {
             None => age >= Duration::from_secs(10 * LEFTOVER_AGE_SECS),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if age < Duration::from_secs(LEFTOVER_AGE_SECS) {
+            return false;
+        }
+        match recorded_owner(path) {
+            Some(pid) => !pid_still_runs(pid),
+            // No readable owner record: only an old enough directory is treated as abandoned.
+            None => age >= Duration::from_secs(10 * LEFTOVER_AGE_SECS),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         age >= Duration::from_secs(LEFTOVER_AGE_NO_PID_SECS)
     }
 }
 
-#[cfg(unix)]
-fn recorded_owner(dir: &Path) -> Option<i32> {
+#[cfg(any(unix, windows))]
+fn recorded_owner(dir: &Path) -> Option<u32> {
     let record = dir.join(OWNER_LEAF);
     if !std::fs::symlink_metadata(&record).ok()?.file_type().is_file() {
         return None;
     }
-    std::fs::read_to_string(record).ok()?.trim().parse::<i32>().ok().filter(|pid| *pid > 0)
+    std::fs::read_to_string(record).ok()?.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
 }
 
 /// `kill(pid, 0)`: alive unless the process does not exist (ESRCH).
 #[cfg(unix)]
-fn pid_still_runs(pid: i32) -> bool {
+fn pid_still_runs(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
     // SAFETY: signal 0 only checks for existence and permission; it delivers nothing.
-    match unsafe { libc::kill(pid, 0) } {
+    match unsafe { libc::kill(raw, 0) } {
         0 => true,
         _ => io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
     }
+}
+
+/// Windows: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess == STILL_ACTIVE`.
+/// Treats `ERROR_ACCESS_DENIED` (and other non-`ERROR_INVALID_PARAMETER` failures) conservatively
+/// as alive so directories owned by another/elevated process are never swept.
+#[cfg(windows)]
+fn pid_still_runs(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: plain kernel32 calls querying process liveness for a numeric pid.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+    }
+    let mut exit_code = STILL_ACTIVE;
+    // SAFETY: `handle` is valid and closed immediately after querying.
+    let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    unsafe { CloseHandle(handle) };
+    queried == 0 || exit_code == STILL_ACTIVE
 }
 
 #[cfg(test)]
@@ -283,6 +329,73 @@ mod tests {
         assert!(young.exists(), "young dir kept");
         assert!(other.exists(), "foreign name kept");
         assert!(target.exists() && tmp.join("wz-run-link000000000000").symlink_metadata().is_ok(), "symlink not followed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rundir_sweep_removes_only_dead_owner_dirs() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::process::Command;
+
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+        let tmp = scratch("win-sweep");
+        let old = SystemTime::now() - Duration::from_secs(2 * LEFTOVER_AGE_SECS);
+        let age = |dir: &Path, when: SystemTime| {
+            let f = std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .unwrap();
+            f.set_modified(when).unwrap();
+        };
+
+        // A finished child gives a pid that no longer exists.
+        let mut child = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+
+        assert!(pid_still_runs(std::process::id()), "current process must be alive");
+        assert!(!pid_still_runs(dead_pid), "reaped child must not be alive");
+        assert!(!pid_still_runs(0), "pid 0 is not a live build owner");
+
+        let dead = tmp.join("wz-run-dead0000000000000");
+        std::fs::create_dir(&dead).unwrap();
+        std::fs::write(dead.join(OWNER_LEAF), format!("{dead_pid}\n")).unwrap();
+        age(&dead, old);
+
+        let alive = tmp.join("wz-run-live0000000000000");
+        std::fs::create_dir(&alive).unwrap();
+        std::fs::write(alive.join(OWNER_LEAF), format!("{}\n", std::process::id())).unwrap();
+        age(&alive, old);
+
+        let young = tmp.join("wz-run-young000000000000");
+        std::fs::create_dir(&young).unwrap();
+        std::fs::write(young.join(OWNER_LEAF), format!("{dead_pid}\n")).unwrap();
+
+        let other = tmp.join("not-ours");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join(OWNER_LEAF), format!("{dead_pid}\n")).unwrap();
+        age(&other, old);
+
+        // Missing owner file stays protected until 10 * LEFTOVER_AGE_SECS.
+        let missing_owner_recent = tmp.join("wz-run-noown00000000000");
+        std::fs::create_dir(&missing_owner_recent).unwrap();
+        age(&missing_owner_recent, old);
+
+        let missing_owner_ancient = tmp.join("wz-run-old0000000000000");
+        std::fs::create_dir(&missing_owner_ancient).unwrap();
+        age(&missing_owner_ancient, SystemTime::now() - Duration::from_secs(11 * LEFTOVER_AGE_SECS));
+
+        sweep_crash_leftovers(&tmp);
+        assert!(!dead.exists(), "dead owner swept after LEFTOVER_AGE_SECS (60s)");
+        assert!(alive.exists(), "live owner kept");
+        assert!(young.exists(), "young dir kept");
+        assert!(other.exists(), "foreign name kept");
+        assert!(missing_owner_recent.exists(), "ownerless dir younger than 10*60s kept");
+        assert!(!missing_owner_ancient.exists(), "ownerless dir older than 10*60s swept");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

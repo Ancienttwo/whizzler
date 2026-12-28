@@ -1632,6 +1632,8 @@ fn coff64_windows_gnu_optional_dwarf() {
     assert!(parsed.section_by_name(".debug_line").is_some());
     assert!(parsed.section_by_name(".debug_abbrev").is_some());
     assert!(parsed.section_by_name(".debug_str").is_some());
-    assert!(parsed.section_by_name(".debug_ranges").is_some());
+    // Single contiguous `.text` function uses `DW_AT_low_pc`/`DW_AT_high_pc` (`single_text_range`),
+    // so DWARF v4 omits `.debug_ranges`.
+    assert!(parsed.section_by_name(".debug_ranges").is_none());
     assert!(parsed.section_by_name(".debug$S").is_none());
 }

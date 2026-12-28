@@ -525,39 +525,60 @@ enum FastLayout {
     Ambiguous,
 }
 
+/// Windows `MAX_PATH` stripping ceiling in UTF-16 code units: paths whose stripped
+/// length reaches or exceeds this threshold keep their `\\?\` verbatim prefix so
+/// deep `target/...` trees and leaf suffixes (`.wzid`, `.tmp`) never trip legacy
+/// 260-char limits on hosts without `LongPathsEnabled`.
+#[cfg(windows)]
+const WINDOWS_STRIP_VERBATIM_MAX_UTF16: usize = 240;
+
+#[cfg(windows)]
+fn strip_verbatim_raw(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::Prefix;
+
+    let mut comps = path.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        return None;
+    };
+    let mut raw = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", drive as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut unc = OsString::from(r"\\");
+            unc.push(server);
+            unc.push(r"\");
+            unc.push(share);
+            unc
+        }
+        _ => return None,
+    };
+    if matches!(comps.clone().next(), Some(Component::RootDir)) {
+        comps.next();
+        raw.push(r"\");
+    }
+    let mut out = PathBuf::from(raw);
+    for comp in comps {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
+}
+
 /// Strips a Windows verbatim prefix (`\\?\X:\...` -> `X:\...`,
-/// `\\?\UNC\server\share\...` -> `\\server\share\...`). No-op on other platforms
-/// and non-verbatim paths.
+/// `\\?\UNC\server\share\...` -> `\\server\share\...`) when the stripped path is
+/// safely shorter than Windows `MAX_PATH` (`< 240` UTF-16 code units). Preserves
+/// `\\?\` for longer paths so deep `target/debug/build/...` paths never hit
+/// `ERROR_PATH_NOT_FOUND` on Windows hosts without `LongPathsEnabled`. No-op on
+/// other platforms and non-verbatim paths.
 pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        use std::ffi::OsString;
-        use std::path::Prefix;
-
-        let mut comps = path.components();
-        let Some(Component::Prefix(prefix)) = comps.next() else {
-            return path;
-        };
-        let mut raw = match prefix.kind() {
-            Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", drive as char)),
-            Prefix::VerbatimUNC(server, share) => {
-                let mut unc = OsString::from(r"\\");
-                unc.push(server);
-                unc.push(r"\");
-                unc.push(share);
-                unc
-            }
-            _ => return path,
-        };
-        if matches!(comps.clone().next(), Some(Component::RootDir)) {
-            comps.next();
-            raw.push(r"\");
+        use std::os::windows::ffi::OsStrExt;
+        if let Some(stripped) = strip_verbatim_raw(&path)
+            && stripped.as_os_str().encode_wide().count() < WINDOWS_STRIP_VERBATIM_MAX_UTF16
+        {
+            return stripped;
         }
-        let mut out = PathBuf::from(raw);
-        for comp in comps {
-            out.push(comp.as_os_str());
-        }
-        out
+        path
     }
     #[cfg(not(windows))]
     {
@@ -586,9 +607,27 @@ pub(crate) fn canonical_clean(path: &Path) -> PathBuf {
     strip_verbatim_prefix(path.to_path_buf())
 }
 
-/// Prefix check tolerant of Windows `\\?\` verbatim prefixes and 8.3 short vs long paths.
+/// Prefix check tolerant of Windows `\\?\` verbatim prefixes (including long paths
+/// that preserve `\\?\`) and 8.3 short vs long paths.
 pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
-    path.starts_with(base) || canonical_clean(path).starts_with(canonical_clean(base))
+    if path.starts_with(base) {
+        return true;
+    }
+    let p = canonical_clean(path);
+    let b = canonical_clean(base);
+    if p.starts_with(&b) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let p_norm = strip_verbatim_raw(&p).unwrap_or(p);
+        let b_norm = strip_verbatim_raw(&b).unwrap_or(b);
+        p_norm.starts_with(&b_norm)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1191,6 +1230,33 @@ mod tests {
         assert!(path_starts_with(&app_dir, &fast.tree_top));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_strip_verbatim_preserves_long_paths() {
+        // Exact boundary: 239 UTF-16 code units strips cleanly; 240 preserves `\\?\`.
+        let drive_prefix_len = r"D:\".len();
+        let under_leaf = "a".repeat(WINDOWS_STRIP_VERBATIM_MAX_UTF16 - 1 - drive_prefix_len);
+        let under_verbatim = format!(r"\\?\D:\{under_leaf}");
+        let under_plain = format!(r"D:\{under_leaf}");
+        assert_eq!(under_plain.encode_utf16().count(), WINDOWS_STRIP_VERBATIM_MAX_UTF16 - 1);
+        assert_eq!(strip_verbatim_prefix(PathBuf::from(&under_verbatim)), PathBuf::from(&under_plain));
+
+        let at_leaf = "a".repeat(WINDOWS_STRIP_VERBATIM_MAX_UTF16 - drive_prefix_len);
+        let at_verbatim = format!(r"\\?\D:\{at_leaf}");
+        assert_eq!(format!(r"D:\{at_leaf}").encode_utf16().count(), WINDOWS_STRIP_VERBATIM_MAX_UTF16);
+        assert_eq!(strip_verbatim_prefix(PathBuf::from(&at_verbatim)), PathBuf::from(&at_verbatim));
+
+        // Deep `target/debug/build/...` drive path and UNC path (>= 240 UTF-16 units) keep `\\?\`.
+        let deep_drive = format!(r"\\?\D:\ws\target\debug\build\{}\out\generated.rs", "segment_".repeat(32));
+        assert_eq!(strip_verbatim_prefix(PathBuf::from(&deep_drive)), PathBuf::from(&deep_drive));
+
+        let deep_unc = format!(r"\\?\UNC\server\share\target\debug\build\{}\out\lib.rlib", "segment_".repeat(32));
+        assert_eq!(strip_verbatim_prefix(PathBuf::from(&deep_unc)), PathBuf::from(&deep_unc));
+
+        // Prefix checks still match a long preserved-`\\?\` path against a short stripped base.
+        assert!(path_starts_with(Path::new(&deep_drive), Path::new(r"D:\ws\target")));
     }
 
     #[test]

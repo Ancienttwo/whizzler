@@ -478,8 +478,11 @@ fn site(m: &Module, f: &Function, build: InstId, counts: &Uses, alloc: FuncId) -
     let [normal, _, depth] = *f.inst_raw_operands(call) else {
         return None;
     };
+    let head = f.inst_links[build.index()].block;
     let bb = BlockId::new(normal);
-    if f.block_preds(bb) != [f.inst_links[build.index()].block]
+    if f.blocks[head.index()].region.is_valid()
+        || f.blocks[bb.index()].region.is_valid()
+        || f.block_preds(bb) != [head]
         || call.result.is_invalid()
         || uses[call.result.index()] != 2
     {
@@ -738,7 +741,9 @@ impl ModulePass for AllocationRegion {
         _: &mut AnalysisCache,
         _: Option<&ContentCache>,
     ) -> Result<PreservedAnalyses, String> {
-        if cfg.level != OptLevel::Aggressive || m.target.arch != Arch::AArch64 {
+        if cfg.level != OptLevel::Aggressive
+            || !matches!(m.target.arch, Arch::AArch64 | Arch::X86_64)
+        {
             return Ok(PreservedAnalyses::ALL);
         }
         let candidates: FxHashMap<_, _> = m

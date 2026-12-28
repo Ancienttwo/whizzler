@@ -1767,7 +1767,7 @@ impl OptPipeline {
                 vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
         }
-        if level == OptLevel::Aggressive && target.arch == Arch::AArch64 {
+        if level == OptLevel::Aggressive && matches!(target.arch, Arch::AArch64 | Arch::X86_64) {
             pipe.add_function_then_cleanup(
                 fp_loops::FpLoops,
                 vec![Box::new(LoopRotatePass), Box::new(CfgSimplifyPass), Box::new(GvnPass), Box::new(DseAdcePass)],

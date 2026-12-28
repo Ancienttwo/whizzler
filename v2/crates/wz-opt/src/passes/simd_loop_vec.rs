@@ -3523,7 +3523,7 @@ pub(crate) enum LaneNode {
     LoadDesc { desc_idx: usize },
     Const(u64),
     Invariant(ValueId),
-    /// Lane-wise unary op (`Neg`, `Not`, and on AArch64: `Bswap`, `BitRev`, `Clz`).
+    /// Lane-wise unary op (`Neg`, `Not`, and on AArch64/x86-64: `Bswap`, `BitRev`, `Clz`).
     UnOp { op: Opcode, src: usize },
     BinOp { op: Opcode, lhs: usize, rhs: usize },
     /// Lane-wise shift/rotate by a compile-time constant (`amt < elem_bits`).
@@ -3618,9 +3618,9 @@ impl LaneDagBuilder {
         let bits = self.elem_ty.int_bits().unwrap_or(16);
         match op {
             Opcode::Neg | Opcode::Not => true,
-            Opcode::Bswap => self.arch == Arch::AArch64 && matches!(bits, 16 | 32 | 64),
-            Opcode::BitRev => self.arch == Arch::AArch64 && matches!(bits, 8 | 16 | 32 | 64),
-            Opcode::Clz => self.arch == Arch::AArch64 && matches!(bits, 8 | 16 | 32),
+            Opcode::Bswap => matches!(self.arch, Arch::AArch64 | Arch::X86_64) && matches!(bits, 16 | 32 | 64),
+            Opcode::BitRev => matches!(self.arch, Arch::AArch64 | Arch::X86_64) && matches!(bits, 8 | 16 | 32 | 64),
+            Opcode::Clz => matches!(self.arch, Arch::AArch64 | Arch::X86_64) && matches!(bits, 8 | 16 | 32),
             _ => false,
         }
     }

@@ -31,16 +31,18 @@ mod simd_lane;
 pub(crate) mod sve;
 mod tls;
 mod variadic;
+pub(crate) mod win_arm64;
 
 pub(crate) use simd::match_vec_movi_bytes;
 pub use tls::ElfTlsModel;
+pub(crate) use win_arm64::{SehLowerMode, lower_function_with_seh_and_cfg};
 
 use wz_ir::{
-    AsmOperandKind, AtomicOrder, BlockId, DataSection, EhAux, EhClause, FuncEntry, Function,
-    GlobalRef, Inst, InstId, Module, Opcode, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, AtomicOrder, BlockId, DataId, FuncId, Function, Inst, InstId, Module, Opcode,
+    TypeId, ValueFlags, ValueId,
 };
 use wz_regalloc::{Constraint, Operand, PReg, RegClass, RematKind, VReg};
-use wz_target::{Arm64Features, CpuFeatures, ObjectFormat, Os};
+use wz_target::{Arm64Features, CpuFeatures, Os};
 
 use crate::abi::{self, Part, type_parts};
 use crate::cfg::{self, MachCfg};
@@ -121,10 +123,10 @@ pub enum HelperId {
     Eqtf2, Netf2, Lttf2, Letf2, Gttf2, Getf2, Unordtf2,
     Fixtfsi, Fixtfdi, Fixtfti, Fixunstfsi, Fixunstfdi, Fixunstfti,
     Floatsitf, Floatditf, Floattitf, Floatunsitf, Floatunditf, Floatuntitf,
-    Extendhftf2, Extendsftf2, Extenddftf2, Trunctfhf2, Trunctfsf2, Trunctfdf2,
+    Extendhftf2, Extendsftf2, Extenddftf2, Trunctfhf2, Trunctfsf2, Trunctfdf2, CxxFrameHandler3,
 }
 
-const HELPER_NAMES: [&str; 59] = [
+const HELPER_NAMES: [&str; 60] = [
     "memcpy", "memmove", "memset", "__chkstk_darwin", "__muloti4", "__divti3", "__udivti3",
     "__modti3", "__umodti3", "fmod", "fmodf", "__floattidf", "__floatuntidf", "__floattisf",
     "__floatuntisf", "__fixdfti", "__fixunsdfti", "__fixsfti", "__fixunssfti", "_Unwind_Resume",
@@ -133,7 +135,7 @@ const HELPER_NAMES: [&str; 59] = [
     "__eqtf2", "__netf2", "__lttf2", "__letf2", "__gttf2", "__getf2", "__unordtf2",
     "__fixtfsi", "__fixtfdi", "__fixtfti", "__fixunstfsi", "__fixunstfdi", "__fixunstfti",
     "__floatsitf", "__floatditf", "__floattitf", "__floatunsitf", "__floatunditf", "__floatuntitf",
-    "__extendhftf2", "__extendsftf2", "__extenddftf2", "__trunctfhf2", "__trunctfsf2", "__trunctfdf2",
+    "__extendhftf2", "__extendsftf2", "__extenddftf2", "__trunctfhf2", "__trunctfsf2", "__trunctfdf2", "__CxxFrameHandler3",
 ];
 
 /// Module-wide lowering context.
@@ -151,6 +153,8 @@ pub struct ModuleInfo<'a> {
     /// keyed by `SymRef::0`, used to guard `adrp+add+ldr/str -> adrp+ldr/str [xN, #:lo12:sym]`
     /// fusion on Mach-O/ELF ARM64 (`ARM64_RELOC_PAGEOFF12` requires `align >= access_size`).
     pub data_sym_aligns: FxHashMap<u32, u32>,
+    pub dllimport_func_syms: FxHashMap<FuncId, SymRef>,
+    pub dllimport_data_syms: FxHashMap<DataId, SymRef>,
     pub next_free_sym: u32,
 }
 
@@ -162,51 +166,47 @@ impl<'a> ModuleInfo<'a> {
             Os::Windows | Os::Wasi | Os::Unknown => "__chkstk",
             Os::Linux => "",
         };
-        let mut found: [Option<wz_ir::FuncId>; HELPER_NAMES.len()] = [None; HELPER_NAMES.len()];
-        let mut match_helper = |name: &str, fid: wz_ir::FuncId| {
+        let tls_index_name = if m.target.os == Os::Windows { "_tls_index" } else { "" };
+        let cxx_fh3_name = if m.target.uses_msvc_seh() { "__CxxFrameHandler3" } else { "" };
+        let helper_name = |idx: usize, default_name: &'static str| -> &'static str {
+            if idx == HelperId::Chkstk as usize { chkstk_name }
+            else if idx == HelperId::TlsIndex as usize { tls_index_name }
+            else if idx == HelperId::CxxFrameHandler3 as usize { cxx_fh3_name }
+            else { default_name }
+        };
+        let mut found: [Option<SymRef>; HELPER_NAMES.len()] = [None; HELPER_NAMES.len()];
+        let mut match_helper = |name: &str, sym: SymRef| {
             for (idx, &default_name) in HELPER_NAMES.iter().enumerate() {
                 if found[idx].is_none() {
-                    let wanted = if idx == HelperId::Chkstk as usize {
-                        chkstk_name
-                    } else {
-                        default_name
-                    };
+                    let wanted = helper_name(idx, default_name);
                     if !wanted.is_empty() && name == wanted {
-                        found[idx] = Some(fid);
+                        found[idx] = Some(sym);
                         break;
                     }
                 }
             }
         };
-        for f in &m.functions {
-            match_helper(&f.name, f.id);
-        }
-        for ext in &m.extern_funcs {
-            match_helper(&ext.name, ext.id);
+        for f in &m.functions { match_helper(&f.name, ctx.func_syms[f.id.index()]); }
+        for ext in &m.extern_funcs { match_helper(&ext.name, ctx.func_syms[ext.id.index()]); }
+        if !tls_index_name.is_empty() {
+            for (idx, d) in m.data_objects.iter().enumerate() {
+                if d.name == tls_index_name && let Some(&sym) = ctx.data_syms.get(idx) {
+                    found[HelperId::TlsIndex as usize] = Some(sym);
+                    break;
+                }
+            }
         }
         let helpers = HELPER_NAMES
             .iter()
             .enumerate()
             .map(|(idx, &default_name)| {
-                let name = if idx == HelperId::Chkstk as usize {
-                    chkstk_name
-                } else {
-                    default_name
-                };
+                let name = helper_name(idx, default_name);
                 match found[idx] {
-                    Some(fid) => Helper {
-                        name,
-                        sym: ctx.func_syms[fid.index()],
-                        declared_by_module: true,
-                    },
+                    Some(sym) => Helper { name, sym, declared_by_module: true },
                     None => {
                         let sym = SymRef(next);
                         next += 1;
-                        Helper {
-                            name,
-                            sym,
-                            declared_by_module: false,
-                        }
+                        Helper { name, sym, declared_by_module: false }
                     }
                 }
             })
@@ -250,12 +250,22 @@ impl<'a> ModuleInfo<'a> {
             helpers,
             copy_dyn_32_sym,
             data_sym_aligns,
+            dllimport_func_syms: FxHashMap::default(),
+            dllimport_data_syms: FxHashMap::default(),
             next_free_sym: next,
         }
     }
 
     pub fn with_tls_model(mut self, tls_model: ElfTlsModel) -> Self {
         self.tls_model = tls_model;
+        self
+    }
+
+    pub fn with_dllimport(mut self, dll: Option<crate::DllImportMap<'_>>) -> Self {
+        if let Some(d) = dll {
+            self.dllimport_func_syms = d.func_imp_syms.iter().map(|(&k, &v)| (k, v)).collect();
+            self.dllimport_data_syms = d.data_imp_syms.iter().map(|(&k, &v)| (k, v)).collect();
+        }
         self
     }
 
@@ -371,6 +381,8 @@ pub(crate) struct Lower<'a> {
     /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
     /// every intervening instruction strictly preserves NZCV.
     live_flags_state: Option<(ValueId, Cond, usize)>,
+    /// Active Windows ARM64 MSVC SEH lowering mode (`None` for normal/Itanium functions).
+    pub(crate) seh: Option<SehLowerMode>,
 }
 
 /// Reusable per-worker scratch buffers for instruction selection (`Lower` + `Lowered`).
@@ -414,6 +426,9 @@ impl LowerScratch {
         lowered.vcode.remat_tables.frame.clear();
         lowered.vcode.remat_tables.sym.clear();
         lowered.vcode.vconsts.clear();
+        lowered.vcode.seh_invoke_states.clear();
+        lowered.vcode.pinned_mblocks.clear();
+        lowered.vcode.record_block_offsets = false;
         self.vc = lowered.vcode;
         lowered.frame_objs.clear();
         self.frame_objs = lowered.frame_objs;
@@ -461,6 +476,17 @@ pub fn lower_function_with_opt_and_scratch(
     opt_level: wz_target::OptLevel,
     scratch: &mut LowerScratch,
 ) -> Result<Lowered, CodegenError> {
+    lower_function_core(mi, f, opt_level, scratch, None, None)
+}
+
+pub(crate) fn lower_function_core(
+    mi: &ModuleInfo<'_>,
+    f: &Function,
+    opt_level: wz_target::OptLevel,
+    scratch: &mut LowerScratch,
+    custom_cfg: Option<MachCfg>,
+    seh: Option<SehLowerMode>,
+) -> Result<Lowered, CodegenError> {
     abi::check_cc(f.sig.calling_conv)?;
     let has_sve = sve::function_uses_sve(f);
     if has_sve {
@@ -468,27 +494,37 @@ pub fn lower_function_with_opt_and_scratch(
     }
     let features = match f.meta.target_features {
         CpuFeatures::AArch64(feats) => feats,
-        _ => {
-            if mi.m.target.os == Os::MacOs {
-                Arm64Features::apple_silicon()
-            } else {
-                Arm64Features::baseline()
+        _ => match mi.m.target.features {
+            CpuFeatures::AArch64(feats) => feats,
+            _ if mi.m.target.os == Os::MacOs => Arm64Features::apple_silicon(),
+            _ => Arm64Features::baseline(),
+        },
+    };
+    let is_seh = seh.is_some();
+    let is_seh_funclet = matches!(seh, Some(SehLowerMode::Funclet { .. }));
+    let fast_o0 = opt_level == wz_target::OptLevel::None;
+    let cfg = match custom_cfg {
+        Some(c) => c,
+        None => {
+            let mut cfg = std::mem::take(&mut scratch.cfg);
+            if let Err(err) =
+                cfg::build_with_opt_and_scratch(f, opt_level, &mut cfg, &mut scratch.cfg_scratch)
+            {
+                scratch.cfg = cfg;
+                return Err(err);
             }
+            cfg
         }
     };
-    let fast_o0 = opt_level == wz_target::OptLevel::None;
-    let mut cfg = std::mem::take(&mut scratch.cfg);
-    if let Err(err) =
-        cfg::build_with_opt_and_scratch(f, opt_level, &mut cfg, &mut scratch.cfg_scratch)
-    {
-        scratch.cfg = cfg;
-        return Err(err);
-    }
-    let ret_regs = match abi::plan_rets(&f.sig.returns) {
-        Ok(r) => r,
-        Err(err) => {
-            scratch.cfg = cfg;
-            return Err(err);
+    let ret_regs = if is_seh_funclet {
+        Vec::new()
+    } else {
+        match abi::plan_rets(&f.sig.returns) {
+            Ok(r) => r,
+            Err(err) => {
+                scratch.cfg = cfg;
+                return Err(err);
+            }
         }
     };
     let nv = if fast_o0 { 0 } else { f.values.len() };
@@ -503,6 +539,9 @@ pub fn lower_function_with_opt_and_scratch(
     vc.remat_tables.sym.clear();
     vc.vconsts.clear();
     vc.variadic = None;
+    vc.seh_invoke_states.clear();
+    vc.pinned_mblocks.clear();
+    vc.record_block_offsets = is_seh;
     let est_insts = f.insts.len().saturating_mul(2).max(16);
     if vc.insts.capacity() < est_insts {
         vc.insts.reserve(est_insts);
@@ -565,11 +604,29 @@ pub fn lower_function_with_opt_and_scratch(
 
     let mut frame_objs = std::mem::take(&mut scratch.frame_objs);
     frame_objs.clear();
-    frame_objs.extend(f.slots.iter().map(|s| FrameObj {
-        size: s.size,
-        align: s.align.max(1),
-        scalable: s.scalable,
-    }));
+    if is_seh_funclet {
+        // Dedicated 8-byte establisher frame save slot (`est_frame_obj == 0`).
+        frame_objs.push(FrameObj { size: 8, align: 8, scalable: false });
+    } else {
+        frame_objs.extend(f.slots.iter().map(|s| FrameObj {
+            size: s.size,
+            align: s.align.max(1),
+            scalable: s.scalable,
+        }));
+        if is_seh {
+            // Dedicated 8-byte `UnwindHelp` slot (`unwind_help_obj == f.slots.len()`).
+            frame_objs.push(FrameObj { size: 8, align: 8, scalable: false });
+        }
+    }
+    if let Some(SehLowerMode::Parent { catch_ret_targets, .. })
+        | Some(SehLowerMode::Funclet { catch_ret_targets, .. }) = &seh
+    {
+        vc.pinned_mblocks.extend(
+            catch_ret_targets
+                .iter()
+                .filter_map(|bb| cfg.ir_to_m.get(bb.index()).copied().flatten()),
+        );
+    }
     let mut landing_pads = std::mem::take(&mut scratch.landing_pads);
     landing_pads.clear();
     let mut itanium_landing_pads = std::mem::take(&mut scratch.itanium_landing_pads);
@@ -617,6 +674,7 @@ pub fn lower_function_with_opt_and_scratch(
         vec_struct_stores: FxHashMap::default(),
         fused_void_insts: crate::FxHashSet::default(),
         live_flags_state: None,
+        seh,
     };
     l.has_v128 = function_has_v128(f);
     if !fast_o0 {
@@ -669,9 +727,10 @@ pub fn lower_function_with_opt_and_scratch(
         itanium_landing_pads: l.itanium_landing_pads,
         has_calls,
         has_inline_asm,
-        force_fp: l.f.sig.variadic,
-        is_naked: l.f.meta.calling_conv == wz_target::CallingConv::Naked
-            || l.f.sig.calling_conv == wz_target::CallingConv::Naked,
+        force_fp: is_seh || l.f.sig.variadic,
+        is_naked: !is_seh_funclet
+            && (l.f.meta.calling_conv == wz_target::CallingConv::Naked
+                || l.f.sig.calling_conv == wz_target::CallingConv::Naked),
     })
 }
 
@@ -2909,10 +2968,10 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke => self.lower_call_inst(inst),
-            Opcode::LandingPad => self.lower_landing_pad(inst),
+            Opcode::LandingPad => self.lower_landing_pad_impl(inst),
             Opcode::Resume => {
-                if self.mi.m.target.object_format() == ObjectFormat::Coff {
-                    return Err(CodegenError::unsupported("resume on Windows COFF"));
+                if self.mi.m.target.uses_msvc_seh() {
+                    return Err(CodegenError::unsupported("resume on Windows MSVC COFF"));
                 }
                 let e = self.reg(v(0))?;
                 let sym = self.mi.helper(HelperId::UnwindResume);
@@ -2920,6 +2979,11 @@ impl<'a> Lower<'a> {
                 self.emit(MKind::Unreachable { imm: 1 }, OpList::default());
                 Ok(())
             }
+            Opcode::CatchSwitch
+            | Opcode::CatchPad
+            | Opcode::CleanupPad
+            | Opcode::CatchRet
+            | Opcode::CleanupRet => self.lower_seh_inst(inst),
             Opcode::Add
             | Opcode::Sub
             | Opcode::Mul
@@ -3004,6 +3068,11 @@ impl<'a> Lower<'a> {
             }
             Opcode::AddrOfSlot => {
                 let slot = ops[0];
+                if self.is_seh_funclet() {
+                    let d = self.lower_seh_parent_slot_vreg(slot);
+                    self.set1(res, d);
+                    return Ok(());
+                }
                 if self.is_o0 && matches!(self.vals[res.index()], ValState::Unset) {
                     self.vals[res.index()] = ValState::FrameAddr(slot);
                     return Ok(());
@@ -3113,7 +3182,7 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------- terminators
 
-    fn emit_jump(
+    pub(crate) fn emit_jump(
         &mut self,
         target: MBlock,
         exception: Option<[VReg; 2]>,
@@ -3179,7 +3248,7 @@ impl<'a> Lower<'a> {
             .ok_or_else(|| CodegenError::new("wz-arm64: split block without IR predecessor".into()))
     }
 
-    fn cur_ir(&self) -> BlockId {
+    pub(crate) fn cur_ir(&self) -> BlockId {
         self.cfg.blocks[self.cur as usize].ir.expect("IR block")
     }
 
@@ -3738,34 +3807,7 @@ impl<'a> Lower<'a> {
     }
 
     fn resolve_non_tls_global(&self, is_func: bool, raw: u32) -> Result<Option<(SymRef, bool)>, CodegenError> {
-        let m = self.mi.m;
-        let fmt = m.target.object_format();
-        let elf_pic = fmt == ObjectFormat::Elf && self.mi.pic;
-        let is_interp = |l: wz_ir::Linkage, v: wz_ir::Visibility| {
-            !matches!(l, wz_ir::Linkage::Internal | wz_ir::Linkage::Private)
-                && matches!(v, wz_ir::Visibility::Default)
-        };
-        if is_func {
-            let fid = wz_ir::FuncId::new(raw);
-            let sym = *self.mi.func_syms.get(fid.index())
-                .ok_or_else(|| CodegenError::new("wz-arm64: bad function id".into()))?;
-            let got = match m.func_index.get(fid.index()) {
-                Some(FuncEntry::Defined(fi)) => elf_pic
-                    && m.functions.get(*fi as usize).is_none_or(|f| is_interp(f.meta.linkage, f.meta.visibility)),
-                _ => fmt != ObjectFormat::Coff,
-            };
-            Ok(Some((sym, got)))
-        } else {
-            let idx = raw as usize;
-            let d = m.data_objects.get(idx)
-                .ok_or_else(|| CodegenError::new("wz-arm64: bad data id".into()))?;
-            if d.section == DataSection::Tls {
-                return Ok(None);
-            }
-            let got = fmt != ObjectFormat::Coff
-                && (self.mi.data_is_extern(idx) || (elf_pic && is_interp(d.linkage, d.visibility)));
-            Ok(Some((self.mi.data_syms[idx], got)))
-        }
+        self.mi.resolve_non_tls_global_info(is_func, raw)
     }
 
     fn global_addr(&mut self, is_func: bool, raw: u32) -> Result<VReg, CodegenError> {
@@ -3870,106 +3912,6 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(exception)
-    }
-
-    /// `LandingPad`: the `(ptr, i32)` pair delivered by the personality routine.
-    fn lower_landing_pad(&mut self, inst: &Inst) -> Result<(), CodegenError> {
-        if self.mi.m.target.object_format() == ObjectFormat::Coff {
-            return Err(CodegenError::unsupported("Itanium landingpad on Windows COFF"));
-        }
-        let Some(EhAux::LandingPad {
-            personality,
-            is_cleanup,
-            clauses,
-        }) = self.f.aux_eh.get(inst.aux as usize).cloned()
-        else {
-            return Err(CodegenError::new("wz-arm64: invalid LandingPad EhAux index".into()));
-        };
-        let pers_sym = *self
-            .mi
-            .func_syms
-            .get(personality.index())
-            .ok_or_else(|| CodegenError::new("wz-arm64: invalid personality FuncId".into()))?;
-        if let Some(prev) = self.itanium_personality
-            && prev != pers_sym
-        {
-            return Err(CodegenError::new(
-                "wz-arm64: conflicting personality symbols in function".into(),
-            ));
-        }
-        self.itanium_personality = Some(pers_sym);
-
-        let mut resolved_clauses = Vec::with_capacity(clauses.len());
-        for cl in &clauses {
-            match cl {
-                EhClause::CatchAll => resolved_clauses.push(crate::unwind::ItaniumLpClause::Catch(None)),
-                EhClause::Catch(GlobalRef::Data(did)) => {
-                    let sym = *self
-                        .mi
-                        .data_syms
-                        .get(did.index())
-                        .ok_or_else(|| CodegenError::new("wz-arm64: invalid catch DataId".into()))?;
-                    resolved_clauses.push(crate::unwind::ItaniumLpClause::Catch(Some(sym)));
-                }
-                EhClause::Catch(GlobalRef::Func(fid)) => {
-                    let sym = *self
-                        .mi
-                        .func_syms
-                        .get(fid.index())
-                        .ok_or_else(|| CodegenError::new("wz-arm64: invalid catch FuncId".into()))?;
-                    resolved_clauses.push(crate::unwind::ItaniumLpClause::Catch(Some(sym)));
-                }
-                EhClause::Filter(grefs) => {
-                    let mut syms = Vec::with_capacity(grefs.len());
-                    for gref in grefs {
-                        match gref {
-                            GlobalRef::Data(did) => {
-                                let sym = *self
-                                    .mi
-                                    .data_syms
-                                    .get(did.index())
-                                    .ok_or_else(|| CodegenError::new("wz-arm64: invalid filter DataId".into()))?;
-                                syms.push(sym);
-                            }
-                            GlobalRef::Func(fid) => {
-                                let sym = *self
-                                    .mi
-                                    .func_syms
-                                    .get(fid.index())
-                                    .ok_or_else(|| CodegenError::new("wz-arm64: invalid filter FuncId".into()))?;
-                                syms.push(sym);
-                            }
-                        }
-                    }
-                    resolved_clauses.push(crate::unwind::ItaniumLpClause::Filter(syms));
-                }
-            }
-        }
-
-        let pad = self.cur_ir();
-        self.itanium_landing_pads.push((
-            pad,
-            ItaniumLpDesc {
-                is_cleanup,
-                clauses: resolved_clauses,
-            },
-        ));
-
-        let Some(&(exn, sel)) = self.lp_regs.get(&pad.raw()) else {
-            return Err(CodegenError::new(format!(
-                "wz-arm64: landing pad {pad:?} is not the unwind destination of any invoke"
-            )));
-        };
-        let res = inst.result;
-        if res.is_valid() {
-            let ty = self.ty(res);
-            if ty.pair_elements() != Some((TypeId::PTR, TypeId::I32)) {
-                return Err(CodegenError::unsupported(&format!("landing pad of type {ty}")));
-            }
-            let s32 = self.zext_from(sel, 32);
-            self.set(res, vec![exn, s32]);
-        }
-        Ok(())
     }
 
     /// If `x` is a non-fused `And` whose `VInst` was just emitted in `bb` as the last
@@ -4410,7 +4352,12 @@ fn for_each_value_operand(f: &Function, inst: &Inst, mut cb: impl FnMut(ValueId)
         | Opcode::AddrOfGlobal
         | Opcode::LifetimeStart
         | Opcode::LifetimeEnd
-        | Opcode::Fence => {}
+        | Opcode::Fence
+        | Opcode::CatchSwitch
+        | Opcode::CatchPad
+        | Opcode::CleanupPad
+        | Opcode::CatchRet
+        | Opcode::CleanupRet => {}
         Opcode::Phi => {
             for c in ops.as_chunks::<2>().0 {
                 cb(ValueId::new(c[1]));
@@ -5061,7 +5008,7 @@ mod tests {
     fn o0_skips_loop_const_hoisting_and_dominators_and_lazily_remats_addrs() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let mut m = Module::new(target);
-        let data_id = m.add_data_object("g_tbl", 8, DataSection::Rodata, vec![0u8; 16]);
+        let data_id = m.add_data_object("g_tbl", 8, wz_ir::DataSection::Rodata, vec![0u8; 16]);
         let ext_sig = Signature::new(
             vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
             vec![TypeId::I64],

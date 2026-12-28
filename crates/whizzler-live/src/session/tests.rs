@@ -103,7 +103,7 @@ fn concurrent_readers_only_observe_complete_versions() {
 
 #[test]
 fn connection_handles_fragmented_updates_rejections_and_reset() {
-    let (mut driver, mut app) = UnixStream::pair().unwrap();
+    let (mut driver, mut app) = LiveStream::pair().unwrap();
     driver
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .unwrap();

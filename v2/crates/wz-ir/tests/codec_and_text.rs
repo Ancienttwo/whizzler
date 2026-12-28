@@ -46,6 +46,7 @@ fn build_kitchen_sink_module(target: TargetSpec) -> Module {
             crc: true,
             sha2: false,
             rcpc: true,
+            lse2: true,
             ..Arm64Features::default()
         }),
         Arch::X86_64 => CpuFeatures::X86_64(X86_64Features::x86_64_v4()),
@@ -494,6 +495,37 @@ fn build_kitchen_sink_module(target: TargetSpec) -> Module {
     }
 
     mb.finish()
+}
+
+#[test]
+fn arm64_sve_and_lse2_have_independent_wire_bits() {
+    for (sve, lse2) in [(false, false), (true, false), (false, true), (true, true)] {
+        let features = Arm64Features { sve, lse2, ..Arm64Features::baseline() };
+        let target = TargetSpec::parse("aarch64-unknown-linux-gnu")
+            .unwrap()
+            .with_features(CpuFeatures::AArch64(features))
+            .unwrap();
+        let module = Module::new(target);
+        let mut bytes = encode_module(&module);
+        assert_eq!(decode_module(&bytes).unwrap(), module);
+        assert_eq!(parse_module(&print_module(&module)).unwrap(), module);
+
+        // WZIR v3 directory entry 1 is the target. Its feature word follows four tag bytes.
+        assert_eq!(&bytes[44..48], &2u32.to_le_bytes());
+        let pos = u64::from_le_bytes(bytes[48..56].try_into().unwrap()) as usize + 4;
+        let bits = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        assert_eq!((bits >> 7) & 1, u32::from(sve));
+        assert_eq!((bits >> 16) & 1, u32::from(lse2));
+
+        bytes[pos..pos + 4].copy_from_slice(&(bits | (1 << 17)).to_le_bytes());
+        let payload_len = bytes.len() - 32;
+        let (body, digest) = bytes.split_at_mut(payload_len);
+        digest.copy_from_slice(blake3::hash(body).as_bytes());
+        assert!(matches!(
+            decode_module(&bytes),
+            Err(CodecError::InvalidTag { what: "Arm64Features", .. })
+        ));
+    }
 }
 
 #[test]

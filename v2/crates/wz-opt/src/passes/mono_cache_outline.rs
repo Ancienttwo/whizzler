@@ -1,7 +1,7 @@
 //! Outlining metadata persistence (`CachedOutlineMeta`) and unwind funclet
 //! reference validation for `WFC6` monomorphization body cache entries.
 
-use super::{ByteEncoder, ByteReader, CachedUnwind, check_funclet_ref};
+use super::{ByteEncoder, ByteReader, CachedUnwind, ext};
 
 /// Serializable mirror of `wz_arm64::unwind::ShrinkWrapOffsets`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -173,40 +173,33 @@ pub(super) fn unwind_funclet_refs_valid(unwind: &CachedUnwind, funclet_count: us
             chained_parent,
             ..
         } => {
-            handler
-                .as_ref()
-                .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                && chained_parent
-                    .as_ref()
-                    .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                && seh_func_info.as_ref().is_none_or(|info| {
-                    info.unwind_map.iter().all(|u| {
-                        u.action
-                            .as_ref()
-                            .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                    }) && info.try_blocks.iter().all(|tb| {
-                        tb.handlers.iter().all(|h| {
-                            h.type_desc
-                                .as_ref()
-                                .is_none_or(|t| check_funclet_ref(t, funclet_count))
-                                && check_funclet_ref(&h.catch_handler, funclet_count)
-                        })
-                    })
-                })
+            ext::opt_target_valid(handler, funclet_count)
+                && ext::opt_target_valid(chained_parent, funclet_count)
+                && ext::msvc_seh_refs_valid(seh_func_info, funclet_count)
+        }
+        CachedUnwind::WinArm64 {
+            handler,
+            seh_func_info,
+            ..
+        } => {
+            ext::opt_target_valid(handler, funclet_count)
+                && ext::msvc_seh_refs_valid(seh_func_info, funclet_count)
         }
         CachedUnwind::DwarfCfi {
             lsda, personality, ..
         }
         | CachedUnwind::MachoCompact {
             lsda, personality, ..
+        }
+        | CachedUnwind::CoffGccSeh {
+            lsda,
+            handler: personality,
+            ..
         } => {
-            personality
-                .as_ref()
-                .is_none_or(|t| check_funclet_ref(t, funclet_count))
+            ext::opt_target_valid(personality, funclet_count)
                 && lsda.as_ref().is_none_or(|l| {
                     l.type_table.iter().all(|e| {
-                        e.as_ref()
-                            .is_none_or(|t| check_funclet_ref(t, funclet_count))
+                        ext::opt_target_valid(e, funclet_count)
                     })
                 })
         }

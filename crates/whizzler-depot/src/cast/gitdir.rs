@@ -14,14 +14,12 @@ const DOT_GIT: &str = ".git";
 pub(crate) const GIT_REDIRECT_VARS: [&str; 5] =
     ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"];
 /// Git object ids are SHA-1 (20 bytes) unless the repository uses SHA-256.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObjectFormat {
     Sha1,
     Sha256,
 }
 
-#[cfg(unix)]
 impl ObjectFormat {
     pub(crate) fn id_bytes(self) -> usize {
         match self {
@@ -129,7 +127,6 @@ fn packed_ref(common_dir: &Path, name: &str) -> Option<String> {
 }
 
 /// `extensions.objectFormat` of the repository (SHA-1 unless it says sha256).
-#[cfg(unix)]
 pub(crate) fn object_format(place: &GitPlace) -> ObjectFormat {
     let Ok(config) = std::fs::read_to_string(place.common_dir.join("config")) else { return ObjectFormat::Sha1 };
     let squeezed: String = config.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();

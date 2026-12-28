@@ -71,6 +71,11 @@ pub fn prune_or_reject_llvm_extern_symbols(obj: &mut ObjectModule) -> Result<(),
                 }
                 | wz_obj::UnwindRecord::MachoCompact {
                     lsda, personality, ..
+                }
+                | wz_obj::UnwindRecord::CoffGccSeh {
+                    lsda,
+                    handler: personality,
+                    ..
                 } => {
                     if let Some(p) = personality {
                         referenced.insert(*p);

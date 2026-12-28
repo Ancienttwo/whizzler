@@ -179,21 +179,21 @@ impl Assembler {
         let _ = self.tls_elf_gd(rd, sym);
     }
 
-    /// Windows ARM64 PE/COFF TLS access (`x18` TEB + `_tls_index` + `SECREL_HIGH12A`/`LOW12A`):
+    /// Windows ARM64 implicit TLS access via `x18` TEB (`ThreadLocalStoragePointer` at `TEB + 0x58`):
     ///
     /// ```text
-    /// adrp x17, _tls_index
-    /// ldr  w17, [x17, #:lo12:_tls_index]
+    /// adrp tmp, _tls_index
+    /// ldr  wTmp, [tmp, #:lo12:_tls_index]
     /// ldr  rd, [x18, #0x58]
-    /// ldr  rd, [rd, x17, lsl #3]
-    /// add  rd, rd, :secrel_hi12:sym, lsl #12
-    /// add  rd, rd, :secrel_lo12:sym
+    /// ldr  rd, [rd, tmp, lsl #3]
+    /// add  rd, rd, #:secrel_hi12:sym, lsl #12
+    /// add  rd, rd, #:secrel_lo12:sym
     /// ```
-    pub fn tls_win_arm64(&mut self, rd: Gpr, sym: SymRef, tls_index: SymRef) {
-        let x17 = Gpr::new(17);
-        let x18 = Gpr::new(18);
+    ///
+    /// `tmp` must differ from `rd` and `x18` (e.g., `X17`).
+    pub fn tls_win_arm64(&mut self, rd: Gpr, tmp: Gpr, tls_index: SymRef, sym: SymRef) {
         self.emit_reloc(
-            A64Inst::Adrp { rd: x17, pages: 0 },
+            A64Inst::Adrp { rd: tmp, pages: 0 },
             RelocKind::Page21,
             tls_index,
             0,
@@ -201,8 +201,8 @@ impl Assembler {
         self.emit_reloc(
             A64Inst::LoadStore {
                 op: LdStOp::LdrW,
-                rt: x17,
-                rn: x17,
+                rt: tmp,
+                rn: tmp,
                 mode: AddrMode::Scaled(0),
             },
             RelocKind::PageOff12LdSt4,
@@ -212,7 +212,7 @@ impl Assembler {
         self.emit(A64Inst::LoadStore {
             op: LdStOp::LdrX,
             rt: rd,
-            rn: x18,
+            rn: Gpr::new(18),
             mode: AddrMode::Scaled(0x58),
         });
         self.emit(A64Inst::LoadStore {
@@ -220,7 +220,7 @@ impl Assembler {
             rt: rd,
             rn: rd,
             mode: AddrMode::Reg {
-                rm: x17,
+                rm: tmp,
                 extend: RegExtend::Lsl,
                 shifted: true,
             },

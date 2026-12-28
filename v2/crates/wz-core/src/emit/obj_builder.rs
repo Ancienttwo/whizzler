@@ -1605,6 +1605,11 @@ fn prune_unreferenced_bare_dllimport_externs(
                 }
                 | wz_obj::UnwindRecord::MachoCompact {
                     lsda, personality, ..
+                }
+                | wz_obj::UnwindRecord::CoffGccSeh {
+                    lsda,
+                    handler: personality,
+                    ..
                 } => {
                     if let Some(p) = personality {
                         referenced.insert(*p);

@@ -712,7 +712,7 @@ pub fn restore_hit(depot: &Depot, found: &FoundUnit, job: &UnitJob<'_>) -> Resul
     let stderr = t.expand(&read_text(&record.stderr)?).into_bytes();
     let stdout = depot.read_payload(&record.stdout).map_err(|e| e.to_string())?;
     let depinfo = match &record.depinfo {
-        Some((name, payload)) => Some((out_dir.join(name), t.expand(&read_text(payload)?))),
+        Some((name, payload)) => Some((out_dir.join(name), t.expand_depinfo(&read_text(payload)?))),
         None => None,
     };
     let mut restored = Restored { bytes: 0, method: "copy", outputs: Vec::new(), stderr, stdout, depinfo };

@@ -25,6 +25,7 @@ mod emit_copy_small;
 mod emit_frame;
 mod emit_probe;
 pub mod emit_sve;
+mod emit_win;
 pub mod enc;
 pub mod frame;
 pub mod global_asm;
@@ -33,13 +34,14 @@ pub mod outline;
 pub mod regs;
 pub mod unwind;
 pub mod vcode;
+mod win_seh;
 pub use global_asm::{GlobalAsmData, GlobalAsmExtern, GlobalAsmFunction, GlobalAsmOutput};
 
 use std::cmp::Reverse;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Fast non-cryptographic deterministic hasher (FxHash) avoiding SipHash / TLS RNG
 /// initialization on internal backend maps.
@@ -211,6 +213,15 @@ impl fmt::Display for CodegenError {
 }
 
 impl std::error::Error for CodegenError {}
+
+/// Windows COFF `dllimport` IAT symbol mappings (`__imp_<name>`) for external functions and data.
+#[derive(Clone, Debug)]
+pub struct DllImportMap<'a> {
+    /// Maps each `dllimport` `FuncId` to its `__imp_<fn>` external data symbol.
+    pub func_imp_syms: &'a rustc_hash::FxHashMap<FuncId, SymRef>,
+    /// Maps each `dllimport` `DataId` to its `__imp_<data>` external data symbol.
+    pub data_imp_syms: &'a rustc_hash::FxHashMap<wz_ir::DataId, SymRef>,
+}
 
 /// Module-level inputs: object symbol ids for every function / data object.
 #[derive(Clone, Debug)]
@@ -471,6 +482,26 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     )
 }
 
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with
+/// Windows COFF `dllimport` IAT mappings (`__imp_<name>`).
+pub fn compile_module_with_dllimport(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    dllimport: Option<DllImportMap<'_>>,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
+        module,
+        ctx,
+        opt_level,
+        None,
+        1,
+        None,
+        ElfTlsModel::Auto,
+        dllimport,
+    )
+}
+
 /// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
 /// optional per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads,
 /// an optional cross-partition set of provably-nounwind external symbol names, and an explicit
@@ -485,6 +516,33 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
     extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
     tls_model: ElfTlsModel,
 ) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
+        module,
+        ctx,
+        opt_level,
+        mono_cache,
+        threads,
+        extern_nounwind,
+        tls_model,
+        None,
+    )
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
+/// optional per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads,
+/// an optional cross-partition set of provably-nounwind external symbol names, an explicit
+/// Linux ELF64 [`ElfTlsModel`], and optional Windows COFF `dllimport` IAT mappings.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    mono_cache: Option<&dyn MonoBodyHook>,
+    threads: usize,
+    extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+    tls_model: ElfTlsModel,
+    dllimport: Option<DllImportMap<'_>>,
+) -> Result<CompiledModule, CodegenError> {
     if module.target.arch != Arch::AArch64
         || !matches!(module.target.os, Os::MacOs | Os::Linux | Os::Windows)
     {
@@ -496,7 +554,9 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
     if ctx.func_syms.len() < module.func_index.len() || ctx.data_syms.len() < module.data_objects.len() {
         return Err(CodegenError::new("wz-arm64: symbol tables shorter than the module".into()));
     }
-    let mi = isel::ModuleInfo::new(module, ctx).with_tls_model(tls_model);
+    let mi = isel::ModuleInfo::new(module, ctx)
+        .with_tls_model(tls_model)
+        .with_dllimport(dllimport);
     let skip_nounwind = matches!(opt_level, OptLevel::None | OptLevel::Less);
     let nounwind_syms = if skip_nounwind {
         None
@@ -591,6 +651,15 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
 
     let mut functions = Vec::with_capacity(fn_count);
     let mut outline_metas = Vec::with_capacity(fn_count);
+    let mut seh_funclets: Vec<OutlinedFunction> = Vec::new();
+    let next_sym_atomic = AtomicU32::new(mi.next_free_sym);
+    let next_sym_ref = &next_sym_atomic;
+
+    type CompiledOneResult = (
+        CompiledFunction,
+        outline::OutlineFuncMeta,
+        Vec<OutlinedFunction>,
+    );
 
     let compile_or_cached =
         |f: &wz_ir::Function,
@@ -598,13 +667,29 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
          o0_scratch: &mut wz_regalloc::O0Scratch,
          lower_scratch: &mut isel::LowerScratch,
          asm_scratch: &mut enc::asm::AsmScratch|
-         -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
+         -> Result<CompiledOneResult, CodegenError> {
+            if win_seh::uses_msvc_seh(&mi, f) {
+                return win_seh::compile_seh_function(
+                    &mi,
+                    prepared_env,
+                    f,
+                    ctx,
+                    opt_level,
+                    nounwind_ref,
+                    noreturn_ref,
+                    next_sym_ref,
+                    alloc,
+                    o0_scratch,
+                    asm_scratch,
+                )
+                .map_err(|e| e.in_function(&f.name));
+            }
             let miss_token = if let Some(hook) = active_hook {
                 match hook.lookup_with_meta(&sym_ctx, f) {
                     MonoLookup::Hit((mut cf, mut meta)) => {
                         cf.func = f.id;
                         meta.is_cold = f.meta.cold;
-                        return Ok((cf, meta));
+                        return Ok((cf, meta, Vec::new()));
                     }
                     MonoLookup::Miss(tok) => tok,
                 }
@@ -628,7 +713,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
             if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
                 hook.store_with_meta(&sym_ctx, f, &cf, &meta, tok);
             }
-            Ok((cf, meta))
+            Ok((cf, meta, Vec::new()))
         };
 
     if !use_parallel {
@@ -637,7 +722,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
         let mut lower_scratch = isel::LowerScratch::default();
         let mut asm_scratch = enc::asm::AsmScratch::default();
         for f in &module.functions {
-            let (cf, meta) = compile_or_cached(
+            let (cf, meta, funclets) = compile_or_cached(
                 f,
                 &mut alloc,
                 &mut o0_scratch,
@@ -646,6 +731,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
             )?;
             functions.push(cf);
             outline_metas.push(meta);
+            seh_funclets.extend(funclets);
         }
     } else {
         let workers = (total_insts / 2048).clamp(1, threads).min(fn_count);
@@ -657,8 +743,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
         let next_ref = &next_idx;
         let compile_ref = &compile_or_cached;
 
-        type WorkerBatch =
-            Vec<(usize, Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError>)>;
+        type WorkerBatch = Vec<(usize, Result<CompiledOneResult, CodegenError>)>;
         let worker_batches: Vec<WorkerBatch> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers.saturating_sub(1));
             for _ in 0..workers.saturating_sub(1) {
@@ -718,7 +803,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
             all
         });
 
-        let mut ordered: Vec<Option<Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError>>> =
+        let mut ordered: Vec<Option<Result<CompiledOneResult, CodegenError>>> =
             (0..fn_count).map(|_| None).collect();
         for batch in worker_batches {
             for (fi, res) in batch {
@@ -726,13 +811,14 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
             }
         }
         for slot in ordered {
-            let (cf, meta) = slot.expect("missing compiled arm64 function result")?;
+            let (cf, meta, funclets) = slot.expect("missing compiled arm64 function result")?;
             functions.push(cf);
             outline_metas.push(meta);
+            seh_funclets.extend(funclets);
         }
     }
 
-    let mut next_sym = mi.next_free_sym;
+    let mut next_sym = next_sym_atomic.into_inner();
     let mut outlined_functions = if ctx.outline_size_opt {
         outline::outline_module_tails(
             &mut functions,
@@ -781,6 +867,9 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
     } else {
         Vec::new()
     };
+    if !seh_funclets.is_empty() {
+        outlined_functions.extend(seh_funclets);
+    }
     if let Some(copy_sym) = mi.copy_dyn_32_sym
         && (functions
             .iter()
@@ -832,6 +921,11 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
             }
             | UnwindRecord::MachoCompact {
                 personality, lsda, ..
+            }
+            | UnwindRecord::CoffGccSeh {
+                handler: personality,
+                lsda,
+                ..
             } => {
                 if let Some(p) = personality {
                     mark_sym(mask, p.0);
@@ -842,10 +936,33 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
                     }
                 }
             }
-            UnwindRecord::WinArm64Unwind { handler, .. }
-            | UnwindRecord::Win64Unwind { handler, .. } => {
+            UnwindRecord::WinArm64Unwind {
+                handler,
+                seh_func_info,
+                ..
+            }
+            | UnwindRecord::Win64Unwind {
+                handler,
+                seh_func_info,
+                ..
+            } => {
                 if let Some(h) = handler {
                     mark_sym(mask, h.0);
+                }
+                if let Some(seh) = seh_func_info {
+                    for u in &seh.unwind_map {
+                        if let Some(a) = u.action {
+                            mark_sym(mask, a.0);
+                        }
+                    }
+                    for tb in &seh.try_blocks {
+                        for h in &tb.handlers {
+                            if let Some(td) = h.type_desc {
+                                mark_sym(mask, td.0);
+                            }
+                            mark_sym(mask, h.catch_handler.0);
+                        }
+                    }
                 }
             }
         }
@@ -916,6 +1033,19 @@ fn map_obj_reloc_to_jit(kind: RelocKind) -> Result<JitRelocationKind, CodegenErr
         RelocKind::Arm64GotLoadPage21 => Ok(JitRelocationKind::Arm64GotPage21),
         RelocKind::Arm64GotLoadPageOff12 => Ok(JitRelocationKind::Arm64GotPageOff12),
         RelocKind::Abs64 | RelocKind::CoffAddr64 => Ok(JitRelocationKind::Absolute64),
+        RelocKind::Subtractor64 => Ok(JitRelocationKind::MachoSubtractor64),
+        RelocKind::Arm64TlsLeHi12 => Ok(JitRelocationKind::Arm64TlsLeHi12),
+        RelocKind::Arm64TlsLeLo12 => Ok(JitRelocationKind::Arm64TlsLeLo12),
+        RelocKind::Arm64TlsIePage21 => Ok(JitRelocationKind::Arm64TlsIePage21),
+        RelocKind::Arm64TlsIePageOff12 => Ok(JitRelocationKind::Arm64TlsIePageOff12),
+        RelocKind::Arm64TlsGdPage21 => Ok(JitRelocationKind::Arm64TlsGdPage21),
+        RelocKind::Arm64TlsGdPageOff12 => Ok(JitRelocationKind::Arm64TlsGdPageOff12),
+        RelocKind::CoffAddr32Nb => Ok(JitRelocationKind::CoffAddr32Nb),
+        RelocKind::CoffSecRel => Ok(JitRelocationKind::CoffSecRel),
+        RelocKind::CoffSection => Ok(JitRelocationKind::CoffSection),
+        RelocKind::CoffArm64SecRelLow12A => Ok(JitRelocationKind::CoffArm64SecRelLow12A),
+        RelocKind::CoffArm64SecRelHigh12A => Ok(JitRelocationKind::CoffArm64SecRelHigh12A),
+        RelocKind::CoffArm64SecRelLow12L => Ok(JitRelocationKind::CoffArm64SecRelLow12L),
         other => Err(CodegenError::unsupported(&format!(
             "JIT patch bundle relocation {other:?}"
         ))),
@@ -1001,6 +1131,7 @@ pub fn compile_module_to_jit_bundle(
             };
             relocations.push(JitDataRelocation {
                 offset: r.offset,
+                kind: JitRelocationKind::Absolute64,
                 target: resolve(sym_id)?,
                 addend: r.addend,
             });
@@ -1563,7 +1694,24 @@ fn compile_one(
         ),
         ObjectFormat::Elf => unwind::elf_record_with_shrink(&layout, shrink_ref, lsda, personality),
         ObjectFormat::Coff => {
-            unwind::win_arm64_record(&layout, emitted.prolog_setup_nops, &emitted.epilog_offsets)
+            let win_data = unwind::win_arm64_unwind_data(
+                &layout,
+                emitted.prolog_setup_nops,
+                &emitted.epilog_offsets,
+            );
+            if mi.m.target.uses_gcc_seh() && (lsda.is_some() || personality.is_some()) {
+                UnwindRecord::CoffGccSeh {
+                    base: wz_obj::CoffGccUnwindBase::WinArm64(win_data),
+                    handler: personality,
+                    lsda,
+                }
+            } else {
+                UnwindRecord::WinArm64Unwind {
+                    packed_or_xdata: win_data,
+                    handler: None,
+                    seh_func_info: None,
+                }
+            }
         }
         ObjectFormat::Wasm => {
             return Err(CodegenError::unsupported("Wasm object format in wz-arm64"));

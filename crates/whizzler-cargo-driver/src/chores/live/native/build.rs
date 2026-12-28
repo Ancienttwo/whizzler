@@ -659,8 +659,9 @@ impl Build {
             candidate.images.push(file.clone());
             let product = self.link(unit, true, revision, patch.registry_only.get(&unit))?;
             // Never give the loader a writable cache entry. Each revision
-            // gets a fresh inode, even when its contents were reused.
-            fs::copy(product, &file)?;
+            // gets a fresh inode (CoW clone on APFS/Btrfs/XFS or byte copy),
+            // even when its contents were reused.
+            whizzler_depot::duplicate_into(&product, &file)?;
             image::check(&file)?;
             candidate.size += fs::metadata(file)?.len();
             candidate.message.push_str(

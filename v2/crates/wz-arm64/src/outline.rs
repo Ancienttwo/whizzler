@@ -668,7 +668,8 @@ fn lsda_min_cut_bytes(u: &UnwindRecord, code_end: u32, allow_itanium_lsda: bool)
         | UnwindRecord::Win64Unwind {
             seh_func_info: None,
             ..
-        } => Some(0),
+        }
+        | UnwindRecord::CoffGccSeh { lsda: None, .. } => Some(0),
         UnwindRecord::WinArm64Unwind {
             seh_func_info: Some(_),
             ..
@@ -676,7 +677,8 @@ fn lsda_min_cut_bytes(u: &UnwindRecord, code_end: u32, allow_itanium_lsda: bool)
         | UnwindRecord::Win64Unwind {
             seh_func_info: Some(_),
             ..
-        } => None,
+        }
+        | UnwindRecord::CoffGccSeh { lsda: Some(_), .. } => None,
         UnwindRecord::DwarfCfi {
             lsda: Some(lsda), ..
         }
@@ -1063,6 +1065,12 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                     UnwindRecord::WinArm64Unwind {
                         packed_or_xdata: WinArm64UnwindData::Extended { epilog_scopes, .. },
                         ..
+                    }
+                    | UnwindRecord::CoffGccSeh {
+                        base: wz_obj::CoffGccUnwindBase::WinArm64(
+                            WinArm64UnwindData::Extended { epilog_scopes, .. },
+                        ),
+                        ..
                     } if !epilog_scopes.is_empty()
                 );
             let min_tail = if framed_bl {
@@ -1119,6 +1127,14 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                             WinArm64UnwindData::Extended {
                                 ref epilog_scopes, ..
                             },
+                        ..
+                    }
+                    | UnwindRecord::CoffGccSeh {
+                        base:
+                            wz_obj::CoffGccUnwindBase::WinArm64(WinArm64UnwindData::Extended {
+                                ref epilog_scopes,
+                                ..
+                            }),
                         ..
                     } = cf.unwind
                 {
@@ -1219,10 +1235,12 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                 UnwindRecord::WinArm64Unwind {
                     seh_func_info: Some(_),
                     ..
-                } | UnwindRecord::Win64Unwind {
+                }
+                | UnwindRecord::Win64Unwind {
                     seh_func_info: Some(_),
                     ..
                 }
+                | UnwindRecord::CoffGccSeh { lsda: Some(_), .. }
             )
             && lsda_opt.is_none_or(|l| lsda_is_sorted_nonoverlapping(l, meta.code_end));
         if allow_interior {

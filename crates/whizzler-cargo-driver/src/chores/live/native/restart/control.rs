@@ -2,22 +2,29 @@
 //! revision and random grant. No caller-selected executable, PID or path
 //! crosses this channel, and the application's stdin belongs to the app.
 use super::super::{Ctx, RunCode, Scratch, read_byte};
+use crate::chores::live::ipc::{LiveListener, LiveStream};
 use crate::{session::mint_token_hex, voice::Voice};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+#[cfg_attr(not(unix), allow(dead_code))]
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 fn directory(session: &str) -> PathBuf {
-    Path::new("/tmp").join(format!("wz-approve-{session}"))
+    #[cfg(unix)]
+    {
+        Path::new("/tmp").join(format!("wz-approve-{session}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(format!("wz-approve-{session}"))
+    }
 }
 
 fn destination(ticket: &str) -> Option<PathBuf> {
@@ -61,18 +68,29 @@ pub(in super::super) fn approve(ctx: &Ctx, ticket: &str) -> RunCode {
 
 fn submit(dir: &Path, ticket: &str) -> io::Result<()> {
     let meta = fs::symlink_metadata(dir)?;
-    // SAFETY: geteuid reads the caller's effective uid and has no preconditions.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other("untrusted restart directory"));
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid reads the caller's effective uid and has no preconditions.
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("untrusted restart directory"));
+        }
     }
-    let mut stream = UnixStream::connect(dir.join("approve"))?;
+    #[cfg(not(unix))]
+    {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::other("untrusted restart directory"));
+        }
+    }
+    let mut stream = LiveStream::connect(dir.join("approve"))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     writeln!(stream, "{ticket}")?;
+    stream.flush()?;
     // An abandoned command must not remain queued as approval while the
     // watcher was busy. Answer only a live challenge for the matching grant.
     if read_byte(&mut stream)? == b'?' {
         stream.write_all(b"+")?;
+        stream.flush()?;
         if read_byte(&mut stream)? == b'.' {
             return Ok(());
         }
@@ -80,19 +98,24 @@ fn submit(dir: &Path, ticket: &str) -> io::Result<()> {
     Err(io::Error::other("restart declined"))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct Ticket {
-    listener: UnixListener,
+    listener: LiveListener,
     _dir: Scratch,
     value: String,
     expires: Instant,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl Ticket {
     pub(super) fn issue(session: &str, revision: usize, voice: &Voice) -> io::Result<Self> {
         let dir = directory(session);
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&dir)?;
         let dir = Scratch(dir);
-        let listener = UnixListener::bind(dir.0.join("approve"))?;
+        let listener = LiveListener::bind(dir.0.join("approve"))?;
         listener.set_nonblocking(true)?;
         let value = format!("{session}.{revision}.{}", mint_token_hex());
         voice.status(
@@ -114,18 +137,25 @@ impl Ticket {
         Instant::now() >= self.expires
     }
 
-    pub(super) fn request(&self) -> io::Result<Option<UnixStream>> {
+    pub(super) fn request(&self) -> io::Result<Option<LiveStream>> {
         match self.listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok(mut stream) => {
                 let valid = self.challenge(&mut stream).unwrap_or(false);
                 Ok(valid.then_some(stream))
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
 
-    fn challenge(&self, stream: &mut UnixStream) -> io::Result<bool> {
+    fn challenge(&self, stream: &mut LiveStream) -> io::Result<bool> {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_millis(300)))?;
         stream.set_write_timeout(Some(Duration::from_millis(300)))?;
@@ -136,6 +166,7 @@ impl Ticket {
             return Ok(false);
         }
         stream.write_all(b"?")?;
+        stream.flush()?;
         Ok(read_byte(stream)? == b'+' && !self.expired())
     }
 }
@@ -149,11 +180,36 @@ mod tests {
         let session = mint_token_hex();
         let dir = directory(&session);
         let mut ticket = Ticket::issue(&session, 3, &Voice::new(false)).unwrap();
-        let mut client = UnixStream::connect(dir.join("approve")).unwrap();
+        let mut client = LiveStream::connect(dir.join("approve")).unwrap();
         writeln!(client, "{}", ticket.value).unwrap();
+        client.flush().unwrap();
         ticket.expires = Instant::now();
         assert!(ticket.request().unwrap().is_none());
         assert!(read_byte(&mut client).is_err());
+        drop(ticket);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn valid_ticket_completes_cross_platform_approval_roundtrip() {
+        let session = mint_token_hex();
+        let dir = directory(&session);
+        let ticket = Ticket::issue(&session, 9, &Voice::new(false)).unwrap();
+        let value = ticket.value.clone();
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| submit(&dir, &value));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut approved = loop {
+                if let Some(stream) = ticket.request().unwrap() {
+                    break stream;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for approval");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            approved.write_all(b".").unwrap();
+            approved.flush().unwrap();
+            client.join().unwrap().unwrap();
+        });
         drop(ticket);
         assert!(!dir.exists());
     }

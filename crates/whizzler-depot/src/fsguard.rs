@@ -52,6 +52,21 @@ pub fn mint_owner_dirs(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+/// Creates a **new** directory exclusively as owner-only (0700); fails if `path` exists.
+pub(crate) fn mint_owner_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
 /// Creates a **new** file exclusively (a symlink at the path also fails), 0600.
 pub fn mint_owner_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
@@ -267,6 +282,28 @@ pub fn has_quiesced(meta: &Metadata, reference: SystemTime) -> bool {
         Some(settled_at) => settled_at < reference,
         None => false,
     }
+}
+
+/// True when both `stamp.mtime_ns` and `stamp.ctime_ns` plus the settled guard lie
+/// strictly before `reference`. Uses [`fine_guard`] whenever a timestamp has a non-zero
+/// sub-second part (macOS APFS, Linux ext4/btrfs/xfs, Windows NTFS/ReFS) and falls back
+/// to the 2-second coarse guard only when `subsec == 0` (FAT32/HFS+/coarse clocks).
+pub(crate) fn stamp_has_quiesced(stamp: InodeStamp, reference: SystemTime) -> bool {
+    let settled = |ns_since_epoch: i128| -> bool {
+        if ns_since_epoch < 0 {
+            return false;
+        }
+        let Ok(secs) = u64::try_from(ns_since_epoch / 1_000_000_000) else {
+            return false;
+        };
+        let subsec = (ns_since_epoch % 1_000_000_000) as u32;
+        let guard = if subsec == 0 { Duration::from_millis(COARSE_GUARD_MS) } else { fine_guard() };
+        UNIX_EPOCH
+            .checked_add(Duration::new(secs, subsec))
+            .and_then(|t| t.checked_add(guard))
+            .is_some_and(|settled_at| settled_at < reference)
+    };
+    settled(stamp.mtime_ns) && settled(stamp.ctime_ns)
 }
 
 #[cfg(target_os = "macos")]
@@ -872,6 +909,57 @@ impl InodeStamp {
             Ok(InodeStamp::of(&meta))
         }
     }
+
+    /// Reads file identity and timestamps from an already-open `File` handle without
+    /// issuing an additional path lookup.
+    #[cfg(windows)]
+    pub(crate) fn of_file(file: &File) -> io::Result<InodeStamp> {
+        use std::os::windows::io::AsRawHandle;
+        win_stamp_from_handle(file.as_raw_handle().cast()).map(|(stamp, _, _)| stamp)
+    }
+}
+
+/// Returns a full platform [`InodeStamp`] for a non-symlink regular file without redundant
+/// `lstat` on Unix while reading real NTFS `(dev, ino, len, mtime_ns, ctime_ns)` on Windows.
+pub(crate) fn regular_stamp_from_meta(path: &Path, meta: &Metadata) -> Option<InodeStamp> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Some(InodeStamp::of(meta))
+    }
+    #[cfg(windows)]
+    {
+        InodeStamp::at(path).ok().filter(|s| s.dev != 0 || s.ino != 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Returns a full platform [`InodeStamp`] for an already-open regular `File` handle.
+pub(crate) fn regular_stamp_of_file(file: &File, meta: &Metadata) -> Option<InodeStamp> {
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let _ = file;
+        Some(InodeStamp::of(meta))
+    }
+    #[cfg(windows)]
+    {
+        InodeStamp::of_file(file).ok().filter(|s| s.dev != 0 || s.ino != 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
 }
 
 /// True when `a` and `b` refer to the exact same underlying file on disk (e.g., hard links).
@@ -934,30 +1022,37 @@ fn win_handle_info(handle: *mut std::ffi::c_void) -> io::Result<NtfsHandleInfo> 
 
 #[cfg(windows)]
 fn win_ntfs_stamp(path: &Path) -> io::Result<InodeStamp> {
-    win_ntfs_stamp_inner(path, false).map(|(stamp, _)| stamp)
+    win_ntfs_stamp_inner(path, false).map(|(stamp, _, _)| stamp)
 }
 
 #[cfg(windows)]
 fn win_ntfs_stamp_followed(path: &Path) -> io::Result<InodeStamp> {
-    win_ntfs_stamp_inner(path, true).map(|(stamp, _)| stamp)
+    win_ntfs_stamp_inner(path, true).map(|(stamp, _, _)| stamp)
 }
 
 /// Reads NTFS/ReFS identity, timestamps, and hard-link count without following a final reparse point.
 #[cfg(windows)]
 pub(crate) fn win_stamp_and_links(path: &Path) -> io::Result<(InodeStamp, u32)> {
-    win_ntfs_stamp_inner(path, false)
+    win_ntfs_stamp_inner(path, false).map(|(stamp, links, _)| (stamp, links))
+}
+
+/// Reads NTFS/ReFS identity, timestamps, and `(is_file, is_dir, is_reparse)` in a single
+/// handle open without following a final reparse point.
+#[cfg(windows)]
+pub(crate) fn win_stamp_and_kind(path: &Path) -> io::Result<(InodeStamp, bool, bool, bool)> {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    let (stamp, _, attrs) = win_ntfs_stamp_inner(path, false)?;
+    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    let is_dir = !is_reparse && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let is_file = !is_reparse && !is_dir;
+    Ok((stamp, is_file, is_dir, is_reparse))
 }
 
 #[cfg(windows)]
-fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<(InodeStamp, u32)> {
+fn win_stamp_from_handle(handle: *mut std::ffi::c_void) -> io::Result<(InodeStamp, u32, u32)> {
     use std::ffi::c_void;
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
 
-    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
-    const FILE_SHARE_ALL: u32 = 0x0000_0007;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_BASIC_INFO_CLASS: i32 = 0;
     const FILETIME_UNIX_DIFF_100NS: i128 = 116_444_736_000_000_000;
 
@@ -976,18 +1071,12 @@ fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<(InodeSta
         fn GetFileInformationByHandleEx(handle: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
     }
 
-    let flags = if follow_links {
-        FILE_FLAG_BACKUP_SEMANTICS
-    } else {
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
-    };
-    let file = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_ALL).custom_flags(flags).open(path)?;
-    let handle_info = win_handle_info(file.as_raw_handle().cast())?;
+    let handle_info = win_handle_info(handle)?;
     let mut basic = NtfsBasicInfo::default();
     // SAFETY: valid handle and sized output buffer for FileBasicInfo.
     let got_basic = unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle().cast(),
+            handle,
             FILE_BASIC_INFO_CLASS,
             (&mut basic as *mut NtfsBasicInfo).cast(),
             std::mem::size_of::<NtfsBasicInfo>() as u32,
@@ -999,7 +1088,30 @@ fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<(InodeSta
     let ctime_ns = to_unix_ns(if got_basic { basic.change } else { write_ft });
     let len = ((handle_info.size_high as u64) << 32) | (handle_info.size_low as u64);
     let ino = ((handle_info.index_high as u64) << 32) | (handle_info.index_low as u64);
-    Ok((InodeStamp { dev: u64::from(handle_info.volume_serial), ino, len, mtime_ns, ctime_ns }, handle_info.links))
+    Ok((
+        InodeStamp { dev: u64::from(handle_info.volume_serial), ino, len, mtime_ns, ctime_ns },
+        handle_info.links,
+        handle_info.attrs,
+    ))
+}
+
+#[cfg(windows)]
+fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<(InodeStamp, u32, u32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let flags = if follow_links {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    let file = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_ALL).custom_flags(flags).open(path)?;
+    win_stamp_from_handle(file.as_raw_handle().cast())
 }
 
 /// Returns whether the volume backing `handle` advertises `FILE_SUPPORTS_BLOCK_REFCOUNTING`

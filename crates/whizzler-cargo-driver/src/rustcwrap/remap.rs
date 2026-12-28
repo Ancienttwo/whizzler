@@ -209,9 +209,45 @@ mod tests {
         assert!(!plan_relocation(&handoff("1"), &user, &env, &roots()).relocated);
         let packaged = env_of(&[("CARGO_MANIFEST_DIR", "/nonexistent-wz/w/target/package/x-0.1.0")]);
         assert!(!plan_relocation(&handoff("1"), &line, &packaged, &roots()).relocated);
-        let mut spaced = roots();
-        spaced.tree_top = Some(PathBuf::from("/nonexistent-wz/my w"));
-        assert!(!plan_relocation(&handoff("1"), &line, &env, &spaced).relocated);
+        let mut bad_ctrl = roots();
+        bad_ctrl.tree_top = Some(PathBuf::from("/nonexistent-wz/bad\nws"));
+        assert!(!plan_relocation(&handoff("1"), &line, &env, &bad_ctrl).relocated);
+    }
+
+    #[test]
+    fn relocation_supports_spaces_in_windows_and_unix_paths() {
+        let line = read_rustc_line(vec!["--crate-name".into(), "x".into(), "src/lib.rs".into()]).unwrap();
+        let win_roots = UnitRoots {
+            tree_top: Some(PathBuf::from(r"C:\Users\Jane Doe\my repo")),
+            yard: Some(PathBuf::from(r"C:\Users\Jane Doe\my repo\target")),
+            out_dir: Some(PathBuf::from(r"C:\Users\Jane Doe\my repo\target\debug\build\x-1\out")),
+            cargo_home: Some(PathBuf::from(r"C:\Users\Jane Doe\.cargo")),
+            sysroot: Some(PathBuf::from(r"C:\Program Files\Rust")),
+        };
+        let env = env_of(&[("CARGO_MANIFEST_DIR", r"C:\Users\Jane Doe\my repo\crates\x")]);
+        let rel = plan_relocation(&handoff("1"), &line, &env, &win_roots);
+        assert!(rel.relocated, "space-containing Windows paths must stay relocated");
+        assert!(
+            rel.remaps.iter().any(|f| f == r"--remap-path-prefix=C:\Users\Jane Doe\my repo=/whizzler-workspace"),
+            "{:?}",
+            rel.remaps
+        );
+        assert_eq!(
+            rel.templates.apply(r"C:\Users\Jane\ Doe\my\ repo\target\debug\deps\x.d: C:\Users\Jane\ Doe\.cargo\a.rs"),
+            r"@@wz:target:make@@\debug\deps\x.d: @@wz:cargo-home:make@@\a.rs"
+        );
+
+        let mut unix_spaced = roots();
+        unix_spaced.tree_top = Some(PathBuf::from("/nonexistent-wz/my w"));
+        unix_spaced.yard = Some(PathBuf::from("/nonexistent-wz/my w/target"));
+        unix_spaced.out_dir = None;
+        let unix_rel = plan_relocation(&handoff("1"), &line, &env_of(&[]), &unix_spaced);
+        assert!(unix_rel.relocated, "space-containing Unix paths must stay relocated");
+        assert!(
+            unix_rel.remaps.iter().any(|f| f == "--remap-path-prefix=/nonexistent-wz/my w=/whizzler-workspace"),
+            "{:?}",
+            unix_rel.remaps
+        );
     }
 
     #[test]

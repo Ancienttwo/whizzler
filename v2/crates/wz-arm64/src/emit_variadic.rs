@@ -1,8 +1,8 @@
-//! ARM64 C-variadic prologue/epilogue/`VaStart` and TLS emission helpers.
+//! ARM64 C-variadic prologue/epilogue/`VaStart` emission helpers.
 
 use crate::enc::{
-    A64Inst, AddSubOp, AddrMode, Assembler, FpMemSize, Gpr, LdStOp, PairMode, PairOp, RelocKind,
-    Size, SymRef, VReg, materialize_imm64,
+    A64Inst, AddSubOp, AddrMode, Assembler, FpMemSize, Gpr, LdStOp, PairMode, PairOp, Size,
+    VReg, materialize_imm64,
 };
 use crate::frame::FrameLayout;
 use crate::vcode::VariadicInfo;
@@ -236,38 +236,4 @@ pub(super) fn emit_va_start(
             });
         }
     }
-}
-
-/// Emits Darwin Mach-O TLV descriptor call (`adrp/ldr x0; ldr x8, [x0]; blr x8`)
-/// and returns the label bound directly at the `blr x8` call site.
-pub(super) fn emit_macho_tlv(a: &mut Assembler, sym: SymRef) -> crate::enc::Label {
-    let x0 = Gpr::new(0);
-    let x8 = Gpr::new(8);
-    a.emit_reloc(
-        A64Inst::Adrp { rd: x0, pages: 0 },
-        RelocKind::TlvpLoadPage21,
-        sym,
-        0,
-    );
-    a.emit_reloc(
-        A64Inst::LoadStore {
-            op: LdStOp::LdrX,
-            rt: x0,
-            rn: x0,
-            mode: AddrMode::Scaled(0),
-        },
-        RelocKind::TlvpLoadPageOff12,
-        sym,
-        0,
-    );
-    a.emit(A64Inst::LoadStore {
-        op: LdStOp::LdrX,
-        rt: x8,
-        rn: x0,
-        mode: AddrMode::Scaled(0),
-    });
-    let call_lbl = a.new_label();
-    a.bind(call_lbl);
-    a.emit(A64Inst::Blr { rn: x8 });
-    call_lbl
 }

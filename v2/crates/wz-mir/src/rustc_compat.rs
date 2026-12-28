@@ -396,6 +396,7 @@ pub fn cpu_features_from_symbols<'a>(
                         }
                         "dotprod" => f.dotprod = false,
                         "lse" => f.lse = false,
+                        "lse2" => f.lse2 = false,
                         "fp16" | "fullfp16" => f.fp16 = false,
                         "crc" => f.crc = false,
                         "sha2" => f.sha2 = false,
@@ -436,6 +437,7 @@ pub fn cpu_features_from_symbols<'a>(
                         f.dotprod = true;
                     }
                     "lse" => f.lse = true,
+                    "lse2" => f.lse2 = true,
                     "fp16" | "fullfp16" | "fhm" => {
                         f.neon = true;
                         f.fp16 = true;
@@ -516,10 +518,12 @@ pub fn cpu_features_from_symbols<'a>(
                         f.neon = true;
                         f.crc = true;
                         f.lse = true;
+                        f.lse2 = true;
                         f.rcpc = true;
                         f.dotprod = true;
                     }
-                    "v9a" => {
+                    "v9a" | "v9.1a" | "v9.2a" => {
+                        f.lse2 = true;
                         f.neon = true;
                         f.fp16 = true;
                         f.crc = true;
@@ -1189,6 +1193,19 @@ mod tests {
             )));
         assert_eq!((win_gnu_x86.arch, win_gnu_x86.os, win_gnu_x86.abi), (Arch::X86_64, Os::Windows, Abi::Gnu));
 
+        // Builtin x86_64 & ARM64 MinGW/gnullvm targets map to `(Os::Windows, Abi::Gnu)`
+        // and route through GCC SEH (`uses_gcc_seh() == true`, `uses_msvc_seh() == false`).
+        let win_gnullvm_x86 =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "x86_64-pc-windows-gnullvm",
+            )));
+        assert_eq!(
+            (win_gnullvm_x86.arch, win_gnullvm_x86.os, win_gnullvm_x86.abi),
+            (Arch::X86_64, Os::Windows, Abi::Gnu)
+        );
+        assert!(win_gnu_x86.uses_gcc_seh() && !win_gnu_x86.uses_msvc_seh());
+        assert!(win_gnullvm_x86.uses_gcc_seh() && !win_gnullvm_x86.uses_msvc_seh());
+
         // Builtin ARM64 MinGW target (`aarch64-pc-windows-gnullvm`) uses `Env::Gnu`
         // and `llvm_target = "aarch64-pc-windows-gnu"`.
         let win_gnu_arm =
@@ -1196,12 +1213,18 @@ mod tests {
                 "aarch64-pc-windows-gnullvm",
             )));
         assert_eq!((win_gnu_arm.arch, win_gnu_arm.os, win_gnu_arm.abi), (Arch::AArch64, Os::Windows, Abi::Gnu));
+        assert!(win_gnu_arm.uses_gcc_seh() && !win_gnu_arm.uses_msvc_seh());
 
         let win_msvc_x86 =
             target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
                 "x86_64-pc-windows-msvc",
             )));
         assert_eq!((win_msvc_x86.arch, win_msvc_x86.os, win_msvc_x86.abi), (Arch::X86_64, Os::Windows, Abi::Msvc));
+        assert!(win_msvc_x86.uses_msvc_seh() && !win_msvc_x86.uses_gcc_seh());
+
+        assert!(crate::driver::X86_64Emitter::supports(&win_gnu_x86));
+        assert!(crate::driver::X86_64Emitter::supports(&win_gnullvm_x86));
+        assert!(crate::driver::Arm64Emitter::supports(&win_gnu_arm));
 
         let linux_musl_x86 =
             target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
@@ -1218,6 +1241,7 @@ mod tests {
         // Verify `target_spec_from_cgcx` preserves the same ABIs across all triples.
         let cgcx_cases = [
             ("x86_64", false, true, Some("x86_64-pc-windows-gnu"), Arch::X86_64, Os::Windows, Abi::Gnu),
+            ("x86_64", false, true, Some("x86_64-pc-windows-gnullvm"), Arch::X86_64, Os::Windows, Abi::Gnu),
             ("aarch64", false, true, Some("aarch64-pc-windows-gnu"), Arch::AArch64, Os::Windows, Abi::Gnu),
             ("aarch64", false, true, Some("aarch64-pc-windows-gnullvm"), Arch::AArch64, Os::Windows, Abi::Gnu),
             ("x86_64", false, true, Some("x86_64-pc-windows-msvc"), Arch::X86_64, Os::Windows, Abi::Msvc),
@@ -1292,5 +1316,67 @@ mod tests {
             calling_conv_from_canon_abi(CanonAbi::X86(X86Call::SysV64), &win_msvc_x64),
             CallingConv::SysV64
         );
+    }
+
+    #[test]
+    fn arm64_v9_features_and_explicit_disables() {
+        for arch in ["+v9a", "+v9.1a", "+v9.2a"] {
+            let CpuFeatures::AArch64(on) = cpu_features_from_symbols(Arch::AArch64, [arch]) else {
+                panic!("expected aarch64 features");
+            };
+            assert!(on.fp16 && on.sve && on.sve2 && on.lse2, "{arch}");
+            let CpuFeatures::AArch64(off) =
+                cpu_features_from_symbols(Arch::AArch64, [arch, "-lse2", "-sve"])
+            else {
+                panic!("expected aarch64 features");
+            };
+            assert!(!off.lse2 && !off.sve && !off.sve2, "{arch}");
+        }
+    }
+
+    #[test]
+    fn arm64_lse2_feature_parsing_and_named_cpu_expansion() {
+        let CpuFeatures::AArch64(base) =
+            cpu_features_from_symbols(Arch::AArch64, std::iter::empty::<&str>())
+        else {
+            panic!("expected aarch64 features");
+        };
+        assert!(!base.lse2);
+
+        let CpuFeatures::AArch64(enabled) = cpu_features_from_symbols(Arch::AArch64, ["+lse2"])
+        else {
+            panic!("expected aarch64 features");
+        };
+        assert!(enabled.lse2);
+
+        let CpuFeatures::AArch64(disabled) =
+            cpu_features_from_symbols(Arch::AArch64, ["+lse2", "-lse2"])
+        else {
+            panic!("expected aarch64 features");
+        };
+        assert!(!disabled.lse2);
+
+        let CpuFeatures::AArch64(v84) = cpu_features_from_symbols(Arch::AArch64, ["+v8.4a"])
+        else {
+            panic!("expected aarch64 features");
+        };
+        assert!(v84.lse2);
+
+        let CpuFeatures::AArch64(v84_off) =
+            cpu_features_from_symbols(Arch::AArch64, ["+v8.4a", "-lse2"])
+        else {
+            panic!("expected aarch64 features");
+        };
+        assert!(!v84_off.lse2);
+
+        for cpu in ["apple-m1", "apple-a18", "neoverse-v2", "cortex-x4", "oryon-1", "grace", "ampere1b"] {
+            let expanded = crate::driver::expand_aarch64_target_cpu(cpu);
+            let CpuFeatures::AArch64(f) =
+                cpu_features_from_symbols(Arch::AArch64, expanded.iter().copied())
+            else {
+                panic!("expected aarch64 features");
+            };
+            assert!(f.lse2, "expected lse2=true for {cpu}");
+        }
     }
 }

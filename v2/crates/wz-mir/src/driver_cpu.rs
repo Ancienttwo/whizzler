@@ -338,7 +338,7 @@ pub fn expand_aarch64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
             v.extend_from_slice(APPLE_M2_EXTRA);
             v
         }
-        "apple-m4" => {
+        "apple-a18" | "apple-m4" => {
             let mut v =
                 Vec::with_capacity(APPLE_M1.len() + APPLE_M2_EXTRA.len() + APPLE_M4_EXTRA.len());
             v.extend_from_slice(APPLE_M1);
@@ -371,15 +371,27 @@ pub fn expand_aarch64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
             v.push("spe");
             v
         }
+        "cortex-x1" => {
+            let mut v = Vec::with_capacity(CORTEX_A55.len() + 3);
+            v.extend_from_slice(CORTEX_A55);
+            v.extend_from_slice(&["lse2", "spe", "ssbs"]);
+            v
+        }
         "neoverse-v1" => NEOVERSE_V1.to_vec(),
-        "neoverse-n2" => NEOVERSE_N2.to_vec(),
+        "neoverse-n2" | "cortex-x2" => NEOVERSE_N2.to_vec(),
+        "cortex-x3" => {
+            let mut v = Vec::with_capacity(NEOVERSE_N2.len() + 1);
+            v.extend_from_slice(NEOVERSE_N2);
+            v.push("spe");
+            v
+        }
         "neoverse-v2" => {
             let mut v = Vec::with_capacity(NEOVERSE_N2.len() + 2);
             v.extend_from_slice(NEOVERSE_N2);
             v.extend_from_slice(&["rand", "spe"]);
             v
         }
-        "neoverse-n3" => {
+        "neoverse-n3" | "cortex-x4" => {
             let mut v = Vec::with_capacity(NEOVERSE_N2.len() + 8);
             v.extend_from_slice(NEOVERSE_N2);
             v.extend_from_slice(&["ecv", "rand", "spe", "v8.6a", "v8.7a", "v9.1a", "v9.2a", "wfxt"]);
@@ -390,6 +402,12 @@ pub fn expand_aarch64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
             let mut v = Vec::with_capacity(AMPERE1.len() + 2);
             v.extend_from_slice(AMPERE1);
             v.extend_from_slice(&["mte", "sm4"]);
+            v
+        }
+        "ampere1b" => {
+            let mut v = Vec::with_capacity(AMPERE1.len() + 4);
+            v.extend_from_slice(AMPERE1);
+            v.extend_from_slice(&["mte", "sm4", "v8.7a", "wfxt"]);
             v
         }
         "oryon-1" => {
@@ -782,5 +800,38 @@ mod tests {
         assert!(grace.contains(&"sha3"));
         assert!(grace.contains(&"sm4"));
         assert!(grace.contains(&"spe"));
+
+        for cpu in [
+            "apple-m1",
+            "apple-m2",
+            "apple-m3",
+            "apple-m4",
+            "apple-a14",
+            "apple-a15",
+            "apple-a16",
+            "apple-a17",
+            "apple-a18",
+            "neoverse-v1",
+            "neoverse-n2",
+            "neoverse-v2",
+            "cortex-x1",
+            "cortex-x2",
+            "cortex-x3",
+            "cortex-x4",
+            "oryon-1",
+            "grace",
+            "ampere1",
+            "ampere1a",
+            "ampere1b",
+        ] {
+            let expanded = expand_aarch64_target_cpu(cpu);
+            assert!(expanded.contains(&"lse2"), "expected lse2 on ARMv8.4+ CPU {cpu}");
+        }
+        for pre_v84 in ["cortex-a53", "cortex-a55", "apple-a12"] {
+            assert!(
+                !expand_aarch64_target_cpu(pre_v84).contains(&"lse2"),
+                "unexpected lse2 on pre-ARMv8.4 CPU {pre_v84}"
+            );
+        }
     }
 }

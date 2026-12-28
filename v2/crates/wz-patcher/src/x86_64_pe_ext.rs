@@ -10,7 +10,6 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 
 use object::pe;
-use object::read::coff::CoffFile;
 use object::{
     ComdatKind, Object as _, ObjectComdat as _, ObjectSection as _, ObjectSymbol as _,
     RelocationFlags, RelocationTarget, SectionFlags, SectionIndex, SymbolIndex, SymbolKind,
@@ -20,7 +19,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::PatchError;
 use crate::x86_64_pe::{
     IMAGE_REL_BASED_DIR64, PeBaseBinarySymbols, PeInfo, PePatchOptions, PeSection, SymLookup,
-    TargetBucket, classify_coff_section, read_le_u32, read_le_u64,
+    read_le_u32, read_le_u64,
+};
+use crate::x86_64_pe_ext2::{
+    ParsedCoffObj, PeExportTable, ReusedRdataPlan, lookup_pe_base_sym, lookup_pe_base_sym_raw,
 };
 
 pub(crate) const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
@@ -308,7 +310,7 @@ pub(crate) struct ComdatDedupPlan {
     pub(crate) skipped_symbols: FxHashSet<(usize, SymbolIndex)>,
 }
 
-fn is_comdat_section(sec: &object::read::coff::CoffSection<'_, '_>) -> bool {
+fn is_comdat_section(sec: &object::Section<'_, '_>) -> bool {
     matches!(
         sec.flags(),
         SectionFlags::Coff { characteristics } if (characteristics & pe::IMAGE_SCN_LNK_COMDAT) != 0
@@ -318,7 +320,7 @@ fn is_comdat_section(sec: &object::read::coff::CoffSection<'_, '_>) -> bool {
 /// Deduplicate COMDAT groups (`IMAGE_SCN_LNK_COMDAT` / `cf.comdats()`) and
 /// weak global definitions (`sym.is_weak()`) across multiple delta COFF objects,
 /// keeping the first definition while preferring strong definitions over weak.
-pub(crate) fn plan_comdat_and_weak_dedup(coffs: &[CoffFile<'_>]) -> ComdatDedupPlan {
+pub(crate) fn plan_comdat_and_weak_dedup(coffs: &[ParsedCoffObj<'_>]) -> ComdatDedupPlan {
     struct Candidate {
         obj_idx: usize,
         is_strong: bool,
@@ -439,9 +441,9 @@ pub(crate) fn plan_comdat_and_weak_dedup(coffs: &[CoffFile<'_>]) -> ComdatDedupP
 /// has a relocation targeting a symbol whose defining section was skipped by
 /// COMDAT/weak deduplication (prevents duplicate overlapping `.pdata` records).
 pub(crate) fn pdata_entry_targets_skipped_section(
-    cf: &CoffFile<'_>,
+    cf: &ParsedCoffObj<'_>,
     obj_idx: usize,
-    pdata_sec: &object::read::coff::CoffSection<'_, '_>,
+    pdata_sec: &object::Section<'_, '_>,
     entry_off: usize,
     skipped_sections: &FxHashSet<(usize, SectionIndex)>,
 ) -> bool {
@@ -587,6 +589,17 @@ impl BaseRelocState {
         self.base_rvas
             .iter()
             .any(|&rva| (start..end).contains(&rva))
+    }
+
+    pub(crate) fn has_reloc_at(&self, rva: u32) -> bool {
+        self.base_rvas.contains(&rva)
+    }
+
+    pub(crate) fn count_relocs_in_range(&self, start: u32, end: u32) -> usize {
+        self.base_rvas
+            .iter()
+            .filter(|&&rva| (start..end).contains(&rva))
+            .count()
     }
 
     /// Rebuild `.wzrel` payload after stripping any prior `DIR64` relocations
@@ -992,7 +1005,7 @@ fn is_standard_sec_name(name: &str, prefix: &str) -> bool {
 /// across `coffs` to identify code symbols that carry unwind metadata or are
 /// referenced by delta read-only data (e.g., vtables).
 pub(crate) fn collect_delta_ref_summary(
-    coffs: &[CoffFile<'_>],
+    coffs: &[ParsedCoffObj<'_>],
     skipped_sections: &FxHashSet<(usize, SectionIndex)>,
 ) -> DeltaRefSummary {
     let mut summary = DeltaRefSummary::default();
@@ -1043,7 +1056,7 @@ pub(crate) fn collect_delta_ref_summary(
 /// Extract per-function byte spans for every defined code symbol (global and
 /// local/static) in non-skipped `.text*` sections.
 pub(crate) fn extract_coff_text_func_spans(
-    coffs: &[CoffFile<'_>],
+    coffs: &[ParsedCoffObj<'_>],
     skipped_sections: &FxHashSet<(usize, SectionIndex)>,
     skipped_symbols: &FxHashSet<(usize, SymbolIndex)>,
 ) -> FxHashMap<String, Vec<PeFuncSpan>> {
@@ -1120,11 +1133,14 @@ pub(crate) enum InPlaceAttempt {
 pub(crate) fn try_relocate_pe_func_in_place(
     pe: &PeInfo,
     text_sec: &PeSection,
-    coffs: &[CoffFile<'_>],
+    coffs: &[ParsedCoffObj<'_>],
+    obj_stems: &[Option<String>],
     span: &PeFuncSpan,
     base_sym: SymLookup,
-    symidx: &PeBaseBinarySymbols,
+    symidx: Option<&PeBaseBinarySymbols>,
+    exports_cache: &mut Option<PeExportTable>,
     iat_cache: &mut Option<PeIatTable>,
+    reused_rdata: &ReusedRdataPlan,
     exe_file: &mut fs::File,
     file_len: usize,
     base_pdata: &BasePdataState,
@@ -1207,7 +1223,16 @@ pub(crate) fn try_relocate_pe_func_in_place(
             return Ok(InPlaceAttempt::NeedsPlacement);
         };
 
-        let target_rva = if target_sym.section_index() == Some(span.sec_idx) {
+        let obj_stem = obj_stems.get(span.obj_idx).and_then(|s| s.as_deref());
+        let target_rva = if let Some(&reused_rva) =
+            reused_rdata.reused_syms.get(&(span.obj_idx, target_sym_idx))
+        {
+            reused_rva
+        } else if let Some(t_sec) = target_sym.section_index()
+            && let Some(&sec_base_rva) = reused_rdata.reused_secs.get(&(span.obj_idx, t_sec))
+        {
+            sec_base_rva.wrapping_add(target_sym.address() as u32)
+        } else if target_sym.section_index() == Some(span.sec_idx) {
             let target_off = target_sym.address() as usize;
             if (span.off_in_sec..span.off_in_sec + span.len).contains(&target_off) {
                 base_sym
@@ -1227,7 +1252,17 @@ pub(crate) fn try_relocate_pe_func_in_place(
             if delta_global_names.contains(name) && name != span.name {
                 return Ok(InPlaceAttempt::NeedsPlacement);
             }
-            if let Some(found) = symidx.lookup_bytes(name.as_bytes()) {
+            if let Some(&reused_rva) = reused_rdata.reused_globals.get(name) {
+                reused_rva
+            } else if let Some(found) = lookup_pe_base_sym(
+                symidx,
+                exports_cache,
+                pe,
+                exe_file,
+                file_len,
+                name,
+                obj_stem,
+            ) {
                 found.rva
             } else {
                 let iat = iat_cache
@@ -1274,61 +1309,10 @@ pub(crate) fn try_relocate_pe_func_in_place(
     }))
 }
 
-/// Up-front fail-closed validation of all non-skipped COFF sections (`.tls`,
-/// mutable `.data`/`.bss`, custom sections, malformed `.pdata`) and redefined
-/// exported `.rdata` symbols.
-pub(crate) fn validate_coff_sections_and_exports(
-    coffs: &[CoffFile<'_>],
-    dedup: &ComdatDedupPlan,
-    symidx: &PeBaseBinarySymbols,
-) -> Result<(), String> {
-    for (obj_idx, cf) in coffs.iter().enumerate() {
-        for sec in cf.sections() {
-            if dedup.skipped_sections.contains(&(obj_idx, sec.index())) {
-                continue;
-            }
-            if let Some(TargetBucket::Pdata) = classify_coff_section(&sec)? {
-                let raw_len = sec.data().map_or(0, <[u8]>::len);
-                let sec_len = (sec.size() as usize).max(raw_len);
-                if !sec_len.is_multiple_of(12) {
-                    return Err(format!(
-                        "delta .pdata section size ({sec_len}) is not a multiple of 12"
-                    ));
-                }
-            }
-        }
-        for sym in cf.symbols() {
-            let Some(sec_idx) = sym.section_index() else {
-                continue;
-            };
-            if dedup.skipped_sections.contains(&(obj_idx, sec_idx))
-                || dedup.skipped_symbols.contains(&(obj_idx, sym.index()))
-                || sym.kind() == SymbolKind::Section
-                || sym.kind() == SymbolKind::File
-                || !sym.is_global()
-            {
-                continue;
-            }
-            let Ok(sec) = cf.section_by_index(sec_idx) else {
-                continue;
-            };
-            if matches!(classify_coff_section(&sec), Ok(Some(TargetBucket::Data)))
-                && let Ok(name) = sym.name()
-                && !name.is_empty()
-                && symidx.lookup_bytes(name.as_bytes()).is_some()
-            {
-                return Err(format!(
-                    "delta object redefines exported .rdata symbol `{name}`"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Output of root classification across required and additional delta functions.
 pub(crate) struct ClassifiedPeRoots {
     pub(crate) in_place_patches: Vec<PendingPeInPlace>,
+    pub(crate) in_place_spans: Vec<PeFuncSpan>,
     pub(crate) handled_in_place_syms: FxHashSet<(usize, SymbolIndex)>,
     pub(crate) trampoline_specs: Vec<(String, PeFuncSpan, SymLookup)>,
     pub(crate) skipped_dead_roots: usize,
@@ -1348,11 +1332,14 @@ pub(crate) enum PeRootClassification {
 pub(crate) fn classify_pe_roots(
     pe: &PeInfo,
     text_sec: &PeSection,
-    coffs: &[CoffFile<'_>],
+    coffs: &[ParsedCoffObj<'_>],
+    obj_stems: &[Option<String>],
     required_roots: &[&str],
     func_spans: &FxHashMap<String, Vec<PeFuncSpan>>,
-    symidx: &PeBaseBinarySymbols,
+    symidx: Option<&PeBaseBinarySymbols>,
+    exports_cache: &mut Option<PeExportTable>,
     iat_cache: &mut Option<PeIatTable>,
+    reused_rdata: &ReusedRdataPlan,
     exe_file: &mut fs::File,
     file_len: usize,
     base_pdata: &BasePdataState,
@@ -1364,7 +1351,21 @@ pub(crate) fn classify_pe_roots(
     let mut global_code_names: Vec<String> = Vec::new();
     let mut local_code_names: Vec<String> = Vec::new();
     for (name, spans) in func_spans {
-        if symidx.lookup_bytes(name.as_bytes()).is_none() {
+        let first_stem = spans
+            .first()
+            .and_then(|sp| obj_stems.get(sp.obj_idx))
+            .and_then(|s| s.as_deref());
+        if lookup_pe_base_sym(
+            symidx,
+            exports_cache,
+            pe,
+            exe_file,
+            file_len,
+            name,
+            first_stem,
+        )
+        .is_none()
+        {
             delta_new_sym_names.insert(name.clone());
         }
         let any_global = spans.iter().any(|sp| {
@@ -1383,6 +1384,7 @@ pub(crate) fn classify_pe_roots(
 
     let min_slot_size: u32 = if options.wide_trampolines { 14 } else { 5 };
     let mut in_place_patches: Vec<PendingPeInPlace> = Vec::new();
+    let mut in_place_spans: Vec<PeFuncSpan> = Vec::new();
     let mut handled_in_place_syms: FxHashSet<(usize, SymbolIndex)> = FxHashSet::default();
     let mut trampoline_specs: Vec<(String, PeFuncSpan, SymLookup)> = Vec::new();
     let mut seen_roots: FxHashSet<String> = FxHashSet::default();
@@ -1404,7 +1406,16 @@ pub(crate) fn classify_pe_roots(
             )));
         }
         let span = &spans[0];
-        let base_sym = match symidx.lookup_raw_bytes(root_name.as_bytes()) {
+        let obj_stem = obj_stems.get(span.obj_idx).and_then(|s| s.as_deref());
+        let base_sym = match lookup_pe_base_sym_raw(
+            symidx,
+            exports_cache,
+            pe,
+            exe_file,
+            file_len,
+            root_name,
+            obj_stem,
+        ) {
             Some(sym) if sym.ambiguous() => {
                 return Ok(PeRootClassification::Fallback(format!(
                     "required root `{root_name}` is ambiguous across multiple RVAs in base PE symbol index"
@@ -1436,10 +1447,13 @@ pub(crate) fn classify_pe_roots(
                 pe,
                 text_sec,
                 coffs,
+                obj_stems,
                 span,
                 base_sym,
                 symidx,
+                exports_cache,
                 iat_cache,
+                reused_rdata,
                 exe_file,
                 file_len,
                 base_pdata,
@@ -1454,6 +1468,7 @@ pub(crate) fn classify_pe_roots(
                 }
                 InPlaceAttempt::Patch(pending) => {
                     in_place_patches.push(pending);
+                    in_place_spans.push(span.clone());
                     handled_in_place_syms.insert((span.obj_idx, span.sym_idx));
                     continue;
                 }
@@ -1485,9 +1500,24 @@ pub(crate) fn classify_pe_roots(
             continue;
         }
         let span = &spans[0];
-        if let Some(base_sym) = symidx.lookup_bytes(name.as_bytes())
-            && base_sym.in_text()
-        {
+        let obj_stem = obj_stems.get(span.obj_idx).and_then(|s| s.as_deref());
+        let Some(base_sym) = lookup_pe_base_sym_raw(
+            symidx,
+            exports_cache,
+            pe,
+            exe_file,
+            file_len,
+            name,
+            obj_stem,
+        ) else {
+            continue;
+        };
+        if base_sym.ambiguous() {
+            return Ok(PeRootClassification::Fallback(format!(
+                "root `{name}` is ambiguous across multiple RVAs in base PE symbol index"
+            )));
+        }
+        if base_sym.in_text() {
             if base_sym.aliased_text() {
                 return Ok(PeRootClassification::Fallback(format!(
                     "root `{name}` cannot be trampolined safely (aliased=true, slot={}B, need>={min_slot_size}B)",
@@ -1499,10 +1529,13 @@ pub(crate) fn classify_pe_roots(
                     pe,
                     text_sec,
                     coffs,
+                    obj_stems,
                     span,
                     base_sym,
                     symidx,
+                    exports_cache,
                     iat_cache,
+                    reused_rdata,
                     exe_file,
                     file_len,
                     base_pdata,
@@ -1517,6 +1550,7 @@ pub(crate) fn classify_pe_roots(
                     }
                     InPlaceAttempt::Patch(pending) => {
                         in_place_patches.push(pending);
+                        in_place_spans.push(span.clone());
                         handled_in_place_syms.insert((span.obj_idx, span.sym_idx));
                         continue;
                     }
@@ -1535,6 +1569,7 @@ pub(crate) fn classify_pe_roots(
 
     Ok(PeRootClassification::Ready(ClassifiedPeRoots {
         in_place_patches,
+        in_place_spans,
         handled_in_place_syms,
         trampoline_specs,
         skipped_dead_roots,

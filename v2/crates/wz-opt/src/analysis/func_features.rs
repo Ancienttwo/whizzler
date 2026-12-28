@@ -827,7 +827,7 @@ pub(crate) fn can_skip_pass(
         }
         "fp-loops" => {
             cfg.level != OptLevel::Aggressive
-                || cfg.target.target.arch != Arch::AArch64
+                || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
                 || func.meta.cold
                 || feat.block_count < 3
                 || !analyses.has_rpo_back_edge(func)

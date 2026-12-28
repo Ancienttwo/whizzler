@@ -289,13 +289,14 @@ fn parse_coff_section(
         return Ok(SectionState::Ignored);
     }
 
-    let is_exec = flags.contains('x') || first == ".text" || first.starts_with(".text$");
-    let is_bss = flags.contains('b') || first == ".bss" || first.starts_with(".bss$");
+    let is_exec = flags.contains('x') || first == ".text" || first.starts_with(".text.") || first.starts_with(".text$");
+    let is_bss = flags.contains('b') || matches!(first, ".bss" | ".tbss") || first.starts_with(".bss.") || first.starts_with(".bss$");
     let is_write = flags.contains('w')
         || first == ".data"
+        || first.starts_with(".data.")
         || first.starts_with(".data$")
         || is_bss;
-    let is_tls = first == ".tls" || first.starts_with(".tls$");
+    let is_tls = matches!(first, ".tls" | ".tdata" | ".tbss") || first.starts_with(".tls$");
 
     if is_exec {
         let override_spec = if first == ".text" {
@@ -314,7 +315,7 @@ fn parse_coff_section(
         } else {
             ObjSectionKind::Bss
         };
-        let override_spec = if first == ".bss" {
+        let override_spec = if matches!(first, ".bss" | ".tbss") {
             None
         } else {
             Some(first.to_owned())
@@ -337,7 +338,7 @@ fn parse_coff_section(
     } else {
         ObjSectionKind::Rodata
     };
-    let is_std = matches!(first, ".rdata" | ".rodata" | ".data");
+    let is_std = matches!(first, ".rdata" | ".rodata" | ".data" | ".tdata");
     let override_spec = if is_std { None } else { Some(first.to_owned()) };
     let emit_empty_anchor = override_spec.is_some();
     let _ = arg;

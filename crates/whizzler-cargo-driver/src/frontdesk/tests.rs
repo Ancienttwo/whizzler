@@ -309,25 +309,17 @@ fn cast_request_config_overrides_guards_lexical_cwd_and_windows_verbatim_paths()
     let (cast_cfg_unloaded, cast_contents_unloaded, _) =
         cast_request_config_overrides(&canon, Some(&discovered));
     assert!(cast_contents_unloaded.is_none());
-    if !cfg!(windows) {
-        assert!(cast_cfg_unloaded.is_some());
-    }
+    assert!(cast_cfg_unloaded.is_some());
 
-    // Once loaded, matching canonical cwd reuses exact raw bytes off Windows.
+    // Once loaded, matching canonical cwd reuses exact raw bytes on all platforms.
     // Ancestor dirs above `temp_dir()` (e.g. `%USERPROFILE%\.cargo\config.toml`) may also exist.
     assert!(!discovered.parsed_docs().is_empty());
     let (cast_cfg, cast_contents, cast_cwd) = cast_request_config_overrides(&canon, Some(&discovered));
-    if cfg!(windows) {
-        assert!(cast_cfg.is_none(), "Windows must not pass stripped paths into CastRequest::cargo_config_paths");
-        assert!(cast_contents.is_none(), "Windows must not pass stripped paths into CastRequest::cargo_config_contents");
-        assert!(cast_cwd.is_none(), "Windows must not pass stripped paths into CastRequest::canonical_cwd");
-    } else {
-        assert!(cast_cfg.is_some());
-        let expected_cfg = canon.join(".cargo").join("config.toml");
-        let contents = cast_contents.expect("loaded Parsed config provides raw bytes");
-        assert_eq!(contents.first(), Some(&(expected_cfg, raw_cfg.to_vec())));
-        assert_eq!(cast_cwd.as_deref(), Some(canon.as_path()));
-    }
+    assert!(cast_cfg.is_some());
+    let expected_cfg = canon.join(".cargo").join("config.toml");
+    let contents = cast_contents.expect("loaded Parsed config provides raw bytes");
+    assert_eq!(contents.first(), Some(&(expected_cfg, raw_cfg.to_vec())));
+    assert_eq!(cast_cwd.as_deref(), Some(canon.as_path()));
 
     // Invalid TOML forces fallback (`raw_config_contents() == None`).
     std::fs::write(&cfg_path, b"not valid toml {{{").unwrap();

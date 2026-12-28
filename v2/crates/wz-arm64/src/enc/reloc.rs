@@ -60,10 +60,12 @@ pub enum RelocKind {
     TlsLeHi12,
     /// ELF TLS Local-Exec `add xd, xn, :tprel_lo12_nc:sym` — `R_AARCH64_TLSLE_ADD_TPREL_LO12_NC`.
     TlsLeLo12,
-    /// Windows ARM64 COFF TLS `add rd, rd, :secrel_hi12:sym, lsl #12` — `IMAGE_REL_ARM64_SECREL_HIGH12A`.
+    /// COFF ARM64 section-relative high 12 bits (`ADD Xd, Xn, #:secrel_hi12:sym, lsl #12`).
     CoffSecRelHigh12A,
-    /// Windows ARM64 COFF TLS `add rd, rd, :secrel_lo12:sym` — `IMAGE_REL_ARM64_SECREL_LOW12A`.
+    /// COFF ARM64 section-relative low 12 bits (`ADD Xd, Xn, #:secrel_lo12:sym`).
     CoffSecRelLow12A,
+    /// COFF ARM64 section-relative low 12 bits (`LDR/STR [Xn, #:secrel_lo12:sym]`).
+    CoffSecRelLow12L,
     /// 8-byte absolute address — `ARM64_RELOC_UNSIGNED` / `R_AARCH64_ABS64` / `IMAGE_REL_ARM64_ADDR64`.
     Abs64,
 }
@@ -96,6 +98,7 @@ impl RelocKind {
             RelocKind::TlsLeLo12 => O::Arm64TlsLeLo12,
             RelocKind::CoffSecRelHigh12A => O::CoffArm64SecRelHigh12A,
             RelocKind::CoffSecRelLow12A => O::CoffArm64SecRelLow12A,
+            RelocKind::CoffSecRelLow12L => O::CoffArm64SecRelLow12L,
             RelocKind::Abs64 => O::Abs64,
         }
     }
@@ -113,6 +116,9 @@ impl RelocKind {
                 | RelocKind::PageOff12LdSt4
                 | RelocKind::PageOff12LdSt8
                 | RelocKind::PageOff12LdSt16 => O::CoffArm64PageOffset12L,
+                RelocKind::CoffSecRelHigh12A => O::CoffArm64SecRelHigh12A,
+                RelocKind::CoffSecRelLow12A => O::CoffArm64SecRelLow12A,
+                RelocKind::CoffSecRelLow12L => O::CoffArm64SecRelLow12L,
                 RelocKind::Abs64 => O::CoffAddr64,
                 _ => self.to_obj(),
             },

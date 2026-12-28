@@ -31,8 +31,7 @@ use crate::nativecc::screen::{include_probes, keyed_env_rows, opaque_env_hit, te
 use crate::nativecc::toolid::{drain_pipes, sight_tool_print, tethered_output, ToolPrint};
 use crate::seams::RunCode;
 
-#[path = "hdr_memo.rs"]
-pub(crate) mod hdr_memo;
+pub(crate) use crate::nativecc::hdr_memo;
 #[path = "shadows.rs"]
 pub(crate) mod shadows;
 #[cfg(test)]
@@ -69,38 +68,7 @@ const OBJECT_LEAF: &str = "object";
 /// The caller's depfile's name inside an entry.
 const DEPFILE_LEAF: &str = "depfile";
 
-/// One compiler call as the wrapper sees it.
-pub struct CcCall {
-    /// The alias leaf (`cc`, `c++`, …).
-    pub driver: String,
-    pub real: PathBuf,
-    pub args: Vec<OsString>,
-    pub env: ConductorEnv,
-    pub cwd: PathBuf,
-    pub stderr_tty: bool,
-}
-
-/// What working out the compiler identity cost (the `ccid` timing row).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IdentitySpend {
-    pub spent_us: u64,
-    pub recalled: bool,
-}
-
-/// What happened.
-#[derive(Debug)]
-pub enum CcOutcome {
-    /// Not cacheable (or the cache could not be used): run the real compiler unchanged.
-    Passthrough(String),
-    Hit { file: String, kind: ShelfKind, start_us: u64, end_us: u64, identity: IdentitySpend },
-    Compiled { file: String, code: RunCode, stored: Result<ShelfKind, String>, start_us: u64, end_us: u64, identity: IdentitySpend },
-}
-
-/// Where a cached call's stdout and stderr go: the process streams, or a test's buffers.
-pub struct CcStreams<'a> {
-    pub out: &'a mut dyn Write,
-    pub err: &'a mut dyn Write,
-}
+pub use crate::nativecc::msvc::{CcCall, CcOutcome, CcStreams, IdentitySpend};
 
 /// Everything known before the compile.
 pub(crate) struct Readied {

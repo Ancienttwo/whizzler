@@ -207,6 +207,15 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     {
         push(&mut dress, format!("-Clinker={driver}"), true);
     }
+    if (target.ends_with("-windows-gnu") || target.ends_with("-windows-gnullvm"))
+        && !host.contains("-windows-")
+        && !line.user_linker()
+        && !line.has_knob("linker-flavor")
+        && line.links_artifact()
+    {
+        push(&mut dress, "-Clinker=rust-lld".to_string(), true);
+        push(&mut dress, "-Clinker-flavor=ld.lld".to_string(), true);
+    }
     let fast_linker = base.text(names::FAST_LINKER);
     let apple_link = host.contains("-apple-darwin") && target.contains("-apple-darwin") && line.links_artifact();
     let direct_ld64 = if zig_or_lld || matches!(fast_linker, Some("system" | "lld")) {
@@ -313,6 +322,9 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
                 } else if host.contains("-apple-darwin") {
                     push(&mut dress, "-Clinker=ld64.lld".to_string(), true);
                     push(&mut dress, "-Clinker-flavor=ld64.lld".to_string(), true);
+                } else if host.ends_with("-windows-gnu") || host.ends_with("-windows-gnullvm") {
+                    push(&mut dress, "-Clinker=rust-lld".to_string(), true);
+                    push(&mut dress, "-Clinker-flavor=ld.lld".to_string(), true);
                 }
             }
             Some("lld-link" | names::FAST_LINKER_AUTO_LLD_LINK)
@@ -1699,25 +1711,61 @@ mod tests {
 
     #[test]
     fn windows_gnu_never_gets_lld_link_and_msvc_auto_lld_link_preserves_splice() {
-        // Native MinGW (`windows-gnu`) NEVER receives MSVC `lld-link` flags.
-        let h_gnu = handoff("x86_64-pc-windows-gnu", &[]);
-        for fast in ["lld-link", names::FAST_LINKER_AUTO_LLD_LINK] {
-            let env = env_of(&[(names::FAST_LINKER, fast)]);
-            let d = dress(&h_gnu, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &env);
-            assert!(!d.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld")), "{fast}: {:?}", d.flags);
+        // Native MinGW (`windows-gnu`) and `windows-gnullvm` NEVER receive MSVC `lld-link` or `/OPT:REF` flags.
+        for gnu_host in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            let h_gnu = handoff(gnu_host, &[]);
+            for fast in ["lld-link", names::FAST_LINKER_AUTO_LLD_LINK] {
+                let env = env_of(&[(names::FAST_LINKER, fast)]);
+                let d = dress(&h_gnu, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &env);
+                assert!(
+                    !d.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld") || f.contains("OPT:REF")),
+                    "{gnu_host}/{fast}: {:?}",
+                    d.flags
+                );
+            }
+            // Explicit GNU `lld` selects GNU-style `rust-lld` + `ld.lld` (never `lld-link` or `/OPT:REF`).
+            let lld_env = env_of(&[(names::FAST_LINKER, "lld")]);
+            let d_lld = dress(&h_gnu, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &lld_env);
+            assert!(d_lld.flags.contains(&"-Clinker=rust-lld".to_string()), "{gnu_host}: {:?}", d_lld.flags);
+            assert!(d_lld.flags.contains(&"-Clinker-flavor=ld.lld".to_string()), "{gnu_host}: {:?}", d_lld.flags);
+            assert!(!d_lld.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld") || f.contains("OPT:REF")));
         }
 
-        // Cross-compiling from MSVC host to `windows-gnu` NEVER receives `lld-link`.
+        // Cross-compiling from macOS/Linux to Windows GNU / gnullvm selects GNU `rust-lld` (`ld.lld`).
+        let h_mac = handoff("aarch64-apple-darwin", &[]);
+        let empty = env_of(&[]);
+        for gnu_target in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            let cmd = format!("--crate-name app src/main.rs --crate-type bin --emit=link --target {gnu_target}");
+            let d = dress(&h_mac, &cmd, true, false, &empty);
+            assert!(d.flags.contains(&"-Clinker=rust-lld".to_string()), "{gnu_target}: {:?}", d.flags);
+            assert!(d.flags.contains(&"-Clinker-flavor=ld.lld".to_string()), "{gnu_target}: {:?}", d.flags);
+            assert!(!d.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld") || f.contains("OPT:REF")));
+        }
+
+        // Cross-compiling from MSVC host to `windows-gnu` / `windows-gnullvm` NEVER receives `lld-link`.
         let h_msvc = handoff("x86_64-pc-windows-msvc", &[]);
         let cross_env = env_of(&[(names::FAST_LINKER, names::FAST_LINKER_AUTO_LLD_LINK)]);
-        let d_cross = dress(
-            &h_msvc,
-            "--crate-name app src/main.rs --crate-type bin --emit=link --target x86_64-pc-windows-gnu",
-            true,
-            false,
-            &cross_env,
-        );
-        assert!(!d_cross.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld")), "{:?}", d_cross.flags);
+        for gnu_target in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            let cmd = format!("--crate-name app src/main.rs --crate-type bin --emit=link --target {gnu_target}");
+            let d_cross = dress(&h_msvc, &cmd, true, false, &cross_env);
+            assert!(
+                !d_cross.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld") || f.contains("OPT:REF")),
+                "{gnu_target}: {:?}",
+                d_cross.flags
+            );
+        }
 
         // Plant a fake MSVC `link.exe` so PE64 splice discovery succeeds deterministically on any OS.
         let dir = crate::chores::burrow::scratch_den("inject-win-auto-splice");

@@ -14,6 +14,10 @@ use crate::vcode::{MKind, OpList, VariadicInfo, def_fixed};
 impl Lower<'_> {
     /// Entry: incoming arguments + variadic prologue setup (`LinuxAapcs64`, `DarwinAapcs64`, `WindowsArm64`).
     pub(super) fn lower_entry(&mut self) -> Result<(), CodegenError> {
+        if self.is_seh_funclet() {
+            self.lower_seh_entry_hook();
+            return Ok(());
+        }
         if self.f.meta.calling_conv == wz_target::CallingConv::Naked
             || self.f.sig.calling_conv == wz_target::CallingConv::Naked
         {
@@ -147,6 +151,7 @@ impl Lower<'_> {
             };
             self.set(pv, regs);
         }
+        self.lower_seh_entry_hook();
         Ok(())
     }
 

@@ -138,13 +138,66 @@ pub struct HeaderSeen {
     pub sealed: bool,
 }
 
+#[cfg(windows)]
+fn eq_path_bytes(a: u8, b: u8) -> bool {
+    let norm = |c: u8| if c == b'/' { b'\\' } else { c.to_ascii_lowercase() };
+    norm(a) == norm(b)
+}
+
+fn same_header_path(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| eq_path_bytes(x, y))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn same_dir_path(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let a = a.trim_end_matches(['/', '\\']);
+        let b = b.trim_end_matches(['/', '\\']);
+        same_header_path(a, b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Strips `dir` prefix from `path`, handling Windows path separators and ASCII case.
+fn strip_dir_prefix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if let Ok(rel) = Path::new(path).strip_prefix(dir)
+        && let Some(rel_str) = rel.to_str()
+        && !rel_str.is_empty()
+    {
+        return Some(rel_str);
+    }
+    #[cfg(windows)]
+    {
+        let dir_trimmed = dir.trim_end_matches(['/', '\\']);
+        if dir_trimmed.is_empty() || path.len() <= dir_trimmed.len() || !path.is_char_boundary(dir_trimmed.len()) {
+            return None;
+        }
+        let (head, tail) = path.split_at(dir_trimmed.len());
+        if !head.bytes().zip(dir_trimmed.bytes()).all(|(x, y)| eq_path_bytes(x, y)) {
+            return None;
+        }
+        let rest = tail.strip_prefix('\\').or_else(|| tail.strip_prefix('/'))?;
+        let rest = rest.trim_start_matches(['/', '\\']);
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    None
+}
+
 /// The spelling an `#include` would use to find `path` in `dir`.
 fn spelling_in(path: &str, dir: &LadderDir) -> Option<String> {
-    let rel = Path::new(path).strip_prefix(&dir.dir).ok()?;
-    let rel = rel.to_str()?;
-    if rel.is_empty() {
-        return None;
-    }
+    let rel = strip_dir_prefix(path, &dir.dir)?;
     if !dir.framework {
         return Some(rel.to_string());
     }
@@ -222,11 +275,23 @@ enum PrefixState {
 /// following a dangling symlink via a trailing `/`). Returns `None` for `.`, `..`, `/`, empty,
 /// or paths ending in `/.` or `/..`.
 fn normalize_dir_mark(raw: &str) -> Option<&str> {
-    let trimmed = if raw.len() > 1 { raw.trim_end_matches('/') } else { raw };
+    let trimmed = if cfg!(windows) {
+        let t = raw.trim_end_matches(['/', '\\']);
+        // Never collapse drive roots (`C:\`, `\\?\C:\`) into drive-relative `C:`.
+        if t.ends_with(':') {
+            return None;
+        }
+        t
+    } else if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw
+    };
     if trimmed.is_empty()
-        || matches!(trimmed, "/" | "." | "..")
+        || matches!(trimmed, "/" | "\\" | "." | "..")
         || trimmed.ends_with("/.")
         || trimmed.ends_with("/..")
+        || (cfg!(windows) && (trimmed.ends_with("\\.") || trimmed.ends_with("\\..")))
     {
         return None;
     }
@@ -271,7 +336,7 @@ struct PrefixCollapser<'a> {
     cache: HashMap<PathBuf, PrefixState>,
     full_cache: HashMap<PathBuf, PrefixState>,
     absent: BTreeSet<String>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     probe_count: usize,
 }
 
@@ -282,7 +347,7 @@ impl<'a> PrefixCollapser<'a> {
             cache: HashMap::new(),
             full_cache: HashMap::new(),
             absent: BTreeSet::new(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             probe_count: 0,
         }
     }
@@ -295,7 +360,7 @@ impl<'a> PrefixCollapser<'a> {
         let probed = if let Some(&state) = self.full_cache.get(&full) {
             state
         } else {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             {
                 self.probe_count += 1;
             }
@@ -320,7 +385,7 @@ impl<'a> PrefixCollapser<'a> {
     /// skips materializing the leaf path), or `false` if all parent prefixes exist (or if
     /// the candidate cannot be collapsed safely and must be checked at the leaf).
     fn try_collapse(&mut self, dir: &LadderDir, spelling: &str, clean_rel: bool) -> bool {
-        if !clean_rel || spelling.ends_with('/') {
+        if !clean_rel || spelling.ends_with('/') || (cfg!(windows) && spelling.ends_with('\\')) {
             return false;
         }
         // For framework search dirs, spellings without `/` produce no candidate at all.
@@ -454,7 +519,7 @@ pub fn collapsed_shadow_marks(facts: &ShadowFacts<'_>, cwd: &Path) -> CollapsedM
         for (at, rung) in facts.ladder.rungs.iter().enumerate() {
             let Some(spelling) = spelling_in(&header.path, rung) else { continue };
             let clean_rel = is_clean_relative(&spelling);
-            let in_project = project.iter().any(|p| p.dir == rung.dir);
+            let in_project = project.iter().any(|p| same_dir_path(&p.dir, &rung.dir));
             let earlier = earlier_shadow_dirs(&includers, &missing, &facts.ladder.rungs[..at], &project, in_project);
             for dir in earlier {
                 if clean_rel && sealed_set.contains(dir.dir.as_str()) {
@@ -464,7 +529,7 @@ pub fn collapsed_shadow_marks(facts: &ShadowFacts<'_>, cwd: &Path) -> CollapsedM
                     continue;
                 }
                 if let Some(spot) = spot_for(&spelling, dir)
-                    && spot != header.path
+                    && !same_header_path(&spot, &header.path)
                 {
                     leaf_shadows.insert(spot);
                 }
@@ -534,7 +599,7 @@ pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
         for (at, rung) in facts.ladder.rungs.iter().enumerate() {
             let Some(spelling) = spelling_in(&header.path, rung) else { continue };
             let clean_rel = is_clean_relative(&spelling);
-            let in_project = project.iter().any(|p| p.dir == rung.dir);
+            let in_project = project.iter().any(|p| same_dir_path(&p.dir, &rung.dir));
             let mut earlier: Vec<&LadderDir> = includers.iter().chain(&missing).chain(&facts.ladder.rungs[..at]).collect();
             if !in_project {
                 // A system header: every project root counts.
@@ -545,7 +610,7 @@ pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
                     continue;
                 }
                 if let Some(spot) = spot_for(&spelling, dir)
-                    && spot != header.path
+                    && !same_header_path(&spot, &header.path)
                 {
                     shadows.insert(spot);
                 }
@@ -594,6 +659,15 @@ pub fn header_placed(path: &str, ladder: &SearchLadder, source: &str) -> bool {
         {
             return true;
         }
+        #[cfg(windows)]
+        if let Some(src_str) = src_dir.to_str() {
+            if p.parent().and_then(Path::to_str).is_some_and(|pd| same_dir_path(pd, src_str)) {
+                return true;
+            }
+            if src_dir.parent().is_some() && strip_dir_prefix(path, src_str).is_some() {
+                return true;
+            }
+        }
     }
     false
 }
@@ -603,7 +677,7 @@ pub fn on_disk(cwd: &Path, path: &str) -> PathBuf {
     cwd.join(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

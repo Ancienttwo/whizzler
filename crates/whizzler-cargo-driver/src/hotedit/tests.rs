@@ -274,13 +274,25 @@ fn hotedit_skips_say_why() {
     assert_eq!(holdback(tree.verdict(&plain, &plan)), Holdback::Quiet);
 
     let mut plan = tree.plan();
-    plan.host = "x86_64-unknown-linux-gnu".into();
+    plan.host = "x86_64-apple-darwin".into();
     plan.targets = vec![plan.host.clone()];
     let splice_off = tree.ctx(Knobs { splice_off: true, ..Knobs::default() });
-    assert_eq!(holdback(tree.verdict(&splice_off, &plan)), skip("turned off"), "x86-64 needs the patch-linker knob too");
-    plan.host = HOST.into();
-    plan.targets = vec![HOST.into()];
-    assert_ne!(holdback(tree.verdict(&splice_off, &plan)), skip("turned off"), "the splice knob does not stop Apple fast edit");
+    assert_eq!(holdback(tree.verdict(&splice_off, &plan)), skip("turned off"), "x86-64 leaf needs the patch-linker knob too");
+    for splice_host in [
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+    ] {
+        assert_eq!(patch_route(splice_host), Some(PatchRoute::Splice), "{splice_host}");
+        plan.host = splice_host.into();
+        plan.targets = vec![plan.host.clone()];
+        assert_ne!(holdback(tree.verdict(&splice_off, &plan)), skip("turned off"), "splice_off does not stop full splice host {splice_host}");
+    }
+    assert_eq!(patch_route("x86_64-apple-darwin"), Some(PatchRoute::Leaf));
 }
 
 #[test]

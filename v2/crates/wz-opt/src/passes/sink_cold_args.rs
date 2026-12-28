@@ -14,7 +14,7 @@ pub(super) fn sink(
     let mut changed = sink_cold_ptr_offsets(f, cfg);
     let Some(m) = module else { return changed };
     if cfg.level != OptLevel::Aggressive
-        || cfg.target.target.arch != wz_target::Arch::AArch64
+        || !matches!(cfg.target.target.arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
         || f.meta.cold
         || loops.loops.is_empty()
         || m.data_objects.is_empty()

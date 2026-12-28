@@ -13,26 +13,31 @@ use object::pe as coff;
 use object::write::{Object, StandardSection};
 use object::{Architecture, BinaryFormat, ComdatKind, SectionKind as ObjSectionKind};
 use rustc_hash::{FxHashMap, FxHashSet};
-use wz_target::{Abi, Arch, ObjectFormat, TargetSpec};
+use wz_target::{Arch, ObjectFormat, TargetSpec};
 
 #[path = "coff_bigobj.rs"]
 mod coff_bigobj;
 #[path = "coff_dll.rs"]
 mod coff_dll;
+#[path = "coff_ext.rs"]
+mod coff_ext;
 
-use coff_bigobj::{BigObjWriter, CoffBackend};
+use coff_bigobj::{BigObjWriter, CoffBackend, StdCoffBackend};
 #[cfg(test)]
 use coff_dll::append_coff_directive_arg;
 use coff_dll::emit_coff_directives;
+use coff_ext::{
+    coff_custom_section_for_data, collect_non_bss_custom_sections, collect_referenced_local_funcs,
+    emit_coff_addrsig, emit_coff_codeview, emit_coff_dwarf, emit_coff_feat00,
+    emit_coff_gcc_seh_lsda, emit_msvc_seh_func_info, map_coff_reloc, resolve_coff_debug_modes,
+};
 
-use crate::codeview::{CvRelocKind, build_codeview};
-use crate::dwarf::{DwarfRelocTarget, DwarfSectionKind, build_dwarf};
 use crate::fold::PreparedModule;
 #[cfg(test)]
 use crate::model::{SymbolDecl, SymbolKind};
 use crate::model::{
-    DebugFormat, DefinedFunction, Linkage, MsvcSehFuncInfo, ObjSymbolId, ObjectError,
-    ObjectOptions, RelocKind, SectionKind, UnwindRecord, Win64UnwindCode, WinArm64UnwindData,
+    CoffGccUnwindBase, DefinedFunction, Linkage, MsvcSehFuncInfo, ObjSymbolId, ObjectError,
+    ObjectOptions, SectionKind, UnwindRecord, Win64UnwindCode, WinArm64UnwindData,
 };
 use crate::validate::MAX_COFF_TLS_BSS_BYTES;
 
@@ -95,6 +100,15 @@ fn is_frameless_win64_leaf(unwind: Option<&UnwindRecord>) -> bool {
             unwind_handler: false,
             seh_func_info: None,
             chained_parent: None,
+        }) | Some(UnwindRecord::CoffGccSeh {
+            base: CoffGccUnwindBase::Win64 {
+                prolog_size: 0,
+                frame_reg: 0,
+                frame_offset: 0,
+                codes,
+            },
+            handler: None,
+            lsda: None,
         }) if codes.is_empty()
     )
 }
@@ -105,10 +119,26 @@ fn func_needs_pdata(
     is_chained_parent: bool,
 ) -> bool {
     match (arch, unwind) {
-        (Arch::X86_64, Some(UnwindRecord::Win64Unwind { .. })) => {
-            is_chained_parent || !is_frameless_win64_leaf(unwind)
-        }
-        (Arch::AArch64, Some(UnwindRecord::WinArm64Unwind { .. })) => true,
+        (
+            Arch::X86_64,
+            Some(
+                UnwindRecord::Win64Unwind { .. }
+                | UnwindRecord::CoffGccSeh {
+                    base: CoffGccUnwindBase::Win64 { .. },
+                    ..
+                },
+            ),
+        ) => is_chained_parent || !is_frameless_win64_leaf(unwind),
+        (
+            Arch::AArch64,
+            Some(
+                UnwindRecord::WinArm64Unwind { .. }
+                | UnwindRecord::CoffGccSeh {
+                    base: CoffGccUnwindBase::WinArm64(_),
+                    ..
+                },
+            ),
+        ) => true,
         _ => false,
     }
 }
@@ -148,6 +178,25 @@ fn func_needs_per_comdat_xdata(
                 *handler
             };
             eff.is_some() || seh_func_info.is_some()
+        }
+        (
+            Arch::X86_64,
+            Some(UnwindRecord::CoffGccSeh {
+                base: CoffGccUnwindBase::Win64 { .. },
+                handler,
+                lsda,
+            }),
+        )
+        | (
+            Arch::AArch64,
+            Some(UnwindRecord::CoffGccSeh {
+                base: CoffGccUnwindBase::WinArm64(_),
+                handler,
+                lsda,
+            }),
+        ) => {
+            let eff = if lsda.is_some() { (*handler).or(module_personality) } else { *handler };
+            is_chained_parent || eff.is_some() || lsda.is_some()
         }
         _ => false,
     }
@@ -356,6 +405,7 @@ fn plan_coff_comdats(
         group_leaders.insert(group_key.clone(), leader_idx);
     }
 
+    let (use_codeview, use_dwarf) = resolve_coff_debug_modes(target, module, options);
     let mut priority1_sections: usize = 0;
     for members in p1_func_members.values() {
         let mut needs_xdata = false;
@@ -374,6 +424,9 @@ fn plan_coff_comdats(
         }
         if needs_xdata {
             priority1_sections += 1;
+        }
+        if use_codeview {
+            priority1_sections += 1; // associative `.debug$S`
         }
     }
 
@@ -418,31 +471,11 @@ fn plan_coff_comdats(
         }
     }
     reserved += custom_fn_overrides.len() * 2 + custom_data_secs.len();
-    if module.debug_info.is_some() {
-        let use_codeview = match options.debug_format {
-            DebugFormat::None => false,
-            DebugFormat::CodeView => true,
-            DebugFormat::Dwarf => false,
-            DebugFormat::Auto => {
-                target.abi == Abi::Msvc
-                    || module
-                        .debug_info
-                        .as_ref()
-                        .is_some_and(|d| d.emit_codeview)
-            }
-        };
-        let use_dwarf = match options.debug_format {
-            DebugFormat::None => false,
-            DebugFormat::Dwarf => true,
-            DebugFormat::CodeView => false,
-            DebugFormat::Auto => !use_codeview,
-        };
-        if use_codeview {
-            reserved += 2;
-        }
-        if use_dwarf {
-            reserved += 16;
-        }
+    if use_codeview {
+        reserved += 2;
+    }
+    if use_dwarf {
+        reserved += 16;
     }
 
     let mut remaining_budget =
@@ -508,6 +541,9 @@ fn plan_coff_comdats(
             }
             if needs_xdata {
                 cost += 1;
+            }
+            if use_codeview {
+                cost += 1; // associative `.debug$S`
             }
             fn_candidates.push(FuncCandidate {
                 root_idx: idx,
@@ -690,12 +726,13 @@ fn build_coff_object(
             ));
         }
     };
-    let mut obj = Object::new(BinaryFormat::Coff, obj_arch, Endianness::Little);
-    let sec_count = populate_coff_backend(target, module, options, plan, &mut obj)?;
+    let obj = Object::new(BinaryFormat::Coff, obj_arch, Endianness::Little);
+    let mut backend = StdCoffBackend::new(obj);
+    let sec_count = populate_coff_backend(target, module, options, plan, &mut backend)?;
     if sec_count > HARD_COFF_SECTION_LIMIT {
         return Ok(None);
     }
-    Ok(Some(obj))
+    Ok(Some(backend.into_inner()))
 }
 
 fn populate_coff_backend<B: CoffBackend>(
@@ -716,6 +753,14 @@ fn populate_coff_backend<B: CoffBackend>(
     let mut cold_text_sec: Option<B::SecId> = None;
     let mut crt_init_sec: Option<B::SecId> = None;
     let mut crt_fini_sec: Option<B::SecId> = None;
+
+    let (use_codeview, use_dwarf) = resolve_coff_debug_modes(target, module, options);
+    let emit_debug = use_codeview || use_dwarf;
+    let keep_local_funcs = if options.strip_local_symbols && !emit_debug {
+        Some(collect_referenced_local_funcs(module, plan, arch, options))
+    } else {
+        None
+    };
 
     // 1. Emit defined functions in leader-first order for COMDAT groups.
     let mut func_placements: FxHashMap<ObjSymbolId, (B::SecId, u64, u64)> = FxHashMap::default();
@@ -762,9 +807,19 @@ fn populate_coff_backend<B: CoffBackend>(
             (id, b".text".to_vec())
         };
 
+        let size = func.bytes.len() as u64;
+        let strip_this_local = keep_local_funcs
+            .as_ref()
+            .is_some_and(|keep| func.symbol.linkage == Linkage::Local && !keep.contains(&func.symbol.id));
+        if strip_this_local {
+            let offset = obj.append_section_data(sec_id, &func.bytes, u64::from(func.align));
+            func_placements.insert(func.symbol.id, (sec_id, offset, size));
+            func_text_sections.insert(func.symbol.id, text_sec_name);
+            continue;
+        }
+
         let sym_id = obj.add_symbol(&func.symbol, false, in_comdat);
         let offset = obj.add_symbol_data(sym_id, sec_id, &func.bytes, u64::from(func.align));
-        let size = func.bytes.len() as u64;
         sym_map.insert(func.symbol.id, sym_id);
         func_placements.insert(func.symbol.id, (sec_id, offset, size));
         func_text_sections.insert(func.symbol.id, text_sec_name);
@@ -797,6 +852,7 @@ fn populate_coff_backend<B: CoffBackend>(
     }
 
     // 2. Emit defined data objects.
+    let non_bss_custom_secs = collect_non_bss_custom_sections(&module.data);
     let mut data_placements: FxHashMap<ObjSymbolId, (B::SecId, u64, u64)> = FxHashMap::default();
     let mut bss_sizes: FxHashMap<B::SecId, u64> = FxHashMap::default();
     let mut total_tls_bss_bytes: u64 = 0;
@@ -813,28 +869,60 @@ fn populate_coff_backend<B: CoffBackend>(
 
         let comdat_info = plan.data_groups[idx].as_ref();
         let in_comdat = comdat_info.is_some();
+        let mut custom_bss = false;
 
         let sec_id = if in_comdat {
-            let (base, kind) = coff_data_section_base(&data.section);
-            let sec_name = data.section_override.clone().unwrap_or_else(|| match &data.section {
-                // PE/COFF TLS sections must sort strictly between `.tls` and `.tls$ZZZ`
-                // (MSVC's `tlssup` sentinels); a `$<symbol>` suffix starting with `_`
-                // (`0x5F > 'Z'`) would sort past `.tls$ZZZ`. Multiple COMDAT sections
-                // may share the exact `.tls$` name.
-                SectionKind::TlsData | SectionKind::TlsBss => ".tls$".to_owned(),
-                SectionKind::InitArray => ".CRT$XCU".to_owned(),
-                SectionKind::FiniArray => ".CRT$XTA".to_owned(),
-                SectionKind::Custom(name) => name.clone(),
-                _ => format!("{base}$r"),
-            });
-            let id = obj.add_section(sec_name.into_bytes(), kind);
-            section_ids.insert(id);
-            obj.ensure_custom_data_flags(id);
-            obj.section_symbol(id);
-            id
+            if let SectionKind::Custom(ref name) = data.section {
+                let sec_name = data.section_override.as_deref().unwrap_or(name.as_str());
+                let (kind, chars, is_bss) =
+                    coff_custom_section_for_data(sec_name, data, &non_bss_custom_secs);
+                custom_bss = is_bss;
+                let id = obj.add_section(sec_name.as_bytes().to_vec(), kind);
+                section_ids.insert(id);
+                obj.set_section_characteristics(id, chars);
+                obj.section_symbol(id);
+                id
+            } else {
+                let (base, kind) = coff_data_section_base(&data.section);
+                let sec_name = data.section_override.clone().unwrap_or_else(|| match &data.section {
+                    // PE/COFF TLS sections must sort strictly between `.tls` and `.tls$ZZZ`
+                    // (MSVC's `tlssup` sentinels); a `$<symbol>` suffix starting with `_`
+                    // (`0x5F > 'Z'`) would sort past `.tls$ZZZ`. Multiple COMDAT sections
+                    // may share the exact `.tls$` name.
+                    SectionKind::TlsData | SectionKind::TlsBss => ".tls$".to_owned(),
+                    SectionKind::InitArray => ".CRT$XCU".to_owned(),
+                    SectionKind::FiniArray => ".CRT$XTA".to_owned(),
+                    _ => format!("{base}$r"),
+                });
+                let id = obj.add_section(sec_name.into_bytes(), kind);
+                section_ids.insert(id);
+                obj.ensure_custom_data_flags(id);
+                obj.section_symbol(id);
+                id
+            }
         } else if let Some(ref ov) = data.section_override {
-            let (_, kind) = coff_data_section_base(&data.section);
-            get_or_create_coff_section(obj, &mut custom_sections, &mut section_ids, ov.as_bytes(), kind)
+            if let SectionKind::Custom(_) = data.section {
+                let (kind, chars, is_bss) =
+                    coff_custom_section_for_data(ov, data, &non_bss_custom_secs);
+                custom_bss = is_bss;
+                get_or_create_coff_custom_section(
+                    obj,
+                    &mut custom_sections,
+                    &mut section_ids,
+                    ov.as_bytes(),
+                    kind,
+                    chars,
+                )
+            } else {
+                let (_, kind) = coff_data_section_base(&data.section);
+                get_or_create_coff_section(
+                    obj,
+                    &mut custom_sections,
+                    &mut section_ids,
+                    ov.as_bytes(),
+                    kind,
+                )
+            }
         } else {
             let id = match &data.section {
                 SectionKind::Rodata
@@ -852,13 +940,19 @@ fn populate_coff_backend<B: CoffBackend>(
                 SectionKind::FiniArray => *crt_fini_sec.get_or_insert_with(|| {
                     obj.add_section(b".CRT$XTA".to_vec(), ObjSectionKind::ReadOnlyData)
                 }),
-                SectionKind::Custom(name) => get_or_create_coff_section(
-                    obj,
-                    &mut custom_sections,
-                    &mut section_ids,
-                    name.as_bytes(),
-                    ObjSectionKind::Data,
-                ),
+                SectionKind::Custom(name) => {
+                    let (kind, chars, is_bss) =
+                        coff_custom_section_for_data(name, data, &non_bss_custom_secs);
+                    custom_bss = is_bss;
+                    get_or_create_coff_custom_section(
+                        obj,
+                        &mut custom_sections,
+                        &mut section_ids,
+                        name.as_bytes(),
+                        kind,
+                        chars,
+                    )
+                }
                 SectionKind::Text | SectionKind::TextCold => obj.standard_section(StandardSection::Text),
             };
             section_ids.insert(id);
@@ -866,7 +960,12 @@ fn populate_coff_backend<B: CoffBackend>(
         };
 
         let sym_id = obj.add_symbol(&data.symbol, false, in_comdat);
-        let (offset, size) = if data.section == SectionKind::Bss {
+        let (offset, size) = if data.section == SectionKind::Bss || custom_bss {
+            let bss_len = if data.section == SectionKind::Bss || data.zero_fill_len > 0 {
+                data.zero_fill_len
+            } else {
+                data.bytes.len() as u64
+            };
             let align_u64 = u64::from(data.align);
             let cur = bss_sizes.entry(sec_id).or_insert(0);
             let mask = align_u64 - 1;
@@ -878,7 +977,7 @@ fn populate_coff_backend<B: CoffBackend>(
                 *cur
             };
             let new_size = aligned
-                .checked_add(data.zero_fill_len)
+                .checked_add(bss_len)
                 .ok_or_else(|| ObjectError::EmitError("COFF BSS section size overflow".into()))?;
             if new_size > u64::from(u32::MAX) {
                 return Err(ObjectError::EmitError(format!(
@@ -886,8 +985,8 @@ fn populate_coff_backend<B: CoffBackend>(
                 )));
             }
             *cur = new_size;
-            let off = obj.add_symbol_bss(sym_id, sec_id, data.zero_fill_len, align_u64);
-            (off, data.zero_fill_len)
+            let off = obj.add_symbol_bss(sym_id, sec_id, bss_len, align_u64);
+            (off, bss_len)
         } else if data.section == SectionKind::TlsBss {
             // PE/COFF stores zero-initialized TLS in `.tls$` as zero bytes.
             total_tls_bss_bytes = total_tls_bss_bytes
@@ -961,6 +1060,18 @@ fn populate_coff_backend<B: CoffBackend>(
             let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
                 ObjectError::EmitError("COFF function relocation offset overflow".into())
             })?;
+            if arch == Arch::AArch64 && reloc.kind.requires_arm64_align4() && reloc.addend != 0 {
+                let off_usize = usize::try_from(abs_off).map_err(|_| {
+                    ObjectError::EmitError("COFF ARM64 relocation offset overflows usize".into())
+                })?;
+                crate::coff_arm64_unwind::encode_coff_arm64_reloc_addend(
+                    obj.section_data_mut(sec_id),
+                    off_usize,
+                    func.symbol.id,
+                    reloc.kind,
+                    reloc.addend,
+                )?;
+            }
             obj.add_relocation(sec_id, abs_off, target_sym, typ, adj_addend)?;
         }
     }
@@ -979,6 +1090,18 @@ fn populate_coff_backend<B: CoffBackend>(
             let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
                 ObjectError::EmitError("COFF data relocation offset overflow".into())
             })?;
+            if arch == Arch::AArch64 && reloc.kind.requires_arm64_align4() && reloc.addend != 0 {
+                let off_usize = usize::try_from(abs_off).map_err(|_| {
+                    ObjectError::EmitError("COFF ARM64 data relocation offset overflows usize".into())
+                })?;
+                crate::coff_arm64_unwind::encode_coff_arm64_reloc_addend(
+                    obj.section_data_mut(sec_id),
+                    off_usize,
+                    data.symbol.id,
+                    reloc.kind,
+                    reloc.addend,
+                )?;
+            }
             obj.add_relocation(sec_id, abs_off, target_sym, typ, adj_addend)?;
         }
     }
@@ -1019,8 +1142,23 @@ fn populate_coff_backend<B: CoffBackend>(
         }
     }
 
-    // Register COFF COMDAT groups deterministically (including associative `.pdata`/`.xdata`
-    // and outlined SEH funclet sections attached during unwind emission).
+    // 6a. Emit CodeView BEFORE finalizing COMDATs so associative per-COMDAT `.debug$S`
+    //     sections join their parent COMDAT group cleanly.
+    if use_codeview && let Some(debug_info) = module.debug_info {
+        emit_coff_codeview(
+            arch,
+            debug_info,
+            module,
+            &func_comdat_keys,
+            obj,
+            &sym_map,
+            &mut comdat_groups,
+            &mut section_ids,
+        )?;
+    }
+
+    // Register COFF COMDAT groups deterministically (including associative `.pdata`/`.xdata`/`.debug$S`
+    // and outlined SEH funclet sections attached during unwind & debug emission).
     for entry in comdat_groups.into_values() {
         obj.add_comdat(entry.kind, entry.leader_sym, entry.sections);
     }
@@ -1028,30 +1166,22 @@ fn populate_coff_backend<B: CoffBackend>(
     // 5b. Emit `.drectve` `/INCLUDE:` (including local `#[used]` anchors) & `/EXPORT:` directives.
     emit_coff_directives(module, obj, &sym_map, &mut section_ids)?;
 
-    // 6. Emit debug sections (CodeView `.debug$T`/`.debug$S` or DWARF `.debug_*`).
-    if let Some(debug_info) = module.debug_info {
-        let use_codeview = match options.debug_format {
-            DebugFormat::None => false,
-            DebugFormat::CodeView => true,
-            DebugFormat::Dwarf => false,
-            DebugFormat::Auto => target.abi == Abi::Msvc || debug_info.emit_codeview,
-        };
-        let use_dwarf = match options.debug_format {
-            DebugFormat::None => false,
-            DebugFormat::Dwarf => true,
-            DebugFormat::CodeView => false,
-            DebugFormat::Auto => !use_codeview,
-        };
-
-        if use_codeview {
-            emit_coff_codeview(arch, debug_info, module, obj, &sym_map, &mut section_ids)?;
-        }
-        if use_dwarf {
-            emit_coff_dwarf(arch, debug_info, module, obj, &sym_map, &mut section_ids)?;
-        }
+    // 6b. Emit optional DWARF `.debug_*` sections (GNU/DWARF mode).
+    if use_dwarf && let Some(debug_info) = module.debug_info {
+        emit_coff_dwarf(
+            arch,
+            debug_info,
+            module,
+            &func_placements,
+            &func_comdat_keys,
+            &func_text_sections,
+            obj,
+            &sym_map,
+            &mut section_ids,
+        )?;
     }
 
-    // 6b. Emit non-alloc `.wzir` section (`IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_LNK_REMOVE`)
+    // 6c. Emit non-alloc `.wzir` section (`IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_LNK_REMOVE`)
     //     so MSVC `link.exe` / `lld-link` silently discard it from final PE outputs.
     if let Some(wzir) = module.embedded_wzir
         && !wzir.is_empty()
@@ -1064,6 +1194,10 @@ fn populate_coff_backend<B: CoffBackend>(
         );
         obj.append_section_data(sec_id, wzir, 1);
     }
+
+    // 7. Emit standard `@feat.00` absolute static symbol and optional `.llvm_addrsig`.
+    emit_coff_feat00(module, obj);
+    emit_coff_addrsig(module, options, obj, &sym_map, &mut section_ids)?;
 
     Ok(section_ids.len())
 }
@@ -1112,9 +1246,11 @@ fn emit_win64_unwind<B: CoffBackend>(
     section_ids: &mut FxHashSet<B::SecId>,
 ) -> Result<(), ObjectError> {
     let has_any = module.functions.iter().any(|f| {
-        matches!(f.unwind, Some(UnwindRecord::Win64Unwind { .. }))
-            && (chained_parent_targets.contains(&f.symbol.id)
-                || !is_frameless_win64_leaf(f.unwind.as_ref()))
+        func_needs_pdata(
+            Arch::X86_64,
+            f.unwind.as_ref(),
+            chained_parent_targets.contains(&f.symbol.id),
+        )
     });
     if !has_any {
         return Ok(());
@@ -1168,30 +1304,56 @@ fn emit_win64_unwind<B: CoffBackend>(
     // are deduplicated into a single shared `.xdata` section.
     for &idx in func_emit_order {
         let func = &module.functions[idx];
-        let Some(UnwindRecord::Win64Unwind {
-            prolog_size,
-            frame_reg,
-            frame_offset,
-            codes,
-            handler,
-            eh_handler,
-            unwind_handler,
-            seh_func_info,
-            chained_parent: None,
-        }) = func.unwind.as_ref()
-        else {
-            continue;
-        };
+        let (prolog_size, frame_reg, frame_offset, codes, handler, eh_handler, unwind_handler, seh_func_info, gcc_lsda) =
+            match func.unwind.as_ref() {
+                Some(UnwindRecord::Win64Unwind {
+                    prolog_size,
+                    frame_reg,
+                    frame_offset,
+                    codes,
+                    handler,
+                    eh_handler,
+                    unwind_handler,
+                    seh_func_info,
+                    chained_parent: None,
+                }) => (
+                    *prolog_size,
+                    *frame_reg,
+                    *frame_offset,
+                    codes.as_slice(),
+                    *handler,
+                    *eh_handler,
+                    *unwind_handler,
+                    seh_func_info.as_ref(),
+                    None,
+                ),
+                Some(UnwindRecord::CoffGccSeh {
+                    base: CoffGccUnwindBase::Win64 { prolog_size, frame_reg, frame_offset, codes },
+                    handler,
+                    lsda,
+                }) => (
+                    *prolog_size,
+                    *frame_reg,
+                    *frame_offset,
+                    codes.as_slice(),
+                    *handler,
+                    true,
+                    true,
+                    None,
+                    lsda.as_ref(),
+                ),
+                _ => continue,
+            };
 
         let is_cp = chained_parent_targets.contains(&func.symbol.id);
         if !is_cp && is_frameless_win64_leaf(func.unwind.as_ref()) {
             continue;
         }
 
-        let effective_handler = if seh_func_info.is_some() {
-            (*handler).or(module.personality)
+        let effective_handler = if seh_func_info.is_some() || gcc_lsda.is_some() {
+            handler.or(module.personality)
         } else {
-            *handler
+            handler
         };
 
         let flags = if let Some(seh) = seh_func_info {
@@ -1201,9 +1363,9 @@ fn emit_win64_unwind<B: CoffBackend>(
                     func.symbol.name
                 )));
             }
-            if *eh_handler || *unwind_handler {
-                (if *eh_handler { UNW_FLAG_EHANDLER } else { 0 })
-                    | (if *unwind_handler { UNW_FLAG_UHANDLER } else { 0 })
+            if eh_handler || unwind_handler {
+                (if eh_handler { UNW_FLAG_EHANDLER } else { 0 })
+                    | (if unwind_handler { UNW_FLAG_UHANDLER } else { 0 })
             } else {
                 let mut derived = 0u8;
                 if !seh.try_blocks.is_empty() {
@@ -1218,9 +1380,17 @@ fn emit_win64_unwind<B: CoffBackend>(
                     derived
                 }
             }
+        } else if gcc_lsda.is_some() {
+            if effective_handler.is_none() {
+                return Err(ObjectError::EmitError(format!(
+                    "Win64 GCC SEH LSDA in {:?} has no handler or module.personality",
+                    func.symbol.name
+                )));
+            }
+            UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER
         } else if effective_handler.is_some() {
-            let derived = (if *eh_handler { UNW_FLAG_EHANDLER } else { 0 })
-                | (if *unwind_handler { UNW_FLAG_UHANDLER } else { 0 });
+            let derived = (if eh_handler { UNW_FLAG_EHANDLER } else { 0 })
+                | (if unwind_handler { UNW_FLAG_UHANDLER } else { 0 });
             if derived == 0 {
                 return Err(ObjectError::EmitError(format!(
                     "Win64 handler in {:?} requires eh_handler and/or unwind_handler flag",
@@ -1232,9 +1402,9 @@ fn emit_win64_unwind<B: CoffBackend>(
             0
         };
 
-        let bytes = encode_win64_unwind_header(*prolog_size, *frame_reg, *frame_offset, flags, codes);
+        let bytes = encode_win64_unwind_header(prolog_size, frame_reg, frame_offset, flags, codes);
 
-        if effective_handler.is_none() && seh_func_info.is_none() && !is_cp {
+        if effective_handler.is_none() && seh_func_info.is_none() && gcc_lsda.is_none() && !is_cp {
             let (xdata_sec, xdata_sym) = get_xdata_sec(obj, None, comdat_groups, section_ids);
             let xdata_off = if let Some(&existing_off) = shared_xdata_dedup.get(&bytes) {
                 existing_off
@@ -1275,6 +1445,8 @@ fn emit_win64_unwind<B: CoffBackend>(
             if let Some(fi_off) = func_info_off {
                 let fi_ref_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
                 obj.add_relocation(xdata_sec, fi_ref_off, xdata_sym, addr32nb, fi_off as i64)?;
+            } else if let Some(lsda) = gcc_lsda {
+                emit_coff_gcc_seh_lsda(Arch::X86_64, obj, xdata_sec, lsda, sym_map)?;
             }
         }
     }
@@ -1338,9 +1510,6 @@ fn emit_win64_unwind<B: CoffBackend>(
     // in the same leader-first emission order as `.text`.
     for &idx in func_emit_order {
         let func = &module.functions[idx];
-        if !matches!(func.unwind, Some(UnwindRecord::Win64Unwind { .. })) {
-            continue;
-        }
         let Some(&(xdata_sym, xdata_off)) = xdata_locs.get(&func.symbol.id) else {
             continue;
         };
@@ -1490,7 +1659,7 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
     let has_any = module
         .functions
         .iter()
-        .any(|f| matches!(f.unwind, Some(UnwindRecord::WinArm64Unwind { .. })));
+        .any(|f| func_needs_pdata(Arch::AArch64, f.unwind.as_ref(), false));
     if !has_any {
         return Ok(());
     }
@@ -1503,13 +1672,16 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
 
     for &idx in func_emit_order {
         let func = &module.functions[idx];
-        let Some(UnwindRecord::WinArm64Unwind {
-            packed_or_xdata,
-            handler,
-            seh_func_info,
-        }) = func.unwind.as_ref()
-        else {
-            continue;
+        let (packed_or_xdata, handler, seh_func_info, gcc_lsda) = match func.unwind.as_ref() {
+            Some(UnwindRecord::WinArm64Unwind { packed_or_xdata, handler, seh_func_info }) => {
+                (packed_or_xdata, *handler, seh_func_info.as_ref(), None)
+            }
+            Some(UnwindRecord::CoffGccSeh {
+                base: CoffGccUnwindBase::WinArm64(packed_or_xdata),
+                handler,
+                lsda,
+            }) => (packed_or_xdata, *handler, None, lsda.as_ref()),
+            _ => continue,
         };
 
         let comdat_key = func_comdat_keys.get(&func.symbol.id);
@@ -1530,15 +1702,22 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
             get_or_create_pdata_section(obj, &mut pdata_secs, section_ids, text_name)
         };
 
-        let effective_handler = if seh_func_info.is_some() {
-            (*handler).or(module.personality)
+        let has_eh_data = seh_func_info.is_some() || gcc_lsda.is_some();
+        let effective_handler = if has_eh_data {
+            handler.or(module.personality)
         } else {
-            *handler
+            handler
         };
+        if has_eh_data && effective_handler.is_none() {
+            return Err(ObjectError::EmitError(format!(
+                "WinArm64 EH data in {:?} has no handler or module.personality",
+                func.symbol.name
+            )));
+        }
         let func_sym = resolve_sym(sym_map, func.symbol.id)?;
 
         match packed_or_xdata {
-            WinArm64UnwindData::Packed(word) if effective_handler.is_none() && seh_func_info.is_none() => {
+            WinArm64UnwindData::Packed(word) if effective_handler.is_none() && !has_eh_data => {
                 // 8-byte packed ARM64 `.pdata` record: [BeginAddress RVA, packed_word].
                 let mut entry = [0u8; 8];
                 entry[4..8].copy_from_slice(&word.to_le_bytes());
@@ -1546,7 +1725,7 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
                 obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, 0)?;
             }
             _ => {
-                let is_plain = effective_handler.is_none() && seh_func_info.is_none();
+                let is_plain = effective_handler.is_none() && !has_eh_data;
                 let (xdata_sec, xdata_sym) = if !is_plain {
                     if let Some(group) = comdat_key {
                         if let Some(&pair) = comdat_xdata.get(group) {
@@ -1594,319 +1773,59 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
                     None
                 };
 
-                let (epilog_in_header, epilog_scopes, padded_codes) =
-                    crate::coff_arm64_unwind::resolve_win_arm64_xdata(packed_or_xdata)?;
-                let code_words = u32::try_from(padded_codes.len() / 4).map_err(|_| {
-                    ObjectError::EmitError("WinArm64 unwind code_words overflow".into())
-                })?;
-                if code_words > 0xff {
-                    return Err(ObjectError::EmitError(format!(
-                        "WinArm64 unwind code_words {code_words} exceeds 8-bit maximum 255"
-                    )));
-                }
-                if !func.bytes.len().is_multiple_of(4) || func.bytes.len() > 0x3_ffff * 4 {
-                    return Err(ObjectError::EmitError(format!(
-                        "WinArm64 function length {} violates 4-byte alignment or 18-bit word limit",
-                        func.bytes.len()
-                    )));
-                }
-                let func_words = (func.bytes.len() / 4) as u32;
-                let x_bit = u32::from(effective_handler.is_some());
-                let e_bit = u32::from(epilog_in_header);
-                let epilog_count_or_idx = if epilog_in_header {
-                    epilog_scopes.first().map(|s| u32::from(s.start_index)).unwrap_or(0)
-                } else {
-                    u32::try_from(epilog_scopes.len()).map_err(|_| {
-                        ObjectError::EmitError("WinArm64 epilog_scopes count overflow".into())
-                    })?
-                };
-                if epilog_count_or_idx > 0xffff {
-                    return Err(ObjectError::EmitError(format!(
-                        "WinArm64 epilog count/index {epilog_count_or_idx} exceeds 16-bit maximum 65535"
-                    )));
-                }
-
-                let mut record = Vec::new();
-                if epilog_count_or_idx <= 31 && code_words <= 31 {
-                    let hdr = (func_words & 0x3_ffff)
-                        | (x_bit << 20)
-                        | (e_bit << 21)
-                        | ((epilog_count_or_idx & 0x1f) << 22)
-                        | ((code_words & 0x1f) << 27);
-                    record.extend_from_slice(&hdr.to_le_bytes());
-                } else {
-                    let hdr = (func_words & 0x3_ffff) | (x_bit << 20) | (e_bit << 21);
-                    let ext_hdr = (epilog_count_or_idx & 0xffff) | ((code_words & 0xff) << 16);
-                    record.extend_from_slice(&hdr.to_le_bytes());
-                    record.extend_from_slice(&ext_hdr.to_le_bytes());
-                }
-
-                if !epilog_in_header {
-                    for scope in epilog_scopes {
-                        let w = ((scope.start_offset / 4) & 0x3_ffff)
-                            | ((u32::from(scope.start_index) & 0x3ff) << 22);
-                        record.extend_from_slice(&w.to_le_bytes());
-                    }
-                }
-                record.extend_from_slice(&padded_codes);
-
-                let xdata_off = if is_plain {
-                    if let Some(&existing_off) = shared_xdata_dedup.get(&record) {
-                        existing_off
+                let fragments = crate::coff_arm64_unwind::build_win_arm64_xdata_fragments(
+                    func.bytes.len(),
+                    packed_or_xdata,
+                    effective_handler.is_some(),
+                )?;
+                for frag in fragments {
+                    let xdata_off = if is_plain {
+                        if let Some(&existing_off) = shared_xdata_dedup.get(&frag.record) {
+                            existing_off
+                        } else {
+                            let off = obj.append_section_data(xdata_sec, &frag.record, 4);
+                            shared_xdata_dedup.insert(frag.record, off);
+                            off
+                        }
                     } else {
-                        let off = obj.append_section_data(xdata_sec, &record, 4);
-                        shared_xdata_dedup.insert(record, off);
-                        off
+                        obj.append_section_data(xdata_sec, &frag.record, 4)
+                    };
+
+                    if let Some(h_id) = effective_handler {
+                        let h_sym = resolve_sym(sym_map, h_id)?;
+                        let h_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
+                        obj.add_relocation(xdata_sec, h_off, h_sym, addr32nb, 0)?;
+
+                        if let Some(fi_off) = func_info_off {
+                            let fi_ref_off =
+                                obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
+                            obj.add_relocation(
+                                xdata_sec,
+                                fi_ref_off,
+                                xdata_sym,
+                                addr32nb,
+                                fi_off as i64,
+                            )?;
+                        } else if let Some(lsda) = gcc_lsda {
+                            emit_coff_gcc_seh_lsda(Arch::AArch64, obj, xdata_sec, lsda, sym_map)?;
+                        }
                     }
-                } else {
-                    obj.append_section_data(xdata_sec, &record, 4)
-                };
 
-                if let Some(h_id) = effective_handler {
-                    let h_sym = resolve_sym(sym_map, h_id)?;
-                    let h_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
-                    obj.add_relocation(xdata_sec, h_off, h_sym, addr32nb, 0)?;
-
-                    if let Some(fi_off) = func_info_off {
-                        let fi_ref_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
-                        obj.add_relocation(
-                            xdata_sec,
-                            fi_ref_off,
-                            xdata_sym,
-                            addr32nb,
-                            fi_off as i64,
-                        )?;
-                    }
-                }
-
-                // 8-byte `.pdata` record pointing to `.xdata`.
-                let entry_off = obj.append_section_data(pdata_sec, &[0u8; 8], 4);
-                obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, 0)?;
-                obj.add_relocation(pdata_sec, entry_off + 4, xdata_sym, addr32nb, xdata_off as i64)?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Emits an MSVC `__CxxFrameHandler3` `FuncInfo` table and its sub-tables
-/// (`UnwindMapEntry`, `TryBlockMapEntry`, `HandlerType`, `IPtoStateMapEntry`)
-/// into `.xdata`, returning the `.xdata` offset of the 40-byte `FuncInfo` header.
-fn emit_msvc_seh_func_info<B: CoffBackend>(
-    obj: &mut B,
-    xdata_sec: B::SecId,
-    xdata_sym: B::SymId,
-    func_sym: B::SymId,
-    addr32nb: u16,
-    seh: &MsvcSehFuncInfo,
-    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
-) -> Result<u64, ObjectError> {
-    // 1. Emit UnwindMapEntry array (8 bytes each).
-    let unwind_map_off = if !seh.unwind_map.is_empty() {
-        let mut first_off = None;
-        for entry in &seh.unwind_map {
-            let mut raw = [0u8; 8];
-            raw[0..4].copy_from_slice(&entry.to_state.to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            if let Some(action_id) = entry.action {
-                let action_sym = resolve_sym(sym_map, action_id)?;
-                obj.add_relocation(xdata_sec, off + 4, action_sym, addr32nb, 0)?;
-            }
-        }
-        first_off
-    } else {
-        None
-    };
-
-    // 2. Emit HandlerType arrays for each TryBlock (20 bytes each).
-    let mut handler_array_offs: Vec<Option<u64>> = Vec::with_capacity(seh.try_blocks.len());
-    for tb in &seh.try_blocks {
-        if tb.handlers.is_empty() {
-            handler_array_offs.push(None);
-            continue;
-        }
-        let mut first_off = None;
-        for h in &tb.handlers {
-            let mut raw = [0u8; 20];
-            raw[0..4].copy_from_slice(&h.adjectives.to_le_bytes());
-            // 4..8: dispType (reloc if type_desc is Some)
-            raw[8..12].copy_from_slice(&h.catch_obj_disp.to_le_bytes());
-            // 12..16: dispOfHandler (reloc to catch_handler)
-            raw[16..20].copy_from_slice(&h.disp_frame.to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            if let Some(td_id) = h.type_desc {
-                let td_sym = resolve_sym(sym_map, td_id)?;
-                obj.add_relocation(xdata_sec, off + 4, td_sym, addr32nb, 0)?;
-            }
-            let handler_sym = resolve_sym(sym_map, h.catch_handler)?;
-            obj.add_relocation(xdata_sec, off + 12, handler_sym, addr32nb, 0)?;
-        }
-        handler_array_offs.push(first_off);
-    }
-
-    // 3. Emit TryBlockMapEntry array (20 bytes each).
-    let try_block_map_off = if !seh.try_blocks.is_empty() {
-        let mut first_off = None;
-        for (tb, &h_off) in seh.try_blocks.iter().zip(handler_array_offs.iter()) {
-            let mut raw = [0u8; 20];
-            raw[0..4].copy_from_slice(&tb.try_low.to_le_bytes());
-            raw[4..8].copy_from_slice(&tb.try_high.to_le_bytes());
-            raw[8..12].copy_from_slice(&tb.catch_high.to_le_bytes());
-            raw[12..16].copy_from_slice(&(tb.handlers.len() as i32).to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            if let Some(array_off) = h_off {
-                obj.add_relocation(xdata_sec, off + 16, xdata_sym, addr32nb, array_off as i64)?;
-            }
-        }
-        first_off
-    } else {
-        None
-    };
-
-    // 4. Emit IPtoStateMapEntry array (8 bytes each).
-    let ip_to_state_off = if !seh.ip_to_state.is_empty() {
-        let mut first_off = None;
-        for entry in &seh.ip_to_state {
-            let mut raw = [0u8; 8];
-            raw[4..8].copy_from_slice(&entry.state.to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            obj.add_relocation(xdata_sec, off, func_sym, addr32nb, i64::from(entry.ip_offset))?;
-        }
-        first_off
-    } else {
-        None
-    };
-
-    // 5. Emit 40-byte FuncInfo header.
-    let mut fi = [0u8; 40];
-    fi[0..4].copy_from_slice(&seh.magic_number.to_le_bytes());
-    fi[4..8].copy_from_slice(&seh.max_state.to_le_bytes());
-    // 8..12: dispUnwindMap
-    fi[12..16].copy_from_slice(&(seh.try_blocks.len() as u32).to_le_bytes());
-    // 16..20: dispTryBlockMap
-    fi[20..24].copy_from_slice(&(seh.ip_to_state.len() as u32).to_le_bytes());
-    // 24..28: dispIPtoStateMap
-    fi[28..32].copy_from_slice(&seh.disp_unwind_help.to_le_bytes());
-    // 32..36: dispESTypeList = 0
-    fi[36..40].copy_from_slice(&seh.eh_flags.to_le_bytes());
-
-    let fi_off = obj.append_section_data(xdata_sec, &fi, 4);
-    if let Some(um_off) = unwind_map_off {
-        obj.add_relocation(xdata_sec, fi_off + 8, xdata_sym, addr32nb, um_off as i64)?;
-    }
-    if let Some(tb_off) = try_block_map_off {
-        obj.add_relocation(xdata_sec, fi_off + 16, xdata_sym, addr32nb, tb_off as i64)?;
-    }
-    if let Some(ip_off) = ip_to_state_off {
-        obj.add_relocation(xdata_sec, fi_off + 24, xdata_sym, addr32nb, ip_off as i64)?;
-    }
-
-    Ok(fi_off)
-}
-
-fn emit_coff_codeview<B: CoffBackend>(
-    arch: Arch,
-    debug_info: &crate::model::DebugInfo,
-    module: &PreparedModule<'_>,
-    obj: &mut B,
-    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
-    section_ids: &mut FxHashSet<B::SecId>,
-) -> Result<(), ObjectError> {
-    let cv = build_codeview(arch, debug_info, &module.functions)?;
-
-    let debug_t = obj.add_section(b".debug$T".to_vec(), ObjSectionKind::Debug);
-    section_ids.insert(debug_t);
-    obj.append_section_data(debug_t, &cv.debug_t, 4);
-
-    let debug_s = obj.add_section(b".debug$S".to_vec(), ObjSectionKind::Debug);
-    section_ids.insert(debug_s);
-    obj.append_section_data(debug_s, &cv.debug_s, 4);
-
-    let (secrel_typ, section_typ) = match arch {
-        Arch::X86_64 => (coff::IMAGE_REL_AMD64_SECREL, coff::IMAGE_REL_AMD64_SECTION),
-        Arch::AArch64 => (coff::IMAGE_REL_ARM64_SECREL, coff::IMAGE_REL_ARM64_SECTION),
-        Arch::Wasm32 => {
-            return Err(ObjectError::EmitError(
-                "COFF CodeView relocations are unsupported for wasm32".into(),
-            ));
-        }
-    };
-
-    for r in cv.debug_s_relocs {
-        let target_sym = resolve_sym(sym_map, r.symbol)?;
-        let (typ, addend) = match r.kind {
-            CvRelocKind::SecRel => (secrel_typ, r.addend),
-            CvRelocKind::Section => (section_typ, 0),
-        };
-        obj.add_relocation(debug_s, u64::from(r.offset), target_sym, typ, addend)?;
-    }
-
-    Ok(())
-}
-
-fn emit_coff_dwarf<B: CoffBackend>(
-    arch: Arch,
-    debug_info: &crate::model::DebugInfo,
-    module: &PreparedModule<'_>,
-    obj: &mut B,
-    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
-    section_ids: &mut FxHashSet<B::SecId>,
-) -> Result<(), ObjectError> {
-    let built_dwarf = build_dwarf(arch, ObjectFormat::Coff, debug_info, &module.functions, None);
-    let mut dwarf_sec_syms: FxHashMap<DwarfSectionKind, B::SymId> = FxHashMap::default();
-    let mut dwarf_sec_ids: Vec<B::SecId> = Vec::with_capacity(built_dwarf.sections.len());
-
-    for dsec in &built_dwarf.sections {
-        let sec_id = obj.add_section(dsec.kind.elf_coff_name().to_vec(), ObjSectionKind::Debug);
-        section_ids.insert(sec_id);
-        obj.append_section_data(sec_id, &dsec.bytes, 1);
-        let sec_sym = obj.section_symbol(sec_id);
-        dwarf_sec_syms.insert(dsec.kind, sec_sym);
-        dwarf_sec_ids.push(sec_id);
-    }
-
-    let (addr64_typ, secrel_typ) = match arch {
-        Arch::X86_64 => (coff::IMAGE_REL_AMD64_ADDR64, coff::IMAGE_REL_AMD64_SECREL),
-        Arch::AArch64 => (coff::IMAGE_REL_ARM64_ADDR64, coff::IMAGE_REL_ARM64_SECREL),
-        Arch::Wasm32 => {
-            return Err(ObjectError::EmitError(
-                "COFF DWARF relocations are unsupported for wasm32".into(),
-            ));
-        }
-    };
-
-    for (dsec, sec_id) in built_dwarf.sections.into_iter().zip(dwarf_sec_ids) {
-        for r in dsec.relocs {
-            match r.target {
-                DwarfRelocTarget::CodeAddress { symbol, addend } => {
-                    let target_sym = resolve_sym(sym_map, symbol)?;
-                    obj.add_relocation(sec_id, u64::from(r.offset), target_sym, addr64_typ, addend)?;
-                }
-                DwarfRelocTarget::DebugOffset { section, offset } => {
-                    let target_sym = *dwarf_sec_syms.get(&section).ok_or_else(|| {
-                        ObjectError::EmitError(format!(
-                            "missing COFF DWARF section symbol for {section:?}"
-                        ))
-                    })?;
+                    // 8-byte `.pdata` record pointing to fragment start and `.xdata`.
+                    let entry_off = obj.append_section_data(pdata_sec, &[0u8; 8], 4);
                     obj.add_relocation(
-                        sec_id,
-                        u64::from(r.offset),
-                        target_sym,
-                        secrel_typ,
-                        i64::from(offset),
+                        pdata_sec,
+                        entry_off,
+                        func_sym,
+                        addr32nb,
+                        i64::from(frag.start_offset),
+                    )?;
+                    obj.add_relocation(
+                        pdata_sec,
+                        entry_off + 4,
+                        xdata_sym,
+                        addr32nb,
+                        xdata_off as i64,
                     )?;
                 }
             }
@@ -1929,6 +1848,24 @@ fn get_or_create_coff_section<B: CoffBackend>(
     let id = obj.add_section(name.to_vec(), kind);
     section_ids.insert(id);
     obj.ensure_custom_data_flags(id);
+    map.insert(name.to_vec(), id);
+    id
+}
+
+fn get_or_create_coff_custom_section<B: CoffBackend>(
+    obj: &mut B,
+    map: &mut FxHashMap<Vec<u8>, B::SecId>,
+    section_ids: &mut FxHashSet<B::SecId>,
+    name: &[u8],
+    kind: ObjSectionKind,
+    characteristics: u32,
+) -> B::SecId {
+    if let Some(&id) = map.get(name) {
+        return id;
+    }
+    let id = obj.add_section(name.to_vec(), kind);
+    section_ids.insert(id);
+    obj.set_section_characteristics(id, characteristics);
     map.insert(name.to_vec(), id);
     id
 }
@@ -1959,90 +1896,6 @@ fn resolve_sym<SymId: Copy>(
             context: "COFF relocation emission".into(),
         }
     })
-}
-
-fn map_coff_reloc(
-    owner: ObjSymbolId,
-    arch: Arch,
-    kind: RelocKind,
-    addend: i64,
-) -> Result<(u16, i64), ObjectError> {
-    let sub_bias = |bias: i64| -> Result<i64, ObjectError> {
-        addend.checked_sub(bias).ok_or_else(|| {
-            ObjectError::InvalidRelocationAddend {
-                symbol: owner,
-                kind,
-                addend,
-                reason: format!("addend underflows when subtracting COFF PC-relative bias {bias}"),
-            }
-        })
-    };
-
-    // Note: `object::write::coff_adjust_addend` adds +4 for REL32, +5..+9 for REL32_1..5,
-    // and 0 for ADDR64/ADDR32/ADDR32NB/SECREL/SECTION/ARM64 branch/page relocs.
-    let pair = match (arch, kind) {
-        (Arch::X86_64, RelocKind::Abs64 | RelocKind::CoffAddr64) => {
-            (coff::IMAGE_REL_AMD64_ADDR64, addend)
-        }
-        (Arch::X86_64, RelocKind::Abs32) => (coff::IMAGE_REL_AMD64_ADDR32, addend),
-        (Arch::X86_64, RelocKind::CoffAddr32Nb) => (coff::IMAGE_REL_AMD64_ADDR32NB, addend),
-        (Arch::X86_64, RelocKind::CoffSecRel) => (coff::IMAGE_REL_AMD64_SECREL, addend),
-        (Arch::X86_64, RelocKind::CoffSection) => (coff::IMAGE_REL_AMD64_SECTION, 0),
-        (Arch::X86_64, RelocKind::PcRel32) => (coff::IMAGE_REL_AMD64_REL32, addend),
-        (Arch::X86_64, RelocKind::CallRel32 | RelocKind::CoffRel32) => {
-            (coff::IMAGE_REL_AMD64_REL32, sub_bias(4)?)
-        }
-        (Arch::X86_64, RelocKind::PcRel32Off1 | RelocKind::CoffRel32Off1) => {
-            (coff::IMAGE_REL_AMD64_REL32_1, sub_bias(5)?)
-        }
-        (Arch::X86_64, RelocKind::PcRel32Off2 | RelocKind::CoffRel32Off2) => {
-            (coff::IMAGE_REL_AMD64_REL32_2, sub_bias(6)?)
-        }
-        (Arch::X86_64, RelocKind::PcRel32Off3 | RelocKind::CoffRel32Off3) => {
-            (coff::IMAGE_REL_AMD64_REL32_3, sub_bias(7)?)
-        }
-        (Arch::X86_64, RelocKind::PcRel32Off4 | RelocKind::CoffRel32Off4) => {
-            (coff::IMAGE_REL_AMD64_REL32_4, sub_bias(8)?)
-        }
-        (Arch::X86_64, RelocKind::PcRel32Off5 | RelocKind::CoffRel32Off5) => {
-            (coff::IMAGE_REL_AMD64_REL32_5, sub_bias(9)?)
-        }
-
-        (Arch::AArch64, RelocKind::Abs64 | RelocKind::CoffAddr64) => {
-            (coff::IMAGE_REL_ARM64_ADDR64, addend)
-        }
-        (Arch::AArch64, RelocKind::Abs32) => (coff::IMAGE_REL_ARM64_ADDR32, addend),
-        (Arch::AArch64, RelocKind::CoffAddr32Nb) => (coff::IMAGE_REL_ARM64_ADDR32NB, addend),
-        (Arch::AArch64, RelocKind::CoffSecRel) => (coff::IMAGE_REL_ARM64_SECREL, addend),
-        (Arch::AArch64, RelocKind::CoffSection) => (coff::IMAGE_REL_ARM64_SECTION, 0),
-        (Arch::AArch64, RelocKind::PcRel32) => (coff::IMAGE_REL_ARM64_REL32, addend),
-        (Arch::AArch64, RelocKind::CoffRel32) => (coff::IMAGE_REL_ARM64_REL32, sub_bias(4)?),
-        (
-            Arch::AArch64,
-            RelocKind::Arm64Branch26 | RelocKind::Arm64Call26 | RelocKind::CoffArm64Branch26,
-        ) => (coff::IMAGE_REL_ARM64_BRANCH26, 0),
-        (Arch::AArch64, RelocKind::Arm64Page21 | RelocKind::CoffArm64PageBaseRel21) => {
-            (coff::IMAGE_REL_ARM64_PAGEBASE_REL21, 0)
-        }
-        (Arch::AArch64, RelocKind::Arm64PageOff12 | RelocKind::CoffArm64PageOffset12A) => {
-            (coff::IMAGE_REL_ARM64_PAGEOFFSET_12A, 0)
-        }
-        (
-            Arch::AArch64,
-            RelocKind::Arm64PageOff12LdSt1 | RelocKind::Arm64PageOff12LdSt2
-            | RelocKind::Arm64PageOff12LdSt4 | RelocKind::Arm64PageOff12LdSt8
-            | RelocKind::Arm64PageOff12LdSt16 | RelocKind::CoffArm64PageOffset12L,
-        ) => (coff::IMAGE_REL_ARM64_PAGEOFFSET_12L, 0),
-        (Arch::AArch64, RelocKind::CoffArm64SecRelHigh12A) => (coff::IMAGE_REL_ARM64_SECREL_HIGH12A, 0),
-        (Arch::AArch64, RelocKind::CoffArm64SecRelLow12A) => (coff::IMAGE_REL_ARM64_SECREL_LOW12A, 0),
-
-        _ => {
-            return Err(ObjectError::EmitError(format!(
-                "unsupported COFF relocation {kind:?} on {arch}"
-            )));
-        }
-    };
-    Ok(pair)
 }
 
 #[cfg(test)]

@@ -156,6 +156,7 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             sve2_sm4,
             sve2_sha3,
             sve2_bitperm,
+            lse2,
         }) => {
             push("neon", neon);
             push("dotprod", dotprod);
@@ -173,6 +174,7 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             push("sve2_sm4", sve2_sm4);
             push("sve2_sha3", sve2_sha3);
             push("sve2_bitperm", sve2_bitperm);
+            push("lse2", lse2);
         }
         CpuFeatures::X86_64(X86_64Features {
             sse3,

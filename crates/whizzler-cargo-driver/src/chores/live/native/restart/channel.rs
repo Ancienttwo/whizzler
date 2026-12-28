@@ -1,6 +1,13 @@
 //! The first grant releases main. An app can then exec itself once at
 //! startup, closing its control stream but retaining the owned child PID.
-use super::super::{Build, read_byte, watch};
+//!
+//! - On Unix (`#[cfg(unix)]`), uses a private Unix domain socket with kernel peer-PID
+//!   verification (`SO_PEERCRED` / `LOCAL_PEERPID`).
+//! - On Windows (`#[cfg(windows)]`), uses the authenticated loopback TCP + 256-bit CSPRNG
+//!   token transport from `chores::live::ipc`.
+#[cfg(unix)]
+mod unix_imp {
+use super::super::super::{Build, read_byte, watch};
 use std::{
     io::{self, Read, Write},
     os::{
@@ -224,14 +231,14 @@ impl Startup {
     }
 }
 
-pub(in super::super) struct Channel {
+pub(in super::super::super) struct Channel {
     stream: UnixStream,
     startup: Option<Startup>,
     expired: Option<std::path::PathBuf>,
 }
 
 impl Build {
-    pub(in super::super) fn attach(
+    pub(in super::super::super) fn attach(
         &mut self,
         listener: UnixListener,
         app: &mut Child,
@@ -462,5 +469,196 @@ mod tests {
         assert!(UnixStream::connect(&path).is_err());
         assert!(!path.exists());
         drop(inherited);
+    }
+}
+}
+
+#[cfg(unix)]
+pub(in super::super) use unix_imp::Channel;
+
+#[cfg(windows)]
+#[allow(dead_code)]
+mod win_imp {
+    use super::super::super::{read_byte, watch};
+    use crate::chores::live::ipc::{LiveListener, LiveStream};
+    use std::{
+        io::{self, Read, Write},
+        path::PathBuf,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+
+    const ATTACH: Duration = Duration::from_secs(15);
+
+    /// Authenticated loopback TCP control channel for Windows native-reload hosts.
+    pub(super) struct Channel {
+        stream: LiveStream,
+        listener: Option<LiveListener>,
+    }
+
+    impl Channel {
+        /// Accepts and authenticates a child host over `listener`, verifying the
+        /// `<key> <pid>\n<static-mask>` greeting before returning the control channel.
+        pub(super) fn attach(
+            listener: LiveListener,
+            key: &str,
+            pid: u32,
+            static_count: usize,
+            stop: &AtomicBool,
+        ) -> io::Result<(Self, Vec<u8>)> {
+            let greeting = format!("{key} {pid}\n");
+            let expected_len = greeting.len() + static_count;
+            let until = Instant::now() + ATTACH;
+            listener.set_nonblocking(true)?;
+            let mut stream = loop {
+                if watch::ctrl_c_seen(stop) {
+                    return Err(io::Error::other("native attachment interrupted"));
+                }
+                if Instant::now() >= until {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "native attachment timed out",
+                    ));
+                }
+                match listener.accept() {
+                    Ok(stream) => break stream,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+            let mut hello = vec![0u8; expected_len];
+            stream.read_exact(&mut hello)?;
+            let mask = hello
+                .strip_prefix(greeting.as_bytes())
+                .ok_or_else(|| io::Error::other("invalid native handshake"))?
+                .to_vec();
+            Ok((
+                Self {
+                    stream,
+                    listener: Some(listener),
+                },
+                mask,
+            ))
+        }
+
+        pub(super) fn endpoint_path(&self) -> Option<PathBuf> {
+            self.listener.as_ref().map(|l| l.path().to_path_buf())
+        }
+
+        pub(super) fn is_disconnected(&self) -> bool {
+            self.stream.is_disconnected()
+        }
+
+        pub(super) fn release(&mut self) -> io::Result<()> {
+            self.stream.write_all(b"+")?;
+            self.stream.flush()
+        }
+
+        pub(super) fn stage(&mut self, message: &str) -> io::Result<u8> {
+            writeln!(self.stream, "{message}")?;
+            self.stream.flush()?;
+            read_byte(&mut self.stream)
+        }
+
+        pub(super) fn finish(&mut self, commit: bool) -> io::Result<u8> {
+            if commit && let Some(listener) = self.listener.take() {
+                let _ = listener.unbind();
+            }
+            self.stream
+                .write_all(if commit { b"+\n" } else { b"-\n" })?;
+            self.stream.flush()?;
+            read_byte(&mut self.stream)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::TcpStream;
+
+        #[test]
+        fn windows_native_channel_authenticates_stages_commits_and_unbinds() {
+            let dir = crate::chores::burrow::scratch_den("native-win-chan");
+            let endpoint = dir.join("control");
+            let listener = LiveListener::bind(&endpoint).unwrap();
+            let raw = std::fs::read_to_string(&endpoint).unwrap();
+            let addr: std::net::SocketAddr = raw.lines().next().unwrap().parse().unwrap();
+            let pid = std::process::id();
+            let stop = AtomicBool::new(false);
+
+            let (bad_done_tx, bad_done_rx) = std::sync::mpsc::channel::<()>();
+
+            std::thread::scope(|scope| {
+                // First, an unauthenticated TCP connection with a forged token must be ignored.
+                let intruder = scope.spawn(move || {
+                    let mut bad = TcpStream::connect(addr).unwrap();
+                    let _ = bad.write_all(format!("{}\n", "0".repeat(64)).as_bytes());
+                    let _ = bad.flush();
+                    let mut sink = [0u8; 8];
+                    let _ = bad.read(&mut sink);
+                    bad_done_tx.send(()).unwrap();
+                });
+
+                let ep = &endpoint;
+                let host = scope.spawn(move || {
+                    bad_done_rx.recv().unwrap();
+                    let mut client = LiveStream::connect(ep).unwrap();
+                    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut hello = format!("testkey {pid}\n").into_bytes();
+                    hello.extend_from_slice(&[1, 0]);
+                    client.write_all(&hello).unwrap();
+                    client.flush().unwrap();
+
+                    assert_eq!(read_byte(&mut client).unwrap(), b'+');
+                    let mut line = String::new();
+                    let mut reader = io::BufReader::new(client);
+                    io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                    assert_eq!(line, "1 1,2 \n");
+                    reader.get_mut().write_all(b"?").unwrap();
+                    reader.get_mut().flush().unwrap();
+
+                    let mut commit = String::new();
+                    io::BufRead::read_line(&mut reader, &mut commit).unwrap();
+                    assert_eq!(commit, "+\n");
+                    reader.get_mut().write_all(b".").unwrap();
+                    reader.get_mut().flush().unwrap();
+                });
+
+                let (mut channel, mask) =
+                    Channel::attach(listener, "testkey", pid, 2, &stop).unwrap();
+                assert_eq!(mask, vec![1, 0]);
+                assert_eq!(channel.endpoint_path().as_deref(), Some(endpoint.as_path()));
+                assert!(!channel.is_disconnected());
+
+                channel.release().unwrap();
+                assert_eq!(channel.stage("1 1,2 ").unwrap(), b'?');
+                assert_eq!(channel.finish(true).unwrap(), b'.');
+                assert!(
+                    !endpoint.exists(),
+                    "committing a generation must remove the endpoint file"
+                );
+
+                intruder.join().unwrap();
+                host.join().unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !channel.is_disconnected() {
+                    assert!(Instant::now() < deadline, "expected disconnect after host exit");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

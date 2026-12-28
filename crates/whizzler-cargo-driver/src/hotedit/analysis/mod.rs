@@ -2,7 +2,6 @@
 //! its outputs. A trial emits into a disposable directory and never changes
 //! Cargo's fingerprints, artifacts, dep-info, or incremental state.
 mod extent;
-#[cfg(unix)]
 mod queries;
 mod verify;
 
@@ -22,8 +21,7 @@ pub(crate) const SHELF: &str = "__WHIZZLER_ANALYSIS_SHELF";
 const HASH_FLAG: &str = "-Zsrc-hash-algorithm=sha256";
 
 pub(crate) fn eligible(ctx: &Ctx, plan: &BuildPlan) -> bool {
-    cfg!(unix)
-        && !ctx.knobs.hotedit_off
+    !ctx.knobs.hotedit_off
         && plan.depot.is_some()
         && [
             "CARGO_BUILD_TARGET",
@@ -116,6 +114,10 @@ pub(crate) fn prepare(job: &UnitJob<'_>, flags: &mut Vec<String>) -> Option<Path
     Some(meta)
 }
 
+fn tool_bin_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn recipe_env(key: &str) -> bool {
     key.starts_with("CARGO_PKG_")
         || key.starts_with("CARGO_MANIFEST_")
@@ -130,7 +132,11 @@ fn recipe_env(key: &str) -> bool {
                 | "CLIPPY_CONF_DIR"
                 | "DYLD_FALLBACK_LIBRARY_PATH"
                 | "LD_LIBRARY_PATH"
+                | "PATH"
         )
+        || (cfg!(windows)
+            && (key.eq_ignore_ascii_case("PATH")
+                || key.eq_ignore_ascii_case("SystemRoot")))
 }
 
 pub(crate) fn record_unit(job: &UnitJob<'_>, flags: &[String], meta: &Path) {
@@ -239,8 +245,8 @@ impl Analysis {
         for file in [
             plan.rustc.clone(),
             plan.cargo.clone(),
-            plan.rustc.with_file_name("clippy-driver"),
-            plan.rustc.with_file_name("cargo-clippy"),
+            plan.rustc.with_file_name(tool_bin_name("clippy-driver")),
+            plan.rustc.with_file_name(tool_bin_name("cargo-clippy")),
         ] {
             files.insert(file.clone(), inode_stamp(&file));
         }
@@ -418,7 +424,7 @@ impl Analysis {
             return None;
         }
         let tools: Vec<PathBuf> = serde_json::from_value(job["tools"].clone()).ok()?;
-        let clippy = plan.rustc.with_file_name("clippy-driver");
+        let clippy = plan.rustc.with_file_name(tool_bin_name("clippy-driver"));
         match tools.as_slice() {
             [r] if r == &plan.rustc && plan.subcommand == "check" => {}
             [c, r] if r == &plan.rustc && c == &clippy && plan.subcommand == "clippy" => {}
@@ -470,7 +476,6 @@ impl Analysis {
         };
         // Reuse queries only as a compiler input. All checks below still
         // run, including the byte comparison against the Cargo baseline.
-        #[cfg(unix)]
         if control.is_none()
             && !inc.exists()
             && let (Some(root), Some(name)) = (line.knob("incremental"), line.crate_name.as_deref())
@@ -489,22 +494,27 @@ impl Analysis {
                 let root = plan.rustc.parent()?.parent()?;
                 let mut scope = std::process::Command::new(bin);
                 env.apply(&mut scope);
-                let lib = if cfg!(target_os = "macos") {
-                    "DYLD_LIBRARY_PATH"
+                let (lib, lib_dirs): (&str, Vec<PathBuf>) = if cfg!(target_os = "macos") {
+                    ("DYLD_LIBRARY_PATH", vec![root.join("lib")])
+                } else if cfg!(windows) {
+                    ("PATH", vec![root.join("bin"), root.join("lib")])
                 } else {
-                    "LD_LIBRARY_PATH"
+                    ("LD_LIBRARY_PATH", vec![root.join("lib")])
                 };
-                let paths = std::iter::once(root.join("lib"))
+                let paths = lib_dirs
+                    .into_iter()
                     .chain(env.get(lib).into_iter().flat_map(std::env::split_paths));
                 // The reference compiler must never write into the trial,
                 // even when the two are running concurrently.
                 let dir = temp.join("scope");
                 fs::create_dir_all(&dir).ok()?;
+                let scope_inc = dir.join("inc");
+                let scope_inc = scope_inc.to_str()?;
                 let mut private = args.clone();
                 private[pos + 1] = dir.to_str()?.to_owned();
                 for word in &mut private {
                     if word.starts_with("incremental=") {
-                        *word = format!("incremental={}/inc", dir.to_str()?);
+                        *word = format!("incremental={scope_inc}");
                     }
                 }
                 scope
@@ -626,7 +636,7 @@ impl Analysis {
 }
 
 fn silent(stderr: &[u8]) -> Option<()> {
-    for message in stderr.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+    for message in stderr.split(|b| *b == b'\n').filter(|s| !s.trim_ascii().is_empty()) {
         let msg: Value = serde_json::from_slice(message).ok()?;
         if msg["$message_type"] != "artifact"
             && !msg["unused_extern_names"]
@@ -667,14 +677,20 @@ impl Drop for Scratch {
 
 #[cfg(test)]
 mod tests {
-    use super::simple_command;
+    use super::{eligible, recipe_env, simple_command, tool_bin_name};
+    use crate::envplan::child::ConductorEnv;
+    use crate::envplan::knobs::Knobs;
+    use crate::seams::{BuildPlan, Ctx};
+    use crate::voice::Voice;
+    use std::path::PathBuf;
+
     #[test]
     fn only_plain_library_analysis_has_replayable_output() {
-        let eligible =
+        let eligible_cmd =
             |v: &str| simple_command(&v.split_whitespace().map(Into::into).collect::<Vec<_>>());
         let base = "clippy --config build.build-dir=private --locked -p package --lib";
-        assert!(eligible(base));
-        assert!(eligible(&format!("{base} -j 10 -- --cap-lints=warn")));
+        assert!(eligible_cmd(base));
+        assert!(eligible_cmd(&format!("{base} -j 10 -- --cap-lints=warn")));
         for arg in [
             "-v",
             "--fix",
@@ -687,10 +703,73 @@ mod tests {
             "-j 0",
             "-- -Dwarnings",
         ] {
-            assert!(!eligible(&format!("{base} {arg}")), "{arg}");
+            assert!(!eligible_cmd(&format!("{base} {arg}")), "{arg}");
         }
-        assert!(!eligible(
+        assert!(!eligible_cmd(
             "check --config build.build-dir=private --workspace"
         ));
+    }
+
+    #[test]
+    fn analysis_is_eligible_cross_platform_and_preserves_loader_env() {
+        let make_ctx = |knobs: Knobs| Ctx {
+            voice: Voice::for_stderr(),
+            knobs,
+            home: PathBuf::from("/home"),
+            cwd: PathBuf::from("/ws"),
+            self_exe: PathBuf::from("/bin/whizzler"),
+            toolchain_arg: None,
+        };
+        let make_plan = || BuildPlan {
+            ctx_cwd: PathBuf::from("/ws"),
+            cargo: PathBuf::from("cargo"),
+            rustc: PathBuf::from("rustc"),
+            toolchain: "nightly".into(),
+            compiler_banner: String::new(),
+            host: "x86_64-pc-windows-msvc".into(),
+            targets: vec![],
+            profile: "dev".into(),
+            yard: PathBuf::from("/ws/target"),
+            shelf: PathBuf::from("/ws/target/.whizzler-check/debug"),
+            yard_is_scratch: false,
+            setup_print: "cfg".into(),
+            engine_id: "whizzler-v2:1".into(),
+            plugin: Some(PathBuf::from("plugin")),
+            nightly_ok: true,
+            cargo_words: vec![
+                "check".into(),
+                "--config".into(),
+                "build.build-dir=\"private\"".into(),
+                "--lib".into(),
+            ],
+            subcommand: "check".into(),
+            env: ConductorEnv::default(),
+            depot: Some(whizzler_depot::Depot::at(PathBuf::from("/depot"))),
+        };
+        let ok_ctx = make_ctx(Knobs::default());
+        let off_ctx = make_ctx(Knobs { hotedit_off: true, ..Knobs::default() });
+        let plan = make_plan();
+        assert!(eligible(&ok_ctx, &plan), "speculative check/clippy must be eligible on Windows and Unix");
+        assert!(!eligible(&off_ctx, &plan));
+
+        let mut no_depot = make_plan();
+        no_depot.depot = None;
+        assert!(!eligible(&ok_ctx, &no_depot));
+
+        let mut custom_flags = make_plan();
+        custom_flags.env.set("RUSTFLAGS", "-Cdebuginfo=0");
+        assert!(!eligible(&ok_ctx, &custom_flags));
+
+        assert!(recipe_env("PATH"));
+        if cfg!(windows) {
+            assert!(recipe_env("Path"));
+            assert!(recipe_env("SystemRoot"));
+            assert!(recipe_env("SYSTEMROOT"));
+            assert_eq!(tool_bin_name("clippy-driver"), "clippy-driver.exe");
+            assert_eq!(tool_bin_name("cargo-clippy"), "cargo-clippy.exe");
+        } else {
+            assert_eq!(tool_bin_name("clippy-driver"), "clippy-driver");
+            assert_eq!(tool_bin_name("cargo-clippy"), "cargo-clippy");
+        }
     }
 }

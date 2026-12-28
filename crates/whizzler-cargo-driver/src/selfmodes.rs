@@ -14,8 +14,9 @@ pub fn run_build_script(args: &[OsString]) -> RunCode {
 
 /// Symlinked build-script shim: reads `(real, root)` from `<argv0>.wz-shim` and forwards `rest`.
 pub fn run_build_script_symlink(argv0: &OsStr, rest: &[OsString]) -> RunCode {
-    let shim = Path::new(argv0);
-    let Some((real, root)) = whizzler_depot::read_build_script_shim(shim) else {
+    let shim = crate::routing::resolve_build_script_shim_path(argv0)
+        .unwrap_or_else(|| Path::new(argv0).to_path_buf());
+    let Some((real, root)) = whizzler_depot::read_build_script_shim(&shim) else {
         return RunCode(2);
     };
     let mut full = Vec::with_capacity(rest.len() + 2);
@@ -23,7 +24,7 @@ pub fn run_build_script_symlink(argv0: &OsStr, rest: &[OsString]) -> RunCode {
     full.push(root.as_os_str().to_os_string());
     full.extend_from_slice(rest);
     let code = whizzler_depot::run_build_script_shim(&full);
-    whizzler_depot::materialize_build_script_shim(shim, &real, &root);
+    whizzler_depot::materialize_build_script_shim(&shim, &real, &root);
     RunCode(code)
 }
 
@@ -83,12 +84,35 @@ fn ready_stage_copy(prev: &Path, prepared: &Path) {
     let _ = wz_patcher::arm64_macho::prepare_patchable_base(prev, prepared);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn ready_stage_copy(prev: &Path, prepared: &Path) {
     let mut map = prev.as_os_str().to_owned();
     map.push(".map");
     let _ = wz_patcher::x86_64_pe::prepare_patchable_pe_base(prev, Path::new(&map), prepared);
 }
 
-#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), windows)))]
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn ready_stage_copy(prev: &Path, prepared: &Path) {
+    let mut map = prev.as_os_str().to_owned();
+    map.push(".map");
+    let _ = wz_patcher::aarch64_pe::prepare_patchable_pe_arm64_base(prev, Path::new(&map), prepared);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn ready_stage_copy(prev: &Path, prepared: &Path) {
+    let _ = wz_patcher::x86_64_elf::prepare_patchable_elf_base(prev, prepared);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn ready_stage_copy(prev: &Path, prepared: &Path) {
+    let _ = wz_patcher::aarch64_elf::prepare_patchable_elf_aarch64_base(prev, prepared);
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64"),
+    all(windows, target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+)))]
 fn ready_stage_copy(_prev: &Path, _prepared: &Path) {}

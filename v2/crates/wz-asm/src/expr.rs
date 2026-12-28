@@ -64,6 +64,7 @@ impl RelocModifier {
 
     pub fn from_colon_prefix(raw: &str) -> Option<Self> {
         match raw.to_ascii_lowercase().as_str() {
+            "imgrel" => Some(Self::ImgRel),
             "lo12" => Some(Self::Lo12),
             "got_lo12" => Some(Self::GotLo12),
             "tprel_lo12" => Some(Self::TprelLo12),

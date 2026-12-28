@@ -26,7 +26,16 @@ pub const PATCH_OBJECT_LIMIT_COUNT: usize = 32;
 
 /// Hosts (= targets) where the patch-linker runs.
 pub fn splices_on(host: &str) -> bool {
-    matches!(host, "aarch64-apple-darwin" | "x86_64-pc-windows-msvc")
+    matches!(
+        host,
+        "aarch64-apple-darwin"
+            | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
+            | "x86_64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
+            | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl"
+    )
 }
 
 /// The redirect for a dev executable unit; `None` means "link normally".
@@ -94,7 +103,7 @@ pub(crate) fn redirect_for_with_ld64(
     let mut rustc_args = vec![format!("-Clinker={}", self_exe.to_str()?)];
     if shape.host.contains("-apple-") {
         rustc_args.push("-Clink-arg=-Wl,-headerpad,0x200".to_string());
-    } else {
+    } else if shape.host.contains("-windows-") {
         rustc_args.push("-Clinker-flavor=msvc".to_string());
     }
     Some(LinkerRedirect {
@@ -103,26 +112,55 @@ pub(crate) fn redirect_for_with_ld64(
     })
 }
 
-/// The linker rustc would have run: `cc` on Apple (whizzler's aliases skipped),
+/// The linker rustc would have run: `cc` on Apple and Linux (whizzler's aliases skipped),
 /// MSVC `link.exe` on Windows (never GNU/MSYS coreutils `/usr/bin/link.exe`).
 fn locate_real_linker(host: &str, env: &crate::envplan::child::ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
-    if host.contains("-apple-") {
+    if host.contains("-apple-") || host.contains("-linux-") {
         return crate::nativecc::alias::seek_real_tool("cc", env, self_exe);
     }
-    locate_windows_msvc_linker(env, self_exe)
+    locate_windows_msvc_linker_for(env, self_exe, host.starts_with("aarch64-"))
 }
 
-/// Discovers MSVC `link.exe` on Windows in priority order:
-/// 1. `VCToolsInstallDir` (`bin/Hostx64/x64/link.exe`),
-/// 2. `PATH` entry sitting beside MSVC tools (`lib.exe`, `cl.exe`, or `mspdbcore.dll`),
-/// 3. Visual Studio installation (`vswhere.exe`, then `Program Files*/Microsoft Visual Studio`),
-/// 4. non-POSIX `link.exe` on `PATH` (skipping Git/MSYS/Cygwin `usr/bin/link.exe`).
-fn locate_windows_msvc_linker(env: &crate::envplan::child::ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
-    if let Some(tools) = env.present_value("VCToolsInstallDir") {
-        let candidate = Path::new(tools).join("bin").join("Hostx64").join("x64").join("link.exe");
+/// Preferred `(host_dir, target_dir)` subdirectories under `<VCTools>/bin` for MSVC `link.exe`.
+/// On Windows ARM64, check native `Hostarm64\arm64` first and fall back to `Hostx64\x64`.
+fn msvc_bin_subdirs(arm64_host: bool) -> &'static [(&'static str, &'static str)] {
+    if arm64_host {
+        &[("Hostarm64", "arm64"), ("Hostx64", "x64")]
+    } else {
+        &[("Hostx64", "x64")]
+    }
+}
+
+fn find_msvc_link_in_tools_dir(tools_dir: &Path, arm64_host: bool) -> Option<PathBuf> {
+    let bin = tools_dir.join("bin");
+    for &(host_dir, target_dir) in msvc_bin_subdirs(arm64_host) {
+        let candidate = bin.join(host_dir).join(target_dir).join("link.exe");
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    None
+}
+
+/// Discovers MSVC `link.exe` on Windows in priority order:
+/// 1. `VCToolsInstallDir` (`bin/Hostarm64/arm64/link.exe` on ARM64, else `bin/Hostx64/x64/link.exe`),
+/// 2. `PATH` entry sitting beside MSVC tools (`lib.exe`, `cl.exe`, or `mspdbcore.dll`),
+/// 3. Visual Studio installation (`vswhere.exe`, then `Program Files*/Microsoft Visual Studio`),
+/// 4. non-POSIX `link.exe` on `PATH` (skipping Git/MSYS/Cygwin `usr/bin/link.exe`).
+#[cfg(test)]
+fn locate_windows_msvc_linker(env: &crate::envplan::child::ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
+    locate_windows_msvc_linker_for(env, self_exe, cfg!(target_arch = "aarch64"))
+}
+
+fn locate_windows_msvc_linker_for(
+    env: &crate::envplan::child::ConductorEnv,
+    self_exe: &Path,
+    arm64_host: bool,
+) -> Option<PathBuf> {
+    if let Some(tools) = env.present_value("VCToolsInstallDir")
+        && let Some(candidate) = find_msvc_link_in_tools_dir(Path::new(tools), arm64_host)
+    {
+        return Some(candidate);
     }
 
     let mut fallback_on_path: Option<PathBuf> = None;
@@ -148,7 +186,7 @@ fn locate_windows_msvc_linker(env: &crate::envplan::child::ConductorEnv, self_ex
         }
     }
 
-    if let Some(vs_link) = find_msvc_link_via_visual_studio(env) {
+    if let Some(vs_link) = find_msvc_link_via_visual_studio(env, arm64_host) {
         return Some(vs_link);
     }
 
@@ -175,30 +213,40 @@ fn looks_like_posix_coreutils_link(path: &Path) -> bool {
     has_usr_bin || has_posix_root
 }
 
-fn find_msvc_link_via_visual_studio(env: &crate::envplan::child::ConductorEnv) -> Option<PathBuf> {
+fn find_msvc_link_via_visual_studio(env: &crate::envplan::child::ConductorEnv, arm64_host: bool) -> Option<PathBuf> {
     let pf_x86 = env.present_value("ProgramFiles(x86)").map(PathBuf::from);
     let pf_64 = env.present_value("ProgramFiles").map(PathBuf::from);
 
     if let Some(root) = &pf_x86 {
         let vswhere = root.join("Microsoft Visual Studio").join("Installer").join("vswhere.exe");
         if vswhere.is_file() {
-            let mut cmd = Command::new(&vswhere);
-            cmd.args([
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
-            ]);
-            if let Ok(out) = crate::toolfacts::run::run_bounded(&mut cmd, std::time::Duration::from_secs(5))
-                && out.status.success()
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    if let Some(found) = find_msvc_link_in_vs_install(Path::new(line)) {
-                        return Some(found);
+            let components: &[&str] = if arm64_host {
+                &[
+                    "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                ]
+            } else {
+                &["Microsoft.VisualStudio.Component.VC.Tools.x86.x64"]
+            };
+            for &component in components {
+                let mut cmd = Command::new(&vswhere);
+                cmd.args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    component,
+                    "-property",
+                    "installationPath",
+                ]);
+                if let Ok(out) = crate::toolfacts::run::run_bounded(&mut cmd, std::time::Duration::from_secs(5))
+                    && out.status.success()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        if let Some(found) = find_msvc_link_in_vs_install(Path::new(line), arm64_host) {
+                            return Some(found);
+                        }
                     }
                 }
             }
@@ -215,7 +263,7 @@ fn find_msvc_link_via_visual_studio(env: &crate::envplan::child::ConductorEnv) -
             let mut ed_dirs: Vec<PathBuf> = editions.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             ed_dirs.sort();
             for ed in ed_dirs {
-                if let Some(found) = find_msvc_link_in_vs_install(&ed) {
+                if let Some(found) = find_msvc_link_in_vs_install(&ed, arm64_host) {
                     return Some(found);
                 }
             }
@@ -224,7 +272,7 @@ fn find_msvc_link_via_visual_studio(env: &crate::envplan::child::ConductorEnv) -
     None
 }
 
-fn find_msvc_link_in_vs_install(install_root: &Path) -> Option<PathBuf> {
+fn find_msvc_link_in_vs_install(install_root: &Path, arm64_host: bool) -> Option<PathBuf> {
     let default_ver = install_root
         .join("VC")
         .join("Auxiliary")
@@ -233,16 +281,8 @@ fn find_msvc_link_in_vs_install(install_root: &Path) -> Option<PathBuf> {
     if let Ok(ver) = std::fs::read_to_string(&default_ver) {
         let ver = ver.trim();
         if !ver.is_empty() {
-            let candidate = install_root
-                .join("VC")
-                .join("Tools")
-                .join("MSVC")
-                .join(ver)
-                .join("bin")
-                .join("Hostx64")
-                .join("x64")
-                .join("link.exe");
-            if candidate.is_file() {
+            let ver_dir = install_root.join("VC").join("Tools").join("MSVC").join(ver);
+            if let Some(candidate) = find_msvc_link_in_tools_dir(&ver_dir, arm64_host) {
                 return Some(candidate);
             }
         }
@@ -264,8 +304,7 @@ fn find_msvc_link_in_vs_install(install_root: &Path) -> Option<PathBuf> {
         .collect();
     versions.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, ver_dir) in versions {
-        let candidate = ver_dir.join("bin").join("Hostx64").join("x64").join("link.exe");
-        if candidate.is_file() {
+        if let Some(candidate) = find_msvc_link_in_tools_dir(&ver_dir, arm64_host) {
             return Some(candidate);
         }
     }

@@ -47,9 +47,7 @@ impl Lower<'_> {
             .aux_calls
             .get(inst.aux as usize)
             .ok_or_else(|| CodegenError::new("wz-arm64: call without call data".into()))?;
-        if cd.funclet.is_some() {
-            return Err(CodegenError::unsupported("funclet call (Windows SEH)"));
-        }
+        self.check_seh_funclet_token(cd.funclet)?;
         let (tgt, sig, arg_words): (CallTarget, &Signature, &[u32]) = match &cd.target {
             CallTarget::Direct(fid) => {
                 let sig = self
@@ -85,6 +83,7 @@ impl Lower<'_> {
             && (sig.returns.is_empty() || sig.returns.as_slice() == [TypeId::PTR])
             && (0..3).all(|i| matches!(sig.param_attr(i).kind, ParamKind::Plain))
             && let CallTarget::Direct(fid) = &tgt
+            && self.mi.dllimport_func_sym(*fid).is_none()
             && let Some(wz_ir::FuncEntry::Extern(ei)) = self.mi.m.func_index.get(fid.index())
             && let Some(ext) = self.mi.m.extern_funcs.get(*ei as usize)
             && !matches!(
@@ -144,58 +143,69 @@ impl Lower<'_> {
 
         // Stack arguments.
         self.out_args = self.out_args.max(plan.stack_size);
-        let win_varargs = self.mi.m.target.os == wz_target::Os::Windows
-            && sig.variadic
-            && sig.calling_conv != wz_target::CallingConv::EfiApi;
         let mut reg_uses: Vec<(VReg, PReg)> = Vec::new();
+        let is_win_va = self.mi.m.target.os == wz_target::Os::Windows
+            && sig.calling_conv != wz_target::CallingConv::EfiApi;
         for (i, locs) in plan.args.iter().enumerate() {
             let parts = type_parts(arg_tys[i])?;
-            let (parts, marshalled): (Vec<Part>, Vec<VReg>) =
-                if win_varargs && matches!(parts.as_slice(), [Part::Fp(_)]) {
-                    let g = self.new_g();
-                    let v = arg_regs[i][0];
-                    let (fp_sz, int_sz) = match parts[0] {
-                        Part::Fp(FpSize::H | FpSize::S) => (FpSize::S, crate::enc::Size::W),
-                        _ => (FpSize::D, crate::enc::Size::X),
-                    };
-                    self.real(|o| crate::enc::A64Inst::FmovToGpr {
-                        size: fp_sz,
-                        int_size: int_sz,
-                        rd: o.dg(g),
-                        rn: o.uv(v),
-                    });
-                    (vec![Part::Gpr], vec![g])
-                } else if win_varargs && !parts.is_empty() && parts.iter().all(|p| *p == Part::Vec)
-                {
-                    let mut gprs = Vec::with_capacity(parts.len() * 2);
-                    for &v in &arg_regs[i] {
-                        let lo = self.new_g();
-                        let hi = self.new_g();
-                        self.real(|o| crate::enc::A64Inst::FmovToGpr {
-                            size: FpSize::D,
-                            int_size: crate::enc::Size::X,
-                            rd: o.dg(lo),
-                            rn: o.uv(v),
-                        });
-                        self.real(|o| crate::enc::A64Inst::FmovToGprHigh {
-                            rd: o.dg(hi),
-                            rn: o.uv(v),
-                        });
-                        gprs.push(lo);
-                        gprs.push(hi);
+            let parts = if matches!(locs.as_slice(), [ArgLoc::Reg(_)]) && parts.len() != 1 {
+                vec![Part::Gpr]
+            } else {
+                parts
+            };
+            // Windows ARM64 variadic SIMD vectors (`v128`/`v256`/`v512`) split each 128-bit
+            // chunk into two 8-byte GPR / stack slots.
+            if !parts.is_empty()
+                && parts.iter().all(|p| *p == Part::Vec)
+                && locs.len() == parts.len() * 2
+            {
+                for (chunk, &v) in arg_regs[i].iter().enumerate() {
+                    let (lo, hi) = self.vec128_to_gpr_pair(v);
+                    for (half_reg, loc) in [(lo, locs[chunk * 2]), (hi, locs[chunk * 2 + 1])] {
+                        match loc {
+                            ArgLoc::Reg(p) => reg_uses.push((half_reg, p)),
+                            ArgLoc::Stack { off, .. } => {
+                                let addr = Addr {
+                                    base: MBase::OutArg,
+                                    reg: None,
+                                    off: i64::from(off),
+                                };
+                                self.mem(false, MemOp::Int(LdStOp::StrX), half_reg, &addr, 0);
+                            }
+                        }
                     }
-                    (vec![Part::Gpr; gprs.len()], gprs)
-                } else if matches!(locs.as_slice(), [ArgLoc::Reg(_)]) && parts.len() != 1 {
-                    (vec![Part::Gpr], arg_regs[i].clone())
-                } else {
-                    (parts, arg_regs[i].clone())
-                };
+                }
+                continue;
+            }
             for (k, loc) in locs.iter().enumerate() {
-                let r = marshalled[k];
+                let r = arg_regs[i][k];
+                let part = parts.get(k).copied().unwrap_or(Part::Gpr);
                 match *loc {
-                    ArgLoc::Reg(p) => reg_uses.push((r, p)),
+                    ArgLoc::Reg(p) => {
+                        if let Part::Fp(sz) = part
+                            && !crate::regs::is_vec(p)
+                        {
+                            let g = self.fp_to_gpr_bits(sz, r);
+                            reg_uses.push((g, p));
+                        } else {
+                            reg_uses.push((r, p));
+                        }
+                    }
                     ArgLoc::Stack { off, size } => {
-                        let op = match (parts.get(k).copied().unwrap_or(Part::Gpr), size) {
+                        if let Part::Fp(sz) = part
+                            && is_win_va
+                            && (sig.variadic || i >= fixed)
+                        {
+                            let g = self.fp_to_gpr_bits(sz, r);
+                            let addr = Addr {
+                                base: MBase::OutArg,
+                                reg: None,
+                                off: i64::from(off),
+                            };
+                            self.mem(false, MemOp::Int(LdStOp::StrX), g, &addr, 0);
+                            continue;
+                        }
+                        let op = match (part, size) {
                             (Part::Fp(FpSize::S), 4) => MemOp::Fp(FpMemSize::S),
                             (Part::Fp(FpSize::S), _) => {
                                 return Err(CodegenError::unsupported("variadic f32 argument (promote to f64)"));
@@ -236,6 +246,7 @@ impl Lower<'_> {
         let indirect_ok = matches!(tgt, CallTarget::Direct(_))
             || !crate::regs::callee_saved_gprs_for_cc(caller_cc).contains(&9);
         let can_sibling_tail_call = inst.op == Opcode::TailCall
+            && self.seh.is_none()
             && plan.stack_size == 0
             && !has_byval
             && !matches!(self.f.meta.calling_conv, wz_target::CallingConv::Naked)
@@ -243,12 +254,17 @@ impl Lower<'_> {
             && indirect_ok
             && self.f.sig.returns == sig.returns
             && (0..sig.returns.len()).all(|k| self.f.sig.ret_attr(k).ext == sig.ret_attr(k).ext);
+        let direct_call_tgt = |fid: wz_ir::FuncId| {
+            if let Some(imp) = self.mi.dllimport_func_sym(fid) {
+                CallTgt::CoffIat(imp)
+            } else {
+                CallTgt::Sym(self.mi.func_syms[fid.index()])
+            }
+        };
         if can_sibling_tail_call {
             let mut o = OpList::default();
             let (call_tgt, all_uses) = match tgt {
-                CallTarget::Direct(fid) => {
-                    (CallTgt::Sym(self.mi.func_syms[fid.index()]), self.dedup_fixed(reg_uses))
-                }
+                CallTarget::Direct(fid) => (direct_call_tgt(fid), self.dedup_fixed(reg_uses)),
                 CallTarget::Indirect(_) => {
                     let callee = self.reg(ValueId::new(ops[0]))?;
                     // Pin indirect callee to caller-saved `x9` (not an arg reg `x0..x8`
@@ -268,18 +284,10 @@ impl Lower<'_> {
 
         // The call itself.
         let reg_uses = self.dedup_fixed(reg_uses);
-        let mut o = OpList::default();
-        let call_tgt = match tgt {
-            CallTarget::Direct(fid) => CallTgt::Sym(self.mi.func_syms[fid.index()]),
-            CallTarget::Indirect(_) => {
-                let callee = self.reg(ValueId::new(ops[0]))?;
-                o.raw(Operand::Use(callee, Constraint::AnyReg));
-                CallTgt::Reg
-            }
+        let (call_tgt, callee_vreg) = match tgt {
+            CallTarget::Direct(fid) => (direct_call_tgt(fid), None),
+            CallTarget::Indirect(_) => (CallTgt::Reg, Some(self.reg(ValueId::new(ops[0]))?)),
         };
-        for (v, p) in reg_uses {
-            o.raw(use_fixed(v, p));
-        }
         let mut clobbers = self.call_clobber_set_for_sig(sig);
         for regs in &rets {
             for &p in regs {
@@ -288,8 +296,18 @@ impl Lower<'_> {
         }
 
         if is_invoke {
-            if self.mi.m.target.object_format() == wz_target::ObjectFormat::Coff {
-                return Err(CodegenError::unsupported("Itanium invoke on Windows COFF"));
+            if self.seh.is_some() {
+                return self.lower_seh_invoke(inst, call_tgt, callee_vreg, reg_uses, clobbers, sig, rets);
+            }
+            if self.mi.m.target.uses_msvc_seh() {
+                return Err(CodegenError::unsupported("Itanium invoke on Windows MSVC COFF"));
+            }
+            let mut o = OpList::default();
+            if let Some(callee) = callee_vreg {
+                o.raw(Operand::Use(callee, Constraint::AnyReg));
+            }
+            for (v, p) in reg_uses {
+                o.raw(use_fixed(v, p));
             }
             // The call terminates the block; results are defined at the head of the
             // normal-edge block, the exception at the head of the unwind-edge block.
@@ -318,6 +336,14 @@ impl Lower<'_> {
             );
             self.add_entry_action(unwind, super::EntryAction::LandingPad { pad: unwind_ir });
             return Ok(());
+        }
+
+        let mut o = OpList::default();
+        if let Some(callee) = callee_vreg {
+            o.raw(Operand::Use(callee, Constraint::AnyReg));
+        }
+        for (v, p) in reg_uses {
+            o.raw(use_fixed(v, p));
         }
 
         let mut results: Vec<VReg> = Vec::new();

@@ -8,9 +8,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wz_target::{ObjectFormat, TargetSpec};
 
 use crate::model::{
-    CfiOp, DataObject, DebugInfo, DefinedFunction, ItaniumLsda, Linkage, MsvcSehFuncInfo,
-    ObjSymbolId, ObjectModule, ObjectOptions, SectionKind, SymbolAlias, SymbolDecl, UnwindRecord,
-    Win64UnwindCode, WinArm64UnwindData,
+    CfiOp, CoffGccUnwindBase, DataObject, DebugInfo, DefinedFunction, ItaniumLsda, Linkage,
+    MsvcSehFuncInfo, ObjSymbolId, ObjectModule, ObjectOptions, SectionKind, SymbolAlias,
+    SymbolDecl, UnwindRecord, Win64UnwindCode, WinArm64UnwindData,
 };
 
 /// Canonically ordered, post-folding module ready for format-specific emission.
@@ -747,6 +747,11 @@ fn func_uses_any_remap(
         })
         | Some(UnwindRecord::MachoCompact {
             lsda, personality, ..
+        })
+        | Some(UnwindRecord::CoffGccSeh {
+            lsda,
+            handler: personality,
+            ..
         }) => {
             personality.is_some_and(|p| remap.contains_key(&p))
                 || lsda.as_ref().is_some_and(|l| {
@@ -837,6 +842,11 @@ fn remap_unwind(remap: &FxHashMap<ObjSymbolId, ObjSymbolId>, unwind: &mut Unwind
         }
         | UnwindRecord::MachoCompact {
             lsda, personality, ..
+        }
+        | UnwindRecord::CoffGccSeh {
+            lsda,
+            handler: personality,
+            ..
         } => {
             if let Some(p) = personality {
                 *p = resolve_remap(remap, *p);
@@ -1032,11 +1042,67 @@ fn hash_msvc_seh(h: &mut blake3::Hasher, seh: Option<&MsvcSehFuncInfo>, self_id:
     }
 }
 
-pub(crate) fn hash_opt_unwind(
-    h: &mut blake3::Hasher,
-    unwind: Option<&UnwindRecord>,
-    self_id: ObjSymbolId,
-) {
+fn hash_win64_codes(h: &mut blake3::Hasher, codes: &[Win64UnwindCode]) {
+    h.update(&(codes.len() as u64).to_le_bytes());
+    for code in codes {
+        match *code {
+            Win64UnwindCode::PushNonVol { prolog_offset, reg } => h.update(&[1, prolog_offset, reg]),
+            Win64UnwindCode::AllocLarge { prolog_offset, size } => {
+                h.update(&[2, prolog_offset]);
+                h.update(&size.to_le_bytes())
+            }
+            Win64UnwindCode::AllocSmall { prolog_offset, size } => {
+                h.update(&[3, prolog_offset]);
+                h.update(&size.to_le_bytes())
+            }
+            Win64UnwindCode::SetFpReg { prolog_offset } => h.update(&[4, prolog_offset]),
+            Win64UnwindCode::SaveNonVol { prolog_offset, reg, stack_offset } => {
+                h.update(&[5, prolog_offset, reg]);
+                h.update(&stack_offset.to_le_bytes())
+            }
+            Win64UnwindCode::SaveNonVolFar { prolog_offset, reg, stack_offset } => {
+                h.update(&[6, prolog_offset, reg]);
+                h.update(&stack_offset.to_le_bytes())
+            }
+            Win64UnwindCode::SaveXmm128 { prolog_offset, reg, stack_offset } => {
+                h.update(&[7, prolog_offset, reg]);
+                h.update(&stack_offset.to_le_bytes())
+            }
+            Win64UnwindCode::SaveXmm128Far { prolog_offset, reg, stack_offset } => {
+                h.update(&[8, prolog_offset, reg]);
+                h.update(&stack_offset.to_le_bytes())
+            }
+            Win64UnwindCode::PushMachFrame { prolog_offset, error_code } => {
+                h.update(&[9, prolog_offset, u8::from(error_code)])
+            }
+        };
+    }
+}
+
+fn hash_win_arm64_data(h: &mut blake3::Hasher, packed_or_xdata: &WinArm64UnwindData) {
+    match packed_or_xdata {
+        WinArm64UnwindData::Packed(w) => {
+            h.update(&[0]);
+            h.update(&w.to_le_bytes());
+        }
+        WinArm64UnwindData::Extended {
+            epilog_in_header,
+            epilog_scopes,
+            unwind_codes,
+        } => {
+            h.update(&[1, u8::from(*epilog_in_header)]);
+            h.update(&(epilog_scopes.len() as u64).to_le_bytes());
+            for s in epilog_scopes {
+                h.update(&s.start_offset.to_le_bytes());
+                h.update(&s.start_index.to_le_bytes());
+            }
+            h.update(&(unwind_codes.len() as u64).to_le_bytes());
+            h.update(unwind_codes);
+        }
+    }
+}
+
+pub(crate) fn hash_opt_unwind(h: &mut blake3::Hasher, unwind: Option<&UnwindRecord>, self_id: ObjSymbolId) {
     match unwind {
         None => {
             h.update(&[0]);
@@ -1090,69 +1156,7 @@ pub(crate) fn hash_opt_unwind(
                 u8::from(*eh_handler),
                 u8::from(*unwind_handler),
             ]);
-            h.update(&(codes.len() as u64).to_le_bytes());
-            for code in codes {
-                match *code {
-                    Win64UnwindCode::PushNonVol { prolog_offset, reg } => {
-                        h.update(&[1, prolog_offset, reg]);
-                    }
-                    Win64UnwindCode::AllocLarge {
-                        prolog_offset,
-                        size,
-                    } => {
-                        h.update(&[2, prolog_offset]);
-                        h.update(&size.to_le_bytes());
-                    }
-                    Win64UnwindCode::AllocSmall {
-                        prolog_offset,
-                        size,
-                    } => {
-                        h.update(&[3, prolog_offset]);
-                        h.update(&size.to_le_bytes());
-                    }
-                    Win64UnwindCode::SetFpReg { prolog_offset } => {
-                        h.update(&[4, prolog_offset]);
-                    }
-                    Win64UnwindCode::SaveNonVol {
-                        prolog_offset,
-                        reg,
-                        stack_offset,
-                    } => {
-                        h.update(&[5, prolog_offset, reg]);
-                        h.update(&stack_offset.to_le_bytes());
-                    }
-                    Win64UnwindCode::SaveNonVolFar {
-                        prolog_offset,
-                        reg,
-                        stack_offset,
-                    } => {
-                        h.update(&[6, prolog_offset, reg]);
-                        h.update(&stack_offset.to_le_bytes());
-                    }
-                    Win64UnwindCode::SaveXmm128 {
-                        prolog_offset,
-                        reg,
-                        stack_offset,
-                    } => {
-                        h.update(&[7, prolog_offset, reg]);
-                        h.update(&stack_offset.to_le_bytes());
-                    }
-                    Win64UnwindCode::SaveXmm128Far {
-                        prolog_offset,
-                        reg,
-                        stack_offset,
-                    } => {
-                        h.update(&[8, prolog_offset, reg]);
-                        h.update(&stack_offset.to_le_bytes());
-                    }
-                    Win64UnwindCode::PushMachFrame {
-                        prolog_offset,
-                        error_code,
-                    } => {
-                        h.update(&[9, prolog_offset, u8::from(error_code)]);
-                    }
-                }
-            }
+            hash_win64_codes(h, codes);
             hash_opt_sym(h, *handler, self_id);
             hash_msvc_seh(h, seh_func_info.as_ref(), self_id);
             hash_opt_sym(h, *chained_parent, self_id);
@@ -1163,28 +1167,24 @@ pub(crate) fn hash_opt_unwind(
             seh_func_info,
         }) => {
             h.update(&[4]);
-            match packed_or_xdata {
-                WinArm64UnwindData::Packed(w) => {
-                    h.update(&[0]);
-                    h.update(&w.to_le_bytes());
+            hash_win_arm64_data(h, packed_or_xdata);
+            hash_opt_sym(h, *handler, self_id);
+            hash_msvc_seh(h, seh_func_info.as_ref(), self_id);
+        }
+        Some(UnwindRecord::CoffGccSeh { base, handler, lsda }) => {
+            h.update(&[5]);
+            match base {
+                CoffGccUnwindBase::Win64 { prolog_size, frame_reg, frame_offset, codes } => {
+                    h.update(&[0, *prolog_size, *frame_reg, *frame_offset]);
+                    hash_win64_codes(h, codes);
                 }
-                WinArm64UnwindData::Extended {
-                    epilog_in_header,
-                    epilog_scopes,
-                    unwind_codes,
-                } => {
-                    h.update(&[1, u8::from(*epilog_in_header)]);
-                    h.update(&(epilog_scopes.len() as u64).to_le_bytes());
-                    for s in epilog_scopes {
-                        h.update(&s.start_offset.to_le_bytes());
-                        h.update(&s.start_index.to_le_bytes());
-                    }
-                    h.update(&(unwind_codes.len() as u64).to_le_bytes());
-                    h.update(unwind_codes);
+                CoffGccUnwindBase::WinArm64(data) => {
+                    h.update(&[1]);
+                    hash_win_arm64_data(h, data);
                 }
             }
             hash_opt_sym(h, *handler, self_id);
-            hash_msvc_seh(h, seh_func_info.as_ref(), self_id);
+            hash_itanium_lsda(h, lsda.as_ref(), self_id);
         }
     }
 }

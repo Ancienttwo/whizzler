@@ -345,6 +345,7 @@ impl ByteEncoder {
                 sve2_sm4,
                 sve2_sha3,
                 sve2_bitperm,
+                lse2,
             }) => {
                 self.u8(0);
                 for b in [
@@ -364,6 +365,7 @@ impl ByteEncoder {
                     sve2_sm4,
                     sve2_sha3,
                     sve2_bitperm,
+                    lse2,
                 ] {
                     self.bool(b);
                 }

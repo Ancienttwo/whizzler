@@ -716,6 +716,32 @@ pub fn win_arm64_record(
     prolog_setup_nops: usize,
     epilog_offsets: &[u32],
 ) -> UnwindRecord {
+    win_arm64_record_with_seh(layout, prolog_setup_nops, epilog_offsets, None, None)
+}
+
+/// Builds a Windows ARM64 `.pdata`/`.xdata` (`UnwindRecord::WinArm64Unwind`) descriptor
+/// with optional MSVC SEH exception handler and [`wz_obj::MsvcSehFuncInfo`].
+pub fn win_arm64_record_with_seh(
+    layout: &FrameLayout,
+    prolog_setup_nops: usize,
+    epilog_offsets: &[u32],
+    handler: Option<ObjSymbolId>,
+    seh_func_info: Option<wz_obj::MsvcSehFuncInfo>,
+) -> UnwindRecord {
+    UnwindRecord::WinArm64Unwind {
+        packed_or_xdata: win_arm64_unwind_data(layout, prolog_setup_nops, epilog_offsets),
+        handler,
+        seh_func_info,
+    }
+}
+
+/// Builds the raw [`WinArm64UnwindData`] descriptor matching the exact prologue and
+/// epilogues emitted by `emit` (shared by `WinArm64Unwind` and `CoffGccSeh`).
+pub fn win_arm64_unwind_data(
+    layout: &FrameLayout,
+    prolog_setup_nops: usize,
+    epilog_offsets: &[u32],
+) -> WinArm64UnwindData {
     const END: u8 = 0xE4;
     const NOP: u8 = 0xE3;
     const SET_FP: u8 = 0xE1;
@@ -740,14 +766,10 @@ pub fn win_arm64_record(
                 });
             }
         }
-        return UnwindRecord::WinArm64Unwind {
-            packed_or_xdata: WinArm64UnwindData::Extended {
-                epilog_in_header: false,
-                epilog_scopes,
-                unwind_codes,
-            },
-            handler: None,
-            seh_func_info: None,
+        return WinArm64UnwindData::Extended {
+            epilog_in_header: false,
+            epilog_scopes,
+            unwind_codes,
         };
     }
 
@@ -867,14 +889,10 @@ pub fn win_arm64_record(
         }
     }
 
-    UnwindRecord::WinArm64Unwind {
-        packed_or_xdata: WinArm64UnwindData::Extended {
-            epilog_in_header: false,
-            epilog_scopes,
-            unwind_codes,
-        },
-        handler: None,
-        seh_func_info: None,
+    WinArm64UnwindData::Extended {
+        epilog_in_header: false,
+        epilog_scopes,
+        unwind_codes,
     }
 }
 

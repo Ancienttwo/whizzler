@@ -1,33 +1,46 @@
 //! Native development mode. The driver builds immutable candidates. Only
 //! the cooperating process it launched can publish a generation.
 
+#[cfg(unix)]
 mod bridge;
+#[cfg(unix)]
 mod build;
+mod elf_init;
+#[cfg(unix)]
 mod recipe;
 mod restart;
+#[cfg(unix)]
 mod source;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(unix)]
 mod tree;
 
 use super::{Ctx, Matches, RunCode, watch};
+#[cfg(unix)]
 use crate::toolfacts::cargo_layout::{LAYOUT_PROBE_SPAN, cargo_metadata};
+#[cfg(unix)]
 use build::Build;
+#[cfg(unix)]
 use restart::Restarts;
+#[cfg(unix)]
+use std::{
+    os::unix::{fs::DirBuilderExt, net::UnixListener},
+    path::Path,
+    process::Child,
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
 use std::{
     fs,
     io::{self, Read},
-    os::unix::{
-        fs::DirBuilderExt,
-        net::{UnixListener, UnixStream},
-    },
-    path::{Path, PathBuf},
-    process::Child,
-    sync::atomic::AtomicBool,
-    time::{Duration, Instant},
+    path::PathBuf,
+    time::Duration,
 };
+#[cfg(unix)]
 use tree::{Files, Workspace};
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -35,6 +48,7 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct Options {
     pkg: Option<String>,
@@ -42,6 +56,7 @@ struct Options {
     offline: bool,
     features: Vec<String>,
 }
+#[cfg(unix)]
 fn options(m: &Matches) -> io::Result<Options> {
     let mut opts = Options::default();
     let mut args = m.forwarded.iter().map(|s| s.to_string_lossy());
@@ -82,32 +97,43 @@ pub(super) fn run(ctx: &Ctx, m: &Matches, debounce: Duration) -> RunCode {
     if let Some(ticket) = m.text("--restart") {
         return restart::approve(ctx, ticket);
     }
-    if !cfg!(any(target_os = "linux", target_os = "macos"))
-        || std::env::var_os("CARGO_BUILD_TARGET").is_some()
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        let _ = debounce;
         ctx.voice.error(
-            "native reload requires a local macOS or Linux development build",
-            None,
+            "native reload requires a local macOS or Linux development build (PE dynamic image reload is not yet supported on Windows)",
+            Some("use `whizzler live` for watch/restart or `whizzler live --hot` for in-process reload"),
         );
-        return RunCode::USAGE;
+        RunCode::USAGE
     }
-    let opts = match options(m) {
-        Ok(o) => o,
-        Err(e) => {
-            ctx.voice.error(&e.to_string(), None);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if std::env::var_os("CARGO_BUILD_TARGET").is_some() {
+            ctx.voice.error(
+                "native reload requires a local macOS or Linux development build",
+                None,
+            );
             return RunCode::USAGE;
         }
-    };
-    match launch(ctx, m, opts, debounce) {
-        Ok(code) => code,
-        Err(e) => {
-            ctx.voice
-                .error(&format!("native reload failed ({e})"), None);
-            RunCode::FAILED
+        let opts = match options(m) {
+            Ok(o) => o,
+            Err(e) => {
+                ctx.voice.error(&e.to_string(), None);
+                return RunCode::USAGE;
+            }
+        };
+        match launch(ctx, m, opts, debounce) {
+            Ok(code) => code,
+            Err(e) => {
+                ctx.voice
+                    .error(&format!("native reload failed ({e})"), None);
+                RunCode::FAILED
+            }
         }
     }
 }
 
+#[cfg(unix)]
 fn launch(ctx: &Ctx, m: &Matches, opts: Options, debounce: Duration) -> io::Result<RunCode> {
     let stop = watch::install_interrupt_flag();
     let meta = cargo_metadata(&ctx.cwd, ctx.toolchain_arg.as_deref(), LAYOUT_PROBE_SPAN)
@@ -200,6 +226,7 @@ fn launch(ctx: &Ctx, m: &Matches, opts: Options, debounce: Duration) -> io::Resu
     }
 }
 
+#[cfg(unix)]
 struct Session<'a> {
     ctx: &'a Ctx,
     stop: &'a AtomicBool,
@@ -210,12 +237,13 @@ struct Session<'a> {
     build: Build,
 }
 
-fn read_byte(stream: &mut UnixStream) -> io::Result<u8> {
+fn read_byte(stream: &mut impl Read) -> io::Result<u8> {
     let mut b = [0];
     stream.read_exact(&mut b)?;
     Ok(b[0])
 }
 
+#[cfg(unix)]
 impl Session<'_> {
     fn attached(&self, pid: u32) {
         self.ctx.voice.status(
@@ -416,5 +444,26 @@ impl Session<'_> {
         self.ctx
             .voice
             .warn(&format!("kept the previous version ({why})"), None)
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+mod loader;
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::loader;
+
+    #[test]
+    fn windows_loader_parses_requests_and_formats_dll_filenames() {
+        assert_eq!(
+            loader::request("7 3,1 2 \n", 3),
+            Some((7, vec![vec![3, 1], vec![2]]))
+        );
+        assert_eq!(loader::request("8 \n", 3), Some((8, vec![])));
+        assert!(loader::request("7 1 2,1 \n", 3).is_none());
+        let name = loader::image_filename(r"C:\temp\wz", 4, 2);
+        assert!(name.ends_with("v4_2.dll"), "unexpected DLL image path: {name}");
     }
 }

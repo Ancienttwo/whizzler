@@ -1,4 +1,4 @@
-//! Late ARM64 vectorization of hot memory loops and strict FP recurrences.
+//! Late vectorization of hot memory loops and strict FP recurrences (AArch64 and x86-64).
 //! Run after unrolling and memory promotion have exposed the register updates.
 use crate::analysis::LoopInfo;
 use crate::passes::util::{batch_replace_uses, first_non_phi_inst, for_each_inst_value_use};
@@ -129,6 +129,14 @@ mod windows;
 #[path = "fp_loops/wrapped_rows.rs"]
 mod wrapped_rows;
 
+fn has_hw_fma(target: wz_target::TargetSpec) -> bool {
+    match target.features {
+        wz_target::CpuFeatures::AArch64(_) => true,
+        wz_target::CpuFeatures::X86_64(f) => f.fma && f.supports_avx(),
+        _ => false,
+    }
+}
+
 pub(crate) struct FpLoops;
 impl FunctionPass for FpLoops {
     fn name(&self) -> &'static str {
@@ -143,7 +151,10 @@ impl FunctionPass for FpLoops {
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         if cfg.level != wz_target::OptLevel::Aggressive
-            || cfg.target.target.arch != wz_target::Arch::AArch64
+            || !matches!(
+                cfg.target.target.arch,
+                wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+            )
             || f.meta.cold
             || f.blocks.len() < 3
         {
@@ -152,13 +163,14 @@ impl FunctionPass for FpLoops {
         if !crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(f)) {
             return Ok(PreservedAnalyses::ALL);
         }
+        let hw_fma = has_hw_fma(cfg.target.target);
         // Let the vectorizers see the original induction variables first.
         // Recompute the graph only when a preceding rewrite changed it.
         let mut preserved = Self::run_core(f, module, cfg, analyses)?;
         if scale::remove_unit_scales(f) {
             preserved = PreservedAnalyses::NONE;
         }
-        if fraction::run(f) {
+        if hw_fma && fraction::run(f) {
             preserved = PreservedAnalyses::NONE;
         }
         if preserved != PreservedAnalyses::ALL {
@@ -488,7 +500,7 @@ impl FunctionPass for FpLoops {
                 preserved = PreservedAnalyses::NONE;
             }
         }
-        if f.insts.iter().any(|i| i.op == Opcode::FDiv) {
+        if hw_fma && f.insts.iter().any(|i| i.op == Opcode::FDiv) {
             let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             let mut changed = false;
             for lp in &loops.loops {
@@ -578,7 +590,9 @@ impl FpLoops {
                 .filter(|i| i.op == Opcode::FCmp)
                 .nth(2)
                 .is_some();
-        let copies = cfg.target.target.max_simd_width().bytes() >= 16 && copy::has_candidate(f);
+        let copies = cfg.target.target.arch == wz_target::Arch::AArch64
+            && cfg.target.target.max_simd_width().bytes() >= 16
+            && copy::has_candidate(f);
         let grids = cfg.target.target.max_simd_width().bytes() >= 16
             && f.insts.len() >= 40
             && f.insts.iter().any(|i| i.op == Opcode::LShr)

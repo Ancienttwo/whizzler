@@ -1552,7 +1552,7 @@ fn windows_arm64_realign_with_csr_emits_add_fp_in_xdata_and_valid_coff() {
 }
 
 #[test]
-fn windows_arm64_variadic_fp_and_vec_fail_closed() {
+fn windows_arm64_variadic_fp_and_vec_emit_coff() {
     let target = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
     let cc = target.default_c_call_conv();
 
@@ -1574,7 +1574,8 @@ fn windows_arm64_variadic_fp_and_vec_fail_closed() {
         b.ret(&[r]);
 
         verify_module(&m).expect("IR must verify");
-        let (_, obj_bytes) = compile_and_link_obj(&m, &[], true, false);
+        let (compiled, obj_bytes) = compile_and_link_obj(&m, &[], true, false);
+        assert!(!compiled.functions[0].bytes.is_empty());
         object::File::parse(&*obj_bytes)
             .unwrap_or_else(|e| panic!("valid COFF for Windows variadic {extra_ty}: {e}"));
     }

@@ -58,14 +58,40 @@ pub(super) fn parse_directives(stdout: &str) -> Directives {
     found
 }
 
-/// The two spellings of a directory: as given and canonical, longer first.
-fn spellings(given: &str) -> Vec<String> {
-    let trimmed = if given.len() > 1 { given.trim_end_matches('/') } else { given };
-    let mut forms = vec![trimmed.to_string()];
-    if let Some(canon) = std::fs::canonicalize(trimmed).ok().and_then(|p| p.to_str().map(str::to_string))
-        && canon != trimmed
+fn trim_trailing_sep(given: &str) -> &str {
+    #[cfg(windows)]
     {
-        forms.push(canon);
+        let mut cur = given;
+        while cur.len() > 1 && (cur.ends_with('/') || cur.ends_with('\\')) {
+            let b = cur.as_bytes();
+            if (b.len() == 3 && b[1] == b':') || (b.len() == 7 && cur.starts_with(r"\\?\") && b[5] == b':') {
+                break;
+            }
+            cur = &cur[..cur.len() - 1];
+        }
+        cur
+    }
+    #[cfg(not(windows))]
+    {
+        if given.len() > 1 { given.trim_end_matches('/') } else { given }
+    }
+}
+
+/// The spellings of a directory: as given and canonical (plus non-verbatim on Windows), longer first.
+fn spellings(given: &str) -> Vec<String> {
+    let trimmed = trim_trailing_sep(given);
+    let mut forms = vec![trimmed.to_string()];
+    if let Some(canon) = std::fs::canonicalize(trimmed).ok().and_then(|p| p.to_str().map(str::to_string)) {
+        if !forms.contains(&canon) {
+            forms.push(canon.clone());
+        }
+        #[cfg(windows)]
+        if !canon.starts_with(r"\\?\UNC\")
+            && let Some(plain) = canon.strip_prefix(r"\\?\")
+            && !forms.iter().any(|f| f == plain)
+        {
+            forms.push(plain.to_string());
+        }
     }
     forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
     forms
@@ -88,7 +114,7 @@ fn replace_bytes(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
 
 /// A byte that can continue a path word.
 fn is_path_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/' | b'+' | b'~' | b'@')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/' | b'\\' | b'+' | b'~' | b'@')
 }
 
 /// True when `text` mentions `root` (or a path below it) as a whole path word.
@@ -102,7 +128,7 @@ pub(super) fn mentions_path(text: &str, root: &str) -> bool {
         let after = hay.get(at + needle.len()).copied();
         let after_ok = match after {
             None => true,
-            Some(b'/') => true,
+            Some(b'/') | Some(b'\\') => true,
             Some(byte) => !is_path_byte(byte),
         };
         before_ok && after_ok
@@ -241,7 +267,14 @@ impl Scene {
         self.out_forms
             .iter()
             .flat_map(|out| self.manifest_forms.iter().filter_map(move |m| Path::new(out).strip_prefix(m).ok()))
-            .filter_map(|rel| rel.to_str().map(str::to_string))
+            .filter_map(|rel| {
+                let s = rel.to_str()?;
+                #[cfg(windows)]
+                let s = s.replace('\\', "/");
+                #[cfg(not(windows))]
+                let s = s.to_string();
+                Some(s)
+            })
             .filter(|rel| !rel.is_empty())
             .collect()
     }

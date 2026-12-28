@@ -206,7 +206,8 @@ pub fn plan_args_for_os(
             }
             [Part::Fp(s)] => {
                 if !is_efiapi && os == Os::Windows && (sig.variadic || i >= fixed) {
-                    // Windows ARM64 variadic ABI passes FP values in GPRs `x0..x7` / 8B stack slots.
+                    // Microsoft ARM64 ABI: in variadic calls, all floating-point arguments are
+                    // passed in GPRs `x0..=x7` (or 8-byte stack slots), never `v0..=v7`.
                     if ngrn < 8 {
                         args.push(vec![ArgLoc::Reg(ARG_GPRS[ngrn])]);
                         ngrn += 1;
@@ -239,10 +240,11 @@ pub fn plan_args_for_os(
             }
             ps if !ps.is_empty() && ps.iter().all(|p| *p == Part::Vec) => {
                 if !is_efiapi && os == Os::Windows && (sig.variadic || i >= fixed) {
-                    // Windows ARM64 variadic ABI passes 128-bit vector/f128 args in GPR pairs / 8B stack slots.
-                    let gpr_slots = ps.len() * 2;
-                    let mut locs = Vec::with_capacity(gpr_slots);
-                    for _ in 0..gpr_slots {
+                    // Microsoft ARM64 ABI: variadic 128-bit vector and f128 arguments use
+                    // consecutive 8-byte integer slots (`x0..=x7` and/or 8-byte stack slots).
+                    let slots = ps.len() * 2;
+                    let mut locs = Vec::with_capacity(slots);
+                    for _ in 0..slots {
                         if ngrn < 8 {
                             locs.push(ArgLoc::Reg(ARG_GPRS[ngrn]));
                             ngrn += 1;

@@ -113,7 +113,7 @@ impl FunctionPass for LoopBceVersionPass {
         let mut changed = false;
 
         if cfg.level == OptLevel::Aggressive
-            && cfg.target.target.arch == wz_target::Arch::AArch64
+            && matches!(cfg.target.target.arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
             && cfg.target.target.max_simd_width().bytes() >= 16
             && func.blocks.len() >= 6
             && crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))

@@ -103,6 +103,7 @@ enum FuncStmt {
     },
     Literal(u32, BranchTarget),
     Page(Gpr, String),
+    RelocInst { inst: A64Inst, kind: RelocKind, sym: String },
     Step(AsmStep),
 }
 
@@ -125,6 +126,8 @@ fn parse_branch_target(tok: &str) -> Result<BranchTarget, CodegenError> {
     )))
 }
 
+#[path = "global_asm_coff.rs"]
+mod coff;
 mod instruction;
 use instruction::parse_inst_stmt;
 
@@ -900,6 +903,13 @@ impl ArchAsmEmitter for Arm64AsmEmitter {
                             } else {
                                 a.cbz(size, rt, lbl);
                             }
+                        }
+                        FuncStmt::RelocInst { inst, kind, sym } => {
+                            if local_defs.contains_key(&sym) {
+                                return Err(AsmError::unsupported("expected a relocatable symbol"));
+                            }
+                            let target = SymRef(resolver.resolve(&sym).0);
+                            a.emit_reloc(inst, kind, target, 0);
                         }
                         FuncStmt::Page(rd, name) => {
                             if local_defs.contains_key(&name) {

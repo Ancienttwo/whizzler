@@ -3,7 +3,7 @@
 use super::*;
 use crate::abi::{ArgLoc, plan_call_abi};
 use wz_ir::Signature;
-use wz_target::{ObjectFormat, Os};
+use wz_target::Os;
 
 /// Returns `true` when 128-bit atomics must lower to GCC/LLVM `__atomic_*_16` libcalls
 /// (baseline Linux x86-64 without `+cx16`).
@@ -657,14 +657,12 @@ pub(super) fn lower_trap(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
 }
 
 // ---------------------------------------------------------------------------
-// Itanium EH (`LandingPad` / `Resume`) for SysV64 ELF64 & Intel macOS Mach-O
+// Itanium EH (`LandingPad` / `Resume`) for SysV64 ELF64, Intel macOS Mach-O,
+// and Windows GNU / `gnullvm` GCC SEH (`__gcc_personality_seh0`)
 // ---------------------------------------------------------------------------
 
 pub(super) fn lower_landing_pad(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
-    if !matches!(
-        ctx.mi.module.target.object_format(),
-        ObjectFormat::Elf | ObjectFormat::MachO
-    ) {
+    if !ctx.mi.module.target.uses_eh_frame() && !ctx.mi.module.target.uses_gcc_seh() {
         return Err(CodegenError::unsupported("landingpad"));
     }
     let Some(EhAux::LandingPad {
@@ -741,10 +739,7 @@ pub(super) fn lower_landing_pad(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<()
 }
 
 pub(super) fn lower_resume(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
-    if !matches!(
-        ctx.mi.module.target.object_format(),
-        ObjectFormat::Elf | ObjectFormat::MachO
-    ) {
+    if !ctx.mi.module.target.uses_eh_frame() && !ctx.mi.module.target.uses_gcc_seh() {
         return Err(CodegenError::unsupported("resume"));
     }
     let ops = ctx.func.inst_raw_operands(&inst);

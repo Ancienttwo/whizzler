@@ -150,6 +150,53 @@ impl FrameLayout {
         cc: CallingConv,
         ret_regs: PRegSet,
     ) -> Self {
+        Self::compute_inner(l, alloc, os, opt_level, is_cold, cc, ret_regs, None)
+    }
+
+    /// Computes a Windows ARM64 SEH parent or funclet frame layout: forces `force_used_objs`
+    /// to be allocated even if only accessed by funclets, and caps frame alignment at 16 bytes
+    /// (`realign == 0`) so every frame object has a fixed negative `x29`-relative offset.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_seh(
+        l: &Lowered,
+        alloc: &AllocOutput,
+        os: Os,
+        opt_level: wz_target::OptLevel,
+        is_cold: bool,
+        cc: CallingConv,
+        ret_regs: PRegSet,
+        force_used_objs: &[bool],
+    ) -> Self {
+        Self::compute_inner(
+            l,
+            alloc,
+            os,
+            opt_level,
+            is_cold,
+            cc,
+            ret_regs,
+            Some(force_used_objs),
+        )
+    }
+
+    /// Returns the fixed signed byte offset of frame object `obj` relative to `x29` (FP)
+    /// for a classic framed Windows ARM64 function with `realign == 0`.
+    #[inline]
+    pub fn fp_offset(&self, obj: usize) -> i64 {
+        (self.obj_offsets[obj] as i64) - (self.locals_size as i64) - i64::from(self.csr_size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_inner(
+        l: &Lowered,
+        alloc: &AllocOutput,
+        os: Os,
+        opt_level: wz_target::OptLevel,
+        is_cold: bool,
+        cc: CallingConv,
+        ret_regs: PRegSet,
+        force_used_objs: Option<&[bool]>,
+    ) -> Self {
         if l.is_naked {
             return FrameLayout {
                 os,
@@ -206,7 +253,13 @@ impl FrameLayout {
         } else {
             0
         };
+        if let Some(extra) = force_used_objs {
+            for (dst, &src) in obj_used.iter_mut().zip(extra.iter()) {
+                *dst |= src;
+            }
+        }
 
+        let no_realign = force_used_objs.is_some();
         let mut off = u64::from(l.out_args).next_multiple_of(16);
         let mut max_align = 16u32;
         let mut obj_offsets = vec![0u64; l.frame_objs.len()];
@@ -219,11 +272,12 @@ impl FrameLayout {
             .collect();
         let eff_align = |idx: usize| -> u32 {
             let o = &l.frame_objs[idx];
-            if o.size >= 16 {
+            let a = if o.size >= 16 {
                 o.align.max(16)
             } else {
                 o.align.max(1)
-            }
+            };
+            if no_realign { a.min(16) } else { a }
         };
         used_indices.sort_unstable_by_key(|&idx| (Reverse(eff_align(idx)), idx));
         for idx in used_indices {
@@ -248,7 +302,11 @@ impl FrameLayout {
             obj_offsets[idx] = u64::from(slot_vl_cursor);
             slot_vl_cursor = slot_vl_cursor.saturating_add(vl_units);
         }
-        let sa = alloc.spill_slots.max_align.max(16);
+        let sa = if no_realign {
+            16
+        } else {
+            alloc.spill_slots.max_align.max(16)
+        };
         max_align = max_align.max(sa);
         let spill_base = off.next_multiple_of(u64::from(sa));
         let locals_size = spill_base
