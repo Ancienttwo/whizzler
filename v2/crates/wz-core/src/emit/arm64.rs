@@ -31,9 +31,10 @@ use wz_obj::{
 use wz_opt::passes::mono_cache::{
     self, CachedCfiOp, CachedFunclet, CachedItaniumAction, CachedItaniumCallSite,
     CachedItaniumLsda, CachedMachineBody, CachedMsvcHandlerType, CachedMsvcIpToStateEntry,
-    CachedMsvcSehFuncInfo, CachedMsvcTryBlockMapEntry, CachedMsvcUnwindMapEntry, CachedUnwind,
-    CachedWin64UnwindCode, CachedWin64UnwindOp, ConcreteSymbolKind, DebugInfoMode,
-    MonoCacheContext, RelocTarget, RelocTemplate, WFC6_NS_MONO_BODY, WireRelocKind,
+    CachedMsvcSehFuncInfo, CachedMsvcTryBlockMapEntry, CachedMsvcUnwindMapEntry,
+    CachedOutlineMeta, CachedShrinkWrapOffsets, CachedUnwind, CachedWin64UnwindCode,
+    CachedWin64UnwindOp, ConcreteSymbolKind, DebugInfoMode, MonoCacheContext, RelocTarget,
+    RelocTemplate, WFC6_NS_MONO_BODY, WireRelocKind,
 };
 #[allow(unused_imports)]
 use wz_runtime::content_cache::{ContentCache, DEFAULT_RAM_LRU_BYTES, MAX_SNAPSHOT_BYTES};
@@ -249,36 +250,15 @@ impl Arm64Emitter {
                     verbatim_name: true,
                 });
             }
-            let extra_functions = compiled
-                .outlined_functions
-                .into_iter()
-                .map(|of| {
-                    let is_cold_stub = of.name.starts_with("__wz_out_")
-                        || (!matches!(opts.opt_level, OptLevel::Size | OptLevel::MinSize)
-                            && of.name.starts_with("__wz_epil_"));
-                    ObjDefinedFunction {
-                        symbol: SymbolDecl {
-                            id: ObjSymbolId(of.sym.0),
-                            name: of.name,
-                            linkage: ObjLinkage::Local,
-                            visibility: ObjVisibility::Default,
-                            kind: SymbolKind::Function,
-                            weak_import: false,
-                            verbatim_name: false,
-                        },
-                        bytes: of.bytes,
-                        align: of.align,
-                        relocs: of.relocs,
-                        unwind: Some(of.unwind),
-                        cold: is_cold_stub,
-                        address_significant: false,
-                        comdat: None,
-                        section_override: None,
-                        line_entries: Vec::new(),
-                        local_vars: Vec::new(),
-                    }
-                })
-                .collect();
+            let extra_functions = build_outlined_obj_functions(
+                compiled.outlined_functions,
+                &extra_externs,
+                module,
+                map,
+                wz_meta,
+                target,
+                opts,
+            );
             let global_asm_functions = compiled
                 .global_asm_functions
                 .into_iter()
@@ -624,12 +604,252 @@ impl CodegenEmitter for Arm64Emitter {
     }
 }
 
-impl wz_arm64::MonoBodyHook for WzMonoBodyHook<'_> {
-    fn lookup(
+fn build_outlined_obj_functions(
+    outlined_functions: Vec<wz_arm64::OutlinedFunction>,
+    extra_externs: &[SymbolDecl],
+    module: &IrModule,
+    map: &ObjectSymbolMap,
+    wz_meta: Option<&WzLinkMeta<'_>>,
+    target: &TargetSpec,
+    opts: &EmitOptions,
+) -> Vec<ObjDefinedFunction> {
+    let obj_fmt = target.object_format();
+    let helper_names: FxHashMap<u32, &str> = extra_externs
+        .iter()
+        .map(|h| (h.id.0, h.name.as_str()))
+        .collect();
+    // Mirror `obj_builder.rs:777-780`: real `data_aliases` are also marked in `extern_data`,
+    // so check `data_alias_links` (when the alias target is defined in this module) BEFORE
+    // checking `map.extern_data`.
+    let data_alias_links: FxHashMap<usize, (DataId, IrLinkage, IrVisibility)> = wz_meta
+        .map(|m| {
+            m.data_aliases
+                .iter()
+                .map(|&(aid, tid, l, v)| (aid.index(), (tid, l, v)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut reserved_stub_names: FxHashSet<String> = FxHashSet::default();
+    let record_if_stub = |name: &str, set: &mut FxHashSet<String>| {
+        if name.starts_with("__wz_out_") || name.starts_with("__wz_epil_") {
+            set.insert(name.to_owned());
+        }
+    };
+    for f in &module.functions {
+        record_if_stub(&f.name, &mut reserved_stub_names);
+    }
+    for e in &module.extern_funcs {
+        record_if_stub(&e.name, &mut reserved_stub_names);
+    }
+    for a in &module.aliases {
+        record_if_stub(&a.name, &mut reserved_stub_names);
+    }
+    for d in &module.data_objects {
+        record_if_stub(&d.name, &mut reserved_stub_names);
+    }
+    let first_func_sym = map.func_syms.first().copied();
+    let first_data_sym = map.data_syms.first().copied();
+    let resolve_non_local_target = |sym: ObjSymbolId| -> Option<String> {
+        let format_name = |raw: &str| -> Option<String> {
+            if raw.is_empty() || raw.as_bytes().contains(&0) {
+                return None;
+            }
+            Some(if let Some(v) = raw.strip_prefix('\x01') {
+                v.to_owned()
+            } else if obj_fmt == ObjectFormat::MachO {
+                format!("_{raw}")
+            } else {
+                raw.to_owned()
+            })
+        };
+        if let Some(base) = first_func_sym
+            && sym.0 >= base
+        {
+            let idx = (sym.0 - base) as usize;
+            if map.func_syms.get(idx).copied() == Some(sym.0) {
+                return match module.func_index.get(idx).copied()? {
+                    FuncEntry::Extern(ei) => {
+                        format_name(&module.extern_funcs.get(ei as usize)?.name)
+                    }
+                    FuncEntry::Defined(fi) => {
+                        let f = module.functions.get(fi as usize)?;
+                        let (link, _) =
+                            map_defined_linkage_visibility(f.meta.linkage, f.meta.visibility);
+                        if link == ObjLinkage::Local {
+                            return None;
+                        }
+                        format_name(&f.name)
+                    }
+                };
+            }
+        }
+        if let Some(base) = first_data_sym
+            && sym.0 >= base
+        {
+            let di = (sym.0 - base) as usize;
+            if map.data_syms.get(di).copied() == Some(sym.0) {
+                let d = module.data_objects.get(di)?;
+                if let Some(&(target_did, alias_link, alias_vis)) = data_alias_links.get(&di)
+                    && target_did.index() < module.data_objects.len()
+                    && !map
+                        .extern_data
+                        .get(target_did.index())
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    let (link, _) = map_defined_linkage_visibility(alias_link, alias_vis);
+                    if link == ObjLinkage::Local {
+                        return None;
+                    }
+                    return format_name(&d.name);
+                }
+                if map.extern_data.get(di).copied().unwrap_or(false) {
+                    return format_name(&d.name);
+                }
+                let (link, _) = map_defined_linkage_visibility(d.linkage, d.visibility);
+                if link == ObjLinkage::Local {
+                    return None;
+                }
+                return format_name(&d.name);
+            }
+        }
+        if let Some(&h_name) = helper_names.get(&sym.0) {
+            return format_name(h_name);
+        }
+        None
+    };
+
+    outlined_functions
+        .into_iter()
+        .map(|of| {
+            let is_out = of.name.starts_with("__wz_out_");
+            let is_epil = of.name.starts_with("__wz_epil_");
+            let is_cold_stub = is_out
+                || (!matches!(opts.opt_level, OptLevel::Size | OptLevel::MinSize) && is_epil);
+            let shared_name = if is_out || is_epil {
+                let mut resolved: Vec<(u32, u32, i64, String)> =
+                    Vec::with_capacity(of.relocs.len());
+                let mut all_non_local = true;
+                for r in &of.relocs {
+                    if let Some(tname) = resolve_non_local_target(r.symbol) {
+                        resolved.push((r.offset, r.kind as u32, r.addend, tname));
+                    } else {
+                        all_non_local = false;
+                        break;
+                    }
+                }
+                if all_non_local {
+                    resolved.sort();
+                    let framed_bl = wz_arm64::outline::is_framed_outlined_unwind(&of.unwind);
+                    let mut h = blake3::Hasher::new();
+                    h.update(b"WZ_ARM64_OUTLINE_STUB_V1");
+                    h.update(&[u8::from(is_epil), u8::from(framed_bl)]);
+                    h.update(&of.align.to_le_bytes());
+                    h.update(&(of.bytes.len() as u64).to_le_bytes());
+                    h.update(&of.bytes);
+                    h.update(&(resolved.len() as u64).to_le_bytes());
+                    for (off, kind, addend, tname) in &resolved {
+                        h.update(&off.to_le_bytes());
+                        h.update(&kind.to_le_bytes());
+                        h.update(&addend.to_le_bytes());
+                        h.update(&(tname.len() as u64).to_le_bytes());
+                        h.update(tname.as_bytes());
+                    }
+                    let hex = h.finalize().to_hex();
+                    let prefix = if is_epil { "__wz_epil_" } else { "__wz_out_" };
+                    let cand = format!("{prefix}{}", &hex[..16]);
+                    if reserved_stub_names.insert(cand.clone()) {
+                        Some(cand)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (name, linkage, visibility, comdat) = if let Some(cand) = shared_name {
+                let comdat = (obj_fmt == ObjectFormat::Coff).then(|| cand.clone());
+                (cand, ObjLinkage::Weak, ObjVisibility::Hidden, comdat)
+            } else {
+                (of.name, ObjLinkage::Local, ObjVisibility::Default, None)
+            };
+            ObjDefinedFunction {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(of.sym.0),
+                    name,
+                    linkage,
+                    visibility,
+                    kind: SymbolKind::Function,
+                    weak_import: false,
+                    verbatim_name: false,
+                },
+                bytes: of.bytes,
+                align: of.align,
+                relocs: of.relocs,
+                unwind: Some(of.unwind),
+                cold: is_cold_stub,
+                address_significant: false,
+                comdat,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+fn cached_to_arm64_outline_meta(
+    cached: Option<CachedOutlineMeta>,
+    is_cold: bool,
+) -> wz_arm64::outline::OutlineFuncMeta {
+    let Some(m) = cached else {
+        return wz_arm64::outline::OutlineFuncMeta::default();
+    };
+    wz_arm64::outline::OutlineFuncMeta {
+        code_end: m.code_end,
+        prolog_end: m.prolog_end,
+        has_jump_table: m.has_jump_table,
+        has_shrink_wrap: m.has_shrink_wrap,
+        has_literal_pool: m.has_literal_pool,
+        has_out_args: m.has_out_args,
+        is_cold,
+        non_code_ranges: m.non_code_ranges,
+        pc_rel_targets: m.pc_rel_targets,
+        shrink_wrap: m.shrink_wrap.map(|sw| wz_arm64::unwind::ShrinkWrapOffsets {
+            slow_prolog_offset: sw.slow_prolog_offset,
+            ret_bb_range: sw.ret_bb_range,
+            slow_epilog_ranges: sw.slow_epilog_ranges,
+        }),
+    }
+}
+
+fn arm64_to_cached_outline_meta(meta: &wz_arm64::outline::OutlineFuncMeta) -> CachedOutlineMeta {
+    CachedOutlineMeta {
+        code_end: meta.code_end,
+        prolog_end: meta.prolog_end,
+        has_jump_table: meta.has_jump_table,
+        has_shrink_wrap: meta.has_shrink_wrap,
+        has_literal_pool: meta.has_literal_pool,
+        has_out_args: meta.has_out_args,
+        is_cold: meta.is_cold,
+        non_code_ranges: meta.non_code_ranges.clone(),
+        pc_rel_targets: meta.pc_rel_targets.clone(),
+        shrink_wrap: meta.shrink_wrap.as_ref().map(|sw| CachedShrinkWrapOffsets {
+            slow_prolog_offset: sw.slow_prolog_offset,
+            ret_bb_range: sw.ret_bb_range,
+            slow_epilog_ranges: sw.slow_epilog_ranges.clone(),
+        }),
+    }
+}
+
+impl WzMonoBodyHook<'_> {
+    fn lookup_arm64_with_meta(
         &self,
         sym_ctx: &wz_arm64::MonoSymContext<'_>,
         func: &wz_ir::Function,
-    ) -> wz_arm64::MonoLookup<wz_arm64::CompiledFunction> {
+    ) -> wz_arm64::MonoLookup<(wz_arm64::CompiledFunction, wz_arm64::outline::OutlineFuncMeta)> {
         let Some(canon) = self.canonicalize_arm64(sym_ctx, func) else {
             self.local_skips.fetch_add(1, AtomicOrdering::Relaxed);
             GLOBAL_MONO_STATS.skips.fetch_add(1, AtomicOrdering::Relaxed);
@@ -673,23 +893,28 @@ impl wz_arm64::MonoBodyHook for WzMonoBodyHook<'_> {
             }
         }
 
+        let outline_meta = cached_to_arm64_outline_meta(body.outline_meta, func.meta.cold);
         self.local_hits.fetch_add(1, AtomicOrdering::Relaxed);
         GLOBAL_MONO_STATS.hits.fetch_add(1, AtomicOrdering::Relaxed);
-        wz_arm64::MonoLookup::Hit(wz_arm64::CompiledFunction {
-            func: func.id,
-            bytes: body.code_bytes,
-            relocs,
-            align: body.align,
-            unwind,
-            inst_offsets,
-        })
+        wz_arm64::MonoLookup::Hit((
+            wz_arm64::CompiledFunction {
+                func: func.id,
+                bytes: body.code_bytes,
+                relocs,
+                align: body.align,
+                unwind,
+                inst_offsets,
+            },
+            outline_meta,
+        ))
     }
 
-    fn store(
+    fn store_arm64_with_meta(
         &self,
         sym_ctx: &wz_arm64::MonoSymContext<'_>,
         func: &wz_ir::Function,
         compiled: &wz_arm64::CompiledFunction,
+        outline_meta: Option<&wz_arm64::outline::OutlineFuncMeta>,
         miss_token: Box<dyn std::any::Any>,
     ) {
         let Ok(canon) = miss_token.downcast::<mono_cache::CanonicalFunction>() else {
@@ -770,6 +995,7 @@ impl wz_arm64::MonoBodyHook for WzMonoBodyHook<'_> {
             unwind,
             funclets: Vec::new(),
             inst_offsets,
+            outline_meta: outline_meta.map(arm64_to_cached_outline_meta),
         };
         if mono_cache::store_mono_body(self.cache, &canon.cache_key, &body).is_ok() {
             self.local_stores.fetch_add(1, AtomicOrdering::Relaxed);
@@ -777,4 +1003,50 @@ impl wz_arm64::MonoBodyHook for WzMonoBodyHook<'_> {
         }
     }
 }
+
+impl wz_arm64::MonoBodyHook for WzMonoBodyHook<'_> {
+    fn lookup(
+        &self,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func: &wz_ir::Function,
+    ) -> wz_arm64::MonoLookup<wz_arm64::CompiledFunction> {
+        match self.lookup_arm64_with_meta(sym_ctx, func) {
+            wz_arm64::MonoLookup::Hit((cf, _)) => wz_arm64::MonoLookup::Hit(cf),
+            wz_arm64::MonoLookup::Miss(tok) => wz_arm64::MonoLookup::Miss(tok),
+        }
+    }
+
+    fn store(
+        &self,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func: &wz_ir::Function,
+        compiled: &wz_arm64::CompiledFunction,
+        miss_token: Box<dyn std::any::Any>,
+    ) {
+        self.store_arm64_with_meta(sym_ctx, func, compiled, None, miss_token);
+    }
+
+    fn lookup_with_meta(
+        &self,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func: &wz_ir::Function,
+    ) -> wz_arm64::MonoLookup<(wz_arm64::CompiledFunction, wz_arm64::outline::OutlineFuncMeta)> {
+        self.lookup_arm64_with_meta(sym_ctx, func)
+    }
+
+    fn store_with_meta(
+        &self,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func: &wz_ir::Function,
+        compiled: &wz_arm64::CompiledFunction,
+        outline_meta: &wz_arm64::outline::OutlineFuncMeta,
+        miss_token: Box<dyn std::any::Any>,
+    ) {
+        self.store_arm64_with_meta(sym_ctx, func, compiled, Some(outline_meta), miss_token);
+    }
+}
+
+#[cfg(test)]
+#[path = "b4_emit_tests.rs"]
+mod b4_emit_tests;
 

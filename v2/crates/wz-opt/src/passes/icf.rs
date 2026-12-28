@@ -46,7 +46,7 @@ impl ModulePass for BisimulationIcfPass {
         _analyses: &mut AnalysisCache,
         _wfc6_cache: Option<&ContentCache>,
     ) -> Result<PreservedAnalyses, String> {
-        if matches!(cfg.level, OptLevel::None | OptLevel::Less) {
+        if cfg.level == OptLevel::None {
             return Ok(PreservedAnalyses::ALL);
         }
         if module.functions.len() < 2 {
@@ -1414,7 +1414,7 @@ fn collect_actually_addr_taken_funcs(module: &Module) -> FxHashSet<FuncId> {
 
 fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>) -> FoldOutcome {
     let is_size_opt = optimize_for_size(level);
-    let is_speed_opt = matches!(level, OptLevel::Default | OptLevel::Aggressive);
+    let is_speed_opt = matches!(level, OptLevel::Less | OptLevel::Default | OptLevel::Aggressive);
     let addr_taken = collect_actually_addr_taken_funcs(module);
     let data_names: FxHashSet<String> = module
         .data_objects

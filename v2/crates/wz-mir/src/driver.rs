@@ -1333,12 +1333,18 @@ impl WzTargetMachine {
             rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat
         );
         let is_proc_macro = sess.opts.crate_types.contains(&CrateType::ProcMacro);
+        let dev_lazy = crate::lto::effective_dev_lazy(
+            env.dev_lazy,
+            env.lto_mode.is_none(),
+            is_proc_macro,
+            sess.opts.crate_name.as_deref().unwrap_or(""),
+        );
         self.lto_mode = env.lto_mode;
         self.lazy_rlib =
-            exec_emitter && is_pure_rlib && env.lazy_libs && ((opt_on && lto_active) || env.dev_lazy);
+            exec_emitter && is_pure_rlib && env.lazy_libs && ((opt_on && lto_active) || dev_lazy);
         self.embed_wzir = exec_emitter
             && is_pure_rlib
-            && ((opt_on && lto_active) || env.dev_lazy || cross_crate_lto);
+            && ((opt_on && lto_active) || dev_lazy || cross_crate_lto);
         self.defer_local_codegen = exec_emitter
             && !is_pure_rlib
             && !is_proc_macro
@@ -1352,14 +1358,11 @@ impl WzTargetMachine {
     }
 
     pub fn emit_options(&self, opt_level: OptLevel) -> EmitOptions {
-        let fold_at_level = matches!(
-            opt_level,
-            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize
-        );
+        let fold_at_level = opt_level.is_optimized();
         let object_options = ObjectOptions {
             fold_identical: fold_at_level,
             fold_rodata: fold_at_level,
-            fold_relro: opt_level.is_optimized(),
+            fold_relro: fold_at_level,
             cold_section_split: fold_at_level,
             emit_per_symbol_comdats: true,
             strip_local_symbols: self.strip_local_symbols,
@@ -1784,14 +1787,16 @@ impl CodegenBackend for WzCodegenBackend {
             !sess.opts.test && non_rlib_crate_types(&crate_info.crate_types).is_empty();
         let mut temp_archives: Vec<PathBuf> = Vec::new();
         if !is_pure_rlib && outputs.outputs.should_link() {
-            let has_lazy_rlib = env.lto_mode == Some(WzLtoMode::Off)
-                && crate_info.used_crates.iter().any(|&cnum| {
+            let any_lazy_rlib = || {
+                crate_info.used_crates.iter().any(|&cnum| {
                     crate_info
                         .used_crate_source
                         .get(&cnum)
                         .and_then(|src| src.rlib.as_ref())
-                        .is_some_and(|path| rlib_contains_lazy_stub(path))
-                });
+                        .is_some_and(|path| crate::lto::rlib_contains_lazy_stub(path))
+                })
+            };
+            let has_lazy_rlib = env.lto_mode == Some(WzLtoMode::Off) && any_lazy_rlib();
             if matches!(
                 sess.lto(),
                 rustc_session::config::Lto::Fat | rustc_session::config::Lto::Thin
@@ -1805,14 +1810,18 @@ impl CodegenBackend for WzCodegenBackend {
                             .used_crate_source
                             .get(&cnum)
                             .and_then(|src| src.rlib.as_ref())
-                            .is_some_and(|path| rlib_contains_wzir(path));
+                            .is_some_and(|path| crate::lto::rlib_contains_wzir(path));
                     if !absorbed {
                         crate_info.is_no_builtins.insert(cnum);
                     }
                 }
-            } else if (env.lto_mode.is_some() || env.dev_lazy)
-                && (env.dev_lazy || !crate_info.crate_types.contains(&CrateType::ProcMacro))
-            {
+            } else if crate::lto::should_run_cross_crate_lto(
+                env.lto_mode.is_some(),
+                env.dev_lazy,
+                crate_info.crate_types.contains(&CrateType::ProcMacro),
+                &krate,
+                any_lazy_rlib,
+            ) {
                 let tm = self.make_target_machine(sess);
                 if let Err(e) = materialize_cross_crate_lto_ffi(
                     sess,
@@ -1951,6 +1960,7 @@ impl WzCodegenBackend {
         cgu_name: Symbol,
     ) -> (ModuleCodegen<WzModule>, u64) {
         self.dispatched_cgus.0.fetch_add(1, AtomicOrdering::AcqRel);
+        let t_mir = crate::timings::opt_time_enabled().then(std::time::Instant::now);
         let env = self.env();
         let thin_lto_with_debug = tcx.sess.opts.debuginfo != DebugInfo::None
             && matches!(
@@ -1977,6 +1987,13 @@ impl WzCodegenBackend {
         } else {
             module_codegen(self, tcx, cgu_name)
         };
+        if let Some(t_mir) = t_mir {
+            crate::timings::print_stage_time(
+                "stage:mir_lower",
+                t_mir.elapsed(),
+                module_codegen.module_llvm.ir.functions.len(),
+            );
+        }
 
         let cost = module_codegen
             .module_llvm
@@ -2243,32 +2260,6 @@ fn emit_module_artifacts_via_core(
         asm_path,
         ir_path,
     ))
-}
-
-fn rlib_contains_wzir(rlib_path: &Path) -> bool {
-    let op = serde_json::json!({
-        "op": "rlib_contains_wzir",
-        "path": rlib_path.to_string_lossy().into_owned(),
-    });
-    core_lib()
-        .ok()
-        .and_then(|lib| lib.lto_helper(&op, &[]).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["result"].as_bool())
-        .unwrap_or(false)
-}
-
-fn rlib_contains_lazy_stub(rlib_path: &Path) -> bool {
-    let op = serde_json::json!({
-        "op": "rlib_contains_lazy_stub",
-        "path": rlib_path.to_string_lossy().into_owned(),
-    });
-    core_lib()
-        .ok()
-        .and_then(|lib| lib.lto_helper(&op, &[]).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["result"].as_bool())
-        .unwrap_or(false)
 }
 
 fn materialize_cross_crate_lto_ffi(

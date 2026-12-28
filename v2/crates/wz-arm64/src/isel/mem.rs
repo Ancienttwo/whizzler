@@ -850,10 +850,12 @@ impl Lower<'_> {
             self.f.meta.opt_level,
             wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
         );
+        let is_cold = self.f.meta.cold || self.cfg.blocks[self.cur as usize].cold;
+        let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let limit = if overlap {
             if opt_speed { INLINE_MOVE_MAX_OPT } else { INLINE_MOVE_MAX }
-        } else if opt_speed {
-            INLINE_COPY_MAX_OPT
+        } else if opt_speed && !is_cold {
+            if in_loop { INLINE_COPY_MAX_OPT } else { 128 }
         } else {
             INLINE_COPY_MAX
         };
@@ -1047,22 +1049,42 @@ impl Lower<'_> {
             );
             return Ok(());
         }
-        let is_cold = self.cfg.blocks[self.cur as usize].cold;
+        let is_cold = self.f.meta.cold || self.cfg.blocks[self.cur as usize].cold;
         if !overlap && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() && self.try_lower_copy_small(dst, src, len)? { return Ok(()); }
         let (d, s, l) = (self.reg(dst)?, self.reg(src)?, self.reg(len)?);
         let sym = self.mi.helper(if overlap { HelperId::Memmove } else { HelperId::Memcpy });
-        let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let aggressive = self.opt_level == wz_target::OptLevel::Aggressive
             && !self.f.meta.opt_level.optimize_for_size()
             && self.f.meta.opt_level.is_optimized();
-        let allow_dyn_move = overlap && (in_loop || (aggressive && self.f.insts.len() <= 2400));
+        let allow_dyn_move = overlap
+            && (in_loop
+                || (aggressive
+                    && self.f.insts.len() <= 120
+                    && self
+                        .f
+                        .insts
+                        .iter()
+                        .filter(|i| {
+                            i.op == Opcode::Memmove
+                                && !i.flags.contains(wz_ir::InstFlags::VOLATILE)
+                                && self
+                                    .f
+                                    .inst_raw_operands(i)
+                                    .get(2)
+                                    .and_then(|&w| self.ir_const_int(ValueId::new(w)))
+                                    .is_none()
+                        })
+                        .count()
+                        == 1));
         if (!overlap || allow_dyn_move) && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() {
             let args = self.dedup_fixed(vec![(d, px(0)), (s, px(1)), (l, px(2))]);
             let mut o = OpList::default();
             for (v, p) in args { o.raw(use_fixed(v, p)); }
             o.clobbers = Some(self.call_clobber_set());
-            let src_is_slot = { let (mut cur, mut ok) = (src, false); for _ in 0..4 { let Some(di) = self.def_inst(cur) else { break; }; match di.op { Opcode::AddrOfSlot => { ok = true; break; } Opcode::PtrOffset | Opcode::Bitcast => { let Some(&w) = self.f.inst_raw_operands(di).first() else { break; }; cur = ValueId::new(w); } Opcode::Select => { let ops = self.f.inst_raw_operands(di); if ops.len() >= 3 { cur = ValueId::new(ops[1]); } else { break; } } Opcode::Phi => { let ops = self.f.inst_raw_operands(di); if let Some(v) = ops.as_chunks::<2>().0.iter().map(|p| ValueId::new(p[1])).find(|&v| v != cur) { cur = v; } else { break; } } _ => break, } } ok };
-            let inline_fast = in_loop || overlap || (aggressive && ((self.dyn_memcpy_count == 1 && self.f.insts.len() <= 120) || (src_is_slot && self.f.insts.len() <= 4000) || (self.dyn_memcpy_count <= 8 && self.f.insts.len() <= 4000 && self.cfg.blocks.iter().any(|b| b.loop_depth > 0))));
+            // Overlap (`memmove`) MUST always stay inline: `__wz_copy_dyn_32` tail-branches to `memcpy`.
+            let inline_fast = overlap
+                || (in_loop && self.f.insts.len() <= 350 && self.dyn_memcpy_count <= 4)
+                || (aggressive && self.dyn_memcpy_count == 1 && self.f.insts.len() <= 120);
             self.emit(MKind::InlineCopyDyn { sym, inline_fast }, o);
             return Ok(());
         }
@@ -1071,7 +1093,7 @@ impl Lower<'_> {
     }
 
     pub(crate) fn lower_memset(&mut self, dst: ValueId, byte: ValueId, len: ValueId) -> Result<(), CodegenError> {
-        let is_cold = self.cfg.blocks[self.cur as usize].cold;
+        let is_cold = self.f.meta.cold || self.cfg.blocks[self.cur as usize].cold;
         let opt_speed = matches!(
             self.opt_level,
             wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
@@ -1080,11 +1102,14 @@ impl Lower<'_> {
             wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
         );
         let const_byte = self.const_int(byte).map(|c| c as u8);
+        let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let copy_max = if opt_speed {
             if !is_cold && const_byte == Some(0) {
-                INLINE_MEMSET_ZERO_MAX_OPT
-            } else {
+                if in_loop { INLINE_MEMSET_ZERO_MAX_OPT } else { INLINE_MEMSET_MAX_OPT }
+            } else if in_loop {
                 INLINE_MEMSET_MAX_OPT
+            } else {
+                INLINE_COPY_MAX
             }
         } else {
             INLINE_COPY_MAX
@@ -1113,7 +1138,6 @@ impl Lower<'_> {
             self.emit(MKind::InlineFill { len: n as u32, byte: b }, o);
             return Ok(());
         }
-        let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let aggressive = self.opt_level == wz_target::OptLevel::Aggressive && !self.f.meta.opt_level.optimize_for_size() && self.f.meta.opt_level.is_optimized();
         if opt_speed && !is_cold && (in_loop || (aggressive && const_byte.is_some() && self.f.insts.len() <= 500)) {
             let d = self.reg(dst)?;

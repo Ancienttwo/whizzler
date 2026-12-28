@@ -225,15 +225,15 @@ fn cold_tail_outlining_runs_at_o2_and_o3_and_skips_mono_cache_hits() {
         outline_size_opt: false,
     };
 
-    // `-O0`/`-O1` keep cold-tail outlining off.
-    for opt in [OptLevel::None, OptLevel::Less] {
-        let compiled = compile_module_with_opt(&module, &ctx, opt).expect("compile");
+    // `-O0` keeps cold-tail outlining off.
+    {
+        let compiled = compile_module_with_opt(&module, &ctx, OptLevel::None).expect("compile");
         assert!(
             compiled.outlined_functions.is_empty(),
-            "outlining must stay off at {opt:?}"
+            "outlining must stay off at OptLevel::None"
         );
     }
-    // `-O2`/`-O3` run unwind-safe framed `bl __wz_out_0; brk #1` cold-tail outlining.
+    // `-O1`/`-O2`/`-O3` run unwind-safe framed `bl __wz_out_0; brk #1` cold-tail outlining.
     let stp_fp_lr = enc::encode(&enc::A64Inst::LoadStorePair {
         op: enc::PairOp::StpX,
         rt: enc::Gpr::FP,
@@ -245,7 +245,7 @@ fn cold_tail_outlining_runs_at_o2_and_o3_and_skips_mono_cache_hits() {
     let mov_fp_sp = enc::encode(&enc::A64Inst::mov(enc::Size::X, enc::Gpr::FP, enc::Gpr::SP));
     let bl_zero = enc::encode(&enc::A64Inst::Bl { offset: 0 });
     let brk_1 = enc::encode(&enc::A64Inst::Brk { imm: 1 });
-    for opt in [OptLevel::Default, OptLevel::Aggressive] {
+    for opt in [OptLevel::Less, OptLevel::Default, OptLevel::Aggressive] {
         let compiled = compile_module_with_opt(&module, &ctx, opt).expect("compile");
         assert_eq!(
             compiled.outlined_functions.len(),
@@ -637,4 +637,141 @@ fn nounwind_syms_dense_overflow_boundary() {
     }
     assert!(!syms.contains(SymRef(limit + 2)));
     assert!(!syms.contains(SymRef(limit - 2)));
+}
+
+#[test]
+fn cold_tail_outlining_outlines_mono_cache_hits_with_persisted_meta() {
+    use std::sync::Mutex;
+    use wz_ir::Signature;
+
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let panic_ext = mb.declare_extern(
+        "panic_helper",
+        Signature::new(vec![TypeId::I64, TypeId::I64], vec![], CallingConv::C),
+    );
+    let work_ext = mb.declare_extern(
+        "work_helper",
+        Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+    );
+    for i in 0..4 {
+        let fid = mb.declare_function(
+            format!("mc_hit_fn_{i}"),
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        let panic_bb = fb.create_block();
+        let ok_bb = fb.create_block();
+        fb.switch_to_block(entry);
+        let (a, b) = (fb.param(0), fb.param(1));
+        let w = fb.call(work_ext, &[a], TypeId::I64, None, None).unwrap();
+        let cond = fb.icmp(ICmpPred::Eq, w, b);
+        fb.branch(cond, panic_bb, ok_bb);
+        fb.switch_to_block(panic_bb);
+        let k1 = fb.const_int(TypeId::I64, 0x1111);
+        let k2 = fb.const_int(TypeId::I64, 0x2222);
+        fb.call(panic_ext, &[k1, k2], TypeId::VOID, None, None);
+        fb.unreachable();
+        fb.switch_to_block(ok_bb);
+        let sum = fb.add(w, b);
+        fb.ret(&[sum]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    let func_syms: Vec<SymRef> = (0..module.func_index.len())
+        .map(|i| SymRef(i as u32))
+        .collect();
+    let ctx = ModuleCtx {
+        func_syms: &func_syms,
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: func_syms.len() as u32,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        force_dwarf_unwind: false,
+        patchable_min_prefix: 0,
+        outline_size_opt: false,
+    };
+
+    struct InMemoryMetaHook {
+        entries: Mutex<std::collections::HashMap<FuncId, (CompiledFunction, outline::OutlineFuncMeta)>>,
+        hits: AtomicUsize,
+    }
+    impl MonoBodyHook for InMemoryMetaHook {
+        fn lookup(
+            &self,
+            _ctx: &MonoSymContext<'_>,
+            _func: &wz_ir::Function,
+        ) -> MonoLookup<CompiledFunction> {
+            MonoLookup::Miss(None)
+        }
+        fn store(
+            &self,
+            _ctx: &MonoSymContext<'_>,
+            _func: &wz_ir::Function,
+            _compiled: &CompiledFunction,
+            _miss_token: Box<dyn std::any::Any>,
+        ) {
+        }
+        fn lookup_with_meta(
+            &self,
+            _ctx: &MonoSymContext<'_>,
+            func: &wz_ir::Function,
+        ) -> MonoLookup<(CompiledFunction, outline::OutlineFuncMeta)> {
+            if let Some(entry) = self.entries.lock().unwrap().get(&func.id).cloned() {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                MonoLookup::Hit(entry)
+            } else {
+                MonoLookup::Miss(Some(Box::new(func.id)))
+            }
+        }
+        fn store_with_meta(
+            &self,
+            _ctx: &MonoSymContext<'_>,
+            _func: &wz_ir::Function,
+            compiled: &CompiledFunction,
+            outline_meta: &outline::OutlineFuncMeta,
+            miss_token: Box<dyn std::any::Any>,
+        ) {
+            let fid = *miss_token.downcast::<FuncId>().unwrap();
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(fid, (compiled.clone(), outline_meta.clone()));
+        }
+    }
+
+    let hook = InMemoryMetaHook {
+        entries: Mutex::new(std::collections::HashMap::new()),
+        hits: AtomicUsize::new(0),
+    };
+    let miss_run = compile_module_with_opt_mono_cache_and_threads(
+        &module,
+        &ctx,
+        OptLevel::Default,
+        Some(&hook),
+        1,
+    )
+    .expect("miss compile");
+    assert_eq!(miss_run.outlined_functions.len(), 1);
+    assert_eq!(hook.hits.load(Ordering::Relaxed), 0);
+
+    let hit_run = compile_module_with_opt_mono_cache_and_threads(
+        &module,
+        &ctx,
+        OptLevel::Default,
+        Some(&hook),
+        1,
+    )
+    .expect("hit compile");
+    assert_eq!(hook.hits.load(Ordering::Relaxed), 4);
+    assert_eq!(hit_run.outlined_functions.len(), 1);
+    for (a, b) in miss_run.functions.iter().zip(hit_run.functions.iter()) {
+        assert_eq!(a.bytes, b.bytes);
+        assert_eq!(a.relocs, b.relocs);
+    }
 }

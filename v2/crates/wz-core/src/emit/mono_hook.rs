@@ -1029,6 +1029,7 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
             unwind,
             funclets: c_funclets,
             inst_offsets,
+            outline_meta: None,
         };
         if mono_cache::store_mono_body(self.cache, &canon.cache_key, &body).is_ok() {
             self.local_stores.fetch_add(1, AtomicOrdering::Relaxed);

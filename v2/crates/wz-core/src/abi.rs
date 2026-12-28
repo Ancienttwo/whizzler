@@ -34,9 +34,12 @@ use crate::lto::cross_crate::{CoreLtoRequest, materialize_cross_crate_lto_core};
 use crate::lto::rlib_scan::{rlib_contains_lazy_stub, rlib_contains_wzir};
 use crate::lto::thin_session::{CoreLtoModuleInput, CoreThinSession, run_fat_lto_core};
 use crate::lto::{internalize_thin_module, merge_ir_modules};
-use crate::module::{CoreModule, decode_core_module, encode_core_module};
+use crate::module::{
+    CoreModule, decode_core_module, decode_core_module_with_raw_wzir, encode_core_module,
+};
 use crate::pre_lto::{
-    decode_wzlt_bundle_full, decode_wzlt_module, decode_wzlt_summary, encode_wzlt_bundle_full,
+    decode_wzlt_bundle_full, decode_wzlt_module, decode_wzlt_summary,
+    encode_wzlt_bundle_full_with_raw_wzir,
 };
 use crate::rmeta_slice::{extract_rlib_metadata_range, find_object_section_range};
 
@@ -545,7 +548,7 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 Ok(())
             }
             "artifacts" => {
-                let mut module = decode_core_module(raw_mod)?;
+                let (mut module, raw_wzir) = decode_core_module_with_raw_wzir(raw_mod)?;
                 let tm = parse_target_machine(&opts["tm"])?;
                 let emit_opts = parse_emit_options(&opts["emit_options"]);
                 let paths = parse_artifact_paths(&opts["paths"]);
@@ -556,7 +559,17 @@ pub unsafe extern "C" fn wz_core_emit_object(
 
                 let mut pre_lto_wzir: Option<Vec<u8>> = None;
                 if artifact_kind == ObjectArtifactKind::NativeWithWzir {
-                    pre_lto_wzir = Some(encode_wzlt_bundle_full(&module, false)?);
+                    pre_lto_wzir =
+                        Some(encode_wzlt_bundle_full_with_raw_wzir(&module, raw_wzir, false)?);
+                } else if artifact_kind == ObjectArtifactKind::LazyStubWithWzir
+                    && paths.ir_path.is_none()
+                    && paths.asm_path.is_none()
+                {
+                    pre_lto_wzir = Some(encode_wzlt_bundle_full_with_raw_wzir(
+                        &module,
+                        raw_wzir,
+                        paths.bc_path.is_some(),
+                    )?);
                 }
 
                 if finish_post_lto
@@ -616,7 +629,7 @@ pub unsafe extern "C" fn wz_core_emit_object(
             }
             _ => {
                 // In-memory object emission returning raw `.o` bytes.
-                let mut module = decode_core_module(raw_mod)?;
+                let (mut module, raw_wzir) = decode_core_module_with_raw_wzir(raw_mod)?;
                 let target = if let Some(ts) = opts["target"].as_str() {
                     TargetSpec::parse(ts).map_err(|e| format!("invalid target `{ts}`: {e}"))?
                 } else {
@@ -630,7 +643,7 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 let extern_nounwind = parse_string_set(&opts["extern_nounwind"]);
                 let embed_wzir = opts["embed_wzir"].as_bool().unwrap_or(false);
                 let wzir_bytes = if embed_wzir {
-                    Some(encode_wzlt_bundle_full(&module, false)?)
+                    Some(encode_wzlt_bundle_full_with_raw_wzir(&module, raw_wzir, false)?)
                 } else {
                     None
                 };
@@ -667,8 +680,8 @@ pub unsafe extern "C" fn wz_core_encode_wzlt(
     run_ffi(out_err, || {
         // SAFETY: FFI contract.
         let raw = unsafe { mod_bytes.as_bytes() };
-        let module = decode_core_module(raw)?;
-        let encoded = encode_wzlt_bundle_full(&module, is_thin != 0)?;
+        let (module, raw_wzir) = decode_core_module_with_raw_wzir(raw)?;
+        let encoded = encode_wzlt_bundle_full_with_raw_wzir(&module, raw_wzir, is_thin != 0)?;
         write_buf(out_wzlt, WzCoreBuf::from_vec(encoded));
         Ok(())
     })

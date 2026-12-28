@@ -513,6 +513,13 @@ impl<'a> Reader<'a> {
 
 /// Decodes a [`CoreModule`] from compact binary `WZCM` v1 bytes.
 pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
+    decode_core_module_with_raw_wzir(bytes).map(|(m, _)| m)
+}
+
+/// Decodes a [`CoreModule`] from compact binary `WZCM` v1 bytes and also returns the
+/// borrowed raw `WZIR` v2 slice embedded inside `bytes` so callers assembling a `WZLT`
+/// envelope can stream it directly without re-encoding `CoreModule::ir`.
+pub fn decode_core_module_with_raw_wzir(bytes: &[u8]) -> Result<(CoreModule, &[u8]), String> {
     let mut r = Reader::new(bytes);
     let magic = r.take(4)?;
     if magic != WZCM_MAGIC {
@@ -575,20 +582,23 @@ pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
         CoreDebugUnitInfo::default()
     };
 
-    Ok(CoreModule {
-        name,
-        ir,
-        debug,
-        coverage_counters: Vec::new(),
-        extern_data,
-        data_link_sections,
-        fn_link_sections,
-        fn_aligns,
-        data_aliases,
-        used_symbols,
-        pre_lto_only: (flags & (1 << 0)) != 0,
-        is_deferred_lazy: (flags & (1 << 1)) != 0,
-    })
+    Ok((
+        CoreModule {
+            name,
+            ir,
+            debug,
+            coverage_counters: Vec::new(),
+            extern_data,
+            data_link_sections,
+            fn_link_sections,
+            fn_aligns,
+            data_aliases,
+            used_symbols,
+            pre_lto_only: (flags & (1 << 0)) != 0,
+            is_deferred_lazy: (flags & (1 << 1)) != 0,
+        },
+        ir_bytes,
+    ))
 }
 
 fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<CoreDebugUnitInfo, String> {

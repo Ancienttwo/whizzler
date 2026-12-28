@@ -300,7 +300,7 @@ pub fn build_with_opt_and_scratch(
     out: &mut MachCfg,
     scratch: &mut CfgScratch,
 ) -> Result<(), CodegenError> {
-    let fast_o0 = matches!(opt_level, OptLevel::None | OptLevel::Less);
+    let fast_o0 = opt_level == OptLevel::None;
     let n = f.blocks.len();
     if n == 0 {
         return Err(CodegenError::new("function has no blocks".into()));

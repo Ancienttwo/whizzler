@@ -1013,10 +1013,11 @@ pub(super) fn select_with_body_check(
         }
     }
 
-    // Seed per-module `used_symbols` and custom/init linker sections.
+    // Seed per-module `used_symbols`, custom/init linker sections, and intrinsic
+    // root data sections (`InitArray`, `PgoCnt`, `PgoMeta`, matching `gc.rs`).
     for (m_idx, im) in inputs.iter().enumerate() {
         let used: HashSet<&str> = im.meta.used_symbols.iter().map(String::as_str).collect();
-        if !used.is_empty() || !im.meta.fn_link_sections.is_empty() || !im.meta.data_link_sections.is_empty() {
+        if !used.is_empty() || !im.meta.fn_link_sections.is_empty() {
             for (fi, f) in im.ir.functions.iter().enumerate() {
                 let sec_root = im
                     .meta
@@ -1068,43 +1069,46 @@ pub(super) fn select_with_body_check(
                     }
                 }
             }
-            for (di, d) in im.ir.data_objects.iter().enumerate() {
-                let did = DataId::from_usize(di);
-                let is_alias = data_alias_links[m_idx].contains_key(&did);
-                if (im.meta.extern_data.contains(&did) && !is_alias)
-                    || d.linkage == Linkage::AvailableExternally
-                {
-                    continue;
-                }
-                let sec_root = im
-                    .meta
-                    .data_link_sections
+        }
+        for (di, d) in im.ir.data_objects.iter().enumerate() {
+            let did = DataId::from_usize(di);
+            let is_alias = data_alias_links[m_idx].contains_key(&did);
+            if (im.meta.extern_data.contains(&did) && !is_alias)
+                || d.linkage == Linkage::AvailableExternally
+            {
+                continue;
+            }
+            let sec_root = matches!(
+                d.section,
+                DataSection::InitArray | DataSection::PgoCnt | DataSection::PgoMeta
+            ) || im
+                .meta
+                .data_link_sections
+                .get(&did)
+                .is_some_and(|s| is_root_link_section(s));
+            if used.contains(d.name.as_str()) || sec_root {
+                let eff_link = data_alias_links[m_idx]
                     .get(&did)
-                    .is_some_and(|s| is_root_link_section(s));
-                if used.contains(d.name.as_str()) || sec_root {
-                    let eff_link = data_alias_links[m_idx]
-                        .get(&did)
-                        .copied()
-                        .unwrap_or(d.linkage);
-                    if let Some(&(om, odi, _)) = data_owner.get(&d.name)
-                        && !is_local_linkage(eff_link)
-                    {
-                        enqueue(
-                            ReachItem::Data(om, odi),
-                            &mut live_funcs,
-                            &mut live_fn_aliases,
-                            &mut live_data,
-                            &mut queue,
-                        );
-                    } else {
-                        enqueue(
-                            ReachItem::Data(m_idx, di),
-                            &mut live_funcs,
-                            &mut live_fn_aliases,
-                            &mut live_data,
-                            &mut queue,
-                        );
-                    }
+                    .copied()
+                    .unwrap_or(d.linkage);
+                if let Some(&(om, odi, _)) = data_owner.get(&d.name)
+                    && !is_local_linkage(eff_link)
+                {
+                    enqueue(
+                        ReachItem::Data(om, odi),
+                        &mut live_funcs,
+                        &mut live_fn_aliases,
+                        &mut live_data,
+                        &mut queue,
+                    );
+                } else {
+                    enqueue(
+                        ReachItem::Data(m_idx, di),
+                        &mut live_funcs,
+                        &mut live_fn_aliases,
+                        &mut live_data,
+                        &mut queue,
+                    );
                 }
             }
         }

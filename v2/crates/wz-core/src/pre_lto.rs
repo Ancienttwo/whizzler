@@ -17,6 +17,14 @@ use wz_runtime::lto_envelope::{
 use crate::module::CoreModule;
 use crate::lto::is_root_link_section;
 
+#[path = "pre_lto_wzrs.rs"]
+mod wzrs_prio;
+
+pub use wzrs_prio::{
+    WZRS_FLAG_HAS_OWNER_PRIO, WZRS_PRIO_IS_ALIAS, WZRS_PRIO_IS_EXTERNAL, WZRS_PRIO_NON_EMPTY,
+    pack_owner_prio, unpack_owner_prio,
+};
+
 /// Complete side-table metadata preserved alongside `wz_ir::Module` inside `WZLT` v1 bundles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WzModuleMeta {
@@ -703,6 +711,30 @@ pub struct WzSymbolSummary {
     pub local_nodes: Vec<(Vec<String>, Vec<u32>)>,
     /// Module-local nodes rooted by `used_symbols` or a custom/init linker section.
     pub root_local_nodes: Vec<u32>,
+    /// Optional per-`defined_funcs` owner priority bits (`pack_owner_prio`), present when
+    /// encoded with [`WZRS_FLAG_HAS_OWNER_PRIO`] (empty for legacy v1 payloads).
+    pub func_prios: Vec<u8>,
+    /// Optional per-`defined_data` owner priority bits (`pack_owner_prio`), present when
+    /// encoded with [`WZRS_FLAG_HAS_OWNER_PRIO`] (empty for legacy v1 payloads).
+    pub data_prios: Vec<u8>,
+}
+
+impl WzSymbolSummary {
+    /// Returns packed owner-priority bits for `defined_funcs[idx]`, or `None` for legacy summaries.
+    #[inline]
+    pub fn func_prio(&self, idx: usize) -> Option<u8> {
+        (self.func_prios.len() == self.defined_funcs.len())
+            .then(|| self.func_prios.get(idx).copied())
+            .flatten()
+    }
+
+    /// Returns packed owner-priority bits for `defined_data[idx]`, or `None` for legacy summaries.
+    #[inline]
+    pub fn data_prio(&self, idx: usize) -> Option<u8> {
+        (self.data_prios.len() == self.defined_data.len())
+            .then(|| self.data_prios.get(idx).copied())
+            .flatten()
+    }
 }
 
 #[inline]
@@ -782,6 +814,8 @@ struct IndexedWzrs<'a> {
     has_global_asm: bool,
     def_funcs: Vec<u32>,
     def_data: Vec<u32>,
+    func_prios: Vec<u8>,
+    data_prios: Vec<u8>,
     aliases: Vec<(u32, u32)>,
     used: Vec<u32>,
     root_secs: Vec<u32>,
@@ -970,6 +1004,8 @@ impl<'a> IndexedWzrs<'a> {
 
         let mut def_funcs: Vec<u32> = Vec::with_capacity(ir.functions.len() + ir.aliases.len());
         let mut def_data: Vec<u32> = Vec::with_capacity(ir.data_objects.len());
+        let mut func_prios: Vec<u8> = Vec::with_capacity(ir.functions.len() + ir.aliases.len());
+        let mut data_prios: Vec<u8> = Vec::with_capacity(ir.data_objects.len());
         let mut aliases: Vec<(u32, u32)> = Vec::new();
         let mut used: Vec<u32> = Vec::new();
         let mut root_secs: Vec<u32> = Vec::new();
@@ -1009,6 +1045,11 @@ impl<'a> IndexedWzrs<'a> {
             } else {
                 let sid = tab.intern_func(f.id, f.name.as_str());
                 def_funcs.push(sid);
+                func_prios.push(pack_owner_prio(
+                    f.meta.linkage == Linkage::External,
+                    !f.blocks.is_empty(),
+                    false,
+                ));
                 if g_len > 0 { def_refs.push((sid, g_start, g_len)); }
                 if l_len > 0 { def_local_refs.push((sid, l_start, l_len)); }
                 if in_used && seen_used.insert(sid) { used.push(sid); }
@@ -1050,6 +1091,7 @@ impl<'a> IndexedWzrs<'a> {
             } else {
                 let sid = tab.intern(a.name.as_str());
                 def_funcs.push(sid);
+                func_prios.push(pack_owner_prio(a.linkage == Linkage::External, true, true));
                 if let Some(tsid) = global_target { aliases.push((sid, tsid)); }
                 if g_len > 0 { def_refs.push((sid, g_start, g_len)); }
                 if l_len > 0 { def_local_refs.push((sid, l_start, l_len)); }
@@ -1080,8 +1122,9 @@ impl<'a> IndexedWzrs<'a> {
             }
             let (g_len, l_len) = (tab.gref_pool.len() as u32 - g_start, tab.lref_pool.len() as u32 - l_start);
             let in_used = has_used && used_set.contains(d.name.as_str());
-            let sec_root = has_data_secs
-                && meta.data_link_sections.get(&did).is_some_and(|s| is_root_link_section(s));
+            let sec_root = wzrs_prio::is_intrinsic_root_data_section(d.section)
+                || (has_data_secs
+                    && meta.data_link_sections.get(&did).is_some_and(|s| is_root_link_section(s)));
             if let Some(lid) = data_local_ids[di] {
                 local_nodes[lid as usize] = (g_start, g_len, l_start, l_len);
                 if (in_used || sec_root) && seen_root_local.insert(lid) {
@@ -1090,6 +1133,17 @@ impl<'a> IndexedWzrs<'a> {
             } else {
                 let sid = tab.intern_data(di, d.name.as_str());
                 def_data.push(sid);
+                let is_alias = has_data_aliases && alias_links.contains_key(&did);
+                let prio = if is_alias {
+                    pack_owner_prio(alias_links[&did] == Linkage::External, true, true)
+                } else {
+                    pack_owner_prio(
+                        d.linkage == Linkage::External,
+                        !d.bytes.is_empty() || !d.relocs.is_empty(),
+                        false,
+                    )
+                };
+                data_prios.push(prio);
                 if let Some(tsid) = global_alias_target { aliases.push((sid, tsid)); }
                 if g_len > 0 { def_refs.push((sid, g_start, g_len)); }
                 if l_len > 0 { def_local_refs.push((sid, l_start, l_len)); }
@@ -1103,6 +1157,8 @@ impl<'a> IndexedWzrs<'a> {
             has_global_asm: !ir.global_asm.is_empty(),
             def_funcs,
             def_data,
+            func_prios,
+            data_prios,
             aliases,
             used,
             root_secs,
@@ -1143,8 +1199,18 @@ impl<'a> IndexedWzrs<'a> {
             for &g in &self.gref_pool[gs as usize..(gs + gl) as usize] { assign(g); }
         }
 
-        let flags = if self.has_global_asm { WZRS_FLAG_HAS_GLOBAL_ASM } else { 0 };
+        let has_prios = wzrs_prio::has_complete_owner_prios(
+            &self.func_prios,
+            self.def_funcs.len(),
+            &self.data_prios,
+            self.def_data.len(),
+        );
+        let mut flags = if self.has_global_asm { WZRS_FLAG_HAS_GLOBAL_ASM } else { 0 };
+        if has_prios {
+            flags |= WZRS_FLAG_HAS_OWNER_PRIO;
+        }
         let str_bytes: usize = ordered.iter().map(|s| 4 + s.len()).sum();
+        let prio_bytes = if has_prios { self.func_prios.len() + self.data_prios.len() } else { 0 };
         let u32_words = self.def_funcs.len()
             + self.def_data.len()
             + self.aliases.len() * 2
@@ -1157,7 +1223,7 @@ impl<'a> IndexedWzrs<'a> {
             + self.lref_pool.len()
             + self.root_local_nodes.len()
             + 12;
-        out.reserve(WZRS_HEADER_SIZE + str_bytes + u32_words * 4);
+        out.reserve(WZRS_HEADER_SIZE + str_bytes + u32_words * 4 + prio_bytes);
 
         out.extend_from_slice(&WZRS_MAGIC);
         out.extend_from_slice(&WZRS_VERSION_1.to_le_bytes());
@@ -1199,6 +1265,9 @@ impl<'a> IndexedWzrs<'a> {
             write_u32_list(out, &self.lref_pool[ls as usize..(ls + ll) as usize]);
         }
         write_u32_list(out, &self.root_local_nodes);
+        if has_prios {
+            wzrs_prio::write_owner_prios(out, &self.func_prios, &self.data_prios);
+        }
     }
 
     fn into_owned(self) -> WzSymbolSummary {
@@ -1235,6 +1304,8 @@ impl<'a> IndexedWzrs<'a> {
                 .map(|&(gs, gl, ls, ll)| (grefs(gs, gl), lrefs(ls, ll)))
                 .collect(),
             root_local_nodes: self.root_local_nodes,
+            func_prios: self.func_prios,
+            data_prios: self.data_prios,
         }
     }
 }
@@ -1288,7 +1359,8 @@ impl WzSymbolSummary {
         }).collect();
         let mut out = Vec::new();
         IndexedWzrs {
-            strings, has_global_asm: self.has_global_asm, def_funcs, def_data, aliases,
+            strings, has_global_asm: self.has_global_asm, def_funcs, def_data,
+            func_prios: self.func_prios.clone(), data_prios: self.data_prios.clone(), aliases,
             used, root_secs, def_refs, def_local_refs, local_nodes,
             root_local_nodes: self.root_local_nodes.clone(), gref_pool, lref_pool,
         }.write_wzrs(&mut out);
@@ -1371,6 +1443,11 @@ impl WzSymbolSummary {
             local_nodes.push((gs, ls));
         }
         let root_local_nodes = r.read_u32_list()?;
+        let (func_prios, data_prios) = if (flags & WZRS_FLAG_HAS_OWNER_PRIO) != 0 {
+            wzrs_prio::read_owner_prios(r.bytes, &mut r.cursor, defined_funcs.len(), defined_data.len())?
+        } else {
+            (Vec::new(), Vec::new())
+        };
         r.finish()?;
 
         // Validate every local node index up front so callers never need bounds fallbacks.
@@ -1400,6 +1477,8 @@ impl WzSymbolSummary {
             def_local_refs,
             local_nodes,
             root_local_nodes,
+            func_prios,
+            data_prios,
         })
     }
 }
@@ -1604,9 +1683,12 @@ mod legacy;
 fn encode_wzlt_bundle_with_meta_ref_to<W: Write + Seek>(
     ir: &Module,
     meta: &WzModuleMetaRef<'_>,
+    raw_wzir: Option<&[u8]>,
     is_thin: bool,
     writer: W,
 ) -> Result<(W, u64), String> {
+    let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");
+    let t_wzlt = opt_time.then(std::time::Instant::now);
     let mut flags = if is_thin { WZLT_FLAG_THIN_LTO } else { 0 };
     if meta.pre_lto_optimized {
         flags |= WZLT_FLAG_PRE_LTO_DONE;
@@ -1616,11 +1698,17 @@ fn encode_wzlt_bundle_with_meta_ref_to<W: Write + Seek>(
         .map_err(|e| format!("failed to initialize WZLT stream writer: {e}"))?;
     let mut scratch = Vec::new();
 
-    encode_module_into(ir, &mut scratch);
-    stream
-        .write_record(RecordKind::WzirBitcode, 0, &scratch)
-        .map_err(|e| format!("failed to stream WzirBitcode record: {e}"))?;
-    scratch.clear();
+    if let Some(raw) = raw_wzir {
+        stream
+            .write_record(RecordKind::WzirBitcode, 0, raw)
+            .map_err(|e| format!("failed to stream WzirBitcode record: {e}"))?;
+    } else {
+        encode_module_into(ir, &mut scratch);
+        stream
+            .write_record(RecordKind::WzirBitcode, 0, &scratch)
+            .map_err(|e| format!("failed to stream WzirBitcode record: {e}"))?;
+        scratch.clear();
+    }
 
     encode_target_meta_binary(meta, is_thin, &mut scratch);
     stream
@@ -1648,6 +1736,13 @@ fn encode_wzlt_bundle_with_meta_ref_to<W: Write + Seek>(
     let (w, _digest, total_bytes) = stream
         .finish()
         .map_err(|e| format!("failed to finalize WZLT stream writer: {e}"))?;
+    if let Some(t_wzlt) = t_wzlt {
+        eprintln!(
+            "  stage:wzlt_encode      {:8.3} ms {:6} runs  unchanged:    0.000 ms      0 runs",
+            t_wzlt.elapsed().as_secs_f64() * 1000.0,
+            ir.functions.len()
+        );
+    }
     Ok((w, total_bytes))
 }
 
@@ -1659,7 +1754,7 @@ pub fn encode_wzlt_bundle_full_to_writer<W: Write + Seek>(
     writer: W,
 ) -> Result<(W, u64), String> {
     let meta = WzModuleMetaRef::from_module(module);
-    encode_wzlt_bundle_with_meta_ref_to(&module.ir, &meta, is_thin, writer)
+    encode_wzlt_bundle_with_meta_ref_to(&module.ir, &meta, None, is_thin, writer)
 }
 
 /// Streams a complete deterministic BLAKE3-verified `WZLT` v1 envelope into a `Vec<u8>`
@@ -1667,10 +1762,12 @@ pub fn encode_wzlt_bundle_full_to_writer<W: Write + Seek>(
 fn encode_wzlt_bundle_with_meta_ref(
     ir: &Module,
     meta: &WzModuleMetaRef<'_>,
+    raw_wzir: Option<&[u8]>,
     is_thin: bool,
 ) -> Result<Vec<u8>, String> {
-    let cursor = Cursor::new(Vec::with_capacity(WZLT_HEADER_SIZE + WZLT_RECORD_HEADER_SIZE));
-    let (cursor, _) = encode_wzlt_bundle_with_meta_ref_to(ir, meta, is_thin, cursor)?;
+    let cap = WZLT_HEADER_SIZE + WZLT_RECORD_HEADER_SIZE + raw_wzir.map_or(0, <[u8]>::len);
+    let cursor = Cursor::new(Vec::with_capacity(cap));
+    let (cursor, _) = encode_wzlt_bundle_with_meta_ref_to(ir, meta, raw_wzir, is_thin, cursor)?;
     Ok(cursor.into_inner())
 }
 
@@ -1678,7 +1775,19 @@ fn encode_wzlt_bundle_with_meta_ref(
 /// BLAKE3-verified `WZLT` v1 envelope.
 pub fn encode_wzlt_bundle_full(module: &CoreModule, is_thin: bool) -> Result<Vec<u8>, String> {
     let meta = WzModuleMetaRef::from_module(module);
-    encode_wzlt_bundle_with_meta_ref(&module.ir, &meta, is_thin)
+    encode_wzlt_bundle_with_meta_ref(&module.ir, &meta, None, is_thin)
+}
+
+/// Encodes a full [`CoreModule`] into a `WZLT` v1 envelope by reusing an already-validated
+/// raw `WZIR` v2 slice (e.g. borrowed from a `WZCM` wire buffer), avoiding a redundant
+/// `CoreModule::ir -> WZIR` re-encode while emitting byte-identical `WzirBitcode`.
+pub fn encode_wzlt_bundle_full_with_raw_wzir(
+    module: &CoreModule,
+    raw_wzir: &[u8],
+    is_thin: bool,
+) -> Result<Vec<u8>, String> {
+    let meta = WzModuleMetaRef::from_module(module);
+    encode_wzlt_bundle_with_meta_ref(&module.ir, &meta, Some(raw_wzir), is_thin)
 }
 
 /// Encodes a `wz_ir::Module` into a BLAKE3-verified `WZLT` v1 envelope.
@@ -1712,7 +1821,7 @@ pub fn encode_wzlt_bundle_with_externs(
         used_symbols: &[],
         pre_lto_optimized: false,
     };
-    encode_wzlt_bundle_with_meta_ref(ir, &meta, is_thin)
+    encode_wzlt_bundle_with_meta_ref(ir, &meta, None, is_thin)
 }
 
 /// Encodes a `wz_ir::Module` together with all [`WzModuleMeta`] side tables into a
@@ -1723,7 +1832,7 @@ pub fn encode_wzlt_bundle_with_meta(
     is_thin: bool,
 ) -> Result<Vec<u8>, String> {
     let meta_ref = WzModuleMetaRef::from_meta(meta);
-    encode_wzlt_bundle_with_meta_ref(ir, &meta_ref, is_thin)
+    encode_wzlt_bundle_with_meta_ref(ir, &meta_ref, None, is_thin)
 }
 
 /// Strictly validates and decodes a `WZLT` v1 envelope (or raw `WZIR` v2 bytes)

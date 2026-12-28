@@ -17,7 +17,7 @@
 //!    `add xD, xBase, #hi, lsl #12; add xD, xD, #lo`.
 
 use super::asm::{
-    Assembler, BranchKind, Item, RET_WORD, RegEffect, drain_anchors_to, flags_dead_at,
+    Assembler, BranchKind, Item, Label, RET_WORD, RegEffect, drain_anchors_to, flags_dead_at,
     is_brk_word, is_udf_word, word_gpr_effect,
 };
 use super::encode::encode;
@@ -651,8 +651,8 @@ impl Assembler {
             {
                 let r = rt.index() as usize;
                 let max_j = (i + 5).min(n - 1);
-                for j in (i + 1)..=max_j {
-                    if dropped[j] {
+                for (j, is_dropped) in dropped.iter_mut().enumerate().take(max_j + 1).skip(i + 1) {
+                    if *is_dropped {
                         continue;
                     }
                     match self.items[j] {
@@ -660,7 +660,7 @@ impl Assembler {
                             kind: BranchKind::Cbz { nonzero: false, size: size2, rt: rt2 },
                             ..
                         } if rt2 == rt && (size2 == size || size == Size::W) => {
-                            dropped[j] = true;
+                            *is_dropped = true;
                             any_dropped = true;
                             break;
                         }
@@ -940,48 +940,121 @@ impl Assembler {
         self.items.truncate(write_idx);
     }
 
-    /// Inserts `Item::Align { align: 16 }` before tight backward-branch loop headers
-    /// (body <= 128 items) after all peepholes so hot inner loops start on 16-byte fetch
-    /// boundaries, preserving monotonic `debug_anchors` and raising function alignment.
+    /// Inserts `Item::Align { align: 16 }` before compact (`<= 64` items) innermost hot
+    /// backward-branch loop headers after all peepholes, preserving monotonic
+    /// `debug_anchors` and raising function alignment.
     pub fn align_hot_loop_headers(&mut self) {
+        self.align_hot_loop_headers_filtered(std::iter::empty());
+    }
+
+    /// Cold-aware, innermost-only loop header alignment: inserts `Item::Align { align: 16 }`
+    /// before compact (`<= 24` items) hot innermost backward-branch loop headers while
+    /// skipping cold block targets/sites and outer loops containing an inner backward branch.
+    ///
+    /// `block_labels` provides `(label, is_cold)` for each emitted basic block so internal
+    /// pseudo labels inherit their enclosing block's hot/cold state while hot block labels
+    /// end any preceding cold region.
+    pub fn align_hot_loop_headers_filtered(
+        &mut self,
+        block_labels: impl IntoIterator<Item = (Label, bool)>,
+    ) {
+        const MAX_ALIGN_LOOP_ITEMS: usize = 24;
         let n = self.items.len();
         if n < 4 {
             return;
         }
         let mut max_lbl = 0usize;
+        let mut has_branch = false;
         for item in &self.items {
-            if let Item::Bind(l) = *item {
-                max_lbl = max_lbl.max(l.index() as usize + 1);
+            match *item {
+                Item::Bind(l) => max_lbl = max_lbl.max(l.index() as usize + 1),
+                Item::Branch {
+                    kind:
+                        BranchKind::B
+                        | BranchKind::BCond(_)
+                        | BranchKind::Cbz { .. }
+                        | BranchKind::Tbz { .. },
+                    ..
+                } => has_branch = true,
+                _ => {}
             }
         }
-        if max_lbl == 0 {
+        if max_lbl == 0 || !has_branch {
             return;
         }
+        // 0 = internal/unspecified label, 1 = hot block label, 2 = cold block label.
+        let mut lbl_kind = vec![0u8; max_lbl];
+        for (lbl, is_cold) in block_labels {
+            let idx = lbl.index() as usize;
+            if idx < max_lbl {
+                if !is_cold {
+                    lbl_kind[idx] = 1;
+                } else if lbl_kind[idx] == 0 {
+                    lbl_kind[idx] = 2;
+                }
+            }
+        }
         let mut bind_pos = vec![usize::MAX; max_lbl];
+        let mut bind_cold = vec![false; max_lbl];
+        let mut in_cold = false;
         for (idx, item) in self.items.iter().enumerate() {
             if let Item::Bind(l) = *item {
-                bind_pos[l.index() as usize] = idx;
+                let li = l.index() as usize;
+                match lbl_kind[li] {
+                    1 => in_cold = false,
+                    2 => in_cold = true,
+                    _ => {}
+                }
+                bind_pos[li] = idx;
+                bind_cold[li] = in_cold;
             }
         }
         let mut align_before = vec![false; n];
         let mut any = false;
+        // Backward branches are visited in strictly increasing `j` order. Because every
+        // earlier backward branch `m` satisfies `start_m < j_m`, `start_m > start_k` holds
+        // for some `m < k` iff `start_k < start_m < j_m < j_k` (i.e. strictly nested inner loop).
+        let mut max_prev_start: Option<usize> = None;
+        in_cold = false;
         for (j, item) in self.items.iter().enumerate() {
-            if let Item::Branch {
-                kind: BranchKind::B | BranchKind::BCond(_) | BranchKind::Cbz { .. } | BranchKind::Tbz { .. },
-                target,
-            } = *item
-            {
-                let pos = bind_pos.get(target.index() as usize).copied().unwrap_or(usize::MAX);
-                if pos < j && j - pos <= 128 {
-                    let mut start = pos;
-                    while start > 0 && matches!(self.items[start - 1], Item::Bind(_)) {
-                        start -= 1;
-                    }
-                    if start > 0 && !matches!(self.items[start - 1], Item::Align { .. }) {
-                        align_before[start] = true;
-                        any = true;
+            match *item {
+                Item::Bind(l) => match lbl_kind[l.index() as usize] {
+                    1 => in_cold = false,
+                    2 => in_cold = true,
+                    _ => {}
+                },
+                Item::Branch {
+                    kind:
+                        BranchKind::B
+                        | BranchKind::BCond(_)
+                        | BranchKind::Cbz { .. }
+                        | BranchKind::Tbz { .. },
+                    target,
+                } => {
+                    let ti = target.index() as usize;
+                    let pos = bind_pos.get(ti).copied().unwrap_or(usize::MAX);
+                    if pos < j {
+                        let target_cold = bind_cold.get(ti).copied().unwrap_or(false);
+                        if !in_cold && !target_cold {
+                            let mut start = pos;
+                            while start > 0 && matches!(self.items[start - 1], Item::Bind(_)) {
+                                start -= 1;
+                            }
+                            let has_inner = max_prev_start.is_some_and(|s| s > start);
+                            if !has_inner
+                                && j - pos <= MAX_ALIGN_LOOP_ITEMS
+                                && start > 0
+                                && !matches!(self.items[start - 1], Item::Align { .. })
+                            {
+                                align_before[start] = true;
+                                any = true;
+                            }
+                            max_prev_start =
+                                Some(max_prev_start.map_or(start, |s| s.max(start)));
+                        }
                     }
                 }
+                _ => {}
             }
         }
         if !any {
@@ -1339,5 +1412,212 @@ mod tests {
             out.debug_offsets.windows(2).all(|w| w[0].1 < w[1].1),
             "debug anchors must stay strictly increasing"
         );
+    }
+
+    #[test]
+    fn align_hot_loop_headers_filtered_skips_cold_outer_and_large_loops() {
+        let (x0, x1, x2) = (Gpr::new(0), Gpr::new(1), Gpr::new(2));
+
+        // 1. Cold block loop (both direct and internal label) + cold-to-hot retry branch:
+        //    none may align or raise function align above 4.
+        let mut a_cold = Assembler::new();
+        let hot_entry = a_cold.new_label();
+        let cold_loop = a_cold.new_label();
+        let cold_inner = a_cold.new_label();
+        a_cold.bind(hot_entry);
+        a_cold.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        a_cold.cbz(Size::X, x1, cold_loop);
+        a_cold.emit(A64Inst::ret());
+        a_cold.bind(cold_loop);
+        a_cold.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x1, x1, 1));
+        a_cold.cbnz(Size::X, x1, cold_loop);
+        a_cold.bind(cold_inner);
+        a_cold.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x2, x2, 1));
+        a_cold.cbnz(Size::X, x2, cold_inner);
+        a_cold.b(hot_entry);
+        a_cold.align_hot_loop_headers_filtered([(hot_entry, false), (cold_loop, true)]);
+        assert!(
+            !a_cold.items.iter().any(|it| matches!(it, Item::Align { .. })),
+            "cold block loops and cold-to-hot retries must not emit Item::Align"
+        );
+        let out_cold = a_cold.finish().expect("assemble cold");
+        assert_eq!(out_cold.align, 4);
+
+        // 2. Cold block followed by a hot block: hot loop after cold block still aligns.
+        let mut a_mixed = Assembler::new();
+        let c_blk = a_mixed.new_label();
+        let h_blk = a_mixed.new_label();
+        a_mixed.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        a_mixed.bind(c_blk);
+        a_mixed.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x1, x1, 1));
+        a_mixed.cbnz(Size::X, x1, c_blk);
+        a_mixed.bind(h_blk);
+        a_mixed.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x2, x2, 1));
+        a_mixed.cbnz(Size::X, x2, h_blk);
+        a_mixed.emit(A64Inst::ret());
+        a_mixed.align_hot_loop_headers_filtered([(c_blk, true), (h_blk, false)]);
+        let align_count = a_mixed
+            .items
+            .iter()
+            .filter(|it| matches!(it, Item::Align { align: 16 }))
+            .count();
+        assert_eq!(align_count, 1, "only hot loop header should be aligned");
+        let out_mixed = a_mixed.finish().expect("assemble mixed");
+        assert_eq!(out_mixed.align, 16);
+        assert_eq!(out_mixed.label_offset(h_blk).unwrap() % 16, 0);
+        assert_eq!(out_mixed.label_offset(c_blk).unwrap(), 4);
+
+        // 3. Nested loops: only the compact innermost loop gets 16B alignment; outer is skipped.
+        let mut a_nest = Assembler::new();
+        let outer = a_nest.new_label();
+        let inner = a_nest.new_label();
+        a_nest.mark_debug_inst(1);
+        a_nest.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        a_nest.bind(outer);
+        a_nest.mark_debug_inst(2);
+        a_nest.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x2, x1, 0));
+        a_nest.bind(inner);
+        a_nest.mark_debug_inst(3);
+        a_nest.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x2, x2, 1));
+        a_nest.cbnz(Size::X, x2, inner);
+        a_nest.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x1, x1, 1));
+        a_nest.cbnz(Size::X, x1, outer);
+        a_nest.emit(A64Inst::ret());
+        a_nest.align_hot_loop_headers();
+        let align_positions: Vec<usize> = a_nest
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| matches!(it, Item::Align { align: 16 }).then_some(idx))
+            .collect();
+        assert_eq!(align_positions.len(), 1, "only inner loop should emit Item::Align");
+        assert!(
+            matches!(a_nest.items[align_positions[0] + 1], Item::Bind(l) if l == inner),
+            "Item::Align must precede inner loop header, not outer"
+        );
+        let out_nest = a_nest.finish().expect("assemble nested");
+        assert_eq!(out_nest.align, 16);
+        assert_eq!(out_nest.label_offset(inner).unwrap() % 16, 0);
+        assert_eq!(out_nest.label_offset(outer).unwrap(), 4);
+        assert!(
+            out_nest.debug_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+            "debug anchors must stay strictly increasing"
+        );
+
+        // 4. Loop body > 24 items is NOT aligned; <= 24 items IS aligned.
+        let mut a_big = Assembler::new();
+        let big_hdr = a_big.new_label();
+        a_big.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        a_big.bind(big_hdr);
+        for _ in 0..25 {
+            a_big.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        }
+        a_big.cbnz(Size::X, x1, big_hdr);
+        a_big.emit(A64Inst::ret());
+        a_big.align_hot_loop_headers();
+        let out_big = a_big.finish().expect("assemble big");
+        assert_eq!(out_big.align, 4, "loop > 24 items must not be aligned");
+
+        let mut a_eq24 = Assembler::new();
+        let eq24_hdr = a_eq24.new_label();
+        a_eq24.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        a_eq24.bind(eq24_hdr);
+        for _ in 0..23 {
+            a_eq24.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        }
+        a_eq24.cbnz(Size::X, x1, eq24_hdr);
+        a_eq24.emit(A64Inst::ret());
+        a_eq24.align_hot_loop_headers();
+        let out_eq24 = a_eq24.finish().expect("assemble eq24");
+        assert_eq!(out_eq24.align, 16, "loop with j - pos == 24 must be aligned");
+        assert_eq!(out_eq24.label_offset(eq24_hdr).unwrap() % 16, 0);
+
+        // 5. Multi-backedge single hot loop (same header) is still innermost and aligned.
+        let mut a_multi = Assembler::new();
+        let m_hdr = a_multi.new_label();
+        a_multi.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        a_multi.bind(m_hdr);
+        a_multi.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x1, x1, 1));
+        a_multi.cbnz(Size::X, x1, m_hdr);
+        a_multi.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x2, x2, 1));
+        a_multi.cbnz(Size::X, x2, m_hdr);
+        a_multi.emit(A64Inst::ret());
+        a_multi.align_hot_loop_headers();
+        let out_multi = a_multi.finish().expect("assemble multi");
+        assert_eq!(out_multi.align, 16);
+        assert_eq!(out_multi.label_offset(m_hdr).unwrap() % 16, 0);
+    }
+
+    #[test]
+    fn cold_function_and_cold_block_loops_keep_align_4_end_to_end() {
+        use crate::enc::SymRef;
+        use crate::{ModuleCtx, compile_module_with_opt};
+        use wz_ir::{CallingConv, ICmpPred, ModuleBuilder, TypeId};
+        use wz_target::{OptLevel, TargetSpec};
+
+        let compile_loop = |func_cold: bool, loop_block_cold: bool| {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "loop_align_fn",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let entry = fb.create_block();
+                let hdr = fb.create_block();
+                let exit = fb.create_block();
+                if loop_block_cold {
+                    fb.set_block_cold(hdr, true);
+                }
+                fb.switch_to_block(entry);
+                let (n, init) = (fb.param(0), fb.param(1));
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c0 = fb.const_int(TypeId::I64, 0);
+                let enter = fb.icmp(ICmpPred::Ne, n, c0);
+                fb.branch(enter, hdr, exit);
+                fb.switch_to_block(hdr);
+                let (p_i, i) = fb.phi(TypeId::I64, &[(entry, n)]);
+                let (p_a, a) = fb.phi(TypeId::I64, &[(entry, init)]);
+                let na = fb.add(a, i);
+                let ni = fb.sub(i, c1);
+                fb.add_phi_incoming(p_i, hdr, ni);
+                fb.add_phi_incoming(p_a, hdr, na);
+                let cont = fb.icmp(ICmpPred::Ne, ni, c0);
+                fb.branch(cont, hdr, exit);
+                fb.switch_to_block(exit);
+                let (_, res) = fb.phi(TypeId::I64, &[(entry, init), (hdr, na)]);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let f = m.defined_func_mut(fid).unwrap();
+            f.meta.opt_level = wz_ir::OptLevel::Aggressive;
+            f.meta.cold = func_cold;
+            let ctx = ModuleCtx {
+                func_syms: &[SymRef(0)],
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            };
+            compile_module_with_opt(&m, &ctx, OptLevel::Aggressive).expect("compile")
+        };
+
+        let hot = compile_loop(false, false);
+        assert_eq!(hot.functions[0].align, 16, "hot compact loop at -O3 must align to 16");
+
+        let cold_fn = compile_loop(true, false);
+        assert_eq!(cold_fn.functions[0].align, 4, "cold function must keep align == 4");
+
+        let cold_blk = compile_loop(false, true);
+        assert_eq!(cold_blk.functions[0].align, 4, "cold-block loop must keep align == 4");
     }
 }

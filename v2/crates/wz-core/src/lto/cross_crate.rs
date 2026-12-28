@@ -64,8 +64,7 @@ pub fn materialize_cross_crate_lto_core(
     tm: &CoreTargetMachine,
     req: &CoreLtoRequest,
 ) -> Result<CoreLtoResult, String> {
-    // At -O0 the early structural deduplicator needs every candidate body.
-    materialize_with_selection(tm, req, tm.opt_level != OptLevel::None)
+    materialize_with_selection(tm, req, true)
 }
 
 fn materialize_with_selection(
@@ -89,16 +88,21 @@ fn materialize_with_selection(
     for &(idx, ref _name, ref path) in &req.local_objects {
         let bytes = fs::read(path)
             .map_err(|e| format!("failed to read local object `{}`: {e}", path.display()))?;
-        let (wzir, is_lazy, undefs) = match wz_obj::inspect_wzir_member(&bytes) {
+        let (wzir, is_lazy, undefs) = match wz_obj::inspect_wzir_member_borrowed(&bytes) {
             Ok(info) => {
                 let lazy = info.wzir.is_some() && info.is_deferred;
-                (info.wzir, lazy, info.undefined_symbols)
+                let owned_wzir = if lazy {
+                    info.wzir.map(<[u8]>::to_vec)
+                } else {
+                    None
+                };
+                if info.wzir.is_some() {
+                    local_has_wzir = true;
+                }
+                (owned_wzir, lazy, info.undefined_symbols)
             }
             Err(_) => (None, false, Vec::new()),
         };
-        if wzir.is_some() {
-            local_has_wzir = true;
-        }
         if is_lazy {
             local_lazy_indices.push(idx);
         }
@@ -406,27 +410,44 @@ fn materialize_with_selection(
             }
         }
 
-        let mut seed_summaries: Vec<WzSymbolSummary> = lto_inputs
+        let n_local = lto_inputs.len();
+        let mut seed_summaries: Vec<(WzSymbolSummary, bool, usize)> = lto_inputs
             .iter()
-            .map(|im| WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta))
+            .enumerate()
+            .map(|(i, im)| (WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta), im.is_local, i))
             .collect();
         for (orig_i, (im, skipped)) in decode_indexed_parallel(legacy_jobs)? {
-            seed_summaries.push(WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta));
+            seed_summaries.push((
+                WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta),
+                false,
+                n_local + orig_i,
+            ));
             decoded_slots[orig_i] = Some((im, skipped));
         }
 
         if !summarized_jobs.is_empty() {
-            let pending_summaries: Vec<&WzSymbolSummary> = summarized_jobs
+            let seed_refs: Vec<(&WzSymbolSummary, bool, usize)> = seed_summaries
                 .iter()
-                .map(|(_, _, pm)| pm.summary.as_ref().expect("filtered to summarized"))
+                .map(|(s, is_local, order)| (s, *is_local, *order))
+                .collect();
+            let pending_summaries: Vec<(&WzSymbolSummary, bool, usize)> = summarized_jobs
+                .iter()
+                .map(|(orig_i, _, pm)| {
+                    (
+                        pm.summary.as_ref().expect("filtered to summarized"),
+                        false,
+                        n_local + *orig_i,
+                    )
+                })
                 .collect();
             let (live_mask, mut plans) = select_rlib_definitions(
-                &seed_summaries,
+                &seed_refs,
                 &pending_summaries,
                 &external_roots,
                 select_bodies,
             );
             drop(pending_summaries);
+            drop(seed_refs);
             let live_jobs: Vec<Job> = summarized_jobs
                 .into_iter()
                 .zip(live_mask)
@@ -474,13 +495,14 @@ fn materialize_with_selection(
     let t_reach = std::time::Instant::now();
     let input_mods = lto_inputs.len();
     let input_funcs: usize = lto_inputs.iter().map(|m| m.ir.functions.len()).sum();
+    let decoded_funcs = input_funcs.saturating_sub(bodies_skipped);
     let mode = lto_mode_opt.unwrap_or(WzLtoMode::Auto);
     let opts = tm.emit_options(tm.opt_level);
-    // At `-O0`, deduplicate identical generics immediately (no pre-LTO inlining).
-    // At `-O1..O3`, keep local copies until after `optimize_pre_lto` so per-CGU inlining
-    // and cross-partition co-location stay intact before post-pre-opt dedup runs.
+    // Skip pre-reachability dedup: at `-O0`, `dedup_internal_rust_symbols` already skips
+    // `OptLevel::None` and selective body decoding leaves skipped bodies empty; at `-O1..O3`,
+    // keep local copies until after `optimize_pre_lto` before running `dedup_identical_functions`.
     let Some(mut reachable) = super::merge::select_with_body_check(
-        lto_inputs, &external_roots, tm.opt_level == OptLevel::None, &skipped_bodies,
+        lto_inputs, &external_roots, false, &skipped_bodies,
     ) else {
         // The precise IR graph found a dependency missing from a summary. Inputs
         // are already dropped. Re-read once without skipping any function bodies.
@@ -490,12 +512,14 @@ fn materialize_with_selection(
     drop(skipped_bodies);
     let mut total_live_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
     let reachable_funcs = total_live_funcs;
+    let select_dropped = decoded_funcs.saturating_sub(reachable_funcs);
     let reach_ms = t_reach.elapsed().as_millis();
     // Lazy `.rlib`s and deferred local CGUs skip pre-LTO canonicalization so unreachable
     // upstream functions incur zero optimizer work. Run lean pre-LTO canonicalization in
     // parallel strictly over live unoptimized modules (skipping modules that already set
     // `WZLT_FLAG_PRE_LTO_DONE` during rlib compilation).
     let mut pre_opt_skipped = 0usize;
+    let mut pre_opt_gc_removed = 0usize;
     let mut dedup_removed = 0usize;
     let mut dedup_ms = 0u128;
     if !reachable.is_empty() && tm.opt_level != OptLevel::None {
@@ -585,6 +609,8 @@ fn materialize_with_selection(
         }
         already_done.sort_by_key(|(i, _)| *i);
         reachable = already_done.into_iter().map(|(_, im)| im).collect();
+        let post_pre_opt_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
+        pre_opt_gc_removed = reachable_funcs.saturating_sub(post_pre_opt_funcs);
         let t_dedup = std::time::Instant::now();
         let ext_roots_fx: FxHashSet<String> = external_roots.iter().cloned().collect();
         let _unnamed_marked =
@@ -595,7 +621,7 @@ fn materialize_with_selection(
     }
     let t_emit = std::time::Instant::now();
     log_lto(format!(
-        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms} rlib_ms={rlib_ms} bodies_skipped={bodies_skipped} reachable_funcs={reachable_funcs}",
+        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} decoded_funcs={decoded_funcs} select_dropped={select_dropped} pre_opt_gc_removed={pre_opt_gc_removed} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms} rlib_ms={rlib_ms} bodies_skipped={bodies_skipped} reachable_funcs={reachable_funcs}",
         reachable.len(),
         external_roots.len(),
     ));

@@ -4,6 +4,7 @@ pub mod alias;
 pub mod callgraph;
 pub mod cfg;
 pub mod dom;
+pub(crate) mod func_features;
 pub mod loops;
 pub mod scev;
 

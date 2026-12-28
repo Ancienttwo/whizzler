@@ -3,10 +3,100 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::path::Path;
 
 use wz_ir::{Module, decode_module, encode_module};
 
 use crate::core_ffi::core_lib;
+
+/// Returns `true` when `path` points inside a prebuilt rustc sysroot (`.../lib/rustlib/...`)
+/// whose `.rlib` archives never carry `.wzir` or `__wz_deferred_*` lazy stubs.
+pub(crate) fn is_prebuilt_sysroot_rlib(path: &Path) -> bool {
+    let mut saw_lib = false;
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if s.eq_ignore_ascii_case("rustlib") && saw_lib {
+            return true;
+        }
+        saw_lib = s.eq_ignore_ascii_case("lib");
+    }
+    false
+}
+
+/// Returns `true` when `dev_lazy` applies to this crate.
+///
+/// Host build tools (`CrateType::ProcMacro` and Cargo `build_script_*`) never enable
+/// `dev_lazy` (`lazy_rlib`/`defer_local_codegen`/`embed_wzir`) when `lto_mode.is_none()`.
+#[inline]
+pub(crate) fn effective_dev_lazy(
+    dev_lazy: bool,
+    lto_mode_is_none: bool,
+    is_proc_macro: bool,
+    crate_name: &str,
+) -> bool {
+    dev_lazy && !(lto_mode_is_none && crate::pgo::is_pgo_excluded_crate(is_proc_macro, crate_name))
+}
+
+/// Decides whether link-time `materialize_cross_crate_lto_ffi` should run.
+///
+/// Under `dev_lazy` with `lto_mode.is_none()`, host crates (`proc_macro` and
+/// `build_script_*`) skip cross-crate LTO unless an upstream `.rlib` actually
+/// contains a `__wz_deferred_*` lazy stub (checked lazily via `any_lazy_rlib`).
+pub(crate) fn should_run_cross_crate_lto(
+    lto_mode_is_some: bool,
+    dev_lazy: bool,
+    is_proc_macro: bool,
+    crate_name: &str,
+    any_lazy_rlib: impl FnOnce() -> bool,
+) -> bool {
+    if lto_mode_is_some {
+        if is_proc_macro {
+            dev_lazy && any_lazy_rlib()
+        } else {
+            true
+        }
+    } else if dev_lazy {
+        if crate::pgo::is_pgo_excluded_crate(is_proc_macro, crate_name) {
+            any_lazy_rlib()
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+}
+
+pub(crate) fn rlib_contains_wzir(rlib_path: &Path) -> bool {
+    if is_prebuilt_sysroot_rlib(rlib_path) {
+        return false;
+    }
+    let op = serde_json::json!({
+        "op": "rlib_contains_wzir",
+        "path": rlib_path.to_string_lossy().into_owned(),
+    });
+    core_lib()
+        .ok()
+        .and_then(|lib| lib.lto_helper(&op, &[]).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["result"].as_bool())
+        .unwrap_or(false)
+}
+
+pub(crate) fn rlib_contains_lazy_stub(rlib_path: &Path) -> bool {
+    if is_prebuilt_sysroot_rlib(rlib_path) {
+        return false;
+    }
+    let op = serde_json::json!({
+        "op": "rlib_contains_lazy_stub",
+        "path": rlib_path.to_string_lossy().into_owned(),
+    });
+    core_lib()
+        .ok()
+        .and_then(|lib| lib.lto_helper(&op, &[]).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["result"].as_bool())
+        .unwrap_or(false)
+}
 
 /// Opaque handle to a live in-core ThinLTO session (`CoreThinSession`) allocated inside
 /// `libwhizzler_core`, released deterministically on `Drop`.
@@ -75,4 +165,58 @@ pub fn merge_ir_modules(
     });
     let out = core_lib()?.lto_helper(&op, &blob)?;
     decode_module(&out).map_err(|e| format!("WZIR decode failed after merge_ir_modules: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn dev_lazy_excludes_proc_macro_and_build_script_when_lto_none() {
+        assert!(!effective_dev_lazy(true, true, true, "my_derive"));
+        assert!(!effective_dev_lazy(true, true, false, "build_script_build"));
+        assert!(!effective_dev_lazy(true, true, false, "build_script_main"));
+        assert!(effective_dev_lazy(true, true, false, "regular_dep"));
+        assert!(!effective_dev_lazy(false, true, false, "regular_dep"));
+    }
+
+    #[test]
+    fn cross_crate_lto_skips_host_crates_under_dev_lazy_unless_lazy_stub_present() {
+        // Without lazy upstream stubs, proc_macro and build_script_* skip cross-crate LTO.
+        assert!(!should_run_cross_crate_lto(false, true, true, "my_derive", || false));
+        assert!(!should_run_cross_crate_lto(false, true, false, "build_script_build", || false));
+
+        // Soundness guard: if an upstream .rlib contains a __wz_deferred_* lazy stub,
+        // host crates MUST still materialize it.
+        assert!(should_run_cross_crate_lto(false, true, true, "my_derive", || true));
+        assert!(should_run_cross_crate_lto(false, true, false, "build_script_build", || true));
+
+        // Regular binaries under dev_lazy always run without needing the rlib probe.
+        let probed = Cell::new(false);
+        assert!(should_run_cross_crate_lto(false, true, false, "my_app", || {
+            probed.set(true);
+            false
+        }));
+        assert!(!probed.get());
+
+        // When neither lto_mode nor dev_lazy is set, LTO never runs.
+        assert!(!should_run_cross_crate_lto(false, false, false, "my_app", || true));
+
+        // With explicit lto_mode, proc_macro only runs if dev_lazy && lazy upstream stub exists.
+        assert!(!should_run_cross_crate_lto(true, false, true, "my_derive", || true));
+        assert!(!should_run_cross_crate_lto(true, true, true, "my_derive", || false));
+        assert!(should_run_cross_crate_lto(true, true, true, "my_derive", || true));
+        assert!(should_run_cross_crate_lto(true, false, false, "my_app", || false));
+    }
+
+    #[test]
+    fn sysroot_rlib_filter_matches_rustlib_paths_only() {
+        assert!(is_prebuilt_sysroot_rlib(Path::new(
+            "/Users/me/.rustup/toolchains/1.101.0/lib/rustlib/aarch64-apple-darwin/lib/libstd-abc.rlib"
+        )));
+        assert!(!is_prebuilt_sysroot_rlib(Path::new(
+            "/tmp/target/debug/deps/libserde-1234.rlib"
+        )));
+    }
 }

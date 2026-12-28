@@ -207,6 +207,7 @@ fn identical_cross_crate_functions_hit_wfc6_and_rebind_relocs() {
         unwind: CachedUnwind::RawBytes(vec![0x01, 0x02, 0x03, 0x04]),
         funclets: Vec::new(),
         inst_offsets: vec![(0, 0), (1, 8)],
+        outline_meta: None,
     };
     store_mono_body(&cache, &canon_a.cache_key, &template_body)
         .expect("store_mono_body must succeed");
@@ -253,6 +254,7 @@ fn identical_cross_crate_functions_hit_wfc6_and_rebind_relocs() {
         unwind: CachedUnwind::None,
         funclets: Vec::new(),
         inst_offsets: Vec::new(),
+        outline_meta: None,
     };
     assert!(bind_reloc_templates(&bad_body, &canon_b.bindings).is_err());
 }
@@ -738,6 +740,7 @@ fn v2_codec_roundtrips_win64_seh_funclets_inst_offsets_and_rejects_corruption() 
             },
         ],
         inst_offsets: vec![(0, 0), (2, 4), (5, 9)],
+        outline_meta: None,
     };
 
     let encoded = encode_mono_body(&body).expect("encode v2");

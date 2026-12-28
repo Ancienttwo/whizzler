@@ -998,3 +998,239 @@ fn const_rodata_small_memcpy_and_extern_call_inline_true_false_and_byval_ldp_q()
         );
     }
 }
+
+#[test]
+fn b1a_gates_cold_funcs_and_non_loop_slot_or_loop_bearing_dyn_memcpy_and_memmove() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let func_syms = vec![SymRef(0)];
+    let mk_ctx = || ModuleCtx {
+        func_syms: &func_syms,
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: 1,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        force_dwarf_unwind: false,
+        patchable_min_prefix: 0,
+        outline_size_opt: false,
+    };
+
+    // 1. Cold function (`f.meta.cold = true`) suppresses InlineCopySmall, InlineCopyDyn,
+    //    and InlineFillDyn even inside a loop at -O3.
+    let mut mb_cold = ModuleBuilder::new(target);
+    let f_cold = mb_cold.declare_function(
+        "cold_fn_mem_ops",
+        vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+        vec![],
+        CallingConv::Aapcs64,
+    );
+    {
+        let mut fb = mb_cold.build_function(f_cold);
+        let entry = fb.create_block();
+        let hdr = fb.create_block();
+        let exit = fb.create_block();
+        let (dst, src, n) = (fb.param(0), fb.param(1), fb.param(2));
+        fb.switch_to_block(entry);
+        let slot = fb.create_slot(32, 8);
+        let slot_ptr = fb.addr_of_slot(slot);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c1 = fb.const_int(TypeId::I64, 1);
+        let zero8 = fb.const_int(TypeId::I8, 0);
+        fb.memcpy(dst, slot_ptr, n, 1, false);
+        fb.memset(dst, zero8, n, 1, false);
+        fb.jump(hdr);
+        fb.switch_to_block(hdr);
+        let (phi, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+        fb.memcpy(dst, src, n, 1, false);
+        fb.memmove(dst, src, n, 1, false);
+        fb.memset(dst, zero8, n, 1, false);
+        let ni = fb.add(i, c1);
+        let cont = fb.icmp(wz_ir::ICmpPred::Ult, ni, n);
+        fb.branch(cont, hdr, exit);
+        fb.add_phi_incoming(phi, hdr, ni);
+        fb.switch_to_block(exit);
+        fb.ret(&[]);
+        fb.finish();
+    }
+    let mut m_cold = mb_cold.finish();
+    {
+        let f = m_cold.defined_func_mut(f_cold).unwrap();
+        f.meta.opt_level = wz_ir::OptLevel::Aggressive;
+        f.meta.cold = true;
+    }
+    let ctx = mk_ctx();
+    let mi_cold = ModuleInfo::new(&m_cold, &ctx);
+    let l_cold = lower_function_with_opt(&mi_cold, &m_cold.functions[0], OptLevel::Aggressive)
+        .expect("lower cold fn");
+    assert!(
+        !l_cold.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::InlineCopySmall { .. }
+                | MKind::InlineCopyDyn { .. }
+                | MKind::InlineFillDyn { .. }
+        )),
+        "f.meta.cold must emit plain helper calls, never InlineCopySmall/InlineCopyDyn/InlineFillDyn"
+    );
+
+    // 2. Non-loop `src_is_slot` > 64B in a >120-inst -O3 function uses compact stub (`inline_fast: false`),
+    //    while a <=64B slot still lowers to leaf `InlineCopySmall`.
+    let mut mb_slot = ModuleBuilder::new(target);
+    let f_slot = mb_slot.declare_function(
+        "non_loop_big_slot",
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Aapcs64,
+    );
+    {
+        let mut fb = mb_slot.build_function(f_slot);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let (dst, mut acc) = (fb.param(0), fb.param(1));
+        let big_slot = fb.create_slot(128, 8);
+        let big_ptr = fb.addr_of_slot(big_slot);
+        let small_slot = fb.create_slot(32, 8);
+        let small_ptr = fb.addr_of_slot(small_slot);
+        let c1 = fb.const_int(TypeId::I64, 1);
+        for _ in 0..130 {
+            acc = fb.add(acc, c1);
+        }
+        fb.memcpy(dst, big_ptr, acc, 1, false);
+        fb.memcpy(dst, small_ptr, acc, 1, false);
+        fb.ret(&[acc]);
+        fb.finish();
+    }
+    let mut m_slot = mb_slot.finish();
+    m_slot.defined_func_mut(f_slot).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+    let mi_slot = ModuleInfo::new(&m_slot, &ctx);
+    let l_slot = lower_function_with_opt(&mi_slot, &m_slot.functions[0], OptLevel::Aggressive)
+        .expect("lower slot");
+    let slot_dyn_flags: Vec<bool> = l_slot
+        .vcode
+        .insts
+        .iter()
+        .filter_map(|vi| match vi.kind {
+            MKind::InlineCopyDyn { inline_fast, .. } => Some(inline_fast),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        slot_dyn_flags,
+        vec![false],
+        "non-loop >64B stack-slot copy in >120-inst -O3 fn must use compact stub (inline_fast=false)"
+    );
+    assert!(
+        l_slot
+            .vcode
+            .insts
+            .iter()
+            .any(|vi| matches!(vi.kind, MKind::InlineCopySmall { max_len: 32 })),
+        "<=64B stack-slot copy must keep leaf InlineCopySmall"
+    );
+
+    // 3. Non-loop dynamic memcpy at -O3 in a function with a loop elsewhere (`dyn_memcpy_count <= 8`)
+    //    must use compact stub (`inline_fast: false`), while the loop memcpy stays `inline_fast: true`.
+    let mut mb_lp = ModuleBuilder::new(target);
+    let f_lp = mb_lp.declare_function(
+        "o3_loop_plus_non_loop_copy",
+        vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+        vec![],
+        CallingConv::Aapcs64,
+    );
+    {
+        let mut fb = mb_lp.build_function(f_lp);
+        let entry = fb.create_block();
+        let hdr = fb.create_block();
+        let exit = fb.create_block();
+        let (dst, src, n) = (fb.param(0), fb.param(1), fb.param(2));
+        fb.switch_to_block(entry);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c1 = fb.const_int(TypeId::I64, 1);
+        fb.memcpy(dst, src, n, 1, false);
+        fb.jump(hdr);
+        fb.switch_to_block(hdr);
+        let (phi, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+        fb.memcpy(dst, src, n, 1, false);
+        let ni = fb.add(i, c1);
+        let cont = fb.icmp(wz_ir::ICmpPred::Ult, ni, n);
+        fb.branch(cont, hdr, exit);
+        fb.add_phi_incoming(phi, hdr, ni);
+        fb.switch_to_block(exit);
+        fb.memcpy(dst, src, n, 1, false);
+        fb.ret(&[]);
+        fb.finish();
+    }
+    let mut m_lp = mb_lp.finish();
+    m_lp.defined_func_mut(f_lp).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+    let mi_lp = ModuleInfo::new(&m_lp, &ctx);
+    let l_lp = lower_function_with_opt(&mi_lp, &m_lp.functions[0], OptLevel::Aggressive)
+        .expect("lower loop+non-loop");
+    let lp_flags: Vec<bool> = l_lp
+        .vcode
+        .insts
+        .iter()
+        .filter_map(|vi| match vi.kind {
+            MKind::InlineCopyDyn { inline_fast, .. } => Some(inline_fast),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lp_flags,
+        vec![false, true, false],
+        "only the loop dynamic memcpy may set inline_fast=true; pre/post-loop copies must use stub"
+    );
+
+    // 4. Large non-loop dynamic memmove at -O3 emits plain `bl memmove` (never `__wz_copy_dyn_32`),
+    //    while loop dynamic memmove in a large function keeps `InlineCopyDyn { inline_fast: true }`.
+    let mut mb_mv = ModuleBuilder::new(target);
+    let f_mv = mb_mv.declare_function(
+        "large_memmove_loop_vs_non_loop",
+        vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Aapcs64,
+    );
+    {
+        let mut fb = mb_mv.build_function(f_mv);
+        let entry = fb.create_block();
+        let hdr = fb.create_block();
+        let exit = fb.create_block();
+        let (dst, src, mut acc) = (fb.param(0), fb.param(1), fb.param(2));
+        fb.switch_to_block(entry);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c1 = fb.const_int(TypeId::I64, 1);
+        for _ in 0..130 {
+            acc = fb.add(acc, c1);
+        }
+        fb.memmove(dst, src, acc, 1, false);
+        fb.jump(hdr);
+        fb.switch_to_block(hdr);
+        let (phi, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+        fb.memmove(dst, src, acc, 1, false);
+        let ni = fb.add(i, c1);
+        let cont = fb.icmp(wz_ir::ICmpPred::Ult, ni, acc);
+        fb.branch(cont, hdr, exit);
+        fb.add_phi_incoming(phi, hdr, ni);
+        fb.switch_to_block(exit);
+        fb.ret(&[acc]);
+        fb.finish();
+    }
+    let mut m_mv = mb_mv.finish();
+    m_mv.defined_func_mut(f_mv).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+    let mi_mv = ModuleInfo::new(&m_mv, &ctx);
+    let l_mv = lower_function_with_opt(&mi_mv, &m_mv.functions[0], OptLevel::Aggressive)
+        .expect("lower large memmove");
+    let mv_flags: Vec<bool> = l_mv
+        .vcode
+        .insts
+        .iter()
+        .filter_map(|vi| match vi.kind {
+            MKind::InlineCopyDyn { inline_fast, .. } => Some(inline_fast),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mv_flags,
+        vec![true],
+        "only loop memmove in >120-inst fn may emit InlineCopyDyn and it MUST have inline_fast=true"
+    );
+}
