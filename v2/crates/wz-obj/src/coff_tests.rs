@@ -162,6 +162,7 @@ fn plan_coff_comdats_enforces_priority_budget_and_atomic_seh_groups() {
         debug_info: None,
         personality: None,
         retained_symbols: &[],
+        dllexport_symbols: &[],
         embedded_wzir: None,
     };
 
@@ -268,8 +269,153 @@ fn coff_directive_arg_quotes_spaces_embedded_quotes_and_trailing_backslashes() {
         debug_info: None,
         personality: None,
         retained_symbols: &[ObjSymbolId(1)],
+        dllexport_symbols: &[],
         embedded_wzir: None,
     };
     let err = emit_coff(&target, &bad, &ObjectOptions::default()).unwrap_err();
     assert!(err.to_string().contains("control characters"));
+}
+
+#[test]
+fn plan_coff_comdats_assigns_priority1_any_for_weak_without_explicit_comdat() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let make_fn = |id, name, linkage, len, unwind| DefinedFunction {
+        symbol: test_sym(id, name, linkage, SymbolKind::Function),
+        bytes: vec![0xc3; len],
+        align: 16,
+        relocs: Vec::new(),
+        unwind,
+        cold: false,
+        address_significant: false,
+        comdat: None,
+        section_override: None,
+        line_entries: Vec::new(),
+        local_vars: Vec::new(),
+    };
+
+    let seh = MsvcSehFuncInfo {
+        magic_number: crate::model::MSVC_EH_MAGIC_NUMBER,
+        max_state: 1,
+        unwind_map: vec![MsvcUnwindMapEntry {
+            to_state: -1,
+            action: Some(ObjSymbolId(1)),
+        }],
+        try_blocks: Vec::new(),
+        ip_to_state: Vec::new(),
+        disp_unwind_help: 0,
+        eh_flags: 1,
+    };
+
+    let module = PreparedModule {
+        functions: std::borrow::Cow::Owned(vec![
+            make_fn(
+                1,
+                "?dtor$0@0@weak_parent",
+                Linkage::Local,
+                8,
+                Some(non_leaf_unwind(None)),
+            ),
+            make_fn(
+                2,
+                "weak_parent",
+                Linkage::Weak,
+                64,
+                Some(non_leaf_unwind(Some(seh))),
+            ),
+            make_fn(
+                3,
+                "weak_standalone",
+                Linkage::Weak,
+                16,
+                Some(non_leaf_unwind(None)),
+            ),
+            make_fn(
+                4,
+                "strong_fn",
+                Linkage::Global,
+                32,
+                Some(non_leaf_unwind(None)),
+            ),
+        ]),
+        function_aliases: std::borrow::Cow::Borrowed(&[]),
+        data: std::borrow::Cow::Owned(vec![
+            DataObject {
+                symbol: test_sym(10, "weak_ro", Linkage::Weak, SymbolKind::Data),
+                section: SectionKind::Rodata,
+                bytes: vec![1u8; 16],
+                zero_fill_len: 0,
+                align: 8,
+                relocs: Vec::new(),
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+            },
+            DataObject {
+                symbol: test_sym(11, "strong_ro", Linkage::Global, SymbolKind::Data),
+                section: SectionKind::Rodata,
+                bytes: vec![2u8; 16],
+                zero_fill_len: 0,
+                align: 8,
+                relocs: Vec::new(),
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+            },
+        ]),
+        data_aliases: std::borrow::Cow::Borrowed(&[]),
+        extern_symbols: std::borrow::Cow::Owned(vec![test_sym(
+            900,
+            "__CxxFrameHandler3",
+            Linkage::External,
+            SymbolKind::Function,
+        )]),
+        debug_info: None,
+        personality: None,
+        retained_symbols: &[],
+        dllexport_symbols: &[],
+        embedded_wzir: None,
+    };
+
+    let weak_parent_key = ComdatGroupKey::Func(ObjSymbolId(2));
+    let weak_standalone_key = ComdatGroupKey::Func(ObjSymbolId(3));
+    let strong_fn_key = ComdatGroupKey::Func(ObjSymbolId(4));
+    let weak_ro_key = ComdatGroupKey::Data(ObjSymbolId(10));
+    let strong_ro_key = ComdatGroupKey::Data(ObjSymbolId(11));
+
+    // 1. With `emit_per_symbol_comdats = false`: weak items (and attached funclets) still get
+    //    Priority 1 `ComdatKind::Any`, while strong items remain non-COMDAT.
+    let plan_off = plan_coff_comdats(&target, &module, &ObjectOptions::default(), 1000);
+    assert_eq!(plan_off.func_groups[0], Some((weak_parent_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_off.func_groups[1], Some((weak_parent_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_off.func_groups[2], Some((weak_standalone_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_off.func_groups[3], None);
+    assert_eq!(plan_off.data_groups[0], Some((weak_ro_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_off.data_groups[1], None);
+    let pos_parent = plan_off.func_emit_order.iter().position(|&i| i == 1).unwrap();
+    let pos_dtor = plan_off.func_emit_order.iter().position(|&i| i == 0).unwrap();
+    assert!(pos_parent < pos_dtor, "weak parent must be emitted before its SEH funclet");
+
+    // 2. With `emit_per_symbol_comdats = true`: weak items keep `ComdatKind::Any`, while
+    //    strong items receive `ComdatKind::NoDuplicates`.
+    let opts_on = ObjectOptions {
+        emit_per_symbol_comdats: true,
+        ..ObjectOptions::default()
+    };
+    let plan_on = plan_coff_comdats(&target, &module, &opts_on, 1000);
+    assert_eq!(plan_on.func_groups[0], Some((weak_parent_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_on.func_groups[1], Some((weak_parent_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_on.func_groups[2], Some((weak_standalone_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_on.func_groups[3], Some((strong_fn_key, ComdatKind::NoDuplicates)));
+    assert_eq!(plan_on.data_groups[0], Some((weak_ro_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_on.data_groups[1], Some((strong_ro_key, ComdatKind::NoDuplicates)));
+
+    // 3. Even when the section budget is exhausted, Priority 1 weak COMDATs remain `Any`
+    //    while Priority 2/3 strong symbols spill cleanly.
+    let plan_tight = plan_coff_comdats(&target, &module, &opts_on, 80);
+    assert_eq!(plan_tight.func_groups[0], Some((weak_parent_key.clone(), ComdatKind::Any)));
+    assert_eq!(plan_tight.func_groups[1], Some((weak_parent_key, ComdatKind::Any)));
+    assert_eq!(plan_tight.func_groups[2], Some((weak_standalone_key, ComdatKind::Any)));
+    assert_eq!(plan_tight.func_groups[3], None);
+    assert_eq!(plan_tight.data_groups[0], Some((weak_ro_key, ComdatKind::Any)));
+    assert_eq!(plan_tight.data_groups[1], None);
 }

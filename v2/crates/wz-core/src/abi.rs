@@ -24,7 +24,7 @@ use crate::emit::artifacts::{
 };
 use crate::emit::{
     EmitOptions, ObjectArtifactKind, SessionCodegenSettings, WzLtoMode, active_content_cache,
-    backend_image_digest, compiler_build_id, demote_available_externally_in_place,
+    backend_image_digest, compiler_build_id, demote_available_externally_for_module,
     emit_lazy_stub_object, enable_ram_body_cache, is_mono_cache_enabled_for, mono_cache_stats,
     object_cache_key_with_kind_and_nounwind, publish_mono_cache, publish_mono_cache_force,
     reset_daemon_state_core, reset_mono_cache_stats, set_canonical_backend_image, set_daemon_mode,
@@ -622,7 +622,7 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 let emit_opts = parse_emit_options(&opts["emit_options"]);
                 let emitter_name = opts["emitter"].as_str().unwrap_or("auto");
                 let emitter = resolve_emitter_by_name(emitter_name, &target);
-                demote_available_externally_in_place(&mut module.ir);
+                demote_available_externally_for_module(&mut module);
                 let asm = emitter.emit_assembly(&module.ir, &target, &emit_opts)?;
                 write_buf(out_bytes, WzCoreBuf::from_string(asm));
                 Ok(())
@@ -647,7 +647,7 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 } else {
                     None
                 };
-                demote_available_externally_in_place(&mut module.ir);
+                demote_available_externally_for_module(&mut module);
                 let obj = emitter.emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
                     &module,
                     &target,

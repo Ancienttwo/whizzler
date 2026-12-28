@@ -15,12 +15,17 @@
 
 use wz_ir::{AtomicOrder, AtomicRmwOp, FCmpPred, ICmpPred, LaneType, TrapCode};
 use wz_regalloc::{
-    Block, Constraint, Inst, InstRange, MachineFunc, Operand, PReg, RegClass, RematKind, VReg,
+    AllocOutput, Block, Constraint, Edit, Inst, InstRange, MachineFunc, Operand, PReg, RegClass,
+    RematKind, VReg,
 };
 use wz_target::CallingConv;
 
 use crate::enc::regs::{Cc, Gpr, GprSize, LabelId, Scale, Segment, SymRef, SymReloc, VecReg, VecWidth};
 use crate::simd::ShufflePlan;
+
+#[path = "vcode_asm.rs"]
+mod vcode_asm;
+pub use vcode_asm::*;
 
 /// Machine basic block index (dense RPO index matching `wz_regalloc::Block`).
 pub type MBlock = u32;
@@ -193,6 +198,13 @@ pub enum VecArithOp {
     Neg,
     Not,
     Abs,
+    Swizzle,
+    SwizzleInLane16,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    ConcatHalves,
 }
 
 /// Vector lane comparison predicate (integer or IEEE-754 floating-point).
@@ -240,7 +252,8 @@ pub struct Switch128Data {
 /// Thread-local storage lowering model for [`MKind::TlsAddr`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum TlsModel {
-    /// ELF64 General-Dynamic: 16B `data16 lea rdi, [rip + sym@TLSGD]; call __tls_get_addr`.
+    /// ELF64 General-Dynamic (PIC/shared-library safe; linker-relaxable to LE/IE):
+    /// `data16 lea rdi, [rip + sym@TLSGD]; data16 data16 rex.W call __tls_get_addr@PLT` (result in `rax`).
     ElfGd { tls_get_addr: SymRef },
     /// ELF64 Local-Exec: `mov dst, fs:[0]; lea dst, [dst + sym@TPOFF]`.
     ElfLe,
@@ -576,6 +589,12 @@ pub enum AsmInst {
     },
     /// Table-driven extended SSE–AVX2, crypto, and scalar/system inline assembly instruction.
     Ext(crate::isel::asm_x86_ext::ExtAsmInst),
+    /// Local label binding and control flow (`jmp`/`jcc`/`call`/`ret`).
+    Cf(AsmCfInst),
+    /// Extended x86-64 string, atomic, system, bit, BMI/ADX, and opmask-ALU instructions.
+    Ext2(AsmExt2Inst),
+    /// Core scalar/vector instruction using extended memory addressing (SIB, RIP-rel, `fs:`/`gs:`).
+    MemOp(AsmMemInst),
 }
 
 /// Lowered x86-64 inline assembly payload attached to [`MKind::InlineAsm`].
@@ -738,6 +757,16 @@ pub enum MKind {
     LockCmpXchg16B { addr: VAddr },
     /// Atomic 128-bit store via `lock cmpxchg16b [addr]` retry loop (`rcx:rbx` desired; clobbers `rax`/`rdx`).
     LockStore16B { addr: VAddr },
+    /// Atomic 128-bit RMW via `lock cmpxchg16b [addr]` CAS retry loop (returns old value in `rdx:rax`).
+    LockRmw128 { op: AtomicRmwOp, addr: VAddr },
+    /// Non-`cx16` baseline Linux 128-bit atomic `Min`/`Max`/`UMin`/`UMax` CAS loop calling
+    /// `__atomic_load_16` and `__atomic_compare_exchange_16` via `[rsp+0..48]` outgoing scratch.
+    Atomic128MinMaxLibcall {
+        op: AtomicRmwOp,
+        order: AtomicOrder,
+        load_sym: SymRef,
+        cas_sym: SymRef,
+    },
     /// Memory barrier (`mfence` for `SeqCst`; compiler barrier for weaker x86-64 TSO orderings).
     Fence { order: AtomicOrder },
     /// Non-trapping hardware cache prefetch (`rw_loc = rw | (locality << 1)`).
@@ -1043,6 +1072,7 @@ impl MKind {
                 | Self::InvokeDirect { .. }
                 | Self::InvokeIndirect { .. }
                 | Self::InlineCopyDyn { .. }
+                | Self::Atomic128MinMaxLibcall { .. }
                 | Self::TlsAddr {
                     model: TlsModel::MachoTlv | TlsModel::ElfGd { .. },
                     ..
@@ -1099,6 +1129,41 @@ pub struct LeaRematDesc {
     pub index: VReg,
     pub scale: Scale,
     pub disp: i32,
+}
+
+impl MKind {
+    /// Returns the memory addressing mode carried by this machine instruction, if any.
+    #[inline]
+    pub fn mem_vaddr(&self) -> Option<&VAddr> {
+        match self {
+            MKind::CmpMemImm { addr, .. }
+            | MKind::Load { addr, .. }
+            | MKind::Store { addr, .. }
+            | MKind::IncMem { addr, .. }
+            | MKind::BitMem { addr, .. }
+            | MKind::LockRmw { addr, .. }
+            | MKind::LockCmpXchg { addr, .. }
+            | MKind::LockCmpXchg16B { addr }
+            | MKind::LockStore16B { addr }
+            | MKind::LockRmw128 { addr, .. }
+            | MKind::LeaMem { addr }
+            | MKind::VecLoad { addr, .. }
+            | MKind::VecStore { addr, .. } => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// Returns the IR stack slot index directly referenced by this instruction, if any.
+    #[inline]
+    pub fn referenced_ir_slot(&self) -> Option<u32> {
+        match self {
+            MKind::LeaSlot { slot, .. } => Some(*slot),
+            _ => match self.mem_vaddr() {
+                Some(VAddr::FrameSlot { slot, .. }) => Some(*slot),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// Complete virtual-register x86-64 machine function implementing [`wz_regalloc::MachineFunc`].
@@ -1272,6 +1337,34 @@ impl VCode {
         &self.ops[s..s + mi.ops_len as usize]
     }
 
+    /// Marks every IR stack slot (`0..num_slots`) referenced by any live machine instruction
+    /// in `self` or any `Edit::Remat { kind: RematKind::StackSlotAddr(_), .. }` in `alloc`.
+    pub fn collect_used_ir_slots(&self, alloc: &AllocOutput, num_slots: usize) -> Vec<bool> {
+        let mut used = vec![false; num_slots];
+        if num_slots == 0 {
+            return used;
+        }
+        for mi in &self.insts {
+            if let Some(slot) = mi.kind.referenced_ir_slot()
+                && let Some(u) = used.get_mut(slot as usize)
+            {
+                *u = true;
+            }
+        }
+        for pe in &alloc.edits {
+            if let Edit::Remat {
+                kind: RematKind::StackSlotAddr(idx),
+                ..
+            } = pe.edit
+                && let Some(&(slot, _)) = self.remat_tables.slots.get(idx as usize)
+                && let Some(u) = used.get_mut(slot as usize)
+            {
+                *u = true;
+            }
+        }
+        used
+    }
+
     /// Eliminates pure dead `MInst`s whose defined `VReg`s have zero uses (across all
     /// remaining instructions and block `phi_inputs`) to fixpoint while preserving
     /// `EFLAGS` liveness, then compacts `insts`/`ops` and remaps `seh_invoke_states`
@@ -1322,7 +1415,8 @@ impl VCode {
                         let mut can_drop = true;
                         for op in ops {
                             match *op {
-                                Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_)) => {
+                                Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_))
+                                | Operand::EarlyClobber(v, Constraint::AnyReg) => {
                                     def_count += 1;
                                     if uses[v.index()] != 0 {
                                         can_drop = false;
@@ -1330,7 +1424,7 @@ impl VCode {
                                     }
                                 }
                                 Operand::Def(_, Constraint::Fixed(_))
-                                | Operand::EarlyClobber(..)
+                                | Operand::EarlyClobber(_, Constraint::Fixed(_) | Constraint::Tied(_))
                                 | Operand::CallClobberSet(_) => {
                                     can_drop = false;
                                     break;
@@ -1349,7 +1443,7 @@ impl VCode {
                                     Operand::Use(v, _) => {
                                         uses[v.index()] = uses[v.index()].saturating_sub(1);
                                     }
-                                    Operand::Def(v, _) => {
+                                    Operand::Def(v, _) | Operand::EarlyClobber(v, _) => {
                                         self.remat[v.index()] = None;
                                         self.lea_remat[v.index()] = None;
                                     }
@@ -1434,6 +1528,8 @@ fn is_dce_safe_x86(kind: &MKind, slots: &[wz_ir::StackSlot], flags_needed: bool)
             | MKind::AluRI { .. }
             | MKind::UnaryR { .. }
             | MKind::Bmi1 { .. }
+            | MKind::VecExtractLane { .. }
+            | MKind::VecInsertLane { .. }
     )
 }
 
@@ -1458,8 +1554,13 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
         MKind::Bmi2 { op, .. } if !matches!(op, Bmi2Op::Bzhi)
     ) || matches!(
         kind,
+        MKind::VecArith { op, .. } if !matches!(op, VecArithOp::Swizzle)
+    ) || matches!(
+        kind,
         MKind::ScalarCvt { .. }
             | MKind::VecConst { .. }
+            | MKind::VecCmp { .. }
+            | MKind::VecSelect { .. }
             | MKind::UnaryR {
                 op: UnaryOp::Not,
                 ..

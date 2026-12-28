@@ -18,6 +18,16 @@ pub struct FileStamp {
     chg_ns: i128,
 }
 
+#[cfg(windows)]
+fn ntfs_stamp_followed(path: &Path) -> std::io::Result<whizzler_depot::InodeStamp> {
+    let stamp = whizzler_depot::InodeStamp::at(path)?;
+    if stamp.len == 0 && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let real = std::fs::canonicalize(path)?;
+        return whizzler_depot::InodeStamp::at(&real);
+    }
+    Ok(stamp)
+}
+
 impl FileStamp {
     pub fn of(meta: &Metadata) -> FileStamp {
         #[cfg(unix)]
@@ -39,13 +49,42 @@ impl FileStamp {
                     _ => 0,
                 }
             }
-            FileStamp {
-                len: meta.len(),
-                mod_ns: since_epoch_ns(meta.modified()),
-                chg_ns: since_epoch_ns(meta.created()),
-                dev: 0,
-                ino: 0,
+            let mod_ns = since_epoch_ns(meta.modified());
+            FileStamp { len: meta.len(), mod_ns, chg_ns: mod_ns, dev: 0, ino: 0 }
+        }
+    }
+
+    /// Reads the stat identity at `path` (following symlinks), populating NTFS
+    /// `(dev, ino, ChangeTime)` via `whizzler_depot::InodeStamp::at` on Windows.
+    pub fn at(path: &Path) -> std::io::Result<FileStamp> {
+        #[cfg(windows)]
+        {
+            match ntfs_stamp_followed(path) {
+                Ok(s) => Ok(FileStamp { dev: s.dev, ino: s.ino, len: s.len, mod_ns: s.mtime_ns, chg_ns: s.ctime_ns }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
+                Err(_) => std::fs::metadata(path).map(|m| FileStamp::of(&m)),
             }
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::metadata(path).map(|m| FileStamp::of(&m))
+        }
+    }
+
+    /// Like [`FileStamp::at`], reusing an already-fetched `meta` on Unix and falling
+    /// back to `meta` on Windows if the NTFS handle query fails.
+    pub fn of_path(path: &Path, meta: &Metadata) -> FileStamp {
+        #[cfg(windows)]
+        {
+            if let Ok(s) = ntfs_stamp_followed(path) {
+                return FileStamp { dev: s.dev, ino: s.ino, len: s.len, mod_ns: s.mtime_ns, chg_ns: s.ctime_ns };
+            }
+            FileStamp::of(meta)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            FileStamp::of(meta)
         }
     }
 
@@ -82,19 +121,19 @@ pub fn wzid_path(artifact: &Path) -> PathBuf {
 
 /// Writes the record for `artifact` (temp sibling + rename); errors are ignored.
 pub fn write_wzid(artifact: &Path, sha: &HexKey, unit: Option<&HexKey>, complete: bool) {
-    let Ok(meta) = std::fs::metadata(artifact) else { return };
+    let Ok(stamp) = FileStamp::at(artifact) else { return };
     let unit_text = unit.map_or_else(|| "-".to_string(), |u| u.as_str().to_string());
     let text = format!(
         "{WZID_HEAD}\nsha {sha}\nunit {unit_text}\ncomplete {}\nstamp {}\n",
         u8::from(complete && unit.is_some()),
-        FileStamp::of(&meta).render()
+        stamp.render()
     );
     let _ = whizzler_depot::swap_in_owner_note(&wzid_path(artifact), text.as_bytes());
 }
 
 /// Reads the record when it still describes the artifact on disk.
 pub fn read_wzid(artifact: &Path) -> Option<WzidStamp> {
-    let meta = std::fs::metadata(artifact).ok()?;
+    let now = FileStamp::at(artifact).ok()?;
     let text = std::fs::read_to_string(wzid_path(artifact)).ok()?;
     let mut lines = text.lines();
     if lines.next()? != WZID_HEAD {
@@ -105,7 +144,7 @@ pub fn read_wzid(artifact: &Path) -> Option<WzidStamp> {
     let unit = if unit_text == "-" { None } else { Some(HexKey::parse(unit_text)?) };
     let complete = lines.next()?.strip_prefix("complete ")? == "1";
     let stamp = FileStamp::parse(lines.next()?.strip_prefix("stamp ")?)?;
-    (stamp == FileStamp::of(&meta)).then_some(WzidStamp { sha, unit, complete: complete && unit.is_some() })
+    (stamp == now).then_some(WzidStamp { sha, unit, complete: complete && unit.is_some() })
 }
 
 /// The identity of a dependency artifact: its record when valid, else its memoized raw SHA.
@@ -152,5 +191,36 @@ mod tests {
         assert_eq!((raw.sha, raw.unit, raw.complete), (second, None, false));
         write_wzid(&rlib, &raw.sha, None, true);
         assert!(!read_wzid(&rlib).unwrap().complete, "no unit ID means incomplete");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn wzid_populates_inode_stamp_and_invalidates_on_same_size_mtime_overwrite() {
+        let sandbox = Sandbox(std::env::temp_dir().join(format!("wz-wzid-ntfs-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&sandbox.0);
+        std::fs::create_dir_all(&sandbox.0).unwrap();
+        let rlib = sandbox.0.join("liby-1.rlib");
+        std::fs::write(&rlib, b"aaaa1111").unwrap();
+        let orig_mtime = std::fs::metadata(&rlib).unwrap().modified().unwrap();
+
+        let stamp = FileStamp::at(&rlib).unwrap();
+        assert_ne!(stamp.dev, 0, "dev must be populated: {stamp:?}");
+        assert_ne!(stamp.ino, 0, "ino must be populated: {stamp:?}");
+        assert!(stamp.chg_ns > 0, "chg_ns must be populated: {stamp:?}");
+
+        let first = digest_file(&rlib).unwrap().0;
+        let unit = whizzler_depot::hash_of_bytes(b"unit-ntfs");
+        write_wzid(&rlib, &first, Some(&unit), true);
+        assert_eq!(read_wzid(&rlib), Some(WzidStamp { sha: first, unit: Some(unit), complete: true }));
+
+        // Overwrite in place with equal byte length and spoof mtime back: chg_ns / ChangeTime changes.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        std::fs::write(&rlib, b"bbbb2222").unwrap();
+        std::fs::File::options().write(true).open(&rlib).unwrap().set_modified(orig_mtime).unwrap();
+        let after = FileStamp::at(&rlib).unwrap();
+        assert_eq!(after.len, stamp.len);
+        assert_eq!(after.mod_ns, stamp.mod_ns);
+        assert!(after.chg_ns > stamp.chg_ns, "chg_ns must advance on same-size/same-mtime overwrite");
+        assert_eq!(read_wzid(&rlib), None, "same-size/same-mtime overwrite must invalidate wzid");
     }
 }

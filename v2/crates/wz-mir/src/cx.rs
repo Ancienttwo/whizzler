@@ -50,6 +50,14 @@ pub struct WzModule {
     pub coverage_counters: Vec<CoverageCounterEntry>,
     /// Data IDs that are external declarations (referenced via `extern static`, not defined here).
     pub extern_data: FxHashSet<DataId>,
+    /// External functions imported from a Windows DLL (`__imp_<sym>`).
+    pub dllimport_funcs: FxHashSet<FuncId>,
+    /// External statics imported from a Windows DLL (`__imp_<sym>`).
+    pub dllimport_data: FxHashSet<DataId>,
+    /// Defined functions exported from a Windows DLL (`/EXPORT:<sym>`).
+    pub dllexport_funcs: FxHashSet<FuncId>,
+    /// Defined statics exported from a Windows DLL (`/EXPORT:<sym>,DATA`).
+    pub dllexport_data: FxHashSet<DataId>,
     /// Optional custom `#[link_section]` overrides per data object.
     pub data_link_sections: FxHashMap<DataId, String>,
     /// Optional custom `#[link_section]` overrides per function.
@@ -82,6 +90,10 @@ impl WzModule {
             debug: DebugUnitInfo::default(),
             coverage_counters: Vec::new(),
             extern_data: FxHashSet::default(),
+            dllimport_funcs: FxHashSet::default(),
+            dllimport_data: FxHashSet::default(),
+            dllexport_funcs: FxHashSet::default(),
+            dllexport_data: FxHashSet::default(),
             data_link_sections: FxHashMap::default(),
             fn_link_sections: FxHashMap::default(),
             fn_aligns: FxHashMap::default(),
@@ -189,6 +201,10 @@ pub struct ModuleState {
     /// entire static payload into `DataObject::bytes`.
     pub rodata_static_def: FxHashMap<DataId, DefId>,
     pub extern_data: FxHashSet<DataId>,
+    pub dllimport_funcs: FxHashSet<FuncId>,
+    pub dllimport_data: FxHashSet<DataId>,
+    pub dllexport_funcs: FxHashSet<FuncId>,
+    pub dllexport_data: FxHashSet<DataId>,
     pub rodata_dedup: FxHashMap<[u8; 32], DataId>,
     pub anon_counter: u64,
 
@@ -227,6 +243,10 @@ impl ModuleState {
             static_by_def_id: FxHashMap::default(),
             rodata_static_def: FxHashMap::default(),
             extern_data: FxHashSet::default(),
+            dllimport_funcs: FxHashSet::default(),
+            dllimport_data: FxHashSet::default(),
+            dllexport_funcs: FxHashSet::default(),
+            dllexport_data: FxHashSet::default(),
             rodata_dedup: FxHashMap::default(),
             anon_counter: 0,
             data_link_sections: FxHashMap::default(),
@@ -846,80 +866,7 @@ impl ModuleState {
         //    single entry block `bb0` so `-O0` builds hit `wz-regalloc`'s zero-heap 1-block
         //    fast path directly and avoid an unnecessary block jump.
         for func in &mut self.module.functions {
-            if func.blocks.len() != 2
-                || !func.regions.is_empty()
-                || !func.branch_weights.is_empty()
-            {
-                continue;
-            }
-            let bb0 = BlockId::new(0);
-            let bb1 = BlockId::new(1);
-            let last0 = func.blocks[0].last_inst;
-            let first1 = func.blocks[1].first_inst;
-            let last1 = func.blocks[1].last_inst;
-            if last0.is_invalid() || first1.is_invalid() || last1.is_invalid() {
-                continue;
-            }
-            let term0 = func.insts[last0.index()];
-            if term0.op != Opcode::Jump
-                || func.inst_raw_operands(&term0).first().copied() != Some(bb1.raw())
-            {
-                continue;
-            }
-            let first1_op = func.insts[first1.index()].op;
-            if first1_op == Opcode::Phi || first1_op.is_eh_pad() {
-                continue;
-            }
-            let term1_op = func.insts[last1.index()].op;
-            if !matches!(
-                term1_op,
-                Opcode::Return | Opcode::Unreachable | Opcode::Trap | Opcode::TailCall | Opcode::Resume
-            ) {
-                continue;
-            }
-            // Detach `last0` (`Jump(bb1)`) from `bb0`.
-            let prev0 = func.inst_links[last0.index()].prev;
-            if prev0.is_valid() {
-                func.inst_links[prev0.index()].next = InstId::INVALID;
-                func.blocks[0].last_inst = prev0;
-            } else {
-                func.blocks[0].first_inst = InstId::INVALID;
-                func.blocks[0].last_inst = InstId::INVALID;
-            }
-            func.inst_links[last0.index()] = wz_ir::InstLink::default();
-            func.insts[last0.index()] = Inst {
-                op: Opcode::Unreachable,
-                flags: InstFlags::NONE,
-                result: ValueId::INVALID,
-                ops_start: 0,
-                ops_len: 0,
-                aux: 0,
-            };
-            // Splice `bb1`'s linked list onto the tail of `bb0`.
-            let mut cur = first1;
-            while cur.is_valid() {
-                func.inst_links[cur.index()].block = bb0;
-                cur = func.inst_links[cur.index()].next;
-            }
-            let tail0 = func.blocks[0].last_inst;
-            if tail0.is_valid() {
-                func.inst_links[tail0.index()].next = first1;
-                func.inst_links[first1.index()].prev = tail0;
-                func.blocks[0].last_inst = last1;
-            } else {
-                func.blocks[0].first_inst = first1;
-                func.blocks[0].last_inst = last1;
-            }
-            func.blocks.pop();
-            func.recompute_cfg();
-            if !self.debug.var_bindings.is_empty() {
-                let fid = func.id;
-                for b in &mut self.debug.var_bindings {
-                    if b.func == fid && b.block == bb1 {
-                        b.block = bb0;
-                    }
-                }
-            }
+            crate::cfg_prune::collapse_trivial_two_block_func(func, &mut self.debug);
         }
 
         WzModule {
@@ -928,6 +875,10 @@ impl ModuleState {
             debug: self.debug,
             coverage_counters: self.coverage_counters,
             extern_data: self.extern_data,
+            dllimport_funcs: self.dllimport_funcs,
+            dllimport_data: self.dllimport_data,
+            dllexport_funcs: self.dllexport_funcs,
+            dllexport_data: self.dllexport_data,
             data_link_sections: self.data_link_sections,
             fn_link_sections: self.fn_link_sections,
             fn_aligns: self.fn_aligns,
@@ -1355,12 +1306,15 @@ impl<'tcx> WzCodegenCx<'tcx> {
                 .unwrap_or(Linkage::External)
         };
 
+        let is_dllimport = crate::win_dll::should_dllimport_static(self.tcx, &self.target, def_id);
+
         let existing_opt = self.state.borrow().data_by_name.get(symbol_name).copied();
         if let Some(existing) = existing_opt {
-            self.state
-                .borrow_mut()
-                .static_by_def_id
-                .insert(def_id, existing);
+            let mut st = self.state.borrow_mut();
+            st.static_by_def_id.insert(def_id, existing);
+            if is_dllimport && st.extern_data.contains(&existing) {
+                st.dllimport_data.insert(existing);
+            }
             return existing;
         }
 
@@ -1371,6 +1325,7 @@ impl<'tcx> WzCodegenCx<'tcx> {
         let mut large_rodata_def = None;
         let avail_rodata = if self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
             && !is_nested
+            && !is_dllimport
             && !self.tcx.is_foreign_item(def_id)
             && section == DataSection::Rodata
             && !is_writable
@@ -1413,6 +1368,9 @@ impl<'tcx> WzCodegenCx<'tcx> {
         let mut st = self.state.borrow_mut();
         if let Some(&existing) = st.data_by_name.get(symbol_name) {
             st.static_by_def_id.insert(def_id, existing);
+            if is_dllimport && st.extern_data.contains(&existing) {
+                st.dllimport_data.insert(existing);
+            }
             return existing;
         }
         let (init_bytes, eff_align, eff_linkage) = match avail_rodata {
@@ -1428,6 +1386,9 @@ impl<'tcx> WzCodegenCx<'tcx> {
             obj.writable = !matches!(section, DataSection::Rodata);
         }
         st.extern_data.insert(did);
+        if is_dllimport {
+            st.dllimport_data.insert(did);
+        }
         st.data_by_name.insert(symbol_name.to_owned(), did);
         st.static_by_def_id.insert(def_id, did);
         if let Some(ro_def_id) = large_rodata_def {
@@ -1604,12 +1565,13 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
             Some(self.tcx.codegen_fn_attrs(def_id))
         };
         let ir_linkage = linkage_from_rustc(linkage);
+        let ir_vis = visibility_from_rustc(visibility);
         let is_extern_only =
             (!is_nested && self.tcx.is_foreign_item(def_id))
                 || ir_linkage == Linkage::AvailableExternally;
         let did = {
             let mut st = self.state.borrow_mut();
-            if let Some(&existing) = st.data_by_name.get(symbol_name) {
+            let did = if let Some(&existing) = st.data_by_name.get(symbol_name) {
                 st.static_by_def_id.insert(def_id, existing);
                 let was_avail_extern = st.module.data_objects[existing.index()].linkage
                     == Linkage::AvailableExternally;
@@ -1626,7 +1588,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                     obj.relocs.clear();
                 }
                 obj.linkage = ir_linkage;
-                obj.visibility = visibility_from_rustc(visibility);
+                obj.visibility = ir_vis;
                 obj.align = align;
                 obj.section = section;
                 obj.writable = !matches!(section, DataSection::Rodata);
@@ -1638,7 +1600,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                 {
                     let obj = &mut st.module.data_objects[did.index()];
                     obj.linkage = ir_linkage;
-                    obj.visibility = visibility_from_rustc(visibility);
+                    obj.visibility = ir_vis;
                     obj.writable = !matches!(section, DataSection::Rodata);
                 }
                 // Keep the static marked as external until `codegen_static` materializes a
@@ -1656,7 +1618,17 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                 st.data_by_name.insert(symbol_name.to_owned(), did);
                 st.static_by_def_id.insert(def_id, did);
                 did
-            }
+            };
+            crate::win_dll::record_predefined_static_dll_attrs(
+                self,
+                &mut st,
+                def_id,
+                did,
+                (ir_linkage, ir_vis),
+                is_extern_only,
+                is_tls,
+            );
+            did
         };
 
         // Register externally-implementable-item (EII) static symbol aliases.
@@ -1702,6 +1674,14 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                     st.data_aliases
                         .push((alias_did, did, alias_ir_linkage, alias_ir_vis));
                 }
+                crate::win_dll::record_predefined_static_alias_dllexport(
+                    self,
+                    &mut st,
+                    alias_did,
+                    alias_ir_linkage,
+                    alias_ir_vis,
+                    is_tls,
+                );
             }
         }
     }
@@ -1775,8 +1755,10 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         if st.func_by_name.contains_key(symbol_name) {
             return;
         }
+        let (fn_linkage, fn_vis) = (meta.linkage, meta.visibility);
         let sig_id = st.intern_fn_sig(sig_def);
         let fid = st.module.define_function(symbol_name, ir_sig, Some(meta));
+        crate::win_dll::record_predefined_fn_dllexport(self, &mut st, fid, fn_linkage, fn_vis);
         {
             let st_ref = &mut *st;
             let param_abis = &st_ref.fn_sigs[sig_id.0 as usize].param_abis;
@@ -1887,9 +1869,13 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                     alias_meta.no_inline = true;
                     alias_meta.always_inline = false;
                 }
+                let (alias_l, alias_v) = (alias_meta.linkage, alias_meta.visibility);
                 let alias_fid =
                     st.module
                         .define_function(alias_sym.clone(), base_sig.clone(), Some(alias_meta));
+                crate::win_dll::record_predefined_fn_dllexport(
+                    self, &mut st, alias_fid, alias_l, alias_v,
+                );
                 if let Some(f) = st.module.defined_func_mut(alias_fid) {
                     let bb0 = f.create_block();
                     let param_words: Vec<u32> = f.params.iter().map(|v| v.raw()).collect();
@@ -1942,17 +1928,30 @@ impl<'tcx> MiscCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
             return fid;
         }
         let symbol_name = self.normalize_symbol_name(self.tcx.symbol_name(instance).name);
-        if let Some(&fid) = self.state.borrow().func_by_name.get(symbol_name) {
+        let existing_fid = self.state.borrow().func_by_name.get(symbol_name).copied();
+        if let Some(fid) = existing_fid {
+            crate::win_dll::record_extern_fn_dllimport(self, instance.def_id(), fid);
             self.fn_by_instance.borrow_mut().insert(instance, fid);
             return fid;
         }
         let fn_abi = self.fn_abi_of_instance(instance, ty::List::empty());
         let sig_def = lower_fn_abi(self, fn_abi);
         let sig_id = self.state.borrow_mut().intern_fn_sig(sig_def);
-        let fid = self.declare_extern_by_name(symbol_name, sig_id, Linkage::External, Visibility::Default);
-        if let Some(ext) = self.state.borrow_mut().module.extern_funcs.last_mut() && ext.id == fid {
-            crate::abi::apply_wasm_import_module(self.tcx, instance.def_id(), ext);
+        let fid = self.declare_extern_by_name(
+            symbol_name,
+            sig_id,
+            Linkage::External,
+            Visibility::Default,
+        );
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(ext) = st.module.extern_funcs.last_mut()
+                && ext.id == fid
+            {
+                crate::abi::apply_wasm_import_module(self.tcx, instance.def_id(), ext);
+            }
         }
+        crate::win_dll::record_extern_fn_dllimport(self, instance.def_id(), fid);
         self.fn_by_instance.borrow_mut().insert(instance, fid);
         fid
     }

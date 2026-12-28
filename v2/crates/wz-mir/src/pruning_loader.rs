@@ -70,35 +70,35 @@ const BLAKE3_MTIME_QUIESCENCE: std::time::Duration = std::time::Duration::from_s
 pub struct FileFingerprint {
     modified: Option<SystemTime>,
     byte_len: u64,
-    /// On Unix, `(dev, ino, mtime_ns, ctime_ns)` detects cross-device replacements,
-    /// rename-over replacements, and sub-tick metadata updates. Non-Unix targets store zeroes.
+    /// On Unix and Windows NTFS/ReFS, `(dev, ino, mtime_ns, ctime_ns)` detects cross-device
+    /// replacements, rename-over replacements, and same-size/same-mtime updates.
     unix_identity: (u64, u64, i128, i128),
 }
 
 impl FileFingerprint {
-    fn from_meta(meta: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        let unix_identity = {
-            use std::os::unix::fs::MetadataExt;
-            let mtime_ns =
-                i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-            let ctime_ns =
-                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-            (meta.dev(), meta.ino(), mtime_ns, ctime_ns)
-        };
-        #[cfg(not(unix))]
-        let unix_identity = (0, 0, 0, 0);
-
-        Self {
-            modified: meta.modified().ok(),
-            byte_len: meta.len(),
-            unix_identity,
-        }
-    }
-
     pub fn capture(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
-        Some(Self::from_meta(&meta))
+        #[cfg(windows)]
+        {
+            let id = crate::win_fs::query_file_identity(path)?;
+            Some(Self {
+                modified: id.modified,
+                byte_len: id.len,
+                unix_identity: (id.dev, id.ino, id.mtime_ns, id.ctime_ns),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = fs::metadata(path).ok()?;
+            #[cfg(unix)]
+            let unix_identity = {
+                use std::os::unix::fs::MetadataExt;
+                let to_ns = |s: i64, ns: i64| i128::from(s) * 1_000_000_000 + i128::from(ns);
+                (meta.dev(), meta.ino(), to_ns(meta.mtime(), meta.mtime_nsec()), to_ns(meta.ctime(), meta.ctime_nsec()))
+            };
+            #[cfg(not(unix))]
+            let unix_identity = (0, 0, 0, 0);
+            Some(Self { modified: meta.modified().ok(), byte_len: meta.len(), unix_identity })
+        }
     }
 
     fn is_quiesced(&self, now: SystemTime) -> bool {

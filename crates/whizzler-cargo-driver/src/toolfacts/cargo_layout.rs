@@ -63,6 +63,29 @@ impl LayoutFileMark {
         }
     }
 
+    fn of_path(path: &Path, meta: &Metadata) -> LayoutFileMark {
+        #[cfg(windows)]
+        {
+            let ntfs = whizzler_depot::InodeStamp::at(path).and_then(|s| {
+                if s.len == 0 && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let real = std::fs::canonicalize(path)?;
+                    whizzler_depot::InodeStamp::at(&real)
+                } else {
+                    Ok(s)
+                }
+            });
+            if let Ok(s) = ntfs {
+                return LayoutFileMark { dev: s.dev, ino: s.ino, len: s.len, mod_ns: s.mtime_ns, chg_ns: s.ctime_ns };
+            }
+            Self::of(meta)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Self::of(meta)
+        }
+    }
+
     fn feed(&self, sha: &mut Sha256) {
         for number in [
             self.dev.to_string(),
@@ -111,7 +134,7 @@ fn collect_layout_cache_input(
 ) -> Option<LayoutCacheInput> {
     let manifest_path = locate_manifest_for_cache(dir, cwd, words)?;
     let manifest_meta = std::fs::metadata(&manifest_path).ok()?;
-    let manifest_mark = LayoutFileMark::of(&manifest_meta);
+    let manifest_mark = LayoutFileMark::of_path(&manifest_path, &manifest_meta);
     let now = SystemTime::now();
     let mut all_quiesced = whizzler_depot::has_quiesced(&manifest_meta, now);
 
@@ -148,7 +171,7 @@ fn collect_layout_cache_input(
                 }
                 sha.field("anc-manifest");
                 sha.field(anc_manifest.as_os_str().as_encoded_bytes());
-                LayoutFileMark::of(&meta).feed(&mut sha);
+                LayoutFileMark::of_path(&anc_manifest, &meta).feed(&mut sha);
                 all_quiesced &= whizzler_depot::has_quiesced(&meta, now);
             }
         }
@@ -161,7 +184,7 @@ fn collect_layout_cache_input(
             {
                 sha.field("cfg");
                 sha.field(cfg.as_os_str().as_encoded_bytes());
-                LayoutFileMark::of(&meta).feed(&mut sha);
+                LayoutFileMark::of_path(&cfg, &meta).feed(&mut sha);
                 all_quiesced &= whizzler_depot::has_quiesced(&meta, now);
             }
         }
@@ -174,7 +197,7 @@ fn collect_layout_cache_input(
             {
                 sha.field("home-cfg");
                 sha.field(cfg.as_os_str().as_encoded_bytes());
-                LayoutFileMark::of(&meta).feed(&mut sha);
+                LayoutFileMark::of_path(&cfg, &meta).feed(&mut sha);
                 all_quiesced &= whizzler_depot::has_quiesced(&meta, now);
             }
         }
@@ -226,7 +249,7 @@ fn write_cached_layout(input: &LayoutCacheInput, layout: &CargoLayout) {
     let Ok(after_meta) = std::fs::metadata(&input.manifest_path) else {
         return;
     };
-    if LayoutFileMark::of(&after_meta) != input.manifest_mark {
+    if LayoutFileMark::of_path(&input.manifest_path, &after_meta) != input.manifest_mark {
         return;
     }
     let (Some(manifest), Some(yard), Some(tree_top)) = (
@@ -1286,6 +1309,32 @@ mod tests {
             );
         }
         std::fs::set_permissions(&dot_cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn layout_file_mark_populates_inode_stamp_and_detects_same_size_mtime_overwrite() {
+        let base = crate::chores::burrow::scratch_den("layout-mark-ntfs");
+        let manifest = base.join("Cargo.toml");
+        std::fs::write(&manifest, b"[package]\nname = \"a\"\nversion = \"0.1.0\"\n").unwrap();
+        let orig_mtime = std::fs::metadata(&manifest).unwrap().modified().unwrap();
+
+        let before = LayoutFileMark::of_path(&manifest, &std::fs::metadata(&manifest).unwrap());
+        assert_ne!(before.dev, 0, "dev must be populated: {before:?}");
+        assert_ne!(before.ino, 0, "ino must be populated: {before:?}");
+        assert!(before.chg_ns > 0, "chg_ns must be populated: {before:?}");
+
+        std::thread::sleep(Duration::from_millis(35));
+        std::fs::write(&manifest, b"[package]\nname = \"b\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::File::options().write(true).open(&manifest).unwrap().set_modified(orig_mtime).unwrap();
+
+        let after = LayoutFileMark::of_path(&manifest, &std::fs::metadata(&manifest).unwrap());
+        assert_eq!(after.len, before.len);
+        assert_eq!(after.mod_ns, before.mod_ns);
+        assert!(after.chg_ns > before.chg_ns, "chg_ns must advance on same-size/same-mtime overwrite");
+        assert_ne!(after, before);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

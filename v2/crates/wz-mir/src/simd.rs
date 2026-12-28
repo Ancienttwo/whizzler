@@ -269,7 +269,7 @@ pub(crate) fn unpack_lanes<'a, 'tcx>(
 }
 
 /// Pack scalar lane `ValueId`s into a SIMD `WzValue` matching `shape.wz_ty`.
-fn pack_lanes<'a, 'tcx>(
+pub(crate) fn pack_lanes<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     lanes: &[ValueId],
     shape: SimdShape<'tcx>,
@@ -339,7 +339,7 @@ fn mask_lane_is_true<'a, 'tcx>(
 
 /// Convert a Rust `simd_*` return value into the `OperandValue` expected by
 /// `rustc_codegen_ssa`.
-fn finish_simd_result<'a, 'tcx>(
+pub(crate) fn finish_simd_result<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     val: WzValue,
     result_layout: TyAndLayout<'tcx>,
@@ -361,7 +361,7 @@ fn finish_simd_result<'a, 'tcx>(
 
 /// Emit an `E0511` (`InvalidMonomorphization`) diagnostic and return a dummy
 /// `IntrinsicResult` matching `result_layout` so codegen continues cleanly.
-fn simd_err<'a, 'tcx>(
+pub(crate) fn simd_err<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     diag: InvalidMonomorphization<'tcx>,
     result_layout: TyAndLayout<'tcx>,
@@ -372,7 +372,7 @@ fn simd_err<'a, 'tcx>(
 
 /// Returns `true` if `ty` is a signed or unsigned primitive integer.
 #[inline]
-fn is_int_or_uint(ty: Ty<'_>) -> bool {
+pub(crate) fn is_int_or_uint(ty: Ty<'_>) -> bool {
     ty.is_integral()
 }
 
@@ -991,114 +991,17 @@ pub fn try_codegen_simd_intrinsic<'a, 'tcx>(
             Some(finish_simd_result(bx, res, result_layout))
         }
 
-        // ---- Funnel shifts ----
-        "simd_funnel_shl" | "simd_funnel_shr" => {
-            if !is_int_or_uint(in_elem) {
-                return simd_err(
-                    bx,
-                    InvalidMonomorphization::UnsupportedOperation {
-                        span,
-                        name,
-                        in_ty,
-                        in_elem,
-                    },
-                    result_layout,
-                );
-            }
-            let shape = SimdShape::from_layout(bx, args[0].layout)?;
-            let va_raw = read_simd_val(bx, args[0], shape);
-            let vb_raw = read_simd_val(bx, args[1], shape);
-            let vs_raw = read_simd_val(bx, args[2], shape);
-            let a = unpack_lanes(bx, va_raw, shape);
-            let b = unpack_lanes(bx, vb_raw, shape);
-            let sh = unpack_lanes(bx, vs_raw, shape);
-            let bits = u64::from(shape.elem_ir.int_bits().unwrap_or(32));
-            let mask_c = bx.hoist_const_int(shape.elem_ir, bits - 1);
-            let one_c = bx.hoist_const_int(shape.elem_ir, 1);
-            let is_left = s == "simd_funnel_shl";
-            let mut out = Vec::with_capacity(a.len());
-            for ((va, vb), vs) in a.into_iter().zip(b).zip(sh) {
-                // `k` is in `0..bits`, so `(bits - 1) - k` is strictly in `0..bits`.
-                // Splitting the complementary shift into a shift by 1 followed by a shift
-                // by `(bits - 1) - k` never shifts by `bits` (avoiding Poison when `k == 0`)
-                // and naturally produces 0 for the complementary half at `k == 0`.
-                let k = bx.emit_inst(
-                    Opcode::And,
-                    shape.elem_ir,
-                    &[vs.raw(), mask_c.raw()],
-                    0,
-                    InstFlags::NONE,
-                );
-                let inv_k_m1 = bx.emit_inst(
-                    Opcode::Sub,
-                    shape.elem_ir,
-                    &[mask_c.raw(), k.raw()],
-                    0,
-                    InstFlags::NONE,
-                );
-                let shifted = if is_left {
-                    let hi = bx.emit_inst(
-                        Opcode::Shl,
-                        shape.elem_ir,
-                        &[va.raw(), k.raw()],
-                        0,
-                        InstFlags::NONE,
-                    );
-                    let vb_s1 = bx.emit_inst(
-                        Opcode::LShr,
-                        shape.elem_ir,
-                        &[vb.raw(), one_c.raw()],
-                        0,
-                        InstFlags::NONE,
-                    );
-                    let lo = bx.emit_inst(
-                        Opcode::LShr,
-                        shape.elem_ir,
-                        &[vb_s1.raw(), inv_k_m1.raw()],
-                        0,
-                        InstFlags::NONE,
-                    );
-                    bx.emit_inst(
-                        Opcode::Or,
-                        shape.elem_ir,
-                        &[hi.raw(), lo.raw()],
-                        0,
-                        InstFlags::NONE,
-                    )
-                } else {
-                    let lo = bx.emit_inst(
-                        Opcode::LShr,
-                        shape.elem_ir,
-                        &[vb.raw(), k.raw()],
-                        0,
-                        InstFlags::NONE,
-                    );
-                    let va_s1 = bx.emit_inst(
-                        Opcode::Shl,
-                        shape.elem_ir,
-                        &[va.raw(), one_c.raw()],
-                        0,
-                        InstFlags::NONE,
-                    );
-                    let hi = bx.emit_inst(
-                        Opcode::Shl,
-                        shape.elem_ir,
-                        &[va_s1.raw(), inv_k_m1.raw()],
-                        0,
-                        InstFlags::NONE,
-                    );
-                    bx.emit_inst(
-                        Opcode::Or,
-                        shape.elem_ir,
-                        &[hi.raw(), lo.raw()],
-                        0,
-                        InstFlags::NONE,
-                    )
-                };
-                out.push(shifted);
-            }
-            let res = pack_lanes(bx, &out, shape);
-            Some(finish_simd_result(bx, res, result_layout))
+        // ---- Funnel shifts & carryless multiply ----
+        "simd_funnel_shl" | "simd_funnel_shr" => crate::simd_ext::codegen_simd_funnel_shift(
+            bx,
+            name,
+            s == "simd_funnel_shl",
+            args,
+            result_layout,
+            span,
+        ),
+        "simd_carryless_mul" => {
+            crate::simd_ext::codegen_simd_carryless_mul(bx, name, args, result_layout, span)
         }
 
         // ---- Extract / Insert ----

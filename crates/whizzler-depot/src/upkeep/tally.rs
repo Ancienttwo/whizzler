@@ -75,15 +75,22 @@ pub(super) fn allocated_of(meta: &Metadata) -> u64 {
 }
 
 /// (device, inode) where the platform has them.
-pub(super) fn inode_of(meta: &Metadata) -> Option<(u64, u64)> {
+pub(super) fn inode_of(path: &Path, meta: &Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         Some((meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = meta;
+        let stamp = crate::fsguard::InodeStamp::at(path).ok()?;
+        (stamp.dev != 0 || stamp.ino != 0).then_some((stamp.dev, stamp.ino))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
         None
     }
 }
@@ -219,7 +226,7 @@ pub(super) fn census_inodes(root: &Path) -> (u64, HashMap<(u64, u64), u32>) {
     let mut total = 0u64;
     walk_tree(root, &mut |entry| {
         if !entry.names_plain_dir() {
-            match inode_of(&entry.meta) {
+            match inode_of(&entry.path, &entry.meta) {
                 Some(id) => {
                     let count = names.entry(id).or_default();
                     if *count == 0 {
@@ -280,7 +287,7 @@ pub(super) fn measure_depot(root: &Path, deadline: Option<Instant>) -> (u64, boo
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return false;
         }
-        if !entry.names_plain_dir() && inode_of(&entry.meta).is_none_or(|id| seen.insert(id)) {
+        if !entry.names_plain_dir() && inode_of(&entry.path, &entry.meta).is_none_or(|id| seen.insert(id)) {
             total += allocated_of(&entry.meta);
         }
         true
@@ -418,7 +425,7 @@ mod tests {
         let mono = depot.ready_dir(&["mono"]).unwrap();
         std::fs::hard_link(depot.bare_path(&a), mono.join("same-inode")).unwrap();
         let Survey::Found(after) = depot.tally(Duration::from_secs(30)).unwrap() else { panic!() };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_eq!(after.depot_bytes, before.depot_bytes);
         assert!(after.depot_bytes >= 10_000);
         assert!(root.join(".depot-edition").exists());

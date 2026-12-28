@@ -84,8 +84,11 @@ pub(crate) fn wholelib_note_checkout(path: &Path) -> Option<PathBuf> {
     (!decoded.is_empty()).then(|| PathBuf::from(decoded))
 }
 
-/// Queries total and available filesystem bytes for `path` (Unix `statvfs`).
-fn probe_disk_budget(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path, depot_on_disk_bytes: u64) -> DiskBudget {
+/// Queries total and available filesystem bytes for `path` (Unix `statvfs`, Windows `GetDiskFreeSpaceExW`).
+fn probe_disk_budget(
+    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] path: &Path,
+    depot_on_disk_bytes: u64,
+) -> DiskBudget {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -107,6 +110,32 @@ fn probe_disk_budget(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path
                 volume_available_bytes: Some(avail),
                 depot_on_disk_bytes,
             };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory_name: *const u16,
+                free_bytes_available: *mut u64,
+                total_number_of_bytes: *mut u64,
+                total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        if !wide[..wide.len() - 1].contains(&0) {
+            let mut avail: u64 = 0;
+            let mut total: u64 = 0;
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and `avail`/`total` are writable u64s.
+            if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, std::ptr::null_mut()) } != 0 {
+                return DiskBudget {
+                    volume_total_bytes: Some(total),
+                    volume_available_bytes: Some(avail),
+                    depot_on_disk_bytes,
+                };
+            }
         }
     }
     DiskBudget { volume_total_bytes: None, volume_available_bytes: None, depot_on_disk_bytes }
@@ -258,6 +287,13 @@ mod tests {
         };
         assert!(report.healthy());
         assert!(report.footprint.files >= 1);
+        #[cfg(any(unix, windows))]
+        {
+            let total = report.disk.volume_total_bytes.expect("volume_total_bytes must be reported");
+            let avail = report.disk.volume_available_bytes.expect("volume_available_bytes must be reported");
+            assert!(total > 0, "expected positive volume total bytes");
+            assert!(avail <= total, "available bytes ({avail}) must not exceed total ({total})");
+        }
         assert_eq!(report.orphan_worktrees.depot_note_paths.len(), 1);
         assert_eq!(report.orphan_worktrees.git_admin_dirs, vec![wt_admin]);
         assert_eq!(report.orphan_worktrees.total_prunable(), 2);

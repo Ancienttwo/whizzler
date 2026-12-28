@@ -315,7 +315,9 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
                     push(&mut dress, "-Clinker-flavor=ld64.lld".to_string(), true);
                 }
             }
-            Some("lld-link") if host.contains("-windows-") && target == host => {
+            Some("lld-link" | names::FAST_LINKER_AUTO_LLD_LINK)
+                if target.ends_with("-windows-msvc") && target == host =>
+            {
                 push(&mut dress, "-Clinker=lld-link".to_string(), true);
                 push(&mut dress, "-Clinker-flavor=msvc-lld".to_string(), true);
             }
@@ -429,7 +431,10 @@ pub(crate) fn is_zig_or_lld_linker(line: &RustcLine, base: &ConductorEnv) -> boo
     if base.text(names::FAST_LINKER).is_some_and(|v| matches!(v, "lld" | "lld-link")) {
         return true;
     }
-    if base.text(names::LINKER).is_some_and(|v| v.trim().eq_ignore_ascii_case("lld")) {
+    if base
+        .text(names::LINKER)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "lld" | "lld-link"))
+    {
         return true;
     }
     false
@@ -1690,5 +1695,89 @@ mod tests {
         ]);
         let d_ws = dress(&h_mac, "--crate-name my_app src/lib.rs --crate-type rlib", true, false, &ws_env);
         assert!(!d_ws.flags.contains(&"-Cprefer-dynamic".to_string()));
+    }
+
+    #[test]
+    fn windows_gnu_never_gets_lld_link_and_msvc_auto_lld_link_preserves_splice() {
+        // Native MinGW (`windows-gnu`) NEVER receives MSVC `lld-link` flags.
+        let h_gnu = handoff("x86_64-pc-windows-gnu", &[]);
+        for fast in ["lld-link", names::FAST_LINKER_AUTO_LLD_LINK] {
+            let env = env_of(&[(names::FAST_LINKER, fast)]);
+            let d = dress(&h_gnu, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &env);
+            assert!(!d.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld")), "{fast}: {:?}", d.flags);
+        }
+
+        // Cross-compiling from MSVC host to `windows-gnu` NEVER receives `lld-link`.
+        let h_msvc = handoff("x86_64-pc-windows-msvc", &[]);
+        let cross_env = env_of(&[(names::FAST_LINKER, names::FAST_LINKER_AUTO_LLD_LINK)]);
+        let d_cross = dress(
+            &h_msvc,
+            "--crate-name app src/main.rs --crate-type bin --emit=link --target x86_64-pc-windows-gnu",
+            true,
+            false,
+            &cross_env,
+        );
+        assert!(!d_cross.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld")), "{:?}", d_cross.flags);
+
+        // Plant a fake MSVC `link.exe` so PE64 splice discovery succeeds deterministically on any OS.
+        let dir = crate::chores::burrow::scratch_den("inject-win-auto-splice");
+        let link_exe = dir.join("bin").join("Hostx64").join("x64").join("link.exe");
+        std::fs::create_dir_all(link_exe.parent().unwrap()).unwrap();
+        std::fs::write(&link_exe, b"stub").unwrap();
+        let vc_dir = dir.to_str().unwrap();
+
+        let auto_env = env_of(&[
+            (names::FAST_LINKER, names::FAST_LINKER_AUTO_LLD_LINK),
+            ("VCToolsInstallDir", vc_dir),
+            (names::SPLICE_OFF, "0"),
+        ]);
+
+        // Dev executable under `auto:lld-link` stays PE64 splice-redirected (`link.exe`), no `lld-link` conflict.
+        let d_dev = dress(&h_msvc, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &auto_env);
+        assert!(d_dev.redirected, "auto:lld-link must preserve PE64 splice for dev exe");
+        assert!(d_dev.flags.contains(&"-Clinker-flavor=msvc".to_string()), "{:?}", d_dev.flags);
+        assert!(!d_dev.flags.iter().any(|f| f.contains("lld-link") || f.contains("msvc-lld")), "{:?}", d_dev.flags);
+        assert_eq!(d_dev.env.get(names::REAL_LINKER), Some(link_exe.as_os_str()));
+
+        // Non-splice units (release bin, proc-macro, cdylib) still get fast auto `lld-link`.
+        for args in [
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3",
+            "--crate-name pm src/lib.rs --crate-type proc-macro --emit=link",
+            "--crate-name cd src/lib.rs --crate-type cdylib --emit=link",
+        ] {
+            let d = dress(&h_msvc, args, true, false, &auto_env);
+            assert!(!d.redirected, "expected no splice redirect for `{args}`");
+            assert!(d.flags.contains(&"-Clinker=lld-link".to_string()), "{args}: {:?}", d.flags);
+            assert!(d.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{args}: {:?}", d.flags);
+        }
+
+        // With `WHIZZLER_SPLICE_OFF=1`, dev exe falls through to fast auto `lld-link`.
+        let splice_off_env = env_of(&[
+            (names::FAST_LINKER, names::FAST_LINKER_AUTO_LLD_LINK),
+            ("VCToolsInstallDir", vc_dir),
+            (names::SPLICE_OFF, "1"),
+        ]);
+        let d_off = dress(&h_msvc, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &splice_off_env);
+        assert!(!d_off.redirected);
+        assert!(d_off.flags.contains(&"-Clinker=lld-link".to_string()), "{:?}", d_off.flags);
+        assert!(d_off.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{:?}", d_off.flags);
+
+        // Explicit `--linker lld` / `WHIZZLER_LINKER=lld-link` disables PE64 splice and uses `lld-link`.
+        for explicit_env in [
+            env_of(&[(names::FAST_LINKER, "lld-link"), ("VCToolsInstallDir", vc_dir), (names::SPLICE_OFF, "0")]),
+            env_of(&[
+                (names::FAST_LINKER, names::FAST_LINKER_AUTO_LLD_LINK),
+                (names::LINKER, "lld-link"),
+                ("VCToolsInstallDir", vc_dir),
+                (names::SPLICE_OFF, "0"),
+            ]),
+        ] {
+            let d_exp = dress(&h_msvc, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &explicit_env);
+            assert!(!d_exp.redirected, "explicit lld-link must disable splice");
+            assert!(d_exp.flags.contains(&"-Clinker=lld-link".to_string()), "{:?}", d_exp.flags);
+            assert!(d_exp.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{:?}", d_exp.flags);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

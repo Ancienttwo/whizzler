@@ -944,19 +944,26 @@ impl Assembler {
     /// backward-branch loop headers after all peepholes, preserving monotonic
     /// `debug_anchors` and raising function alignment.
     pub fn align_hot_loop_headers(&mut self) {
-        self.align_hot_loop_headers_filtered(std::iter::empty());
+        self.align_hot_loop_headers_with_allow(std::iter::empty(), None);
     }
 
     /// Cold-aware, innermost-only loop header alignment: inserts `Item::Align { align: 16 }`
     /// before compact (`<= 24` items) hot innermost backward-branch loop headers while
     /// skipping cold block targets/sites and outer loops containing an inner backward branch.
-    ///
-    /// `block_labels` provides `(label, is_cold)` for each emitted basic block so internal
-    /// pseudo labels inherit their enclosing block's hot/cold state while hot block labels
-    /// end any preceding cold region.
     pub fn align_hot_loop_headers_filtered(
         &mut self,
         block_labels: impl IntoIterator<Item = (Label, bool)>,
+    ) {
+        self.align_hot_loop_headers_with_allow(block_labels, None);
+    }
+
+    /// Cold-aware, innermost-only loop header alignment that also skips labels where
+    /// `allow_label.get(label.index()) == Some(&false)` (avoiding bogus NOP padding
+    /// before non-loop merge/epilogue blocks targeted by backward jumps).
+    pub fn align_hot_loop_headers_with_allow(
+        &mut self,
+        block_labels: impl IntoIterator<Item = (Label, bool)>,
+        allow_label: Option<&[bool]>,
     ) {
         const MAX_ALIGN_LOOP_ITEMS: usize = 24;
         let n = self.items.len();
@@ -1032,6 +1039,9 @@ impl Assembler {
                     target,
                 } => {
                     let ti = target.index() as usize;
+                    if allow_label.is_some_and(|al| al.get(ti) == Some(&false)) {
+                        continue;
+                    }
                     let pos = bind_pos.get(ti).copied().unwrap_or(usize::MAX);
                     if pos < j {
                         let target_cold = bind_cold.get(ti).copied().unwrap_or(false);

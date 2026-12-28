@@ -161,6 +161,7 @@ pub enum AsmStep {
     StoreExclusive { release: bool, size: MemSize, rs: AsmGpr, rt: AsmGpr, rn: AsmGpr },
     Branch { cond: Option<Cond>, label_slot: u32 },
     BranchSym(SymRef),
+    CallSym(SymRef),
     Adr { rd: AsmGpr, label_slot: u32 },
     Ret(AsmGpr),
     Br(AsmGpr),
@@ -256,9 +257,9 @@ pub enum MKind {
     TlsElfLe { sym: SymRef },
     /// `ops[0]` (def, GPR) = address of Linux ELF64 Initial-Exec TLS `sym`.
     TlsElfIe { sym: SymRef },
-    /// `ops[0]` (def, fixed `x0`) = address of Linux ELF64 General-Dynamic TLSDESC `sym`
-    /// (clobbers `x0`, `x1`, `x30`, flags).
-    TlsElfDesc { sym: SymRef },
+    /// `ops[0]` (def, GPR) = address of Linux ELF64 General-Dynamic (`TLSDESC`) TLS `sym`
+    /// (clobbers only `tlsdesc_clobbers()`, plus `x30`/`lr` and `NZCV`).
+    TlsElfGd { sym: SymRef },
     /// `ops[0]` (def, GPR) = address of Windows ARM64 PE/COFF TLS `sym` via `x18` + `_tls_index`.
     TlsWinArm64 { sym: SymRef, tls_index: SymRef },
     /// `ops[0]` (use, GPR) = pointer to `va_list` storage initialized per `VCode::variadic`.

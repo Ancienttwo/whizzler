@@ -328,6 +328,7 @@ pub fn import_immutable_rodata_into_partitions(
             let did = DataId::from_usize(di);
             if !dst_meta.extern_data.contains(&did)
                 || alias_ids.contains(&did)
+                || dst_meta.dllimport_data.contains(&did)
                 || !dst_obj.bytes.is_empty()
                 || !dst_obj.relocs.is_empty()
                 || dst_obj.linkage != Linkage::External

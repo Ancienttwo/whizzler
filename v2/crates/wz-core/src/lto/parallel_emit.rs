@@ -17,17 +17,18 @@ use wz_target::{OptLevel, Os};
 
 use crate::emit::{
     EmitOptions, MonoEmitInfo, ObjectArtifactKind, WFC6_NS_OBJECT, WzLtoMode, active_content_cache,
-    active_object_cache, compiler_build_id, demote_available_externally_funcs_in_place,
-    demote_available_externally_in_place,
+    active_object_cache, compiler_build_id, demote_available_externally_for_ir_meta,
+    demote_available_externally_for_module, demote_available_externally_funcs_for_module,
     drop_ir_function_bodies, is_mono_cache_enabled_for, object_cache_key_with_kind_and_nounwind,
 };
 use crate::emit::artifacts::CoreTargetMachine;
 use crate::lto::{
     WzThinData, dedup_cross_partition_rodata, dedup_identical_partition_functions_with_max_rounds,
     effective_partition_opt_level, gc_and_reinternalize_partitions, gc_dead_module_items,
-    hide_non_exported_exe_symbols, import_immutable_rodata_into_partitions, import_thin_functions,
-    internalize_partition_module, mark_partition_non_addr_taken_unnamed_addr,
-    merge_and_icf_post_late_partitions, module_inst_weight, recompute_partitions_extern_nounwind,
+    hide_non_exported_exe_symbols, import_immutable_rodata_into_partitions,
+    import_thin_functions_with_dll, internalize_partition_module,
+    mark_partition_non_addr_taken_unnamed_addr, merge_and_icf_post_late_partitions,
+    module_inst_weight, recompute_partitions_extern_nounwind,
 };
 use crate::lto::rlib_scan::format_temp_artifact_path;
 use crate::module::CoreModule as WzModule;
@@ -173,10 +174,14 @@ pub fn write_native_object_cached(
 fn build_thin_export_snapshot(
     src_ir: &IrModule,
     src_ext_data: &FxHashSet<DataId>,
+    src_dllimport_funcs: &FxHashSet<FuncId>,
+    src_dllimport_data: &FxHashSet<DataId>,
     needed: &FxHashSet<String>,
-) -> (IrModule, FxHashSet<DataId>) {
+) -> (IrModule, FxHashSet<DataId>, FxHashSet<FuncId>, FxHashSet<DataId>) {
     let mut snap = IrModule::new(src_ir.target);
     let mut snap_ext_data: FxHashSet<DataId> = FxHashSet::default();
+    let mut snap_dllimport_funcs: FxHashSet<FuncId> = FxHashSet::default();
+    let mut snap_dllimport_data: FxHashSet<DataId> = FxHashSet::default();
 
     let mut fn_by_name: FxHashMap<&str, usize> =
         FxHashMap::with_capacity_and_hasher(src_ir.functions.len(), Default::default());
@@ -421,11 +426,18 @@ fn build_thin_export_snapshot(
         if f_remap.contains_key(&sfid) {
             continue;
         }
-        let (name, sig, linkage, visibility, import_module) =
+        let (name, sig, linkage, visibility, import_module, is_dllimport) =
             match src_ir.func_index.get(sfid.index()).copied() {
                 Some(FuncEntry::Defined(rfi)) => {
                     let rf = &src_ir.functions[rfi as usize];
-                    (&rf.name, &rf.sig, rf.meta.linkage, rf.meta.visibility, None)
+                    (
+                        &rf.name,
+                        &rf.sig,
+                        rf.meta.linkage,
+                        rf.meta.visibility,
+                        None,
+                        false,
+                    )
                 }
                 Some(FuncEntry::Extern(rei)) => {
                     let ext = &src_ir.extern_funcs[rei as usize];
@@ -435,6 +447,7 @@ fn build_thin_export_snapshot(
                         ext.linkage,
                         ext.visibility,
                         ext.import_module.as_deref(),
+                        src_dllimport_funcs.contains(&sfid),
                     )
                 }
                 None => continue,
@@ -446,12 +459,16 @@ fn build_thin_export_snapshot(
             snap.extern_funcs[new_ei as usize].import_module =
                 import_module.map(str::to_owned);
         }
+        if is_dllimport {
+            snap_dllimport_funcs.insert(new_id);
+        }
         f_remap.insert(sfid, new_id);
     }
     for &di in &all_data_vec {
         let sd = &src_ir.data_objects[di];
+        let old_did = DataId::from_usize(di);
         let new_did = DataId::from_usize(snap.data_objects.len());
-        d_remap.insert(DataId::from_usize(di), new_did);
+        d_remap.insert(old_did, new_did);
         if cloned_data_set.contains(&di) {
             let mut cloned = sd.clone();
             cloned.id = new_did;
@@ -469,8 +486,11 @@ fn build_thin_export_snapshot(
                 bytes: Vec::new(),
                 relocs: Vec::new(),
             });
-            if src_ext_data.contains(&DataId::from_usize(di)) {
+            if src_ext_data.contains(&old_did) {
                 snap_ext_data.insert(new_did);
+                if src_dllimport_data.contains(&old_did) {
+                    snap_dllimport_data.insert(new_did);
+                }
             }
         }
     }
@@ -580,7 +600,7 @@ fn build_thin_export_snapshot(
         }
     }
 
-    (snap, snap_ext_data)
+    (snap, snap_ext_data, snap_dllimport_funcs, snap_dllimport_data)
 }
 
 /// Distributes `total_budget` threads evenly across `active` concurrent partitions,
@@ -640,17 +660,37 @@ pub fn emit_partitions_parallel(
             let (left, rest) = partitions.split_at_mut(idx);
             let (cur, right) = rest.split_first_mut().expect("valid partition index");
             let (ref mut dst_ir, ref mut dst_meta) = *cur;
-            import_thin_functions(dst_ir, &mut dst_meta.extern_data, idx, plan, |src_idx| {
-                if src_idx < idx {
-                    left.get(src_idx).map(|(sir, sm)| (sir, &sm.extern_data))
-                } else if src_idx > idx {
-                    right
-                        .get(src_idx - idx - 1)
-                        .map(|(sir, sm)| (sir, &sm.extern_data))
-                } else {
-                    None
-                }
-            });
+            import_thin_functions_with_dll(
+                dst_ir,
+                &mut dst_meta.extern_data,
+                &mut dst_meta.dllimport_funcs,
+                &mut dst_meta.dllimport_data,
+                idx,
+                plan,
+                |src_idx| {
+                    if src_idx < idx {
+                        left.get(src_idx).map(|(sir, sm)| {
+                            (
+                                sir,
+                                &sm.extern_data,
+                                &sm.dllimport_funcs,
+                                &sm.dllimport_data,
+                            )
+                        })
+                    } else if src_idx > idx {
+                        right.get(src_idx - idx - 1).map(|(sir, sm)| {
+                            (
+                                sir,
+                                &sm.extern_data,
+                                &sm.dllimport_funcs,
+                                &sm.dllimport_data,
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                },
+            );
         } else if active_dsts.len() > 1 {
             let mut needed_by_src: Vec<FxHashSet<String>> = vec![FxHashSet::default(); n];
             let mut consumer_counts: Vec<usize> = vec![0; n];
@@ -666,7 +706,12 @@ pub fn emit_partitions_parallel(
                     }
                 }
             }
-            type ThinExportSnap = (IrModule, FxHashSet<DataId>);
+            type ThinExportSnap = (
+                IrModule,
+                FxHashSet<DataId>,
+                FxHashSet<FuncId>,
+                FxHashSet<DataId>,
+            );
             let export_pool: Vec<Mutex<Option<Arc<ThinExportSnap>>>> =
                 (0..n).map(|_| Mutex::new(None)).collect();
             let remaining_consumers: Vec<AtomicUsize> = consumer_counts
@@ -683,6 +728,8 @@ pub fn emit_partitions_parallel(
                         Arc::new(build_thin_export_snapshot(
                             sir,
                             &sm.extern_data,
+                            &sm.dllimport_funcs,
+                            &sm.dllimport_data,
                             &needed_by_src[src_idx],
                         )),
                     );
@@ -711,6 +758,8 @@ pub fn emit_partitions_parallel(
                                         build_thin_export_snapshot(
                                             sir,
                                             &sm.extern_data,
+                                            &sm.dllimport_funcs,
+                                            &sm.dllimport_data,
                                             &needed_ref[src_idx],
                                         ),
                                     ));
@@ -731,6 +780,8 @@ pub fn emit_partitions_parallel(
                                 build_thin_export_snapshot(
                                     sir,
                                     &sm.extern_data,
+                                    &sm.dllimport_funcs,
+                                    &sm.dllimport_data,
                                     &needed_ref[src_idx],
                                 ),
                             ));
@@ -792,15 +843,17 @@ pub fn emit_partitions_parallel(
                                 local_snaps.insert(src_idx, snap);
                             }
                         }
-                        import_thin_functions(
+                        import_thin_functions_with_dll(
                             dst_ir,
                             &mut dst_meta.extern_data,
+                            &mut dst_meta.dllimport_funcs,
+                            &mut dst_meta.dllimport_data,
                             idx,
                             plan,
                             |src_idx| {
                                 local_snaps
                                     .get(&src_idx)
-                                    .map(|snap| (&snap.0, &snap.1))
+                                    .map(|snap| (&snap.0, &snap.1, &snap.2, &snap.3))
                             },
                         );
                         // Release each snapshot as soon as its last importer finishes consuming it
@@ -920,7 +973,7 @@ pub fn emit_partitions_parallel(
                                 .map_err(|e| {
                                     format!("partition `{part_name}` early optimization failed: {e}")
                                 })?;
-                                demote_available_externally_funcs_in_place(&mut wz_mod.ir);
+                                demote_available_externally_funcs_for_module(&mut wz_mod);
                                 let mut mid_meta = WzModuleMeta::take_from_module(&mut wz_mod);
                                 gc_dead_module_items(
                                     &mut wz_mod.ir,
@@ -1092,7 +1145,7 @@ pub fn emit_partitions_parallel(
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
 
-        // Unified post-late FatLTO merge (Mach-O/ELF, `Fat` + `cgu=1`, `<= 40_000` funcs):
+        // Unified post-late FatLTO merge (Mach-O/ELF/COFF BigObj, `Fat` + `cgu=1`, `<= 40_000` funcs):
         // collapse all parallel post-late partitions into one whole-program module so one
         // global `BisimulationIcfPass`, cold-tail outliner, and `wz-obj` rodata/ICF pass
         // cover the entire binary while saturating all leased threads.
@@ -1117,7 +1170,7 @@ pub fn emit_partitions_parallel(
                 tm.opt_level,
                 total_budget,
             )?;
-            demote_available_externally_in_place(&mut merged_ir);
+            demote_available_externally_for_ir_meta(&mut merged_ir, &mut merged_meta);
             if let Some(pub_exp) = public_exe_exports {
                 hide_non_exported_exe_symbols(&mut merged_ir, &mut merged_meta, pub_exp);
             }
@@ -1190,7 +1243,7 @@ pub fn emit_partitions_parallel(
                         let res = (|| -> Result<EmittedPartition, String> {
                             let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
                             meta.apply_to(&mut wz_mod);
-                            demote_available_externally_in_place(&mut wz_mod.ir);
+                            demote_available_externally_for_module(&mut wz_mod);
                             if let Some(pub_exp) = public_exe_exports {
                                 let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
                                 hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
@@ -1272,7 +1325,7 @@ pub fn emit_partitions_parallel(
                                 );
                                 post_meta.apply_to(&mut wz_mod);
                             }
-                            demote_available_externally_in_place(&mut wz_mod.ir);
+                            demote_available_externally_for_module(&mut wz_mod);
                             if let Some(pub_exp) = public_exe_exports {
                                 let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
                                 hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);

@@ -52,6 +52,16 @@ pub struct SourceStamp {
     pub content_hash: Option<[u8; 32]>,
 }
 
+#[cfg(windows)]
+fn ntfs_stamp_followed(path: &Path) -> std::io::Result<whizzler_depot::InodeStamp> {
+    let stamp = whizzler_depot::InodeStamp::at(path)?;
+    if stamp.len == 0 && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let real = std::fs::canonicalize(path)?;
+        return whizzler_depot::InodeStamp::at(&real);
+    }
+    Ok(stamp)
+}
+
 fn stat_meta(meta: &std::fs::Metadata) -> Option<(u64, u128, u64, u64, u128)> {
     let len = meta.len();
     let mod_ns = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
@@ -65,6 +75,103 @@ fn stat_meta(meta: &std::fs::Metadata) -> Option<(u64, u128, u64, u64, u128)> {
     #[cfg(not(unix))]
     let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
     Some((len, mod_ns, dev, ino, ctime_ns))
+}
+
+type RawFileStat = (u64, u128, u64, u64, u128);
+
+fn stat_path(path: &Path) -> std::io::Result<Option<RawFileStat>> {
+    #[cfg(windows)]
+    {
+        match ntfs_stamp_followed(path) {
+            Ok(s) => {
+                let mod_ns = u128::try_from(s.mtime_ns).ok();
+                let ctime_ns = u128::try_from(s.ctime_ns).unwrap_or(0);
+                Ok(mod_ns.map(|m| (s.len, m, s.dev, s.ino, ctime_ns)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
+            Err(_) => Ok(stat_meta(&std::fs::metadata(path)?)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(stat_meta(&std::fs::metadata(path)?))
+    }
+}
+
+/// Extracts `(len, mod_ns, dev, ino, ctime_ns)` reusing `meta`/`modified` on Unix and
+/// querying NTFS `(dev, ino, ChangeTime)` via `InodeStamp::at` on Windows.
+pub(super) fn stat_path_with_meta(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    modified: std::time::SystemTime,
+) -> Option<(u64, u128, u64, u64, u128)> {
+    #[cfg(windows)]
+    {
+        if let Ok(s) = ntfs_stamp_followed(path) {
+            let mod_ns = u128::try_from(s.mtime_ns).ok()?;
+            let ctime_ns = u128::try_from(s.ctime_ns).unwrap_or(0);
+            return Some((s.len, mod_ns, s.dev, s.ino, ctime_ns));
+        }
+        let len = meta.len();
+        let mod_ns = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        Some((len, mod_ns, 0u64, 0u64, 0u128))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        let len = meta.len();
+        let mod_ns = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        #[cfg(unix)]
+        let (dev, ino, ctime_ns) = {
+            use std::os::unix::fs::MetadataExt;
+            let secs = u128::try_from(meta.ctime()).unwrap_or(0);
+            let nsecs = u128::try_from(meta.ctime_nsec()).unwrap_or(0);
+            (meta.dev(), meta.ino(), secs.saturating_mul(1_000_000_000).saturating_add(nsecs))
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
+        Some((len, mod_ns, dev, ino, ctime_ns))
+    }
+}
+
+/// True when `meta` shows the file was modified OR its inode metadata (`ctime` on Unix,
+/// NTFS `ChangeTime` on Windows) changed at or after `started`. Checking `ctime` alongside
+/// `mtime` prevents a mid-build same-size, same-mtime edit from being misrecorded as clean.
+pub(super) fn meta_changed_at_or_after(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    started: std::time::SystemTime,
+) -> bool {
+    if !meta.modified().is_ok_and(|m| m < started) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let _ = path;
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(secs), Ok(nsecs)) = (u64::try_from(meta.ctime()), u32::try_from(meta.ctime_nsec())) {
+            let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
+            return ctime >= started;
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(s) = ntfs_stamp_followed(path)
+            && let Ok(ctime_ns) = u128::try_from(s.ctime_ns)
+        {
+            let secs = (ctime_ns / 1_000_000_000) as u64;
+            let nsecs = (ctime_ns % 1_000_000_000) as u32;
+            let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
+            return ctime >= started;
+        }
+        false
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn hash_file(path: &Path) -> Option<[u8; 32]> {
@@ -122,8 +229,7 @@ pub enum StampCheck {
 
 impl SourceStamp {
     pub fn of(path: &Path) -> Option<SourceStamp> {
-        let meta = std::fs::metadata(path).ok()?;
-        let (len, mod_ns, dev, ino, ctime_ns) = stat_meta(&meta)?;
+        let (len, mod_ns, dev, ino, ctime_ns) = stat_path(path).ok()??;
         let content_hash = hash_file(path);
         Some(SourceStamp { len, mod_ns, dev, ino, ctime_ns, content_hash })
     }
@@ -138,10 +244,10 @@ impl SourceStamp {
     /// Like [`SourceStamp::matches`], returning [`StampCheck::Missing`] when `path`
     /// cannot be `stat`ed so callers never need a second `std::fs::metadata` syscall.
     pub fn check_allowing_revert(&self, path: &Path, has_live_delta: impl FnOnce() -> bool) -> StampCheck {
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Ok(fields) = stat_path(path) else {
             return StampCheck::Missing;
         };
-        let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_meta(&meta) else {
+        let Some((len, mod_ns, dev, ino, ctime_ns)) = fields else {
             return StampCheck::Changed;
         };
         if len != self.len || mod_ns != self.mod_ns {
@@ -195,10 +301,7 @@ impl SourceStamp {
     /// Like [`SourceStamp::is_spoofed_same_size_mtime`], also returning `true` on a
     /// same-size, same-mtime revert when `has_live_delta` returns `true`.
     pub fn is_spoofed_same_size_mtime_allowing_revert(&self, path: &Path, has_live_delta: impl FnOnce() -> bool) -> bool {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_meta(&meta) else {
+        let Ok(Some((len, mod_ns, dev, ino, ctime_ns))) = stat_path(path) else {
             return false;
         };
         if len != self.len || mod_ns != self.mod_ns {
@@ -670,5 +773,44 @@ mod tests {
         assert!(order.delta_rlib.is_none());
         assert!(!order.env.iter().any(|(k, _)| k == names::DELTA || k == names::DELTA_BASELINE));
         assert_eq!(r.plugin(), Some(PathBuf::from("/p/plugin.dylib")));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn source_stamp_populates_inode_meta_and_catches_same_size_mtime_overwrite() {
+        let dir = crate::chores::burrow::scratch_den("recipe-inode-stamp");
+        let file = dir.join("lib.rs");
+        std::fs::write(&file, b"pub fn v() -> u32 { 1 }\n").unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let stamp = SourceStamp::of(&file).expect("source stamp");
+        assert_ne!(stamp.dev, 0, "dev must be populated: {stamp:?}");
+        assert_ne!(stamp.ino, 0, "ino must be populated: {stamp:?}");
+        assert_ne!(stamp.ctime_ns, 0, "ctime_ns must be populated: {stamp:?}");
+        assert_eq!(stamp.check_allowing_revert(&file, || true), StampCheck::Match);
+        assert!(!stamp.is_spoofed_same_size_mtime(&file));
+
+        // Sleep past one OS timestamp tick (NTFS ~15.6 ms) so ctime / ChangeTime advances,
+        // overwrite in place with equal byte length, and spoof mtime back to orig_mtime.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        std::fs::write(&file, b"pub fn v() -> u32 { 2 }\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(orig_mtime).unwrap();
+
+        let after = SourceStamp::of(&file).expect("updated source stamp");
+        assert_eq!(after.len, stamp.len);
+        assert_eq!(after.mod_ns, stamp.mod_ns);
+        assert!(after.ctime_ns > stamp.ctime_ns, "ctime must advance on in-place overwrite: before={stamp:?} after={after:?}");
+        assert!(stamp.is_spoofed_same_size_mtime(&file), "must detect same-size/same-mtime spoof via ctime");
+        assert_eq!(stamp.check_allowing_revert(&file, || false), StampCheck::Changed);
+
+        // Same-size, same-mtime revert back to baseline bytes while a live delta is present.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        std::fs::write(&file, b"pub fn v() -> u32 { 1 }\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(orig_mtime).unwrap();
+        assert_eq!(stamp.check_allowing_revert(&file, || false), StampCheck::Match);
+        assert_eq!(stamp.check_allowing_revert(&file, || true), StampCheck::Changed);
+        assert!(stamp.is_spoofed_same_size_mtime_allowing_revert(&file, || true));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

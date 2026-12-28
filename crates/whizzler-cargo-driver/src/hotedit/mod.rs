@@ -35,7 +35,10 @@ use crate::seams::{BuildPlan, ClockLog, ClockRow, CompileAsk, Ctx, DiagSink, Hot
 use crate::splice::image::{self, SpliceTicket, GraftVerdict, ImageDir, ImageLinks, drop_sidecars, graft, pending_delta, publish_copy, sidecar};
 use crate::toolfacts::cargo_layout::{canonical_clean, path_starts_with};
 use crate::voice::lines;
-use recipe::{Recipe, SourceStamp, StampCheck, read_depinfo, recordable_env, recipe_path};
+use recipe::{
+    Recipe, SourceStamp, StampCheck, meta_changed_at_or_after, read_depinfo, recipe_path, recordable_env,
+    stat_path_with_meta,
+};
 use state::{GearRole, HotGear, HotState, delta_dir_has_live_delta, words_without_jobs};
 
 /// Sidecar recording the `(path, inode_stamp)` fingerprint of dirty sources whose
@@ -80,29 +83,6 @@ fn splice_skip_matches(artifact: &Path, files: &[PathBuf]) -> bool {
 
 fn clear_splice_skip(artifact: &Path) {
     let _ = std::fs::remove_file(sidecar(artifact, SPLICE_SKIP_SUFFIX));
-}
-
-/// True when `meta` shows the file was modified OR its inode metadata (`ctime` on Unix)
-/// changed at or after `started`. Checking `ctime` alongside `mtime` prevents a
-/// mid-build same-size, same-mtime edit from being misrecorded as clean.
-fn meta_changed_at_or_after(meta: &std::fs::Metadata, started: SystemTime) -> bool {
-    let modified_after = meta.modified().map_or(true, |m| m >= started);
-    #[cfg(unix)]
-    {
-        if modified_after {
-            return true;
-        }
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(secs), Ok(nsecs)) = (u64::try_from(meta.ctime()), u32::try_from(meta.ctime_nsec())) {
-            let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
-            return ctime >= started;
-        }
-        false
-    }
-    #[cfg(not(unix))]
-    {
-        modified_after
-    }
 }
 
 /// At most this many crates may be dirty (exactly one on the x86-64 leaf path).
@@ -401,31 +381,16 @@ fn hash_source_file(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 32]> {
     Some(hasher.finish())
 }
 
-fn stamp_fields_from_meta(meta: &std::fs::Metadata, modified: SystemTime) -> Option<(u64, u128, u64, u64, u128)> {
-    let len = meta.len();
-    let mod_ns = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    #[cfg(unix)]
-    let (dev, ino, ctime_ns) = {
-        use std::os::unix::fs::MetadataExt;
-        let secs = u128::try_from(meta.ctime()).unwrap_or(0);
-        let nsecs = u128::try_from(meta.ctime_nsec()).unwrap_or(0);
-        (meta.dev(), meta.ino(), secs.saturating_mul(1_000_000_000).saturating_add(nsecs))
-    };
-    #[cfg(not(unix))]
-    let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
-    Some((len, mod_ns, dev, ino, ctime_ns))
-}
-
 /// Builds a [`SourceStamp`] from an already-fetched `std::fs::Metadata` and `modified`
 /// time so callers checking mtime avoid a redundant `stat` syscall. When `prior` matches
-/// all Unix inode fields and already carries a `content_hash`, reuses it without re-reading.
+/// all inode fields and already carries a `content_hash`, reuses it without re-reading.
 fn source_stamp_from_meta(
     path: &Path,
     meta: &std::fs::Metadata,
     modified: SystemTime,
     prior: Option<SourceStamp>,
 ) -> Option<SourceStamp> {
-    let (len, mod_ns, dev, ino, ctime_ns) = stamp_fields_from_meta(meta, modified)?;
+    let (len, mod_ns, dev, ino, ctime_ns) = stat_path_with_meta(path, meta, modified)?;
     if let Some(prev) = prior {
         let has_inode_meta = prev.dev != 0 || prev.ino != 0 || prev.ctime_ns != 0;
         if has_inode_meta
@@ -456,7 +421,7 @@ fn source_stamp_and_macro_digest(
         let stamp = source_stamp_from_meta(path, meta, modified, None)?;
         return Some((stamp, None));
     }
-    let (len, mod_ns, dev, ino, ctime_ns) = stamp_fields_from_meta(meta, modified)?;
+    let (len, mod_ns, dev, ino, ctime_ns) = stat_path_with_meta(path, meta, modified)?;
     let (content_hash, macro_digest) = match std::fs::read(path) {
         Ok(bytes) => {
             let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
@@ -1169,7 +1134,7 @@ fn gather_state_with(
                     // and SourceStamp so same-size, same-mtime edits racing the build fail closed.
                     let meta = std::fs::metadata(&path).ok()?;
                     let modified = meta.modified().ok()?;
-                    if meta_changed_at_or_after(&meta, started) {
+                    if meta_changed_at_or_after(&path, &meta, started) {
                         return None;
                     }
                     let stamp = source_stamp_from_meta(&path, &meta, modified, None);
@@ -2504,7 +2469,7 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
             Ok(meta) => {
                 let modified = meta.modified().ok();
                 let stamp_now = modified.and_then(|m| source_stamp_from_meta(path, &meta, m, *stamp));
-                (stamp_now, meta_changed_at_or_after(&meta, post_cue.started))
+                (stamp_now, meta_changed_at_or_after(path, &meta, post_cue.started))
             }
             Err(_) => (None, false),
         };

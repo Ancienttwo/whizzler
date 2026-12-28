@@ -379,8 +379,9 @@ pub struct ObjectOptions {
     pub cold_section_split: bool,
     /// Emit `.llvm_addrsig` on ELF64 listing address-significant symbol indices.
     pub emit_addrsig: bool,
-    /// Emit budgeted per-symbol PE/COFF COMDAT sections (`NoDuplicates` for non-weak
-    /// functions and eligible data) so `link.exe /OPT:REF` strips dead code and data.
+    /// Emit per-symbol sections for linker GC: budgeted PE/COFF COMDAT sections
+    /// (`NoDuplicates` for non-weak functions and eligible data) for `link.exe /OPT:REF`,
+    /// and ELF64 per-symbol `.text.<sym>` / `<section>.<sym>` sections for `--gc-sections`.
     pub emit_per_symbol_comdats: bool,
     /// Rewrite `Linkage::Local` user functions to linker-private `l_` names on Mach-O
     /// when debug info is disabled (for `-C strip=symbols`) so `ld64` strips them from
@@ -447,6 +448,8 @@ pub struct ObjectModule {
     /// Symbols marked `#[used]` whose containing sections must be retained by linker GC
     /// (e.g., `SHF_GNU_RETAIN` on ELF).
     pub retained_symbols: Vec<ObjSymbolId>,
+    /// Symbols marked `dllexport` whose COFF `.drectve` section must emit `/EXPORT:<name>` (or `,DATA`).
+    pub dllexport_symbols: Vec<ObjSymbolId>,
     /// Optional non-alloc `.wzir` (`__WZIR,__wzir` on Mach-O) payload holding a serialized
     /// `WZLT` v1 envelope for cross-crate LTO or lazy `.rlib` materialization.
     pub embedded_wzir: Option<Vec<u8>>,
@@ -466,6 +469,7 @@ impl ObjectModule {
             debug_info: None,
             personality: None,
             retained_symbols: Vec::new(),
+            dllexport_symbols: Vec::new(),
             embedded_wzir: None,
         }
     }
@@ -656,8 +660,8 @@ pub struct Relocation {
     ///   byte offset added to target symbol address.
     /// - AArch64 (`Arm64Branch26`, `Arm64Call26`, `Arm64Page21`, `Arm64PageOff12*`, TLS):
     ///   byte offset added to target symbol (emitted via `r_addend` on ELF or `ARM64_RELOC_ADDEND` on Mach-O).
-    /// - x86-64 `CallRel32`, `GotPcRel32`, `GotPcRelX32`, `GotLoadPcRel32`, `TlsGdX86`, `TlsIeX86`, `TlsTlvX86`,
-    ///   `PcRel32Off1..5`, `CoffRel32`, `CoffRel32Off1..5`:
+    /// - x86-64 `CallRel32`, `GotPcRel32`, `GotPcRelX32`, `GotLoadPcRel32`, `TlsGdX86`, `TlsLdX86`,
+    ///   `TlsIeX86`, `TlsTlvX86`, `PcRel32Off1..5`, `CoffRel32`, `CoffRel32Off1..5`:
     ///   semantic target offset (`0` for direct call/load); ELF backends apply the SysV `-4` (or `-5..-9`) PC bias automatically.
     /// - `PcRel32`:
     ///   raw PC-relative addend relative to the relocation site (`S + A - P`), e.g. `-4` for x86-64 RIP-relative
@@ -690,6 +694,8 @@ pub enum RelocKind {
     GotPcRelX32,
     GotLoadPcRel32,
     TlsGdX86,
+    TlsLdX86,
+    Dtpoff32X86,
     TlsIeX86,
     TlsLeX86,
     TlsTlvX86,
@@ -756,6 +762,8 @@ impl RelocKind {
             | Self::GotPcRelX32
             | Self::GotLoadPcRel32
             | Self::TlsGdX86
+            | Self::TlsLdX86
+            | Self::Dtpoff32X86
             | Self::TlsIeX86
             | Self::TlsLeX86
             | Self::TlsTlvX86
@@ -876,6 +884,8 @@ impl RelocKind {
                     | Self::GotPcRelX32
                     | Self::GotLoadPcRel32
                     | Self::TlsGdX86
+                    | Self::TlsLdX86
+                    | Self::Dtpoff32X86
                     | Self::TlsIeX86
                     | Self::TlsLeX86
             ),

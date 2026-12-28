@@ -424,12 +424,12 @@ fn sysv64_tls_relocations_elf_le_ie_and_macho_tlv() {
         assert!(has_tpoff32, "expected R_X86_64_TPOFF32 relocation in ELF64 Local-Exec TLS");
     }
 
-    // (b) ELF64 Initial-Exec (`pic = true`) -> R_X86_64_GOTTPOFF
+    // (b) ELF64 Initial-Exec (`pic = false`, external TLS) -> R_X86_64_GOTTPOFF
     {
         let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
         let mut mb = ModuleBuilder::new(target);
         let tls_var = mb.add_data(
-            "pic_tls_counter",
+            "ext_tls_counter",
             8,
             DataSection::Tls,
             7i64.to_le_bytes().to_vec(),
@@ -445,7 +445,7 @@ fn sysv64_tls_relocations_elf_le_ie_and_macho_tlv() {
             fb.finish();
         }
         let (_, obj_bytes) =
-            build_object_with_opts(mb.module(), &[false], true, false, None, |_| Vec::new());
+            build_object_with_opts(mb.module(), &[true], false, false, None, |_| Vec::new());
         let parsed = object::File::parse(obj_bytes.as_slice()).unwrap();
         let text = parsed.section_by_name(".text").unwrap();
         let has_gottpoff = text.relocations().any(|(_, rel)| {
@@ -459,7 +459,49 @@ fn sysv64_tls_relocations_elf_le_ie_and_macho_tlv() {
         assert!(has_gottpoff, "expected R_X86_64_GOTTPOFF relocation in ELF64 Initial-Exec TLS");
     }
 
-    // (c) Intel macOS Mach-O (`x86_64-apple-darwin`) -> X86_64_RELOC_TLV
+    // (c) ELF64 General-Dynamic (`pic = true`) -> R_X86_64_TLSGD + R_X86_64_PLT32(__tls_get_addr)
+    {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let tls_var = mb.add_data(
+            "pic_tls_counter",
+            8,
+            DataSection::Tls,
+            7i64.to_le_bytes().to_vec(),
+        );
+        let fid = mb.declare_function("read_tls_gd", vec![], vec![TypeId::I64], CallingConv::SysV64);
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let ptr = fb.addr_of_data(tls_var);
+            let v = fb.load(ptr, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let (compiled, obj_bytes) =
+            build_object_with_opts(mb.module(), &[false], true, false, None, |_| Vec::new());
+        assert!(
+            compiled
+                .helper_externs
+                .iter()
+                .any(|h| h.name == "__tls_get_addr"),
+            "expected lazy __tls_get_addr helper extern in ELF64 General-Dynamic TLS"
+        );
+        let parsed = object::File::parse(obj_bytes.as_slice()).unwrap();
+        let text = parsed.section_by_name(".text").unwrap();
+        let has_tlsgd = text.relocations().any(|(_, rel)| {
+            matches!(
+                rel.flags(),
+                RelocationFlags::Elf {
+                    r_type: object::elf::R_X86_64_TLSGD
+                }
+            )
+        });
+        assert!(has_tlsgd, "expected R_X86_64_TLSGD relocation in ELF64 General-Dynamic TLS");
+    }
+
+    // (d) Intel macOS Mach-O (`x86_64-apple-darwin`) -> X86_64_RELOC_TLV
     {
         let target = TargetSpec::parse("x86_64-apple-darwin").unwrap();
         let mut mb = ModuleBuilder::new(target);

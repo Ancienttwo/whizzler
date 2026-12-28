@@ -508,6 +508,11 @@ pub fn assemble_global_asm(
             }
 
             if dir.starts_with(".seh_") {
+                if obj_fmt != ObjectFormat::Coff {
+                    return Err(AsmError::unsupported(format!(
+                        "`{dir}` is only supported on PE/COFF targets"
+                    )));
+                }
                 let seh_dir = parse_seh_directive(&dir, arg, arch, &equ_env)?;
                 if let Some(cur) = current_func.as_mut() {
                     cur.events.push(FnEvent::Seh(seh_dir));
@@ -549,7 +554,7 @@ pub fn assemble_global_asm(
                     section_had_items = false;
                     pending_align = current_section.default_align(arch);
                 }
-                ".data" | ".rodata" | ".bss" | ".const" | ".const_data" => {
+                ".data" | ".rodata" | ".bss" | ".tdata" | ".tbss" | ".const" | ".const_data" => {
                     leave_section(
                         &current_section,
                         section_had_items,
@@ -562,6 +567,8 @@ pub fn assemble_global_asm(
                         ".rodata" | ".const" => ObjSectionKind::Rodata,
                         ".const_data" => ObjSectionKind::DataRelRo,
                         ".bss" => ObjSectionKind::Bss,
+                        ".tdata" => ObjSectionKind::TlsData,
+                        ".tbss" => ObjSectionKind::TlsBss,
                         _ => ObjSectionKind::Data,
                     };
                     prev_section = current_section;
@@ -655,7 +662,13 @@ pub fn assemble_global_asm(
                         }
                     }
                 }
-                ".private_extern" | ".hidden" | ".internal" => {
+                ".private_extern" => {
+                    for sym in parse_symbol_list(&dir, arg)? {
+                        globals.insert(sym.clone());
+                        hiddens.insert(sym);
+                    }
+                }
+                ".hidden" | ".internal" => {
                     for sym in parse_symbol_list(&dir, arg)? {
                         hiddens.insert(sym);
                     }
@@ -805,7 +818,8 @@ pub fn assemble_global_asm(
                         }
                     }
                 }
-                ".2byte" | ".short" | ".hword" | ".value" => {
+                ".2byte" | ".short" | ".hword" | ".value"
+                | ".word" if dir != ".word" || arch == Arch::X86_64 => {
                     let exprs = parse_expr_list(&dir, arg, &equ_env)?;
                     if current_section.is_text() {
                         let Some(cur) = current_func.as_mut() else {
@@ -858,6 +872,11 @@ pub fn assemble_global_asm(
                 }
                 ".4byte" | ".long" | ".word" | ".int" | ".rva" => {
                     let is_rva = dir == ".rva";
+                    if is_rva && obj_fmt != ObjectFormat::Coff {
+                        return Err(AsmError::unsupported(
+                            "`.rva` is only supported on PE/COFF targets",
+                        ));
+                    }
                     let exprs = parse_expr_list(&dir, arg, &equ_env)?;
                     if current_section.is_text() && !is_rva {
                         let Some(cur) = current_func.as_mut() else {
@@ -1362,19 +1381,61 @@ pub fn assemble_global_asm(
         }
 
         for (pos, width, lhs, rhs, addend) in pending_diffs {
-            let lo = label_offsets.get(&lhs).copied().ok_or_else(|| {
-                AsmError::new(format!(
-                    "unresolved label `{lhs}` in symbol difference `{lhs} - {rhs}`"
-                ))
-            })?;
-            let ro = label_offsets.get(&rhs).copied().ok_or_else(|| {
-                AsmError::new(format!(
-                    "unresolved label `{rhs}` in symbol difference `{lhs} - {rhs}`"
-                ))
-            })?;
-            let diff = (lo as i128) - (ro as i128) + i128::from(addend);
-            patch_le_int(&mut bytes, pos, width, diff);
+            let lhs_off = label_offsets.get(&lhs).copied();
+            let rhs_off = label_offsets.get(&rhs).copied();
+            match (lhs_off, rhs_off) {
+                (Some(lo), Some(ro)) => {
+                    let diff = (lo as i128) - (ro as i128) + i128::from(addend);
+                    patch_le_int(&mut bytes, pos, width, diff);
+                }
+                (None, Some(ro)) => {
+                    let offset = u32::try_from(pos)
+                        .map_err(|_| AsmError::new("data relocation offset overflow"))?;
+                    let target_sym = {
+                        let mut resolver = DriverResolver {
+                            all_syms: &mut all_syms,
+                            seen_defined: &seen_defined,
+                            weaks: &weaks,
+                            next_sym,
+                            extra_externs: &mut extra_externs,
+                        };
+                        resolver.resolve(&lhs)
+                    };
+                    if width == 4 && obj_fmt != ObjectFormat::MachO {
+                        let rel_addend = addend.wrapping_sub((ro as i64).wrapping_sub(pos as i64));
+                        relocs.push(Relocation {
+                            offset,
+                            symbol: target_sym,
+                            kind: ObjRelocKind::PcRel32,
+                            addend: rel_addend,
+                        });
+                    } else if width == 8 && obj_fmt == ObjectFormat::MachO {
+                        relocs.push(Relocation {
+                            offset,
+                            symbol: sym,
+                            kind: ObjRelocKind::Subtractor64,
+                            addend: 0,
+                        });
+                        relocs.push(Relocation {
+                            offset,
+                            symbol: target_sym,
+                            kind: ObjRelocKind::Abs64,
+                            addend: addend.wrapping_sub(ro as i64),
+                        });
+                    } else {
+                        return Err(AsmError::unsupported(format!(
+                            "cross-section symbol difference `{lhs} - {rhs}` of width {width} on {obj_fmt:?}"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(AsmError::new(format!(
+                        "unresolved label in symbol difference `{lhs} - {rhs}`"
+                    )));
+                }
+            }
         }
+        relocs.sort_by_key(|r| r.offset);
 
         let linkage = if rd.name.is_none() {
             ObjLinkage::Local

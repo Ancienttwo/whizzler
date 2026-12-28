@@ -19,10 +19,10 @@ use wz_target::CallingConv;
 
 use crate::CodegenError;
 use crate::enc::Assembler;
-use crate::enc::regs::{Cc, Gpr, GprSize, LabelId, Mem};
+use crate::enc::regs::{Cc, Gpr, GprSize, KReg, LabelId, Mem, SymRef};
 use crate::global_asm::parse_cc;
 use crate::regs::{
-    SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_xmm, preg_ymm,
+    SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_k, preg_xmm, preg_ymm,
     preg_zmm, vec_reg_of,
 };
 use crate::vcode::{
@@ -32,7 +32,7 @@ use crate::vcode::{
 use super::{
     ArgSlot, LowerCtx, ParsedConstraint, ValRep, collect_literal_fixed_regs,
     normalize_constraint_str, parse_constraint, parse_gpr_name, parse_statement, parse_vec_name,
-    reg_class_vec_width, strip_asm_comments, strip_leading_prefixes, template_mentions_cmpxchg,
+    reg_class_vec_width, strip_asm_comments, template_mentions_cmpxchg,
     type_default_gpr_size,
 };
 
@@ -190,7 +190,7 @@ pub fn prepare_inline_asm_br(
     }
 
     let mut fixed_gprs_used = PRegSet::empty();
-    let mut fixed_vec_banks: u16 = 0;
+    let mut fixed_vec_banks: u32 = 0;
     for op in &asm.operands {
         let cstr = match op {
             AsmOperandKind::In { constraint, .. }
@@ -207,9 +207,9 @@ pub fn prepare_inline_asm_br(
                 }
                 Ok(ParsedConstraint::FixedVec(p, _)) => {
                     if let Some((vr, _)) = vec_reg_of(p)
-                        && vr.enc() < 16
+                        && vr.enc() < 32
                     {
-                        fixed_vec_banks |= 1u16 << vr.enc();
+                        fixed_vec_banks |= 1u32 << vr.enc();
                     }
                 }
                 _ => {}
@@ -408,15 +408,11 @@ pub fn prepare_inline_asm_br(
             }
             AsmOperandKind::Const(val) => arg_slots.push(ArgSlot::Const(*val)),
             AsmOperandKind::Sym(gref) => {
-                match *gref {
-                    GlobalRef::Func(fid) => {
-                        let _ = ctx.mi.func_sym(fid)?;
-                    }
-                    GlobalRef::Data(did) => {
-                        let _ = ctx.mi.data_sym(did)?;
-                    }
-                }
-                arg_slots.push(ArgSlot::Sym);
+                let sym = match *gref {
+                    GlobalRef::Func(fid) => ctx.mi.func_sym(fid)?,
+                    GlobalRef::Data(did) => ctx.mi.data_sym(did)?.0,
+                };
+                arg_slots.push(ArgSlot::Sym(sym));
             }
             AsmOperandKind::Label(lbl_idx) => {
                 let Some(&target_bb) = label_targets.get(*lbl_idx as usize) else {
@@ -429,11 +425,13 @@ pub fn prepare_inline_asm_br(
                 let formatted = format_asm_br_label(target_bb);
                 label_name_to_idx.insert(formatted.clone(), idx_u32);
                 label_operand_map.insert(op_pos, (idx_u32, formatted));
-                arg_slots.push(ArgSlot::Sym);
+                arg_slots.push(ArgSlot::Sym(SymRef(0)));
             }
         }
     }
 
+    let allow_evex = ctx.features.supports_avx512();
+    let allow_evex_vl = allow_evex && ctx.features.avx512vl;
     let substituted = substitute_label_placeholders(&asm.template, &label_operand_map);
     let steps = parse_asm_br_template(
         &substituted,
@@ -441,14 +439,15 @@ pub fn prepare_inline_asm_br(
         &arg_slots,
         &m_ops,
         &label_name_to_idx,
+        allow_evex,
+        allow_evex_vl,
     )?;
 
     // Reserve literal physical registers referenced by standard instructions inside the template.
     let mut reserved_literal_gprs = PRegSet::empty();
-    let mut reserved_literal_vec_banks: u16 = 0;
+    let mut reserved_literal_vec_banks: u32 = 0;
     let mut template_uses_wide_avx = false;
     let mut has_vzeroupper_or_all = false;
-    let mut needs_low16_vec = false;
 
     for step in &steps {
         match step {
@@ -463,9 +462,6 @@ pub fn prepare_inline_asm_br(
                     || matches!(ai, AsmInst::Ext(e) if super::super::asm_x86_ext::is_vzeroall(e))
                 {
                     has_vzeroupper_or_all = true;
-                }
-                if super::super::asm_x86_ext::inst_requires_low16_vec(ai) {
-                    needs_low16_vec = true;
                 }
             }
             AsmBrStep::LeaRip {
@@ -493,7 +489,7 @@ pub fn prepare_inline_asm_br(
         }
     }
     for g in Gpr::ALL {
-        if matches!(g, Gpr::Rsp | Gpr::Rbp) {
+        if matches!(g, Gpr::Rsp | Gpr::Rbp | Gpr::R11) {
             continue;
         }
         let p = preg_gpr(g);
@@ -502,23 +498,27 @@ pub fn prepare_inline_asm_br(
             m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
         }
     }
-    for n in 0..16u8 {
+    for n in 0..(if allow_evex { 32u8 } else { 16u8 }) {
         if n == SCRATCH_VEC_IDX {
             continue;
         }
-        if (reserved_literal_vec_banks & (1u16 << n)) != 0
-            && (fixed_vec_banks & (1u16 << n)) == 0
+        if (reserved_literal_vec_banks & (1u32 << n)) != 0
+            && (fixed_vec_banks & (1u32 << n)) == 0
         {
-            let guard = ctx.vcode.new_vreg(RegClass::Vec128);
-            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(preg_xmm(n))));
+            let (cls, p) = if n < 16 {
+                (RegClass::Vec128, preg_xmm(n))
+            } else {
+                (RegClass::Vec512, preg_zmm(n))
+            };
+            let guard = ctx.vcode.new_vreg(cls);
+            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
         }
     }
-    if ctx.features.supports_avx512() && ctx.features.avx512vl && needs_low16_vec {
-        for n in 16..32u8 {
-            m_ops.push(Operand::EarlyClobber(
-                ctx.vcode.new_vreg(RegClass::Vec128),
-                Constraint::Fixed(preg_xmm(n)),
-            ));
+    if ctx.features.supports_avx512() {
+        for k in KReg::ALL.into_iter().skip(1) {
+            if reserved_literal_gprs.contains(preg_k(k)) {
+                clobber_set.insert(preg_k(k));
+            }
         }
     }
     if !clobber_set.is_empty() {
@@ -574,12 +574,32 @@ pub fn substitute_label_placeholders(
     out
 }
 
+fn strip_leading_prefixes<'a>(mut stmt: &'a str, prefixes: &mut AsmPrefixes) -> &'a str {
+    loop {
+        let trimmed = stmt.trim_start();
+        let split_at = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let word = &trimmed[..split_at];
+        if word.eq_ignore_ascii_case("lock") {
+            prefixes.lock = true;
+        } else if word.eq_ignore_ascii_case("xacquire") {
+            prefixes.xacquire = true;
+        } else if word.eq_ignore_ascii_case("xrelease") {
+            prefixes.xrelease = true;
+        } else {
+            return trimmed;
+        }
+        stmt = &trimmed[split_at..];
+    }
+}
+
 fn parse_asm_br_template(
     template: &str,
     att_syntax: bool,
     slots: &[ArgSlot],
     m_ops: &[Operand],
     label_name_to_idx: &FxHashMap<String, u32>,
+    allow_evex: bool,
+    allow_evex_vl: bool,
 ) -> Result<Vec<AsmBrStep>, CodegenError> {
     let cleaned = strip_asm_comments(template)?;
     let mut steps = Vec::new();
@@ -622,7 +642,23 @@ fn parse_asm_br_template(
                 continue;
             }
 
-            let inst = parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops)?;
+            let inst = parse_statement(
+                after_prefix,
+                prefixes,
+                att_syntax,
+                slots,
+                m_ops,
+                allow_evex,
+                allow_evex_vl,
+            )
+            .or_else(|e| {
+                super::super::asm_x86_sys::try_parse_table_fallback(
+                    after_prefix,
+                    prefixes,
+                    att_syntax,
+                )
+                .ok_or(e)
+            })?;
             steps.push(AsmBrStep::Inst(inst));
         }
     }
@@ -842,7 +878,15 @@ mod tests {
         let mut name_map = FxHashMap::default();
         name_map.insert(lbl0, 0);
         name_map.insert(lbl1, 1);
-        let steps = parse_asm_br_template("1: jz .Lasm_br_3; jmp 1b", false, &[], &[], &name_map)
+        let steps = parse_asm_br_template(
+            "1: jz .Lasm_br_3; jmp 1b",
+            false,
+            &[],
+            &[],
+            &name_map,
+            false,
+            false,
+        )
             .expect("must parse asm_br template");
         assert_eq!(steps.len(), 3);
 

@@ -17,6 +17,10 @@ use crate::cx::WzModule;
 pub struct WzModuleMeta {
     pub module_name: String,
     pub extern_data: FxHashSet<DataId>,
+    pub dllimport_funcs: FxHashSet<FuncId>,
+    pub dllimport_data: FxHashSet<DataId>,
+    pub dllexport_funcs: FxHashSet<FuncId>,
+    pub dllexport_data: FxHashSet<DataId>,
     pub fn_link_sections: FxHashMap<FuncId, String>,
     pub data_link_sections: FxHashMap<DataId, String>,
     pub fn_aligns: FxHashMap<FuncId, u32>,
@@ -35,6 +39,10 @@ impl WzModuleMeta {
         Self {
             module_name: module.name.clone(),
             extern_data: module.extern_data.clone(),
+            dllimport_funcs: module.dllimport_funcs.clone(),
+            dllimport_data: module.dllimport_data.clone(),
+            dllexport_funcs: module.dllexport_funcs.clone(),
+            dllexport_data: module.dllexport_data.clone(),
             fn_link_sections: module.fn_link_sections.clone(),
             data_link_sections: module.data_link_sections.clone(),
             fn_aligns: module.fn_aligns.clone(),
@@ -46,6 +54,10 @@ impl WzModuleMeta {
 
     pub fn apply_to(self, module: &mut WzModule) {
         module.extern_data = self.extern_data;
+        module.dllimport_funcs = self.dllimport_funcs;
+        module.dllimport_data = self.dllimport_data;
+        module.dllexport_funcs = self.dllexport_funcs;
+        module.dllexport_data = self.dllexport_data;
         module.fn_link_sections = self.fn_link_sections;
         module.data_link_sections = self.data_link_sections;
         module.fn_aligns = self.fn_aligns;

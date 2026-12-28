@@ -318,6 +318,7 @@ enum ParsedOp {
     Gpr(Gpr, GprSize),
     Vec(VecReg),
     Mem(Mem, Option<GprSize>),
+    SegAbs(Segment, i32, Option<GprSize>),
     Imm(i128),
     BranchLabel,
     BranchSym,
@@ -449,6 +450,31 @@ fn emit_x86_instruction(
             parse_operand(dst_s, att, ctx, resolver),
             parse_operand(src_s, att, ctx, resolver),
         ) {
+            (Ok(dst), Ok(src))
+                if mnem == "mov"
+                    && matches!(
+                        dst,
+                        ParsedOp::Gpr(..) | ParsedOp::Mem(..) | ParsedOp::SegAbs(..)
+                    )
+                    && matches!(
+                        src,
+                        ParsedOp::Gpr(..)
+                            | ParsedOp::Mem(..)
+                            | ParsedOp::SegAbs(..)
+                            | ParsedOp::Imm(_)
+                    ) =>
+            {
+                return emit_binary_op(
+                    a,
+                    mnem,
+                    &mnem_owned,
+                    att_size,
+                    lock,
+                    &dst,
+                    &src,
+                    raw_stmt,
+                );
+            }
             (Ok(dst), Ok(src)) => Some(emit_binary_op(
                 a,
                 mnem,
@@ -970,14 +996,50 @@ fn emit_binary_op(
         };
         let sz = infer_binary_size(dst, src, mov_att_size);
         match (dst, src) {
-            (ParsedOp::Gpr(d, _), ParsedOp::Gpr(s, _)) => {
-                return a.mov_rr(sz, *d, *s).map_err(|e| AsmError::new(e.to_string()));
+            (ParsedOp::Gpr(d, dsz), ParsedOp::Gpr(s, ssz)) => {
+                if dsz != ssz || mov_att_size.is_some_and(|a_sz| a_sz != *dsz) {
+                    return Err(AsmError::new(format!(
+                        "mismatched register widths in `{raw_stmt}`"
+                    )));
+                }
+                return a.mov_rr(*dsz, *d, *s).map_err(|e| AsmError::new(e.to_string()));
             }
-            (ParsedOp::Gpr(d, _), ParsedOp::Mem(m, _)) => {
-                return a.mov_rm(sz, *d, *m).map_err(|e| AsmError::new(e.to_string()));
+            (ParsedOp::Gpr(d, dsz), ParsedOp::SegAbs(seg, disp, msz)) => {
+                let eff_sz = mov_att_size.or(*msz).unwrap_or(*dsz);
+                if eff_sz != GprSize::B64 || *dsz != GprSize::B64 {
+                    return Err(AsmError::unsupported(format!(
+                        "non-64-bit segment-offset load `{raw_stmt}`"
+                    )));
+                }
+                let seg_prefix = match seg {
+                    Segment::Fs => 0x64u8,
+                    Segment::Gs => 0x65u8,
+                };
+                let rex = 0x48 | (u8::from(d.high_bit()) << 2);
+                let modrm = (d.low3() << 3) | 0x04;
+                a.emit_raw(&[seg_prefix, rex, 0x8B, modrm, 0x25]);
+                a.emit_raw(&disp.to_le_bytes());
+                return Ok(());
             }
-            (ParsedOp::Mem(m, _), ParsedOp::Gpr(s, _)) => {
-                return a.mov_mr(sz, *m, *s).map_err(|e| AsmError::new(e.to_string()));
+            (ParsedOp::Gpr(d, dsz), ParsedOp::Mem(m, msz)) => {
+                if msz.is_some_and(|ms| ms != *dsz)
+                    || mov_att_size.is_some_and(|a_sz| a_sz != *dsz)
+                {
+                    return Err(AsmError::new(format!(
+                        "mismatched operand widths in `{raw_stmt}`"
+                    )));
+                }
+                return a.mov_rm(*dsz, *d, *m).map_err(|e| AsmError::new(e.to_string()));
+            }
+            (ParsedOp::Mem(m, msz), ParsedOp::Gpr(s, ssz)) => {
+                if msz.is_some_and(|ms| ms != *ssz)
+                    || mov_att_size.is_some_and(|a_sz| a_sz != *ssz)
+                {
+                    return Err(AsmError::new(format!(
+                        "mismatched operand widths in `{raw_stmt}`"
+                    )));
+                }
+                return a.mov_mr(*ssz, *m, *s).map_err(|e| AsmError::new(e.to_string()));
             }
             (ParsedOp::Gpr(d, _), ParsedOp::Imm(v)) => {
                 let v64 = *v as i64;
@@ -990,12 +1052,17 @@ fn emit_binary_op(
                 }
                 return Ok(());
             }
-            (ParsedOp::Mem(m, _), ParsedOp::Imm(v)) => {
+            (ParsedOp::Mem(m, msz), ParsedOp::Imm(v)) => {
+                let Some(eff_sz) = mov_att_size.or(*msz) else {
+                    return Err(AsmError::new(format!(
+                        "ambiguous memory operand size in `{raw_stmt}`"
+                    )));
+                };
                 let imm32 = i32::try_from(*v as i64).map_err(|_| {
                     AsmError::new(format!("`mov` memory immediate out of i32: `{raw_stmt}`"))
                 })?;
                 return a
-                    .mov_mi(sz, *m, imm32)
+                    .mov_mi(eff_sz, *m, imm32)
                     .map_err(|e| AsmError::new(e.to_string()));
             }
             _ => {}
@@ -1239,8 +1306,7 @@ fn parse_operand(
         }
         // AT&T memory operand: `[%fs:|%gs:]disp(%base[,%idx[,scale]])` or `sym(%rip)`.
         if s.contains('(') || s.starts_with("%fs:") || s.starts_with("%gs:") {
-            let mem = parse_att_mem(s, ctx, resolver)?;
-            return Ok(ParsedOp::Mem(mem, None));
+            return parse_att_mem(s, ctx, resolver);
         }
         // Bare label / constant fallback.
         if let Some((num, fwd)) = parse_numeric_label_ref(s) {
@@ -1257,8 +1323,7 @@ fn parse_operand(
     // Optional size qualifier (`byte ptr`, `word ptr`, `dword ptr`, `qword ptr`, `xmmword ptr`).
     let (size_hint, rest) = strip_intel_size_prefix(s);
     if size_hint.is_some() || rest.contains('[') {
-        let mem = parse_intel_mem(rest, ctx, resolver)?;
-        return Ok(ParsedOp::Mem(mem, size_hint));
+        return parse_intel_mem(rest, size_hint, ctx, resolver);
     }
     if let Some((g, sz)) = parse_gpr_name(rest) {
         return Ok(ParsedOp::Gpr(g, sz));
@@ -1298,9 +1363,10 @@ fn strip_intel_size_prefix(s: &str) -> (Option<GprSize>, &str) {
 
 fn parse_intel_mem(
     raw: &str,
+    size_hint: Option<GprSize>,
     ctx: &InstCtx<'_>,
     resolver: &mut dyn SymbolResolver,
-) -> Result<Mem, AsmError> {
+) -> Result<ParsedOp, AsmError> {
     let mut s = raw.trim();
     let mut seg = None;
     let lower = s.to_ascii_lowercase();
@@ -1326,7 +1392,7 @@ fn parse_intel_mem(
             return Err(AsmError::unsupported("bare `[rip]` without symbol or label"));
         }
         let expr_s = tail.strip_prefix('+').map(str::trim).unwrap_or(tail);
-        return resolve_rip_expr(expr_s, ctx, resolver);
+        return Ok(ParsedOp::Mem(resolve_rip_expr(expr_s, ctx, resolver)?, size_hint));
     }
 
     // Parse additive terms `[base + index*scale + disp]`.
@@ -1376,30 +1442,42 @@ fn parse_intel_mem(
         .map_err(|_| AsmError::new(format!("displacement {disp} out of i32 range in `{raw}`")))?;
 
     match (base, index) {
-        (Some(b), None) => Ok(Mem::Base {
-            base: b,
-            disp: disp32,
-            seg,
-        }),
-        (Some(b), Some((idx, scale))) => Ok(Mem::BaseIndex {
-            base: b,
-            index: idx,
-            scale,
-            disp: disp32,
-            seg,
-        }),
-        (None, Some((idx, scale))) => Ok(Mem::IndexDisp {
-            index: idx,
-            scale,
-            disp: disp32,
-            seg,
-        }),
-        (None, None) if seg.is_some() => Err(AsmError::unsupported(format!(
-            "absolute segment-offset memory operand `{raw}` in x86-64 global_asm"
-        ))),
-        (None, None) => Err(AsmError::unsupported(format!(
-            "absolute memory address `{raw}` without base register"
-        ))),
+        (Some(b), None) => Ok(ParsedOp::Mem(
+            Mem::Base {
+                base: b,
+                disp: disp32,
+                seg,
+            },
+            size_hint,
+        )),
+        (Some(b), Some((idx, scale))) => Ok(ParsedOp::Mem(
+            Mem::BaseIndex {
+                base: b,
+                index: idx,
+                scale,
+                disp: disp32,
+                seg,
+            },
+            size_hint,
+        )),
+        (None, Some((idx, scale))) => Ok(ParsedOp::Mem(
+            Mem::IndexDisp {
+                index: idx,
+                scale,
+                disp: disp32,
+                seg,
+            },
+            size_hint,
+        )),
+        (None, None) => {
+            if let Some(s) = seg {
+                Ok(ParsedOp::SegAbs(s, disp32, size_hint))
+            } else {
+                Err(AsmError::unsupported(format!(
+                    "absolute memory address `{raw}` without base register"
+                )))
+            }
+        }
     }
 }
 
@@ -1407,7 +1485,7 @@ fn parse_att_mem(
     raw: &str,
     ctx: &InstCtx<'_>,
     resolver: &mut dyn SymbolResolver,
-) -> Result<Mem, AsmError> {
+) -> Result<ParsedOp, AsmError> {
     let mut s = raw.trim();
     let mut seg = None;
     let lower = s.to_ascii_lowercase();
@@ -1420,18 +1498,13 @@ fn parse_att_mem(
     }
 
     let Some(lparen) = s.find('(') else {
-        // Segment-relative absolute disp like `%fs:0` or `%gs:0x58`.
         if let Some(seg) = seg {
             let d = eval_expr(s, ctx.equ_env)?
                 .as_abs()
                 .ok_or_else(|| AsmError::new(format!("invalid segment offset `{raw}`")))?;
             let disp32 = i32::try_from(d)
                 .map_err(|_| AsmError::new(format!("segment offset out of i32: `{raw}`")))?;
-            // Encode via absolute SIB displacement using `IndexDisp` with scale 1? Wait:
-            // let's represent seg:[disp] using Mem::Base? No, Mem::Base encodes [rbp + disp]!
-            // For `%fs:0` / `%gs:0x58`, handle directly if base is absent: wait, Encoder supports
-            // `Mem::IndexDisp` only with an index; for bare `seg:disp` we can fail or handle in `mov`.
-            let _ = (seg, disp32);
+            return Ok(ParsedOp::SegAbs(seg, disp32, None));
         }
         return Err(AsmError::unsupported(format!("AT&T memory operand `{raw}`")));
     };
@@ -1443,7 +1516,7 @@ fn parse_att_mem(
     let parts: Vec<&str> = inside.split(',').map(str::trim).collect();
 
     if parts.len() == 1 && parts[0].eq_ignore_ascii_case("%rip") {
-        return resolve_rip_expr(disp_str, ctx, resolver);
+        return Ok(ParsedOp::Mem(resolve_rip_expr(disp_str, ctx, resolver)?, None));
     }
 
     let disp32 = if disp_str.is_empty() {
@@ -1486,24 +1559,33 @@ fn parse_att_mem(
     };
 
     match (base, index) {
-        (Some(b), None) => Ok(Mem::Base {
-            base: b,
-            disp: disp32,
-            seg,
-        }),
-        (Some(b), Some((idx, scale))) => Ok(Mem::BaseIndex {
-            base: b,
-            index: idx,
-            scale,
-            disp: disp32,
-            seg,
-        }),
-        (None, Some((idx, scale))) => Ok(Mem::IndexDisp {
-            index: idx,
-            scale,
-            disp: disp32,
-            seg,
-        }),
+        (Some(b), None) => Ok(ParsedOp::Mem(
+            Mem::Base {
+                base: b,
+                disp: disp32,
+                seg,
+            },
+            None,
+        )),
+        (Some(b), Some((idx, scale))) => Ok(ParsedOp::Mem(
+            Mem::BaseIndex {
+                base: b,
+                index: idx,
+                scale,
+                disp: disp32,
+                seg,
+            },
+            None,
+        )),
+        (None, Some((idx, scale))) => Ok(ParsedOp::Mem(
+            Mem::IndexDisp {
+                index: idx,
+                scale,
+                disp: disp32,
+                seg,
+            },
+            None,
+        )),
         (None, None) => Err(AsmError::unsupported(format!("AT&T memory operand `{raw}`"))),
     }
 }

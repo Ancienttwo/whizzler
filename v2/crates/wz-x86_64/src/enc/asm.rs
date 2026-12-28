@@ -69,8 +69,8 @@ pub struct Assembler {
     marker_labels: Vec<bool>,
     /// Symbol relocations emitted directly by `Assembler` helpers (e.g. TLS Local-Exec).
     extra_sym_relocs: Vec<RelocFixup>,
-    /// RIP-relative local-label fixups emitted directly by `table_emit`.
-    extra_rip_labels: Vec<(u32, LabelId, i32, u8)>,
+    /// RIP-relative local-label fixups emitted directly by `Assembler` extension helpers.
+    extra_rip_label_fixups: Vec<(u32, LabelId, i32, u8)>,
     const_pool: Vec<ConstantPoolEntry>,
     jump_tables: Vec<JumpTableDef>,
     min_patchable_prefix: usize,
@@ -108,7 +108,7 @@ impl Assembler {
             labels: Vec::new(),
             marker_labels: Vec::new(),
             extra_sym_relocs: Vec::new(),
-            extra_rip_labels: Vec::new(),
+            extra_rip_label_fixups: Vec::new(),
             const_pool: Vec::new(),
             jump_tables: Vec::new(),
             min_patchable_prefix: 0,
@@ -126,6 +126,25 @@ impl Assembler {
     #[inline]
     pub fn encoder_mut(&mut self) -> &mut Encoder {
         &mut self.enc
+    }
+
+    /// Records a symbol relocation fixup emitted by `encode_ext` helpers.
+    #[inline]
+    pub(crate) fn push_sym_reloc(&mut self, fixup: RelocFixup) {
+        self.extra_sym_relocs.push(fixup);
+    }
+
+    /// Records a RIP-relative local-label fixup emitted by `encode_ext` helpers.
+    #[inline]
+    pub(crate) fn push_rip_label_fixup(
+        &mut self,
+        offset: u32,
+        label: LabelId,
+        addend: i32,
+        imm_bytes: u8,
+    ) {
+        self.extra_rip_label_fixups
+            .push((offset, label, addend, imm_bytes));
     }
 
     /// Borrows the queued constant pool entries.
@@ -177,25 +196,6 @@ impl Assembler {
         self.labels[idx] = Some(self.enc.offset());
     }
 
-    /// Records a symbol relocation emitted outside [`Encoder`] (e.g. from [`crate::enc::table_emit`]).
-    #[inline]
-    pub(crate) fn push_sym_reloc(&mut self, reloc: RelocFixup) {
-        self.extra_sym_relocs.push(reloc);
-    }
-
-    /// Records a RIP-relative local-label fixup emitted outside [`Encoder`].
-    #[inline]
-    pub(crate) fn push_rip_label_fixup(
-        &mut self,
-        offset: u32,
-        label: LabelId,
-        addend: i32,
-        imm_bytes: u8,
-    ) {
-        self.extra_rip_labels
-            .push((offset, label, addend, imm_bytes));
-    }
-
     /// Emits `mov dst, qword ptr fs:[0]` (`64 [REX.W+R] 8B /r 25 00 00 00 00`)
     /// to load the Linux x86-64 thread pointer.
     pub fn mov_fs_zero(&mut self, dst: Gpr) {
@@ -237,29 +237,9 @@ impl Assembler {
         });
     }
 
-    /// Emits the canonical 16-byte linker-relaxable ELF64 x86-64 General-Dynamic TLS sequence:
-    /// `66 48 8d 3d 00 00 00 00` (`R_X86_64_TLSGD`, addend -4 via `wz-obj` PC-rel bias)
-    /// `66 66 48 e8 00 00 00 00` (`R_X86_64_PLT32` to `__tls_get_addr`, addend -4 via `wz-obj`).
+    /// Alias for [`Self::tls_gd_elf64`].
     pub fn tls_gd_x86(&mut self, sym: SymRef, tls_get_addr: SymRef) {
-        let base = self.enc.offset();
-        self.enc
-            .emit_raw(&[0x66, 0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00]);
-        self.extra_sym_relocs.push(RelocFixup {
-            offset: base + 4,
-            sym,
-            reloc: SymReloc::TlsGd,
-            addend: 0,
-            imm_bytes: 0,
-        });
-        self.enc
-            .emit_raw(&[0x66, 0x66, 0x48, 0xE8, 0x00, 0x00, 0x00, 0x00]);
-        self.extra_sym_relocs.push(RelocFixup {
-            offset: base + 12,
-            sym: tls_get_addr,
-            reloc: SymReloc::Call,
-            addend: 0,
-            imm_bytes: 0,
-        });
+        self.tls_gd_elf64(sym, tls_get_addr);
     }
 
     /// Emits `lea dst, [dst + sym@TPOFF]` with an `R_X86_64_TPOFF32` (`SymReloc::TlsLe`)
@@ -279,6 +259,37 @@ impl Assembler {
             sym,
             reloc: SymReloc::TlsLe,
             addend,
+            imm_bytes: 0,
+        });
+    }
+
+    /// Emits the exact 16-byte ELF64 x86-64 General-Dynamic linker-relaxable TLS
+    /// sequence (Ulrich Drepper ELF TLS spec §4.2.3):
+    ///
+    /// - `66 48 8D 3D 00 00 00 00`: `data16 lea rdi, [rip + sym@TLSGD]` with
+    ///   `RelocKind::TlsGdX86` (`R_X86_64_TLSGD`, addend `0` -> `-4` in ELF) at `+4`.
+    /// - `66 66 48 E8 00 00 00 00`: `data16 data16 rex.W call __tls_get_addr@PLT` with
+    ///   `RelocKind::CallRel32` (`R_X86_64_PLT32`, addend `0` -> `-4` in ELF) at `+12`.
+    ///
+    /// Returns the resolved thread-local address in `rax`.
+    pub fn tls_gd_elf64(&mut self, sym: SymRef, tls_get_addr: SymRef) {
+        let base = self.enc.offset();
+        self.enc.emit_raw(&[
+            0x66, 0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00,
+            0x66, 0x66, 0x48, 0xE8, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        self.extra_sym_relocs.push(RelocFixup {
+            offset: base + 4,
+            sym,
+            reloc: SymReloc::TlsGd,
+            addend: 0,
+            imm_bytes: 0,
+        });
+        self.extra_sym_relocs.push(RelocFixup {
+            offset: base + 12,
+            sym: tls_get_addr,
+            reloc: SymReloc::Call,
+            addend: 0,
             imm_bytes: 0,
         });
     }
@@ -471,6 +482,14 @@ impl Assembler {
                 PendingFixup::SymReloc(_) => {}
             }
         }
+        for &(_, label, _, _) in &self.extra_rip_label_fixups {
+            let idx = label.0 as usize;
+            let valid = idx < label_count
+                && (self.labels[idx].is_some() || is_trailing_data_label[idx]);
+            if !valid {
+                return Err(EncodeError::UnboundLabel(label));
+            }
+        }
         for jt in &self.jump_tables {
             for &target in &jt.targets {
                 code_label_off(target)?;
@@ -566,7 +585,9 @@ impl Assembler {
         }
 
         // Remap all fixups into resolved post-relaxation fixups.
-        let mut resolved_fixups = Vec::with_capacity(raw_fixups.len() + self.extra_sym_relocs.len());
+        let mut resolved_fixups = Vec::with_capacity(
+            raw_fixups.len() + self.extra_sym_relocs.len() + self.extra_rip_label_fixups.len(),
+        );
         for (idx, fixup) in raw_fixups.into_iter().enumerate() {
             match fixup {
                 PendingFixup::LabelJmp { offset, label } => {
@@ -632,7 +653,7 @@ impl Assembler {
             r.offset = remapped_offset(r.offset, &relaxables);
             resolved_fixups.push(ResolvedFixup::Sym(r));
         }
-        for (offset, label, addend, imm_bytes) in self.extra_rip_labels {
+        for (offset, label, addend, imm_bytes) in self.extra_rip_label_fixups {
             resolved_fixups.push(ResolvedFixup::RipRel32 {
                 offset: remapped_offset(offset, &relaxables),
                 label,

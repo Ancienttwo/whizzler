@@ -5,7 +5,9 @@ use rustc_span::Symbol;
 
 use crate::rustc_compat::{BackendInitSession, target_base_has_feature, target_spec_from_rustc};
 
-/// on x86-64 (`"x86-64-v2"`, `"x86-64-v3"`, `"x86-64-v4"`, or `"native"`).
+/// Returns the rustc target-feature names implied by `-C target-cpu` on x86-64
+/// (`"x86-64-v2"`, `"x86-64-v3"`, `"x86-64-v4"`, named Intel/AMD microarchitectures,
+/// or `"native"`).
 pub fn expand_x86_64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
     const V2: &[&str] = &["cmpxchg16b", "popcnt", "sse3", "ssse3", "sse4.1", "sse4.2"];
     const V3_EXTRA: &[&str] = &[
@@ -18,21 +20,187 @@ pub fn expand_x86_64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
         "avx512dq",
         "avx512vl",
     ];
+    const HASWELL_EXTRA: &[&str] = &["ermsb", "lahfsahf", "pclmulqdq", "rdrand", "xsaveopt"];
+    const BROADWELL_EXTRA: &[&str] = &["adx", "prfchw", "rdseed"];
+    const SKYLAKE_EXTRA: &[&str] = &["aes", "clflushopt", "xsavec", "xsaves"];
+    const CANNONLAKE_EXTRA: &[&str] = &["avx512ifma", "avx512vbmi", "sha"];
+    const ICELAKE_EXTRA: &[&str] = &[
+        "avx512bitalg",
+        "avx512ifma",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vnni",
+        "avx512vpopcntdq",
+        "gfni",
+        "sha",
+        "vaes",
+        "vpclmulqdq",
+    ];
+    const TIGERLAKE_EXTRA: &[&str] = &["avx512vp2intersect", "movdir64b", "movdiri"];
+    const ALDERLAKE_BASE_EXTRA: &[&str] = &[
+        "adx",
+        "aes",
+        "avxvnni",
+        "clflushopt",
+        "gfni",
+        "kl",
+        "lahfsahf",
+        "movdir64b",
+        "movdiri",
+        "pclmulqdq",
+        "prfchw",
+        "rdrand",
+        "rdseed",
+        "sha",
+        "vaes",
+        "vpclmulqdq",
+        "widekl",
+        "xsavec",
+        "xsaveopt",
+        "xsaves",
+    ];
+    const SPR_EXTRA: &[&str] = &[
+        "amx-bf16",
+        "amx-int8",
+        "amx-tile",
+        "avx512bf16",
+        "avx512fp16",
+        "avxvnni",
+        "movdir64b",
+        "movdiri",
+    ];
+    const ZNVER1_EXTRA: &[&str] = &[
+        "adx",
+        "aes",
+        "clflushopt",
+        "lahfsahf",
+        "pclmulqdq",
+        "prfchw",
+        "rdrand",
+        "rdseed",
+        "sha",
+        "sse4a",
+        "xsavec",
+        "xsaveopt",
+        "xsaves",
+    ];
+    const ZNVER3_EXTRA: &[&str] = &["vaes", "vpclmulqdq"];
+    const ZNVER4_EXTRA: &[&str] = &[
+        "avx512bf16",
+        "avx512bitalg",
+        "avx512ifma",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vnni",
+        "avx512vpopcntdq",
+        "gfni",
+    ];
+    const ZNVER5_EXTRA: &[&str] = &["avx512vp2intersect", "avxvnni", "movdir64b", "movdiri"];
+
+    let concat = |slices: &[&[&'static str]]| -> Vec<&'static str> {
+        let cap: usize = slices.iter().map(|s| s.len()).sum();
+        let mut v = Vec::with_capacity(cap);
+        for s in slices {
+            v.extend_from_slice(s);
+        }
+        v
+    };
+
     match target_cpu {
         "x86-64-v2" => V2.to_vec(),
-        "x86-64-v3" => {
-            let mut v = Vec::with_capacity(V2.len() + V3_EXTRA.len());
-            v.extend_from_slice(V2);
-            v.extend_from_slice(V3_EXTRA);
-            v
-        }
-        "x86-64-v4" => {
-            let mut v = Vec::with_capacity(V2.len() + V3_EXTRA.len() + V4_EXTRA.len());
-            v.extend_from_slice(V2);
-            v.extend_from_slice(V3_EXTRA);
-            v.extend_from_slice(V4_EXTRA);
-            v
-        }
+        "x86-64-v3" => concat(&[V2, V3_EXTRA]),
+        "x86-64-v4" => concat(&[V2, V3_EXTRA, V4_EXTRA]),
+        "haswell" => concat(&[V2, V3_EXTRA, HASWELL_EXTRA]),
+        "broadwell" => concat(&[V2, V3_EXTRA, HASWELL_EXTRA, BROADWELL_EXTRA]),
+        "skylake" => concat(&[V2, V3_EXTRA, HASWELL_EXTRA, BROADWELL_EXTRA, SKYLAKE_EXTRA]),
+        "skylake-avx512" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+        ]),
+        "cascadelake" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+            &["avx512vnni"],
+        ]),
+        "cooperlake" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+            &["avx512vnni", "avx512bf16"],
+        ]),
+        "cannonlake" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+            CANNONLAKE_EXTRA,
+        ]),
+        "icelake-client" | "icelake-server" | "rocketlake" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+            ICELAKE_EXTRA,
+        ]),
+        "tigerlake" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+            ICELAKE_EXTRA,
+            TIGERLAKE_EXTRA,
+        ]),
+        "alderlake" | "raptorlake" => concat(&[V2, V3_EXTRA, ALDERLAKE_BASE_EXTRA]),
+        "sapphirerapids" | "emeraldrapids" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+            ICELAKE_EXTRA,
+            SPR_EXTRA,
+        ]),
+        "graniterapids" => concat(&[
+            V2,
+            V3_EXTRA,
+            HASWELL_EXTRA,
+            BROADWELL_EXTRA,
+            SKYLAKE_EXTRA,
+            V4_EXTRA,
+            ICELAKE_EXTRA,
+            SPR_EXTRA,
+            &["amx-fp16"],
+        ]),
+        "znver1" | "znver2" => concat(&[V2, V3_EXTRA, ZNVER1_EXTRA]),
+        "znver3" => concat(&[V2, V3_EXTRA, ZNVER1_EXTRA, ZNVER3_EXTRA]),
+        "znver4" => concat(&[V2, V3_EXTRA, ZNVER1_EXTRA, ZNVER3_EXTRA, V4_EXTRA, ZNVER4_EXTRA]),
+        "znver5" => concat(&[
+            V2,
+            V3_EXTRA,
+            ZNVER1_EXTRA,
+            ZNVER3_EXTRA,
+            V4_EXTRA,
+            ZNVER4_EXTRA,
+            ZNVER5_EXTRA,
+        ]),
         "native" => {
             #[cfg(target_arch = "x86_64")]
             {
@@ -44,6 +212,11 @@ pub fn expand_x86_64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
                     ("sse4.1", std::arch::is_x86_feature_detected!("sse4.1")),
                     ("sse4.2", std::arch::is_x86_feature_detected!("sse4.2")),
                     ("popcnt", std::arch::is_x86_feature_detected!("popcnt")),
+                    ("aes", std::arch::is_x86_feature_detected!("aes")),
+                    ("pclmulqdq", std::arch::is_x86_feature_detected!("pclmulqdq")),
+                    ("sha", std::arch::is_x86_feature_detected!("sha")),
+                    ("adx", std::arch::is_x86_feature_detected!("adx")),
+                    ("rdseed", std::arch::is_x86_feature_detected!("rdseed")),
                     ("bmi1", std::arch::is_x86_feature_detected!("bmi1")),
                     ("bmi2", std::arch::is_x86_feature_detected!("bmi2")),
                     ("lzcnt", std::arch::is_x86_feature_detected!("lzcnt")),
@@ -53,16 +226,26 @@ pub fn expand_x86_64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
                     ("avx", std::arch::is_x86_feature_detected!("avx")),
                     ("avx2", std::arch::is_x86_feature_detected!("avx2")),
                     ("fma", std::arch::is_x86_feature_detected!("fma")),
+                    ("avxvnni", std::arch::is_x86_feature_detected!("avxvnni")),
                     ("avx512f", std::arch::is_x86_feature_detected!("avx512f")),
                     ("avx512bw", std::arch::is_x86_feature_detected!("avx512bw")),
                     ("avx512cd", std::arch::is_x86_feature_detected!("avx512cd")),
                     ("avx512dq", std::arch::is_x86_feature_detected!("avx512dq")),
                     ("avx512vl", std::arch::is_x86_feature_detected!("avx512vl")),
+                    ("avx512ifma", std::arch::is_x86_feature_detected!("avx512ifma")),
                     ("avx512vbmi", std::arch::is_x86_feature_detected!("avx512vbmi")),
+                    ("avx512vbmi2", std::arch::is_x86_feature_detected!("avx512vbmi2")),
+                    ("avx512vnni", std::arch::is_x86_feature_detected!("avx512vnni")),
+                    ("avx512bitalg", std::arch::is_x86_feature_detected!("avx512bitalg")),
+                    ("avx512bf16", std::arch::is_x86_feature_detected!("avx512bf16")),
+                    ("avx512fp16", std::arch::is_x86_feature_detected!("avx512fp16")),
                     (
                         "avx512vpopcntdq",
                         std::arch::is_x86_feature_detected!("avx512vpopcntdq"),
                     ),
+                    ("vaes", std::arch::is_x86_feature_detected!("vaes")),
+                    ("vpclmulqdq", std::arch::is_x86_feature_detected!("vpclmulqdq")),
+                    ("gfni", std::arch::is_x86_feature_detected!("gfni")),
                 ] {
                     if ok {
                         v.push(feat);
@@ -134,6 +317,12 @@ pub fn expand_aarch64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
         "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "ssbs", "sve", "sve2", "v8.1a",
         "v8.2a", "v8.3a", "v8.4a", "v8.5a", "v9a", "vh",
     ];
+    const AMPERE1: &[&str] = &[
+        "aes", "bf16", "bti", "crc", "dit", "dotprod", "dpb", "dpb2", "ecv", "fcma", "flagm",
+        "flagm2", "fp16", "frintts", "i8mm", "jsconv", "lor", "lse", "lse2", "neon", "paca",
+        "pacg", "pan", "pmuv3", "rand", "ras", "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3",
+        "ssbs", "v8.1a", "v8.2a", "v8.3a", "v8.4a", "v8.5a", "v8.6a", "vh",
+    ];
 
     match target_cpu {
         "generic" => Vec::new(),
@@ -175,7 +364,7 @@ pub fn expand_aarch64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
             v.push("ssbs");
             v
         }
-        "neoverse-n1" => {
+        "cortex-a78" | "neoverse-n1" => {
             let mut v = Vec::with_capacity(CORTEX_A55.len() + 2);
             v.extend_from_slice(CORTEX_A55);
             v.push("ssbs");
@@ -184,6 +373,37 @@ pub fn expand_aarch64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
         }
         "neoverse-v1" => NEOVERSE_V1.to_vec(),
         "neoverse-n2" => NEOVERSE_N2.to_vec(),
+        "neoverse-v2" => {
+            let mut v = Vec::with_capacity(NEOVERSE_N2.len() + 2);
+            v.extend_from_slice(NEOVERSE_N2);
+            v.extend_from_slice(&["rand", "spe"]);
+            v
+        }
+        "neoverse-n3" => {
+            let mut v = Vec::with_capacity(NEOVERSE_N2.len() + 8);
+            v.extend_from_slice(NEOVERSE_N2);
+            v.extend_from_slice(&["ecv", "rand", "spe", "v8.6a", "v8.7a", "v9.1a", "v9.2a", "wfxt"]);
+            v
+        }
+        "ampere1" => AMPERE1.to_vec(),
+        "ampere1a" => {
+            let mut v = Vec::with_capacity(AMPERE1.len() + 2);
+            v.extend_from_slice(AMPERE1);
+            v.extend_from_slice(&["mte", "sm4"]);
+            v
+        }
+        "oryon-1" => {
+            let mut v = Vec::with_capacity(AMPERE1.len() + 3);
+            v.extend_from_slice(AMPERE1);
+            v.extend_from_slice(&["fhm", "sm4", "spe"]);
+            v
+        }
+        "grace" => {
+            let mut v = Vec::with_capacity(NEOVERSE_N2.len() + 5);
+            v.extend_from_slice(NEOVERSE_N2);
+            v.extend_from_slice(&["aes", "sha2", "sha3", "sm4", "spe"]);
+            v
+        }
         "native" => detect_native_aarch64_features(),
         _ => Vec::new(),
     }
@@ -321,122 +541,45 @@ fn detect_macos_apple_silicon_cpu() -> Option<&'static str> {
 }
 
 fn remove_feature_and_dependents(enabled: &mut UnordSet<Symbol>, feat: &str) {
-    let deps: &[&str] = match feat {
-        "sse3" => &[
-            "sse3",
-            "ssse3",
-            "sse4.1",
-            "sse4.2",
-            "avx",
-            "avx2",
-            "fma",
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
-        "ssse3" => &[
-            "ssse3",
-            "sse4.1",
-            "sse4.2",
-            "avx",
-            "avx2",
-            "fma",
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
-        "sse4.1" => &[
-            "sse4.1",
-            "sse4.2",
-            "avx",
-            "avx2",
-            "fma",
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
-        "sse4.2" => &[
-            "sse4.2",
-            "avx",
-            "avx2",
-            "fma",
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
-        "xsave" => &[
-            "xsave",
-            "avx",
-            "avx2",
-            "fma",
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
-        "avx" => &[
-            "avx",
-            "avx2",
-            "fma",
-            "f16c",
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
-        "avx2" => &[
-            "avx2",
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
-        "avx512f" => &[
-            "avx512f",
-            "avx512bw",
-            "avx512cd",
-            "avx512dq",
-            "avx512vl",
-            "avx512vbmi",
-            "avx512vpopcntdq",
-        ],
+    const AVX512_ALL: &[&str] = &[
+        "avx512f",
+        "avx512bw",
+        "avx512cd",
+        "avx512dq",
+        "avx512vl",
+        "avx512ifma",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vnni",
+        "avx512bitalg",
+        "avx512bf16",
+        "avx512fp16",
+        "avx512vp2intersect",
+        "avx512vpopcntdq",
+    ];
+    let (base, clear_avx512): (&[&str], bool) = match feat {
+        "sse3" => (&["sse3", "ssse3", "sse4.1", "sse4.2", "avx", "avx2", "fma", "f16c", "avxvnni"], true),
+        "ssse3" => (&["ssse3", "sse4.1", "sse4.2", "avx", "avx2", "fma", "f16c", "avxvnni"], true),
+        "sse4.1" => (&["sse4.1", "sse4.2", "avx", "avx2", "fma", "f16c", "avxvnni"], true),
+        "sse4.2" => (&["sse4.2", "avx", "avx2", "fma", "f16c", "avxvnni"], true),
+        "xsave" => (&["xsave", "avx", "avx2", "fma", "f16c", "avxvnni"], true),
+        "avx" => (&["avx", "avx2", "fma", "f16c", "avxvnni", "vaes", "vpclmulqdq"], true),
+        "avx2" => (&["avx2", "avxvnni"], true),
+        "avx512f" => (&[], true),
+        "aes" => (&["aes", "vaes"], false),
+        "pclmulqdq" => (&["pclmulqdq", "vpclmulqdq"], false),
         other => {
             enabled.remove(&Symbol::intern(other));
             return;
         }
     };
-    for &d in deps {
+    for &d in base {
         enabled.remove(&Symbol::intern(d));
+    }
+    if clear_avx512 {
+        for &d in AVX512_ALL {
+            enabled.remove(&Symbol::intern(d));
+        }
     }
 }
 
@@ -502,3 +645,142 @@ pub(crate) fn compute_enabled_target_features(sess: &BackendInitSession) -> Unor
 // ---------------------------------------------------------------------------
 // Compiler build identity & object cache key
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_x86_64_cpus_expand_expected_feature_sets() {
+        let haswell = expand_x86_64_target_cpu("haswell");
+        assert!(haswell.contains(&"avx2"));
+        assert!(haswell.contains(&"fma"));
+        assert!(haswell.contains(&"pclmulqdq"));
+        assert!(!haswell.contains(&"adx"));
+        assert!(!haswell.contains(&"aes"));
+
+        let broadwell = expand_x86_64_target_cpu("broadwell");
+        assert!(broadwell.contains(&"adx"));
+        assert!(broadwell.contains(&"rdseed"));
+        assert!(!broadwell.contains(&"aes"));
+
+        let skylake = expand_x86_64_target_cpu("skylake");
+        assert!(skylake.contains(&"aes"));
+        assert!(skylake.contains(&"xsavec"));
+        assert!(!skylake.contains(&"avx512f"));
+
+        let skx = expand_x86_64_target_cpu("skylake-avx512");
+        assert!(skx.contains(&"avx512f"));
+        assert!(skx.contains(&"avx512vl"));
+        assert!(!skx.contains(&"avx512vnni"));
+
+        let clx = expand_x86_64_target_cpu("cascadelake");
+        assert!(clx.contains(&"avx512vnni"));
+        assert!(!clx.contains(&"avx512bf16"));
+
+        let cpx = expand_x86_64_target_cpu("cooperlake");
+        assert!(cpx.contains(&"avx512bf16"));
+
+        let cnl = expand_x86_64_target_cpu("cannonlake");
+        assert!(cnl.contains(&"sha"));
+        assert!(cnl.contains(&"avx512ifma"));
+        assert!(cnl.contains(&"avx512vbmi"));
+
+        for cpu in ["icelake-client", "icelake-server", "rocketlake"] {
+            let f = expand_x86_64_target_cpu(cpu);
+            assert!(f.contains(&"avx512vbmi2"), "{cpu}");
+            assert!(f.contains(&"avx512bitalg"), "{cpu}");
+            assert!(f.contains(&"avx512vpopcntdq"), "{cpu}");
+            assert!(f.contains(&"vaes"), "{cpu}");
+            assert!(f.contains(&"vpclmulqdq"), "{cpu}");
+            assert!(f.contains(&"gfni"), "{cpu}");
+        }
+        assert!(expand_x86_64_target_cpu("tigerlake").contains(&"avx512vp2intersect"));
+
+        for cpu in ["alderlake", "raptorlake"] {
+            let f = expand_x86_64_target_cpu(cpu);
+            assert!(f.contains(&"avxvnni"), "{cpu}");
+            assert!(f.contains(&"vaes"), "{cpu}");
+            assert!(f.contains(&"gfni"), "{cpu}");
+            assert!(!f.contains(&"avx512f"), "{cpu} must not enable AVX-512");
+        }
+
+        for cpu in ["sapphirerapids", "emeraldrapids", "graniterapids"] {
+            let f = expand_x86_64_target_cpu(cpu);
+            assert!(f.contains(&"avx512bf16"), "{cpu}");
+            assert!(f.contains(&"avx512fp16"), "{cpu}");
+            assert!(f.contains(&"avxvnni"), "{cpu}");
+            assert!(f.contains(&"amx-tile"), "{cpu}");
+        }
+        assert!(expand_x86_64_target_cpu("graniterapids").contains(&"amx-fp16"));
+        assert!(!expand_x86_64_target_cpu("sapphirerapids").contains(&"amx-fp16"));
+
+        for cpu in ["znver1", "znver2"] {
+            let f = expand_x86_64_target_cpu(cpu);
+            assert!(f.contains(&"sha"), "{cpu}");
+            assert!(f.contains(&"sse4a"), "{cpu}");
+            assert!(!f.contains(&"vaes"), "{cpu}");
+        }
+        let znver3 = expand_x86_64_target_cpu("znver3");
+        assert!(znver3.contains(&"vaes"));
+        assert!(znver3.contains(&"vpclmulqdq"));
+        assert!(!znver3.contains(&"avx512f"));
+
+        let znver4 = expand_x86_64_target_cpu("znver4");
+        assert!(znver4.contains(&"avx512f"));
+        assert!(znver4.contains(&"avx512bf16"));
+        assert!(znver4.contains(&"gfni"));
+        assert!(!znver4.contains(&"avxvnni"));
+
+        let znver5 = expand_x86_64_target_cpu("znver5");
+        assert!(znver5.contains(&"avxvnni"));
+        assert!(znver5.contains(&"avx512vp2intersect"));
+    }
+
+    #[test]
+    fn named_aarch64_cpus_expand_expected_feature_sets() {
+        let a78 = expand_aarch64_target_cpu("cortex-a78");
+        assert!(a78.contains(&"dotprod"));
+        assert!(a78.contains(&"lse"));
+        assert!(a78.contains(&"spe"));
+        assert!(a78.contains(&"ssbs"));
+
+        let v2 = expand_aarch64_target_cpu("neoverse-v2");
+        assert!(v2.contains(&"sve2"));
+        assert!(v2.contains(&"bf16"));
+        assert!(v2.contains(&"i8mm"));
+        assert!(v2.contains(&"rand"));
+        assert!(v2.contains(&"spe"));
+
+        let n3 = expand_aarch64_target_cpu("neoverse-n3");
+        assert!(n3.contains(&"sve2"));
+        assert!(n3.contains(&"v9.2a"));
+        assert!(n3.contains(&"wfxt"));
+
+        let amp1 = expand_aarch64_target_cpu("ampere1");
+        assert!(amp1.contains(&"aes"));
+        assert!(amp1.contains(&"sha3"));
+        assert!(amp1.contains(&"bf16"));
+        assert!(!amp1.contains(&"mte"));
+        assert!(!amp1.contains(&"sve"));
+
+        let amp1a = expand_aarch64_target_cpu("ampere1a");
+        assert!(amp1a.contains(&"mte"));
+        assert!(amp1a.contains(&"sm4"));
+
+        let oryon = expand_aarch64_target_cpu("oryon-1");
+        assert!(oryon.contains(&"aes"));
+        assert!(oryon.contains(&"fhm"));
+        assert!(oryon.contains(&"sm4"));
+        assert!(oryon.contains(&"spe"));
+        assert!(oryon.contains(&"i8mm"));
+        assert!(!oryon.contains(&"sve"));
+
+        let grace = expand_aarch64_target_cpu("grace");
+        assert!(grace.contains(&"sve2"));
+        assert!(grace.contains(&"aes"));
+        assert!(grace.contains(&"sha3"));
+        assert!(grace.contains(&"sm4"));
+        assert!(grace.contains(&"spe"));
+    }
+}

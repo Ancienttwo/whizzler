@@ -23,7 +23,7 @@ pub(crate) struct PreparedModule<'a> {
     pub extern_symbols: Cow<'a, [SymbolDecl]>,
     pub debug_info: Option<&'a DebugInfo>,
     pub personality: Option<ObjSymbolId>,
-    pub retained_symbols: &'a [ObjSymbolId],
+    pub retained_symbols: &'a [ObjSymbolId], pub dllexport_symbols: &'a [ObjSymbolId],
     pub embedded_wzir: Option<&'a [u8]>,
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn prepare_module<'a>(
             extern_symbols,
             debug_info: module.debug_info.as_ref(),
             personality: module.personality,
-            retained_symbols: &module.retained_symbols,
+            retained_symbols: &module.retained_symbols, dllexport_symbols: &module.dllexport_symbols,
             embedded_wzir: module.embedded_wzir.as_deref(),
         };
     }
@@ -159,8 +159,7 @@ pub(crate) fn prepare_module<'a>(
         let run_rodata = has_foldable_pair(false);
         let run_relro = options.fold_relro && has_foldable_pair(true);
         if run_rodata || run_relro {
-            let retained_set: FxHashSet<ObjSymbolId> =
-                module.retained_symbols.iter().copied().collect();
+            let retained_set: FxHashSet<ObjSymbolId> = module.retained_symbols.iter().chain(&module.dllexport_symbols).copied().collect();
             let mut canon_target_map: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
             if run_rodata {
                 fold_data_pass(
@@ -227,7 +226,7 @@ pub(crate) fn prepare_module<'a>(
         extern_symbols,
         debug_info: module.debug_info.as_ref(),
         personality,
-        retained_symbols: &module.retained_symbols,
+        retained_symbols: &module.retained_symbols, dllexport_symbols: &module.dllexport_symbols,
         embedded_wzir: module.embedded_wzir.as_deref(),
     }
 }

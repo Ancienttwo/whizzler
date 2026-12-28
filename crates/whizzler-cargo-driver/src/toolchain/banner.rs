@@ -55,6 +55,31 @@ impl FileMark {
             FileMark { dev: 0, ino: 0, len: meta.len(), mod_ns, chg_ns: mod_ns }
         }
     }
+
+    /// Reads the stat identity for `path`, populating NTFS `(dev, ino, chg_ns)` on Windows
+    /// and falling back to `meta` if the handle open fails.
+    pub fn of_path(path: &Path, meta: &Metadata) -> FileMark {
+        #[cfg(windows)]
+        {
+            let ntfs = whizzler_depot::InodeStamp::at(path).and_then(|s| {
+                if s.len == 0 && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let real = std::fs::canonicalize(path)?;
+                    whizzler_depot::InodeStamp::at(&real)
+                } else {
+                    Ok(s)
+                }
+            });
+            if let Ok(s) = ntfs {
+                return FileMark { dev: s.dev, ino: s.ino, len: s.len, mod_ns: s.mtime_ns, chg_ns: s.ctime_ns };
+            }
+            Self::of(meta)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Self::of(meta)
+        }
+    }
 }
 
 /// The fields of a `rustc -vV` answer that the build needs.
@@ -95,7 +120,7 @@ pub(super) fn banner_of(rustc: &Path, env: &ConductorEnv, home: &Path, remember:
 
 fn banner_of_at(rustc: &Path, env: &ConductorEnv, home: &Path, remember: Remember, now: SystemTime) -> Option<String> {
     let meta = std::fs::metadata(rustc).ok();
-    let slot = meta.as_ref().map(|m| vv_slot(home, rustc, &FileMark::of(m)));
+    let slot = meta.as_ref().map(|m| vv_slot(home, rustc, &FileMark::of_path(rustc, m)));
     if let Some(text) = slot.as_deref().and_then(|s| std::fs::read_to_string(s).ok())
         && banner_facts(&text).is_some()
     {

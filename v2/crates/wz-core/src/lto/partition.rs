@@ -416,6 +416,11 @@ pub(super) fn split_single_module(
         let old_data_aliases = std::mem::take(&mut im.meta.data_aliases);
         let old_used = std::mem::take(&mut im.meta.used_symbols);
         let old_ext_data = std::mem::take(&mut im.meta.extern_data);
+        let old_dllimport_funcs = std::mem::take(&mut im.meta.dllimport_funcs);
+        let old_dllimport_data = std::mem::take(&mut im.meta.dllimport_data);
+        let old_dllexport_funcs = std::mem::take(&mut im.meta.dllexport_funcs);
+        let old_dllexport_data = std::mem::take(&mut im.meta.dllexport_data);
+        let old_dllexport_func_aliases = std::mem::take(&mut im.meta.dllexport_func_aliases);
 
         // Record metadata for external stubs without keeping full function bodies alive.
         struct FnStubMeta {
@@ -525,6 +530,9 @@ pub(super) fn split_single_module(
                 if let Some(&align) = old_fn_aligns.get(&old_fid) {
                     sub_meta.fn_aligns.insert(new_fid, align);
                 }
+                if old_dllexport_funcs.contains(&old_fid) {
+                    sub_meta.dllexport_funcs.insert(new_fid);
+                }
                 let (direct, addr, dids) = collect_function_global_refs(&f);
                 for rfid in direct.into_iter().chain(addr) {
                     if seen_ref_fids.insert(rfid) {
@@ -548,6 +556,9 @@ pub(super) fn split_single_module(
                 if seen_ref_fids.insert(a.target) {
                     ref_fids.push(a.target);
                 }
+                if old_dllexport_func_aliases.contains(&a.name) {
+                    sub_meta.dllexport_func_aliases.insert(a.name.clone());
+                }
                 surviving.insert(a.name.clone());
                 sub_ir.aliases.push(a);
             }
@@ -561,6 +572,9 @@ pub(super) fn split_single_module(
                 d_map.insert(old_did, new_did);
                 if let Some(sec) = old_data_secs.get(&old_did) {
                     sub_meta.data_link_sections.insert(new_did, sec.clone());
+                }
+                if old_dllexport_data.contains(&old_did) {
+                    sub_meta.dllexport_data.insert(new_did);
                 }
                 for r in &d.relocs {
                     match r.target {
@@ -600,6 +614,11 @@ pub(super) fn split_single_module(
                     import_module: stub.import_module.clone(),
                 });
                 sub_ir.func_index.push(FuncEntry::Extern(new_ei));
+                if matches!(old_func_index.get(rfid.index()), Some(FuncEntry::Extern(_)))
+                    && old_dllimport_funcs.contains(&rfid)
+                {
+                    sub_meta.dllimport_funcs.insert(new_fid);
+                }
             }
             for rdid in ref_dids {
                 if d_map.contains_key(&rdid) {
@@ -613,6 +632,12 @@ pub(super) fn split_single_module(
                 let new_did = DataId::from_usize(sub_ir.data_objects.len());
                 d_map.insert(rdid, new_did);
                 sub_meta.extern_data.insert(new_did);
+                if old_ext_data.contains(&rdid)
+                    && !data_alias_idx.contains_key(&rdid)
+                    && old_dllimport_data.contains(&rdid)
+                {
+                    sub_meta.dllimport_data.insert(new_did);
+                }
                 sub_ir.data_objects.push(DataObject {
                     id: new_did,
                     name: name.clone(),

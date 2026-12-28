@@ -1742,7 +1742,7 @@ impl Depot {
         rules: &[(String, &'static str)],
         covered_rels: &BTreeSet<String>,
     ) -> bool {
-        if clones_switched_off() {
+        if !cfg!(target_os = "macos") || clones_switched_off() {
             return false;
         }
         let is_portable = *cast_key == scene.portable;
@@ -3292,14 +3292,14 @@ impl Depot {
     }
 
     /// Stores a companion binary blob under `cast-companions/blobs/<shard>/<sha256>` using
-    /// APFS CoW clones on macOS so zero extra disk blocks are duplicated.
+    /// CoW clones on macOS APFS / Linux Btrfs/XFS / Windows ReFS so zero extra blocks are duplicated.
     fn stage_companion_blob(&self, src: &Path, executable: bool) -> Result<(HexKey, u64), String> {
         let staging = self.dock_path("castcomp").map_err(|e| e.to_string())?;
         let staged = (|| -> Result<(HexKey, u64), String> {
             let mut hasher = Sha256::new();
             let mut size = 0u64;
             let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-            let cloned = cfg!(target_os = "macos") && !clones_switched_off() && reflink_or_fail(src, &staging).is_ok();
+            let cloned = cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows")) && !clones_switched_off() && reflink_or_fail(src, &staging).is_ok();
             let fail = |e: std::io::Error| format!("{}: {e}", src.display());
             if cloned {
                 let mut input = open_unfollowed(&staging).map_err(fail)?;

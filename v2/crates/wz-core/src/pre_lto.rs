@@ -30,6 +30,11 @@ pub use wzrs_prio::{
 pub struct WzModuleMeta {
     pub module_name: String,
     pub extern_data: FxHashSet<DataId>,
+    pub dllimport_funcs: FxHashSet<FuncId>,
+    pub dllimport_data: FxHashSet<DataId>,
+    pub dllexport_funcs: FxHashSet<FuncId>,
+    pub dllexport_data: FxHashSet<DataId>,
+    pub dllexport_func_aliases: FxHashSet<String>,
     pub fn_link_sections: FxHashMap<FuncId, String>,
     pub data_link_sections: FxHashMap<DataId, String>,
     pub fn_aligns: FxHashMap<FuncId, u32>,
@@ -50,6 +55,11 @@ impl WzModuleMeta {
         Self {
             module_name: module.name.clone(),
             extern_data: module.extern_data.clone(),
+            dllimport_funcs: module.dllimport_funcs.clone(),
+            dllimport_data: module.dllimport_data.clone(),
+            dllexport_funcs: module.dllexport_funcs.clone(),
+            dllexport_data: module.dllexport_data.clone(),
+            dllexport_func_aliases: module.dllexport_func_aliases.clone(),
             fn_link_sections: module.fn_link_sections.clone(),
             data_link_sections: module.data_link_sections.clone(),
             fn_aligns: module.fn_aligns.clone(),
@@ -68,6 +78,11 @@ impl WzModuleMeta {
         Self {
             module_name: module.name.clone(),
             extern_data: std::mem::take(&mut module.extern_data),
+            dllimport_funcs: std::mem::take(&mut module.dllimport_funcs),
+            dllimport_data: std::mem::take(&mut module.dllimport_data),
+            dllexport_funcs: std::mem::take(&mut module.dllexport_funcs),
+            dllexport_data: std::mem::take(&mut module.dllexport_data),
+            dllexport_func_aliases: std::mem::take(&mut module.dllexport_func_aliases),
             fn_link_sections: std::mem::take(&mut module.fn_link_sections),
             data_link_sections: std::mem::take(&mut module.data_link_sections),
             fn_aligns: std::mem::take(&mut module.fn_aligns),
@@ -85,6 +100,11 @@ impl WzModuleMeta {
     /// Applies this metadata onto a `WzModule`.
     pub fn apply_to(self, module: &mut CoreModule) {
         module.extern_data = self.extern_data;
+        module.dllimport_funcs = self.dllimport_funcs;
+        module.dllimport_data = self.dllimport_data;
+        module.dllexport_funcs = self.dllexport_funcs;
+        module.dllexport_data = self.dllexport_data;
+        module.dllexport_func_aliases = self.dllexport_func_aliases;
         module.fn_link_sections = self.fn_link_sections;
         module.data_link_sections = self.data_link_sections;
         module.fn_aligns = self.fn_aligns;
@@ -106,6 +126,8 @@ const WZRS_HEADER_SIZE: usize = 12;
 const WZTM_MAGIC: [u8; 4] = *b"WZTM";
 const WZTM_VERSION_1: u16 = 1;
 const WZTM_FLAG_THIN_LTO: u16 = 1 << 0;
+const WZTM_FLAG_DLL_STORAGE: u16 = 1 << 1;
+const WZTM_FLAG_DLLEXPORT_ALIASES: u16 = 1 << 2;
 const WZTM_HEADER_SIZE: usize = 8;
 
 const WZMS_MAGIC: [u8; 4] = *b"WZMS";
@@ -117,6 +139,11 @@ const WZMS_HEADER_SIZE: usize = 8;
 struct WzModuleMetaRef<'a> {
     module_name: &'a str,
     extern_data: &'a FxHashSet<DataId>,
+    dllimport_funcs: &'a FxHashSet<FuncId>,
+    dllimport_data: &'a FxHashSet<DataId>,
+    dllexport_funcs: &'a FxHashSet<FuncId>,
+    dllexport_data: &'a FxHashSet<DataId>,
+    dllexport_func_aliases: &'a FxHashSet<String>,
     fn_link_sections: &'a FxHashMap<FuncId, String>,
     data_link_sections: &'a FxHashMap<DataId, String>,
     fn_aligns: &'a FxHashMap<FuncId, u32>,
@@ -131,6 +158,11 @@ impl<'a> WzModuleMetaRef<'a> {
         Self {
             module_name: &module.name,
             extern_data: &module.extern_data,
+            dllimport_funcs: &module.dllimport_funcs,
+            dllimport_data: &module.dllimport_data,
+            dllexport_funcs: &module.dllexport_funcs,
+            dllexport_data: &module.dllexport_data,
+            dllexport_func_aliases: &module.dllexport_func_aliases,
             fn_link_sections: &module.fn_link_sections,
             data_link_sections: &module.data_link_sections,
             fn_aligns: &module.fn_aligns,
@@ -144,6 +176,11 @@ impl<'a> WzModuleMetaRef<'a> {
         Self {
             module_name: &meta.module_name,
             extern_data: &meta.extern_data,
+            dllimport_funcs: &meta.dllimport_funcs,
+            dllimport_data: &meta.dllimport_data,
+            dllexport_funcs: &meta.dllexport_funcs,
+            dllexport_data: &meta.dllexport_data,
+            dllexport_func_aliases: &meta.dllexport_func_aliases,
             fn_link_sections: &meta.fn_link_sections,
             data_link_sections: &meta.data_link_sections,
             fn_aligns: &meta.fn_aligns,
@@ -1035,8 +1072,9 @@ impl<'a> IndexedWzrs<'a> {
             for_each_func_ref(f, |g| tab.push_ref(g));
             let (g_len, l_len) = (tab.gref_pool.len() as u32 - g_start, tab.lref_pool.len() as u32 - l_start);
             let in_used = has_used && used_set.contains(f.name.as_str());
-            let sec_root = has_fn_secs
-                && meta.fn_link_sections.get(&f.id).is_some_and(|s| is_root_link_section(s));
+            let sec_root = (has_fn_secs
+                && meta.fn_link_sections.get(&f.id).is_some_and(|s| is_root_link_section(s)))
+                || meta.dllexport_funcs.contains(&f.id);
             if let Some(lid) = func_local_ids[fi] {
                 local_nodes[lid as usize] = (g_start, g_len, l_start, l_len);
                 if (in_used || sec_root) && seen_root_local.insert(lid) {
@@ -1085,9 +1123,10 @@ impl<'a> IndexedWzrs<'a> {
             }
             let (g_len, l_len) = (tab.gref_pool.len() as u32 - g_start, tab.lref_pool.len() as u32 - l_start);
             let in_used = has_used && used_set.contains(a.name.as_str());
+            let export_root = meta.dllexport_func_aliases.contains(a.name.as_str());
             if let Some(lid) = fn_alias_local_ids[ai] {
                 local_nodes[lid as usize] = (g_start, g_len, l_start, l_len);
-                if in_used && seen_root_local.insert(lid) { root_local_nodes.push(lid); }
+                if (in_used || export_root) && seen_root_local.insert(lid) { root_local_nodes.push(lid); }
             } else {
                 let sid = tab.intern(a.name.as_str());
                 def_funcs.push(sid);
@@ -1096,6 +1135,7 @@ impl<'a> IndexedWzrs<'a> {
                 if g_len > 0 { def_refs.push((sid, g_start, g_len)); }
                 if l_len > 0 { def_local_refs.push((sid, l_start, l_len)); }
                 if in_used && seen_used.insert(sid) { used.push(sid); }
+                if export_root && seen_root_sec.insert(sid) { root_secs.push(sid); }
             }
         }
 
@@ -1124,7 +1164,8 @@ impl<'a> IndexedWzrs<'a> {
             let in_used = has_used && used_set.contains(d.name.as_str());
             let sec_root = wzrs_prio::is_intrinsic_root_data_section(d.section)
                 || (has_data_secs
-                    && meta.data_link_sections.get(&did).is_some_and(|s| is_root_link_section(s)));
+                    && meta.data_link_sections.get(&did).is_some_and(|s| is_root_link_section(s)))
+                || meta.dllexport_data.contains(&did);
             if let Some(lid) = data_local_ids[di] {
                 local_nodes[lid as usize] = (g_start, g_len, l_start, l_len);
                 if (in_used || sec_root) && seen_root_local.insert(lid) {
@@ -1483,195 +1524,9 @@ impl WzSymbolSummary {
     }
 }
 
-fn linkage_to_tag(linkage: Linkage) -> u8 {
-    match linkage {
-        Linkage::External => 0,
-        Linkage::Internal => 1,
-        Linkage::Private => 2,
-        Linkage::WeakOdr => 3,
-        Linkage::LinkOnceOdr => 4,
-        Linkage::WeakAny => 5,
-        Linkage::LinkOnceAny => 6,
-        Linkage::AvailableExternally => 7,
-        Linkage::Common => 8,
-    }
-}
-
-fn linkage_from_tag(tag: u64) -> Option<Linkage> {
-    match tag {
-        0 => Some(Linkage::External),
-        1 => Some(Linkage::Internal),
-        2 => Some(Linkage::Private),
-        3 => Some(Linkage::WeakOdr),
-        4 => Some(Linkage::LinkOnceOdr),
-        5 => Some(Linkage::WeakAny),
-        6 => Some(Linkage::LinkOnceAny),
-        7 => Some(Linkage::AvailableExternally),
-        8 => Some(Linkage::Common),
-        _ => None,
-    }
-}
-
-fn visibility_to_tag(vis: Visibility) -> u8 {
-    match vis {
-        Visibility::Default => 0,
-        Visibility::Hidden => 1,
-        Visibility::Protected => 2,
-    }
-}
-
-fn visibility_from_tag(tag: u64) -> Option<Visibility> {
-    match tag {
-        0 => Some(Visibility::Default),
-        1 => Some(Visibility::Hidden),
-        2 => Some(Visibility::Protected),
-        _ => None,
-    }
-}
-
-fn write_sorted_u32_str_pairs<'a>(
-    out: &mut Vec<u8>,
-    len: usize,
-    iter: impl Iterator<Item = (u32, &'a str)>,
-) {
-    match len {
-        0 => out.extend_from_slice(&0u32.to_le_bytes()),
-        1 => {
-            let mut it = iter;
-            if let Some((k, s)) = it.next() {
-                out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&k.to_le_bytes());
-                write_bin_str(out, s);
-            }
-        }
-        n => {
-            let mut pairs: Vec<(u32, &str)> = Vec::with_capacity(n);
-            pairs.extend(iter);
-            pairs.sort_unstable();
-            out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
-            for (k, s) in pairs {
-                out.extend_from_slice(&k.to_le_bytes());
-                write_bin_str(out, s);
-            }
-        }
-    }
-}
-
-/// Streams compact deterministic binary `WZTM` v1 `TargetMeta` directly into `out`.
-fn encode_target_meta_binary(meta: &WzModuleMetaRef<'_>, is_thin: bool, out: &mut Vec<u8>) {
-    let flags = if is_thin { WZTM_FLAG_THIN_LTO } else { 0 };
-    out.extend_from_slice(&WZTM_MAGIC);
-    out.extend_from_slice(&WZTM_VERSION_1.to_le_bytes());
-    out.extend_from_slice(&flags.to_le_bytes());
-    write_bin_str(out, meta.module_name);
-
-    match meta.extern_data.len() {
-        0 => out.extend_from_slice(&0u32.to_le_bytes()),
-        1 => {
-            let id = meta.extern_data.iter().next().unwrap().raw();
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&id.to_le_bytes());
-        }
-        n => {
-            let mut ids: Vec<u32> = Vec::with_capacity(n);
-            ids.extend(meta.extern_data.iter().map(|d| d.raw()));
-            ids.sort_unstable();
-            write_u32_list(out, &ids);
-        }
-    }
-    write_sorted_u32_str_pairs(
-        out,
-        meta.fn_link_sections.len(),
-        meta.fn_link_sections.iter().map(|(f, s)| (f.raw(), s.as_str())),
-    );
-    write_sorted_u32_str_pairs(
-        out,
-        meta.data_link_sections.len(),
-        meta.data_link_sections.iter().map(|(d, s)| (d.raw(), s.as_str())),
-    );
-    match meta.fn_aligns.len() {
-        0 => out.extend_from_slice(&0u32.to_le_bytes()),
-        1 => {
-            let (f, a) = meta.fn_aligns.iter().next().unwrap();
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&f.raw().to_le_bytes());
-            out.extend_from_slice(&a.to_le_bytes());
-        }
-        n => {
-            let mut aligns: Vec<(u32, u32)> = Vec::with_capacity(n);
-            aligns.extend(meta.fn_aligns.iter().map(|(f, &a)| (f.raw(), a)));
-            aligns.sort_unstable();
-            out.extend_from_slice(&(aligns.len() as u32).to_le_bytes());
-            for (raw, a) in aligns {
-                out.extend_from_slice(&raw.to_le_bytes());
-                out.extend_from_slice(&a.to_le_bytes());
-            }
-        }
-    }
-    out.extend_from_slice(&(meta.data_aliases.len() as u32).to_le_bytes());
-    for &(a, t, l, v) in meta.data_aliases {
-        out.extend_from_slice(&a.raw().to_le_bytes());
-        out.extend_from_slice(&t.raw().to_le_bytes());
-        out.push(linkage_to_tag(l));
-        out.push(visibility_to_tag(v));
-    }
-    out.extend_from_slice(&(meta.used_symbols.len() as u32).to_le_bytes());
-    for s in meta.used_symbols {
-        write_bin_str(out, s);
-    }
-}
-
-/// Strictly bounds-checked decoder for binary `WZTM` v1 `TargetMeta` records.
-fn decode_target_meta_binary(bytes: &[u8], ir: &Module, meta: &mut WzModuleMeta) -> Result<(), String> {
-    if bytes.len() < WZTM_HEADER_SIZE || bytes[0..4] != WZTM_MAGIC {
-        return Err("invalid WZTM header".to_owned());
-    }
-    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != WZTM_VERSION_1 {
-        return Err(format!("unsupported WZTM version {version}"));
-    }
-    let mut r = BinReader::new(bytes, WZTM_HEADER_SIZE, "WZTM");
-    meta.module_name = r.read_str()?.to_owned();
-    let n_ext = r.read_count(4)?;
-    meta.extern_data.reserve(n_ext);
-    for _ in 0..n_ext {
-        let did = DataId::new(r.read_u32()?);
-        if did.index() < ir.data_objects.len() { meta.extern_data.insert(did); }
-    }
-    let n_fn_sec = r.read_count(8)?;
-    meta.fn_link_sections.reserve(n_fn_sec);
-    for _ in 0..n_fn_sec {
-        let (fid, sec) = (FuncId::new(r.read_u32()?), r.read_str()?);
-        if fid.index() < ir.func_index.len() { meta.fn_link_sections.insert(fid, sec.to_owned()); }
-    }
-    let n_data_sec = r.read_count(8)?;
-    meta.data_link_sections.reserve(n_data_sec);
-    for _ in 0..n_data_sec {
-        let (did, sec) = (DataId::new(r.read_u32()?), r.read_str()?);
-        if did.index() < ir.data_objects.len() { meta.data_link_sections.insert(did, sec.to_owned()); }
-    }
-    let n_align = r.read_count(8)?;
-    meta.fn_aligns.reserve(n_align);
-    for _ in 0..n_align {
-        let (fid, align) = (FuncId::new(r.read_u32()?), r.read_u32()?);
-        if fid.index() < ir.func_index.len() { meta.fn_aligns.insert(fid, align); }
-    }
-    let n_alias = r.read_count(10)?;
-    meta.data_aliases.reserve(n_alias);
-    for _ in 0..n_alias {
-        let (ad, td) = (DataId::new(r.read_u32()?), DataId::new(r.read_u32()?));
-        let l = linkage_from_tag(u64::from(r.read_u8()?));
-        let v = visibility_from_tag(u64::from(r.read_u8()?));
-        if let (Some(l), Some(v)) = (l, v)
-            && ad.index() < ir.data_objects.len()
-            && td.index() < ir.data_objects.len()
-        {
-            meta.data_aliases.push((ad, td, l, v));
-        }
-    }
-    meta.used_symbols = r.read_str_list()?;
-    r.finish()
-}
+#[path = "pre_lto_meta.rs"]
+mod wztm;
+use wztm::{decode_target_meta_binary, encode_target_meta_binary, linkage_from_tag, visibility_from_tag};
 
 #[path = "pre_lto_legacy.rs"]
 mod legacy;
@@ -1811,9 +1666,17 @@ pub fn encode_wzlt_bundle_with_externs(
     let empty_fn_secs = FxHashMap::default();
     let empty_data_secs = FxHashMap::default();
     let empty_aligns = FxHashMap::default();
+    let empty_fn_set = FxHashSet::default();
+    let empty_data_set = FxHashSet::default();
+    let empty_str_set = FxHashSet::default();
     let meta = WzModuleMetaRef {
         module_name,
         extern_data,
+        dllimport_funcs: &empty_fn_set,
+        dllimport_data: &empty_data_set,
+        dllexport_funcs: &empty_fn_set,
+        dllexport_data: &empty_data_set,
+        dllexport_func_aliases: &empty_str_set,
         fn_link_sections: &empty_fn_secs,
         data_link_sections: &empty_data_secs,
         fn_aligns: &empty_aligns,

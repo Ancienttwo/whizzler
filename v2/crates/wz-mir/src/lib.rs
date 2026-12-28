@@ -40,6 +40,7 @@ pub mod driver;
 pub mod fast_deps;
 pub mod intrinsics;
 pub(crate) mod llvm_intrinsics;
+pub(crate) mod llvm_intrinsics_ext;
 pub mod lto;
 pub(crate) mod parallel_cgu;
 pub mod pgo;
@@ -49,10 +50,16 @@ pub mod repr;
 pub mod rmeta_loader;
 pub mod rustc_compat;
 pub mod simd;
+pub(crate) mod simd_ext;
 pub(crate) mod simd_param_lanes;
 pub mod timings;
 pub mod types;
+pub(crate) mod va_arg;
 pub(crate) mod vendor_intrinsics;
+pub(crate) mod win_dll;
+#[cfg(windows)]
+pub mod win_fs;
+pub(crate) mod win_seh;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 

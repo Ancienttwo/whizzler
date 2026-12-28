@@ -17,9 +17,8 @@ use wz_target::X86_64Features;
 use crate::CodegenError;
 use crate::cfg::ir_succs;
 
-#[path = "f16_legalize.rs"]
-mod f16_legalize;
-use f16_legalize::{legalize_f16, needs_f16_legalization};
+#[path = "vec_legalize_ext.rs"]
+mod vec_legalize_ext;
 
 /// Returns `true` if `func` contains any wide vector type/op that is illegal under `features`
 /// and must be split before SEH outlining / instruction selection, or any `f16` scalar/vector
@@ -28,6 +27,7 @@ pub fn needs_legalization(func: &Function, features: X86_64Features) -> bool {
     needs_split_v512(func, features)
         || needs_split_v256(func, features)
         || needs_f16_legalization(func)
+        || vec_legalize_ext::needs_ext_legalization(func, features)
 }
 
 /// Legalizes illegal `V512` and `V256` vector types/ops (and `f16` scalar/vector types)
@@ -44,6 +44,7 @@ pub fn legalize_wide_vectors(
     func: &mut Function,
     features: X86_64Features,
 ) -> Result<(), CodegenError> {
+    vec_legalize_ext::pre_split_legalize(func)?;
     if needs_split_v512(func, features) {
         split_vec_width(func, IrVecWidth::V512, IrVecWidth::V256)?;
     }
@@ -51,8 +52,9 @@ pub fn legalize_wide_vectors(
         split_vec_width(func, IrVecWidth::V256, IrVecWidth::V128)?;
     }
     if needs_f16_legalization(func) {
-        legalize_f16(func, features)?;
+        legalize_f16(func)?;
     }
+    vec_legalize_ext::post_split_legalize(func, features)?;
     Ok(())
 }
 
@@ -69,6 +71,183 @@ fn halve_vec_type(ty: TypeId, wide: IrVecWidth, half: IrVecWidth) -> Option<Type
     }
 }
 
+fn is_f16_ty(ty: TypeId) -> bool {
+    ty.vec_info()
+        .is_some_and(|(_, lane, _)| lane == LaneType::F16)
+}
+
+fn f16_storage_ty(ty: TypeId) -> TypeId {
+    if let Some((w, LaneType::F16, _)) = ty.vec_info() {
+        TypeId::vec(w, LaneType::I16)
+    } else {
+        ty
+    }
+}
+
+fn needs_f16_legalization(func: &Function) -> bool {
+    if func.sig.params.iter().any(|&t| is_f16_ty(t))
+        || func.sig.returns.iter().any(|&t| is_f16_ty(t))
+        || func
+            .params
+            .iter()
+            .any(|&p| func.value_type(p).is_some_and(is_f16_ty))
+    {
+        return true;
+    }
+    let (rpo, _) = compute_reachable_rpo(func);
+    for bb in rpo {
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.result.is_valid() && func.value_type(inst.result).is_some_and(is_f16_ty) {
+                return true;
+            }
+            if iter_value_uses(func, &inst)
+                .into_iter()
+                .any(|(_, v)| func.value_type(v).is_some_and(is_f16_ty))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn overwrite_unary_inst(func: &mut Function, iid: InstId, op: Opcode, src: ValueId) {
+    let (ops_start, ops_len) = func.push_operands(&[src.raw()]);
+    let inst = &mut func.insts[iid.index()];
+    inst.op = op;
+    inst.flags = InstFlags::NONE;
+    inst.ops_start = ops_start;
+    inst.ops_len = ops_len;
+    inst.aux = 0;
+}
+
+fn legalize_f16(func: &mut Function) -> Result<(), CodegenError> {
+    for t in &mut func.sig.params {
+        if is_f16_ty(*t) {
+            *t = f16_storage_ty(*t);
+        }
+    }
+    for t in &mut func.sig.returns {
+        if is_f16_ty(*t) {
+            *t = f16_storage_ty(*t);
+        }
+    }
+
+    let (rpo, _) = compute_reachable_rpo(func);
+    let inst_ids: Vec<InstId> = rpo
+        .iter()
+        .flat_map(|&bb| func.block_insts(bb).collect::<Vec<_>>())
+        .collect();
+
+    let mut orig_tys: FxHashMap<ValueId, TypeId> = FxHashMap::default();
+    for (idx, meta) in func.values.iter_mut().enumerate() {
+        if is_f16_ty(meta.ty) {
+            orig_tys.insert(ValueId::from_usize(idx), meta.ty);
+            meta.ty = f16_storage_ty(meta.ty);
+        }
+    }
+
+    for iid in inst_ids {
+        let inst = func.insts[iid.index()];
+        let res_orig = if inst.result.is_valid() {
+            orig_tys.get(&inst.result).copied()
+        } else {
+            None
+        };
+        let uses = iter_value_uses(func, &inst);
+        let any_use_f16 = uses.iter().any(|(_, v)| orig_tys.contains_key(v));
+        if res_orig.is_none() && !any_use_f16 {
+            continue;
+        }
+        match inst.op {
+            Opcode::VecExtractLane if any_use_f16 => {
+                let raw_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+                let (_, ext_i16) = insert_inst_with_val(
+                    func,
+                    iid,
+                    Opcode::VecExtractLane,
+                    inst.flags,
+                    TypeId::I16,
+                    &raw_ops,
+                    inst.aux,
+                );
+                overwrite_unary_inst(func, iid, Opcode::Bitcast, ext_i16);
+            }
+            Opcode::VecInsertLane if res_orig.is_some() => {
+                let mut raw_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+                if raw_ops.len() >= 2 {
+                    let elem = ValueId::new(raw_ops[1]);
+                    if func.value_type(elem) == Some(TypeId::F16) {
+                        let (_, elem_i16) = insert_inst_with_val(
+                            func,
+                            iid,
+                            Opcode::Bitcast,
+                            InstFlags::NONE,
+                            TypeId::I16,
+                            &[elem.raw()],
+                            0,
+                        );
+                        raw_ops[1] = elem_i16.raw();
+                        let (ops_start, ops_len) = func.push_operands(&raw_ops);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                    }
+                }
+            }
+            Opcode::VecSplat if res_orig.is_some() => {
+                let mut raw_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+                if !raw_ops.is_empty() {
+                    let elem = ValueId::new(raw_ops[0]);
+                    if func.value_type(elem) == Some(TypeId::F16) {
+                        let (_, elem_i16) = insert_inst_with_val(
+                            func,
+                            iid,
+                            Opcode::Bitcast,
+                            InstFlags::NONE,
+                            TypeId::I16,
+                            &[elem.raw()],
+                            0,
+                        );
+                        raw_ops[0] = elem_i16.raw();
+                        let (ops_start, ops_len) = func.push_operands(&raw_ops);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                    }
+                }
+            }
+            Opcode::ConstZero
+            | Opcode::ConstUndef
+            | Opcode::ConstPoison
+            | Opcode::ConstVec
+            | Opcode::Load
+            | Opcode::Store
+            | Opcode::Bitcast
+            | Opcode::Phi
+            | Opcode::Select
+            | Opcode::VecShuffle
+            | Opcode::VecSelect
+            | Opcode::VecMaskedLoad
+            | Opcode::VecMaskedStore
+            | Opcode::Call
+            | Opcode::IndirectCall
+            | Opcode::TailCall
+            | Opcode::Invoke
+            | Opcode::Return
+            | Opcode::InlineAsm
+            | Opcode::InlineAsmBr => {}
+            other => {
+                return Err(CodegenError::unsupported(&format!(
+                    "f16 {}",
+                    other.as_str()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 fn needs_split_v512(func: &Function, features: X86_64Features) -> bool {
     if features.supports_avx512() {
         return false;
@@ -165,7 +344,8 @@ fn needs_split_v256(func: &Function, features: X86_64Features) -> bool {
             if !touches_v256 {
                 continue;
             }
-            let avx1_legal = matches!(
+            let avx1_legal = (inst.op == Opcode::Fma && features.fma)
+                || matches!(
                 inst.op,
                 Opcode::Load
                     | Opcode::Store
@@ -197,7 +377,6 @@ fn needs_split_v256(func: &Function, features: X86_64Features) -> bool {
                     | Opcode::FNeg
                     | Opcode::FAbs
                     | Opcode::FSqrt
-                    | Opcode::Fma
             );
             if !avx1_legal {
                 return true;
@@ -1056,6 +1235,14 @@ fn lower_wide_inst(
                 split_map.insert(inst.result, (lo, hi));
             }
         }
+
+        Opcode::VecSwizzle
+        | Opcode::VecMaskedLoad
+        | Opcode::VecMaskedStore
+        | Opcode::ZExt
+        | Opcode::SExt => vec_legalize_ext::lower_wide_ext_inst(
+            func, iid, inst, res_ty, wide, half, split_map, scalar_remap,
+        )?,
 
         other => {
             return Err(CodegenError::unsupported(&format!(

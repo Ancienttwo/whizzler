@@ -618,7 +618,7 @@ fn emit_macho_unwind(
                         macho_unwind_got_pcrel32(arch, r.addend),
                     )?;
                 }
-                EhRelocKind::PcRel32 => {
+                EhRelocKind::PcRel32 | EhRelocKind::ElfIndirectPcRel32 => {
                     return Err(ObjectError::EmitError(
                         "unexpected ELF PcRel32 in Mach-O __eh_frame".into(),
                     ));

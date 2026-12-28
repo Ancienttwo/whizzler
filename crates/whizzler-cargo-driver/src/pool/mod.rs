@@ -682,7 +682,7 @@ pub fn trim_surplus_idle_workers(home: &Path, keep_per_lane: usize) -> usize {
 
 /// How long a worker that sent something unreadable gets to stop on its own once the
 /// connection is closed (whizzlerd stops when its client hangs up) before it is killed.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const QUELL_GRACE: Duration = Duration::from_secs(2);
 
 /// Makes sure the berth's worker is gone before its unit is compiled again, so two
@@ -716,8 +716,57 @@ fn quell_worker(files: &crate::poolmap::BerthFiles, closed: bool) {
     }
 }
 
-/// Windows: closing the connection makes whizzlerd stop itself.
-#[cfg(not(unix))]
+/// Windows: waits up to [`QUELL_GRACE`] for a lingering worker to exit on its own after
+/// hangup, then calls `TerminateProcess` + `WaitForSingleObject` so a wedged worker
+/// cannot hold NTFS output file handles open during direct `rustc` fallback.
+#[cfg(windows)]
+fn quell_worker(files: &crate::poolmap::BerthFiles, closed: bool) {
+    let Some(pid) = crate::poolmap::badge_pid(&files.badge) else { return };
+    quell_pid_windows(pid, closed, QUELL_GRACE);
+}
+
+#[cfg(windows)]
+fn quell_pid_windows(pid: u32, closed: bool, grace: Duration) {
+    use std::ffi::c_void;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const TERMINATE_WAIT_MS: u32 = 500;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    if closed || !berth::pid_is_alive(pid) {
+        return;
+    }
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        if !berth::pid_is_alive(pid) {
+            return;
+        }
+    }
+    // SAFETY: plain kernel32 calls on the worker pid recorded in this berth's private badge.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` is a valid process handle owned here and closed before returning.
+    unsafe {
+        TerminateProcess(handle, 1);
+        WaitForSingleObject(handle, TERMINATE_WAIT_MS);
+        CloseHandle(handle);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn quell_worker(_files: &crate::poolmap::BerthFiles, _closed: bool) {}
 
 /// Connects to the berth's worker when its badge matches this build's identity.
@@ -1473,5 +1522,30 @@ mod prewarm_tests {
         assert!(!parsed_env.iter().any(|kv| kv[0] == names::DELTA || kv[0] == names::DELTA_BASELINE));
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quell_pid_windows_terminates_lingering_child_after_grace() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lingering ping child");
+        let pid = child.id();
+        assert!(berth::pid_is_alive(pid), "child must be alive before quell");
+
+        // `closed == true` mirrors Unix and leaves the process untouched.
+        quell_pid_windows(pid, true, Duration::from_millis(20));
+        assert!(berth::pid_is_alive(pid), "closed=true must not terminate child");
+
+        // `closed == false` terminates a lingering worker once grace expires.
+        quell_pid_windows(pid, false, Duration::from_millis(40));
+        assert!(!berth::pid_is_alive(pid), "lingering child must be terminated after grace");
+        let _ = child.wait();
     }
 }

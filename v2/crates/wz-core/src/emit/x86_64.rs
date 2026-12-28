@@ -134,7 +134,13 @@ impl X86_64Emitter {
         let module: &IrModule = &module;
         let inst_loc_index =
             active_debug.map(|dbg| ModuleInstLocIndex::build(dbg, module.func_index.len()));
-        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled_for(opts.opt_level) {
+        let has_coff_dllimport = target.object_format() == ObjectFormat::Coff
+            && wz_meta
+                .is_some_and(|m| !m.dllimport_funcs.is_empty() || !m.dllimport_data.is_empty());
+        let mono_cache_handle = if !has_coff_dllimport
+            && mono_info.is_some()
+            && is_mono_cache_enabled_for(opts.opt_level)
+        {
             active_content_cache()
         } else {
             None
@@ -184,10 +190,28 @@ impl X86_64Emitter {
             let hook_ref = mono_hook
                 .as_ref()
                 .map(|h| h as &dyn wz_x86_64::MonoBodyHook);
-            let compiled = wz_x86_64::compile_module_with_mono_cache_and_threads(
-                module, &ctx, hook_ref, threads,
+            let dllimport_func_syms: FxHashMap<FuncId, wz_x86_64::SymRef> = map
+                .dllimport_imp_func_syms
+                .iter()
+                .map(|(&fid, &sym)| (fid, wz_x86_64::SymRef(sym)))
+                .collect();
+            let dllimport_data_syms: FxHashMap<DataId, wz_x86_64::SymRef> = map
+                .dllimport_imp_data_syms
+                .iter()
+                .map(|(&did, &sym)| (did, wz_x86_64::SymRef(sym)))
+                .collect();
+            let dllimport = if dllimport_func_syms.is_empty() && dllimport_data_syms.is_empty() {
+                None
+            } else {
+                Some(wz_x86_64::DllImportMap {
+                    func_imp_syms: &dllimport_func_syms,
+                    data_imp_syms: &dllimport_data_syms,
+                })
+            };
+            let compiled = wz_x86_64::compile_module_with_mono_cache_threads_and_dllimport(
+                module, &ctx, hook_ref, threads, dllimport,
             )
-                .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?;
             let mut functions: Vec<Option<MachineFunctionCode>> =
                 vec![None; module.func_index.len()];
             for cf in compiled.functions {
@@ -302,13 +326,18 @@ impl X86_64Emitter {
                     global_asm_retained.push(sym_id);
                 }
                 let address_significant = !gd.bytes.is_empty() || gd.zero_fill_len > 0;
+                let kind = if matches!(gd.section, SectionKind::TlsData | SectionKind::TlsBss) {
+                    SymbolKind::Tls
+                } else {
+                    SymbolKind::Data
+                };
                 global_asm_data.push(ObjDataObject {
                     symbol: SymbolDecl {
                         id: sym_id,
                         name: gd.name,
                         linkage: gd.linkage,
                         visibility: gd.visibility,
-                        kind: SymbolKind::Data,
+                        kind,
                         weak_import: false,
                         verbatim_name: true,
                     },

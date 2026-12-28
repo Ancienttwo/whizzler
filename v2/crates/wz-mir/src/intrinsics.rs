@@ -1,7 +1,7 @@
 //! Rust compiler intrinsic lowering (`IntrinsicCallBuilderMethods`) directly to
 //! `wz-ir` operations, `simd.rs` vector ops, libm extern calls, or MIR fallback bodies.
 
-use rustc_abi::{Align, BackendRepr, Size};
+use rustc_abi::{BackendRepr, Size};
 use rustc_codegen_ssa::RetagInfo;
 use rustc_codegen_ssa::common::IntPredicate;
 use rustc_codegen_ssa::diagnostics::InvalidMonomorphization;
@@ -17,9 +17,8 @@ use rustc_middle::ty::{self, Instance, Ty};
 use rustc_span::Span;
 
 use wz_ir::{
-    CallData, CallTarget, CallingConv, DataReloc, DataRelocKind, DataSection, EhAux, EhClause,
-    GlobalRef, ICmpPred, InstFlags, Linkage, Opcode, Signature, TrapCode, TypeId, ValueFlags,
-    ValueId,
+    CallData, CallTarget, CallingConv, EhAux, EhClause, ICmpPred, InstFlags, Opcode, Signature,
+    TrapCode, TypeId, ValueFlags, ValueId,
 };
 
 use crate::builder::WzBuilder;
@@ -102,91 +101,6 @@ pub(crate) fn emit_libm_call<'a, 'tcx>(
     bx.ssa(v, ret_ty)
 }
 
-fn emit_indirect_ir_call_in_funclet<'a, 'tcx>(
-    bx: &mut WzBuilder<'a, 'tcx>,
-    callee_ptr: ValueId,
-    sig: Signature,
-    args: &[ValueId],
-    funclet_tok: ValueId,
-) {
-    let aux = {
-        let mut st = bx.cx().state.borrow_mut();
-        let func = st.module.defined_func_mut(bx.func).expect("defined func");
-        let idx = func.aux_calls.len() as u16;
-        func.aux_calls.push(CallData {
-            target: CallTarget::Indirect(sig.clone()),
-            fixed_arg_count: if sig.variadic {
-                Some(sig.params.len() as u16)
-            } else {
-                None
-            },
-            funclet: Some(funclet_tok),
-        });
-        idx
-    };
-    let mut words = Vec::with_capacity(1 + args.len());
-    words.push(callee_ptr.raw());
-    for &a in args {
-        words.push(a.raw());
-    }
-    bx.emit_void(Opcode::IndirectCall, InstFlags::NONE, &words, aux);
-}
-
-/// Returns (or emits once per CGU) the MSVC C++ RTTI `TypeDescriptor` for `"rust_panic\0"`
-/// referencing the external `??_7type_info@@6B@` vtable symbol.
-fn get_or_create_msvc_rust_panic_type_desc<'a, 'tcx>(bx: &mut WzBuilder<'a, 'tcx>) -> WzValue {
-    let mut st = bx.cx().state.borrow_mut();
-    let vtable_did = if let Some(&existing) = st.data_by_name.get("??_7type_info@@6B@") {
-        existing
-    } else {
-        let did = st.module.add_data_object(
-            "??_7type_info@@6B@",
-            8,
-            DataSection::Rodata,
-            Vec::new(),
-        );
-        {
-            let obj = &mut st.module.data_objects[did.index()];
-            obj.linkage = Linkage::External;
-            obj.writable = false;
-        }
-        st.extern_data.insert(did);
-        st.data_by_name.insert("??_7type_info@@6B@".to_owned(), did);
-        did
-    };
-
-    let td_name = "__wz_rust_panic_type_info";
-    let td_did = if let Some(&existing) = st.data_by_name.get(td_name) {
-        existing
-    } else {
-        // MSVC `TypeDescriptor` layout:
-        //   [0..8]   pVFTable = &??_7type_info@@6B@
-        //   [8..16]  spare    = 0
-        //   [16..27] name     = b"rust_panic\0"
-        let mut bytes = vec![0u8; 27];
-        bytes[16..27].copy_from_slice(b"rust_panic\0");
-        let did = st.module.add_data_object(td_name, 8, DataSection::Data, bytes);
-        {
-            let obj = &mut st.module.data_objects[did.index()];
-            obj.linkage = Linkage::Internal;
-            obj.writable = true;
-            obj.relocs.push(DataReloc {
-                offset: 0,
-                target: GlobalRef::Data(vtable_did),
-                addend: 0,
-                kind: DataRelocKind::AbsPtr,
-            });
-        }
-        st.data_by_name.insert(td_name.to_owned(), did);
-        did
-    };
-
-    st.intern_const(ConstDef::GlobalAddr {
-        gref: GlobalRef::Data(td_did),
-        offset: 0,
-    })
-}
-
 impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
     fn codegen_intrinsic_call(
         &mut self,
@@ -229,22 +143,22 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 OperandValue::ZeroSized
             }
             // `va_arg(&mut VaList) -> T`: ABI-aware walk of the received `va_list`
-            // (`BuilderMethods::va_arg` takes a pointer to the `va_list` storage).
+            // using the enclosing function's calling convention and full `TyAndLayout`.
             "va_arg" => {
-                let ty = self.cx().backend_type(result_layout);
-                let v = self.va_arg(args[0].immediate(), ty);
-                if let BackendRepr::Scalar(scalar) = result_layout.backend_repr {
-                    OperandValue::Immediate(self.to_immediate_scalar(v, scalar))
-                } else {
-                    OperandValue::Immediate(v)
-                }
+                let res = crate::va_arg::codegen_va_arg_intrinsic(
+                    self,
+                    args[0].immediate(),
+                    result_layout,
+                    result_place,
+                );
+                return normalize_intrinsic_result(self, res, result_layout);
             }
             "va_copy" => {
-                crate::builder::va::emit_va_copy(self, args[0].immediate(), args[1].immediate());
+                crate::va_arg::emit_va_copy(self, args[0].immediate(), args[1].immediate());
                 OperandValue::ZeroSized
             }
             "va_end" => {
-                crate::builder::va::emit_va_end(self, args[0].immediate());
+                crate::va_arg::emit_va_end(self, args[0].immediate());
                 OperandValue::ZeroSized
             }
             "likely" | "unlikely" => {
@@ -714,11 +628,14 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 OperandValue::ZeroSized
             }
 
-            // ---- Floating-point math (supports generic 1.102 & legacy suffixed names, incl. f16/f128) ----
+            // ---- Floating-point math (supports generic 1.101/1.102 & legacy suffixed names, incl. f16/f128) ----
             "sqrt" | "sqrtf16" | "sqrtf32" | "sqrtf64" | "sqrtf128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let v = emit_fp_unary_math(self, fty, a, Opcode::FSqrt, "sqrtf128");
                 OperandValue::Immediate(v)
@@ -727,97 +644,155 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
-                let v = self.emit_inst(Opcode::FAbs, fty, &[a.raw()], 0, InstFlags::NONE);
+                let v = if fty == TypeId::F16 {
+                    let bits =
+                        self.emit_inst(Opcode::Bitcast, TypeId::I16, &[a.raw()], 0, InstFlags::NONE);
+                    let mask = self.hoist_const_int(TypeId::I16, 0x7FFF);
+                    let clr = self.emit_inst(
+                        Opcode::And,
+                        TypeId::I16,
+                        &[bits.raw(), mask.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    self.emit_inst(Opcode::Bitcast, TypeId::F16, &[clr.raw()], 0, InstFlags::NONE)
+                } else {
+                    self.emit_inst(Opcode::FAbs, fty, &[a.raw()], 0, InstFlags::NONE)
+                };
                 OperandValue::Immediate(self.ssa(v, fty))
             }
-            "minnum" | "minnumf16" | "minnumf32" | "minnumf64" | "minnumf128"
-            | "minimum_number_nsz" => {
+            "minnum"
+            | "minnumf16"
+            | "minnumf32"
+            | "minnumf64"
+            | "minnumf128"
+            | "minimum_number_nsz"
+            | "minimum_number_nsz_f16"
+            | "minimum_number_nsz_f32"
+            | "minimum_number_nsz_f64"
+            | "minimum_number_nsz_f128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
                 let v = emit_fp_bin_math(self, fty, a, b, Opcode::FMin);
                 OperandValue::Immediate(v)
             }
-            "maxnum" | "maxnumf16" | "maxnumf32" | "maxnumf64" | "maxnumf128"
-            | "maximum_number_nsz" => {
+            "maxnum"
+            | "maxnumf16"
+            | "maxnumf32"
+            | "maxnumf64"
+            | "maxnumf128"
+            | "maximum_number_nsz"
+            | "maximum_number_nsz_f16"
+            | "maximum_number_nsz_f32"
+            | "maximum_number_nsz_f64"
+            | "maximum_number_nsz_f128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
                 let v = emit_fp_bin_math(self, fty, a, b, Opcode::FMax);
                 OperandValue::Immediate(v)
             }
-            "minimum" | "minimumf16" | "minimumf32" | "minimumf64" | "minimumf128" => {
+            "minimum" | "minimumf16" | "minimumf32" | "minimumf64" | "minimumf128"
+            | "maximum" | "maximumf16" | "maximumf32" | "maximumf64" | "maximumf128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
-                let Some(ity) = fp_bitcast_int_ty(fty) else {
-                    return fallback_or_fail(self, instance, span);
-                };
+                let is_max = name.as_str().starts_with("maximum");
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
-                let v = emit_ieee_min_max(self, a, b, fty, ity, false);
+                let v = if fty == TypeId::F16 {
+                    let aw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                    let bw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[b.raw()], 0, InstFlags::NONE);
+                    let r = emit_ieee_min_max(self, aw, bw, TypeId::F32, TypeId::I32, is_max);
+                    self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r.raw()], 0, InstFlags::NONE)
+                } else {
+                    let Some(ity) = fp_bitcast_int_ty(fty) else {
+                        return fallback_or_fail(self, instance, span);
+                    };
+                    emit_ieee_min_max(self, a, b, fty, ity, is_max)
+                };
                 OperandValue::Immediate(self.ssa(v, fty))
             }
-            "maximum" | "maximumf16" | "maximumf32" | "maximumf64" | "maximumf128" => {
+            "ceil" | "ceilf16" | "ceilf32" | "ceilf64" | "ceilf128" | "floor" | "floorf16"
+            | "floorf32" | "floorf64" | "floorf128" | "trunc" | "truncf16" | "truncf32"
+            | "truncf64" | "truncf128" | "round" | "roundf16" | "roundf32" | "roundf64"
+            | "roundf128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
-                let Some(ity) = fp_bitcast_int_ty(fty) else {
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
                     return fallback_or_fail(self, instance, span);
+                }
+                let s = name.as_str();
+                let (op, f128_libm) = if s.starts_with("ceil") {
+                    (Opcode::FCeil, "ceilf128")
+                } else if s.starts_with("floor") {
+                    (Opcode::FFloor, "floorf128")
+                } else if s.starts_with("trunc") {
+                    (Opcode::FTrunc, "truncf128")
+                } else {
+                    (Opcode::FRound, "roundf128")
                 };
                 let a = self.ensure_scalar(args[0].immediate(), fty);
-                let b = self.ensure_scalar(args[1].immediate(), fty);
-                let v = emit_ieee_min_max(self, a, b, fty, ity, true);
-                OperandValue::Immediate(self.ssa(v, fty))
+                OperandValue::Immediate(emit_fp_unary_math(self, fty, a, op, f128_libm))
             }
-            "ceil" | "ceilf16" | "ceilf32" | "ceilf64" | "ceilf128" => {
+            "round_ties_even"
+            | "round_ties_even_f16"
+            | "round_ties_even_f32"
+            | "round_ties_even_f64"
+            | "round_ties_even_f128"
+            | "rint"
+            | "rintf16"
+            | "rintf32"
+            | "rintf64"
+            | "rintf128"
+            | "nearbyint"
+            | "nearbyintf16"
+            | "nearbyintf32"
+            | "nearbyintf64"
+            | "nearbyintf128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
                 let a = self.ensure_scalar(args[0].immediate(), fty);
-                OperandValue::Immediate(emit_fp_unary_math(self, fty, a, Opcode::FCeil, "ceilf128"))
-            }
-            "floor" | "floorf16" | "floorf32" | "floorf64" | "floorf128" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                OperandValue::Immediate(emit_fp_unary_math(self, fty, a, Opcode::FFloor, "floorf128"))
-            }
-            "trunc" | "truncf16" | "truncf32" | "truncf64" | "truncf128" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                OperandValue::Immediate(emit_fp_unary_math(self, fty, a, Opcode::FTrunc, "truncf128"))
-            }
-            "round" | "roundf16" | "roundf32" | "roundf64" | "roundf128" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                OperandValue::Immediate(emit_fp_unary_math(self, fty, a, Opcode::FRound, "roundf128"))
-            }
-            "round_ties_even" | "round_ties_even_f16" | "round_ties_even_f32"
-            | "round_ties_even_f64" | "round_ties_even_f128" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                let Some(v) = emit_fp_libm_unary(self, fty, a, "rintf", "rint", "rintf128") else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                OperandValue::Immediate(v)
+                if fty == TypeId::F16 {
+                    let r =
+                        crate::vendor_intrinsics::aarch64::f16_round::emit_scalar_f16_round_via_f32(
+                            self,
+                            a,
+                            crate::vendor_intrinsics::aarch64::f16_round::F16RoundKind::NearestEven,
+                        );
+                    OperandValue::Immediate(self.ssa(r, TypeId::F16))
+                } else {
+                    let Some(v) = emit_fp_libm_unary(self, fty, a, "rintf", "rint", "rintf128")
+                    else {
+                        return fallback_or_fail(self, instance, span);
+                    };
+                    OperandValue::Immediate(v)
+                }
             }
             "copysign" | "copysignf16" | "copysignf32" | "copysignf64" | "copysignf128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
                 let r = emit_copysign(self, a, b, fty);
@@ -828,16 +803,19 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64 | TypeId::F128) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
                 let c = self.ensure_scalar(args[2].immediate(), fty);
                 OperandValue::Immediate(emit_fp_fma_math(self, fty, a, b, c))
             }
-            "sinf16" | "cosf16" | "expf16" | "exp2f16" | "logf16" | "log10f16" | "log2f16"
-            | "sinf32" | "cosf32" | "expf32" | "exp2f32" | "logf32" | "log10f32" | "log2f32"
-            | "sinf64" | "cosf64" | "expf64" | "exp2f64" | "logf64" | "log10f64" | "log2f64"
-            | "sinf128" | "cosf128" | "expf128" | "exp2f128" | "logf128" | "log10f128"
-            | "log2f128" => {
+            "sin" | "sinf16" | "sinf32" | "sinf64" | "sinf128" | "cos" | "cosf16" | "cosf32"
+            | "cosf64" | "cosf128" | "exp" | "expf16" | "expf32" | "expf64" | "expf128"
+            | "exp2" | "exp2f16" | "exp2f32" | "exp2f64" | "exp2f128" | "log" | "logf16"
+            | "logf32" | "logf64" | "logf128" | "log10" | "log10f16" | "log10f32" | "log10f64"
+            | "log10f128" | "log2" | "log2f16" | "log2f32" | "log2f64" | "log2f128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
@@ -863,7 +841,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 };
                 OperandValue::Immediate(v)
             }
-            "powf16" | "powf32" | "powf64" | "powf128" => {
+            "pow" | "powf" | "powf16" | "powf32" | "powf64" | "powf128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
@@ -874,7 +852,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 };
                 OperandValue::Immediate(v)
             }
-            "powif16" | "powif32" | "powif64" | "powif128" => {
+            "powi" | "powif16" | "powif32" | "powif64" | "powif128" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
@@ -1051,123 +1029,15 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let pers_fn = self.cx().eh_personality();
                 self.set_personality_fn(pers_fn);
 
-                let try_sig = Signature::new(vec![TypeId::PTR], Vec::new(), CallingConv::Rust);
-                let catch_sig = Signature::new(
-                    vec![TypeId::PTR, TypeId::PTR],
-                    Vec::new(),
-                    CallingConv::Rust,
-                );
-
                 if self.tcx().sess.target.is_like_msvc {
-                    // Windows MSVC `__CxxFrameHandler3` SEH lowering:
-                    //   try { try_fn(data); res = 0; }
-                    //   catch (rust_panic& exn) { catch_fn(data, exn); res = 1; }
-                    //   catch (...)             { catch_fn(data, null); res = 1; }
-                    let type_desc_ptr = get_or_create_msvc_rust_panic_type_desc(self);
-                    let exn_slot = self.alloca(Size::from_bytes(8), Align::EIGHT);
-                    if let WzValue::SlotAddr { slot, .. } = exn_slot {
-                        let mut st = self.cx().state.borrow_mut();
-                        if let Some(f) = st.module.defined_func_mut(self.func)
-                            && let Some(s) = f.slots.get_mut(slot.index())
-                        {
-                            s.addr_taken = true;
-                        }
-                    }
-                    let res_slot = self.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
-
-                    let normal_bb = self.append_sibling_block("catch_unwind_ok");
-                    let catchswitch_bb = self.append_sibling_block("catch_unwind_cs");
-                    let catchpad_rust_bb = self.append_sibling_block("catch_unwind_rust");
-                    let catchpad_foreign_bb = self.append_sibling_block("catch_unwind_foreign");
-                    let caught_bb = self.append_sibling_block("catch_unwind_caught");
-                    let merge_bb = self.append_sibling_block("catch_unwind_merge");
-
-                    let invoke_aux = {
-                        let mut st = self.cx().state.borrow_mut();
-                        let f = st.module.defined_func_mut(self.func).expect("defined func");
-                        let idx = f.aux_calls.len() as u16;
-                        f.aux_calls.push(CallData {
-                            target: CallTarget::Indirect(try_sig),
-                            fixed_arg_count: None,
-                            funclet: None,
-                        });
-                        idx
-                    };
-                    self.emit_void(
-                        Opcode::Invoke,
-                        InstFlags::NONE,
-                        &[
-                            normal_bb.block.raw(),
-                            catchswitch_bb.block.raw(),
-                            try_fn.raw(),
-                            data.raw(),
-                        ],
-                        invoke_aux,
-                    );
-
-                    // Normal return path -> result = 0.
-                    self.switch_to_block(normal_bb);
-                    let zero = self.const_i32(0);
-                    self.store(zero, res_slot, crate::rustc_compat::ALIGN_4);
-                    self.br(merge_bb);
-
-                    // CatchSwitch dispatching Rust panics first, then foreign C++ exceptions.
-                    self.switch_to_block(catchswitch_bb);
-                    let cs =
-                        self.catch_switch(None, None, &[catchpad_rust_bb, catchpad_foreign_bb]);
-
-                    // Handler 1: Rust panic (`"rust_panic"`, adjectives = 8, catch obj in `exn_slot`).
-                    self.switch_to_block(catchpad_rust_bb);
-                    let adj_rust = self.const_i32(8);
-                    let cp1 = self.catch_pad(cs, &[type_desc_ptr, adj_rust, exn_slot]);
-                    let cp1_tok = self.materialize_ir(cp1.pad_token);
-                    let payload_val = self.load(WzType::Ir(TypeId::PTR), exn_slot, Align::EIGHT);
-                    let payload = self.ensure_scalar(payload_val, TypeId::PTR);
-                    emit_indirect_ir_call_in_funclet(
-                        self,
-                        catch_fn,
-                        catch_sig.clone(),
-                        &[data, payload],
-                        cp1_tok,
-                    );
-                    self.emit_void(
-                        Opcode::CatchRet,
-                        InstFlags::NONE,
-                        &[cp1_tok.raw(), caught_bb.block.raw()],
-                        0,
-                    );
-
-                    // Handler 2: Foreign exception catch-all (`adjectives = 64`, null payload).
-                    self.switch_to_block(catchpad_foreign_bb);
-                    let null_ptr_wz = self.const_null(WzType::Ir(TypeId::PTR));
-                    let adj_all = self.const_i32(64);
-                    let cp2 = self.catch_pad(cs, &[null_ptr_wz, adj_all, null_ptr_wz]);
-                    let cp2_tok = self.materialize_ir(cp2.pad_token);
-                    let null_ptr = self.ensure_scalar(null_ptr_wz, TypeId::PTR);
-                    emit_indirect_ir_call_in_funclet(
-                        self,
-                        catch_fn,
-                        catch_sig,
-                        &[data, null_ptr],
-                        cp2_tok,
-                    );
-                    self.emit_void(
-                        Opcode::CatchRet,
-                        InstFlags::NONE,
-                        &[cp2_tok.raw(), caught_bb.block.raw()],
-                        0,
-                    );
-
-                    // Caught continuation -> result = 1.
-                    self.switch_to_block(caught_bb);
-                    let one = self.const_i32(1);
-                    self.store(one, res_slot, crate::rustc_compat::ALIGN_4);
-                    self.br(merge_bb);
-
-                    self.switch_to_block(merge_bb);
-                    let res = self.load(WzType::Ir(TypeId::I32), res_slot, crate::rustc_compat::ALIGN_4);
-                    OperandValue::Immediate(res)
+                    crate::win_seh::codegen_msvc_catch_unwind(self, try_fn, data, catch_fn)
                 } else {
+                    let try_sig = Signature::new(vec![TypeId::PTR], Vec::new(), CallingConv::Rust);
+                    let catch_sig = Signature::new(
+                        vec![TypeId::PTR, TypeId::PTR],
+                        Vec::new(),
+                        CallingConv::Rust,
+                    );
                     let res_slot = self.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
                     let normal_bb = self.append_sibling_block("catch_unwind_ok");
                     let catch_bb = self.append_sibling_block("catch_unwind_lpad");

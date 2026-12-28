@@ -2339,7 +2339,7 @@ impl FunctionPass for InstCombinePass {
                     while cur.is_valid() {
                         let (iid, next) = (cur, func.inst_links[cur.index()].next);
                         cur = next;
-                        { let inst = func.insts[iid.index()]; if inst.op == Opcode::ICmp && !has_i8_icmp && func.inst_raw_operands(&inst).first().and_then(|&w| func.value_type(ValueId::new(w))) == Some(TypeId::I8) { has_i8_icmp = true; } else if inst.op == Opcode::Load && !has_fp_load && matches!(func.value_type(inst.result), Some(TypeId::F32 | TypeId::F64)) { has_fp_load = true; } else if inst.op == Opcode::Bitcast && !has_int_bc && matches!(func.value_type(inst.result), Some(TypeId::I32 | TypeId::I64)) { has_int_bc = true; } }
+                        { let inst = func.insts[iid.index()]; if inst.op == Opcode::ICmp && !has_i8_icmp && func.inst_raw_operands(&inst).first().and_then(|&w| func.value_type(ValueId::new(w))) == Some(TypeId::I8) { has_i8_icmp = true; } else if !has_fp_load && ((inst.op == Opcode::Load && matches!(func.value_type(inst.result), Some(TypeId::F32 | TypeId::F64))) || (inst.op == Opcode::Store && func.inst_raw_operands(&inst).get(1).and_then(|&w| func.value_type(ValueId::new(w))).is_some_and(|t| matches!(t, TypeId::F32 | TypeId::F64)))) { has_fp_load = true; } else if inst.op == Opcode::Bitcast && !has_int_bc && matches!(func.value_type(inst.result), Some(TypeId::I32 | TypeId::I64 | TypeId::F32 | TypeId::F64)) { has_int_bc = true; } }
                         if process_inst(
                             func,
                             iid,
@@ -3875,15 +3875,13 @@ fn try_combine_inst(
                 }
                 _ => None,
             };
-            if let Some((sv, out_pred)) = sub_one_match
-                && let Some((sl, sr)) =
+            if let Some((sv, out_pred)) = sub_one_match {
+                if let Some((sl, sr)) =
                     match_sub_operands(func, op_ty, users, seen_stamp, use_stamp, sv)
-            {
-                return Some(Action::RewriteICmp {
-                    pred: out_pred,
-                    lhs: sl,
-                    rhs: sr,
-                });
+                {
+                    return Some(Action::RewriteICmp { pred: out_pred, lhs: sl, rhs: sr });
+                }
+                return Some(Action::RewriteICmpConst { pred: out_pred, lhs: sv, rhs_const: 0, op_ty });
             }
             // Known-zero trailing-bits comparison: when `x` is provably a multiple of
             // power-of-two `k` (via `And(_, C)` with `(C & (k - 1)) == 0` or `Shl(_, s)` with
@@ -10486,11 +10484,12 @@ mod tests {
                 .map(|iid| f.insts[iid.index()])
                 .find(|inst| inst.op == Opcode::ICmp)
                 .expect("ICmp must remain");
-            assert_eq!(
-                ICmpPred::from_u16(cmp_inst.aux),
-                Some(pred),
-                "multi-use Sub must NOT be rewritten out of ICmp({pred:?}, rhs={rhs_val})"
-            );
+            let want_pred = match (pred, rhs_val) {
+                (ICmpPred::Ult | ICmpPred::Ugt, 1) => ICmpPred::Eq,
+                (ICmpPred::Uge | ICmpPred::Ule, 1) => ICmpPred::Ne,
+                _ => pred,
+            };
+            assert_eq!(ICmpPred::from_u16(cmp_inst.aux), Some(want_pred), "multi-use Sub must canonicalize ICmp({pred:?}, rhs={rhs_val}) cleanly");
             let sub_res = f
                 .block_insts(BlockId::new(0))
                 .map(|iid| f.insts[iid.index()])

@@ -23,7 +23,9 @@ use crate::arm64_macho::cstr_bytes_at;
 use crate::jit_patch_bundle::parse_jit_patch_bundle;
 use crate::patch_error::strip_verbatim_prefix;
 use crate::x86_64_elf::Elf64Info;
+use crate::x86_64_elf_ext::{ElfSymIdx, parse_elf64_with_symidx};
 use crate::x86_64_pe::{PeBaseBinarySymbols, PeInfo, WZTXT_NAME};
+use crate::x86_64_pe_ext::{PeIatTable, parse_pe_iat_from_bytes};
 
 #[derive(Debug, Clone, Copy)]
 struct SymbolRecord {
@@ -70,6 +72,7 @@ struct MachOIndex {
 struct ElfIndex {
     arch: Arch,
     info: Elf64Info,
+    symidx: Option<ElfSymIdx>,
 }
 
 struct PeIndex {
@@ -77,6 +80,7 @@ struct PeIndex {
     has_slack_segment: bool,
     slack_capacity: usize,
     symidx: Option<PeBaseBinarySymbols>,
+    iat_imports: PeIatTable,
 }
 
 enum BaseInner {
@@ -573,8 +577,14 @@ impl MachOIndex {
 }
 
 impl ElfIndex {
-    fn from_bytes(buf: &[u8]) -> Result<Self, PatchError> {
-        let info = Elf64Info::parse(buf, false).map_err(PatchError::format)?;
+    fn from_bytes_with_symidx(
+        buf: &[u8],
+        binary_path: Option<&Path>,
+        symidx_path: Option<&Path>,
+    ) -> Result<Self, PatchError> {
+        let (info, symidx) =
+            parse_elf64_with_symidx(buf, false, binary_path, symidx_path, None)
+                .map_err(PatchError::format)?;
         let arch = match info.e_machine {
             object::elf::EM_X86_64 => Arch::X86_64,
             object::elf::EM_AARCH64 => Arch::AArch64,
@@ -584,13 +594,24 @@ impl ElfIndex {
                 )));
             }
         };
-        Ok(Self { arch, info })
+        Ok(Self { arch, info, symidx })
     }
 
     fn lookup(&self, name: &str) -> Option<SymbolRecord> {
         let (stripped, _) = strip_verbatim_prefix(name);
         if stripped.is_empty() {
             return None;
+        }
+        if let Some(ref symidx) = self.symidx {
+            let entry = symidx.lookup(stripped.as_bytes())?;
+            let in_text = entry.in_text();
+            return Some(SymbolRecord {
+                address: entry.vaddr,
+                st_size: (entry.st_size > 0).then_some(entry.st_size as u64),
+                slot_size: in_text.then_some(entry.slot_size as u64),
+                in_text,
+                aliased_text: entry.aliased_text(),
+            });
         }
         if let Some(slot) = self.info.text_slots.get(stripped) {
             return Some(SymbolRecord {
@@ -615,7 +636,7 @@ impl ElfIndex {
 
     fn contains_extern(&self, name: &str) -> bool {
         let (stripped, _) = strip_verbatim_prefix(name);
-        self.info.sym_addrs.contains_key(stripped)
+        self.lookup(name).is_some()
             || self.info.plt_addrs.contains_key(stripped)
             || self.info.got_addrs.contains_key(stripped)
     }
@@ -623,9 +644,15 @@ impl ElfIndex {
     fn present_indices(&self, names: &[&[u8]]) -> FxHashSet<usize> {
         let mut out = FxHashSet::default();
         for (idx, &raw) in names.iter().enumerate() {
-            if let Ok(name) = std::str::from_utf8(raw)
-                && self.info.sym_addrs.contains_key(name)
-            {
+            let in_defs = if let Some(ref symidx) = self.symidx {
+                symidx.lookup(raw).is_some()
+            } else {
+                std::str::from_utf8(raw).is_ok_and(|name| self.info.sym_addrs.contains_key(name))
+            };
+            let in_dyn = std::str::from_utf8(raw).is_ok_and(|name| {
+                self.info.plt_addrs.contains_key(name) || self.info.got_addrs.contains_key(name)
+            });
+            if in_defs || in_dyn {
                 out.insert(idx);
             }
         }
@@ -639,6 +666,7 @@ impl PeIndex {
         let wztxt = pe.find_section(&WZTXT_NAME);
         let has_slack_segment = wztxt.is_some();
         let slack_capacity = wztxt.map_or(0, |s| s.size_of_raw_data as usize);
+        let iat_imports = parse_pe_iat_from_bytes(&pe, binary_bytes);
 
         let symidx = symidx_path
             .and_then(PeBaseBinarySymbols::open)
@@ -656,20 +684,47 @@ impl PeIndex {
             has_slack_segment,
             slack_capacity,
             symidx,
+            iat_imports,
         })
     }
 
     fn lookup(&self, name: &str) -> Option<SymbolRecord> {
         let (stripped, _) = strip_verbatim_prefix(name);
-        let sym = self.symidx.as_ref()?.lookup_bytes(stripped.as_bytes())?;
-        let in_text = sym.in_text();
+        if let Some(sym) = self
+            .symidx
+            .as_ref()
+            .and_then(|s| s.lookup_bytes(stripped.as_bytes()))
+        {
+            let in_text = sym.in_text();
+            return Some(SymbolRecord {
+                address: self.image_base.wrapping_add(sym.rva as u64),
+                st_size: in_text.then_some(sym.slot_size as u64),
+                slot_size: in_text.then_some(sym.slot_size as u64),
+                in_text,
+                aliased_text: sym.aliased_text(),
+            });
+        }
+        let rva = self.iat_imports.lookup_any(stripped)?;
         Some(SymbolRecord {
-            address: self.image_base.wrapping_add(sym.rva as u64),
-            st_size: in_text.then_some(sym.slot_size as u64),
-            slot_size: in_text.then_some(sym.slot_size as u64),
-            in_text,
-            aliased_text: sym.aliased_text(),
+            address: self.image_base.wrapping_add(rva as u64),
+            st_size: None,
+            slot_size: None,
+            in_text: false,
+            aliased_text: false,
         })
+    }
+
+    fn present_indices(&self, names: &[&[u8]]) -> FxHashSet<usize> {
+        let mut out = self
+            .symidx
+            .as_ref()
+            .map_or_else(FxHashSet::default, |s| s.present_indices(names));
+        for (idx, &raw) in names.iter().enumerate() {
+            if self.iat_imports.contains_bytes(raw) {
+                out.insert(idx);
+            }
+        }
+        out
     }
 }
 
@@ -717,7 +772,11 @@ impl BaseBinarySymbols {
             let bytes = fs::read(binary_path)
                 .map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
             return Ok(Self {
-                inner: BaseInner::Elf(ElfIndex::from_bytes(&bytes)?),
+                inner: BaseInner::Elf(ElfIndex::from_bytes_with_symidx(
+                    &bytes,
+                    Some(binary_path),
+                    symidx_path,
+                )?),
             });
         }
         if &header[0..2] == b"MZ" {
@@ -749,7 +808,7 @@ impl BaseBinarySymbols {
         }
         if &magic == b"\x7fELF" {
             return Ok(Self {
-                inner: BaseInner::Elf(ElfIndex::from_bytes(&bytes)?),
+                inner: BaseInner::Elf(ElfIndex::from_bytes_with_symidx(&bytes, None, None)?),
             });
         }
         if &magic[0..2] == b"MZ" {
@@ -867,10 +926,7 @@ impl BaseBinarySymbols {
         match &self.inner {
             BaseInner::MachO(m) => m.present_indices(symbol_names),
             BaseInner::Elf(e) => e.present_indices(symbol_names),
-            BaseInner::Pe(p) => p
-                .symidx
-                .as_ref()
-                .map_or_else(FxHashSet::default, |s| s.present_indices(symbol_names)),
+            BaseInner::Pe(p) => p.present_indices(symbol_names),
         }
     }
 }

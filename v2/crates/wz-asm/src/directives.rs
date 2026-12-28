@@ -327,7 +327,10 @@ fn parse_coff_section(
             emit_empty_anchor: false,
         });
     }
-    let kind = if is_tls {
+    let is_init_array = first.starts_with(".CRT$XC") || first.starts_with(".CRT$XI");
+    let kind = if is_init_array {
+        ObjSectionKind::InitArray
+    } else if is_tls {
         ObjSectionKind::TlsData
     } else if is_write {
         ObjSectionKind::Data

@@ -10,34 +10,36 @@ use std::collections::BTreeMap;
 
 use object::endian::Endianness;
 use object::pe as coff;
-use object::write::{
-    Comdat, Object, Relocation as ObjReloc, SectionId, StandardSection, Symbol, SymbolId,
-    SymbolSection,
-};
-use object::{
-    Architecture, BinaryFormat, ComdatKind, RelocationFlags, SectionFlags,
-    SectionKind as ObjSectionKind, SymbolFlags, SymbolKind as ObjSymbolKind, SymbolScope,
-};
+use object::write::{Object, StandardSection};
+use object::{Architecture, BinaryFormat, ComdatKind, SectionKind as ObjSectionKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_target::{Abi, Arch, ObjectFormat, TargetSpec};
+
+#[path = "coff_bigobj.rs"]
+mod coff_bigobj;
+#[path = "coff_dll.rs"]
+mod coff_dll;
+
+use coff_bigobj::{BigObjWriter, CoffBackend};
+#[cfg(test)]
+use coff_dll::append_coff_directive_arg;
+use coff_dll::emit_coff_directives;
 
 use crate::codeview::{CvRelocKind, build_codeview};
 use crate::dwarf::{DwarfRelocTarget, DwarfSectionKind, build_dwarf};
 use crate::fold::PreparedModule;
+#[cfg(test)]
+use crate::model::{SymbolDecl, SymbolKind};
 use crate::model::{
     DebugFormat, DefinedFunction, Linkage, MsvcSehFuncInfo, ObjSymbolId, ObjectError,
-    ObjectOptions, RelocKind, SectionKind, SymbolDecl, SymbolKind, UnwindRecord, Win64UnwindCode,
-    WinArm64UnwindData,
+    ObjectOptions, RelocKind, SectionKind, UnwindRecord, Win64UnwindCode, WinArm64UnwindData,
 };
 use crate::validate::MAX_COFF_TLS_BSS_BYTES;
 
-/// Target cap for emitted PE/COFF sections so `object 0.37.3` (non-bigobj writer)
-/// never wraps `sections.len() as u16` modulo 65,536, leaving headroom for
-/// fallback, unwind, debug, and `.drectve` sections.
-const MAX_COFF_SECTIONS: usize = 60_000;
-/// Hard non-bigobj PE/COFF section count limit (`0xFEFF`).
+/// Hard non-bigobj PE/COFF section count limit (`0xFEFF`); modules exceeding this
+/// automatically emit `ANON_OBJECT_HEADER_BIGOBJ` via [`coff_bigobj::BigObjWriter`].
 const HARD_COFF_SECTION_LIMIT: usize = 0xfeff;
-/// Safety margin reserved above estimated fixed/debug/fallback sections.
+/// Safety margin reserved above estimated fixed/debug/fallback sections in budgeted plans.
 const COFF_BUDGET_HEADROOM: usize = 64;
 
 // Windows x64 UNWIND_INFO flags.
@@ -59,9 +61,6 @@ const UWOP_SAVE_XMM128: u8 = 8;
 const UWOP_SAVE_XMM128_FAR: u8 = 9;
 const UWOP_PUSH_MACHFRAME: u8 = 10;
 
-// Windows ARM64 `.xdata` end opcode used for 4-byte padding.
-const ARM64_UNWIND_END: u8 = 0xe4;
-
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum ComdatGroupKey {
     Explicit(String),
@@ -69,10 +68,10 @@ enum ComdatGroupKey {
     Data(ObjSymbolId),
 }
 
-struct ComdatEntry {
+struct ComdatEntry<SecId, SymId> {
     kind: ComdatKind,
-    leader_sym: SymbolId,
-    sections: Vec<SectionId>,
+    leader_sym: SymId,
+    sections: Vec<SecId>,
 }
 
 struct CoffComdatPlan {
@@ -80,6 +79,7 @@ struct CoffComdatPlan {
     data_groups: Vec<Option<(ComdatGroupKey, ComdatKind)>>,
     func_emit_order: Vec<usize>,
     chained_parent_targets: FxHashSet<ObjSymbolId>,
+    estimated_sections: usize,
 }
 
 fn is_frameless_win64_leaf(unwind: Option<&UnwindRecord>) -> bool {
@@ -154,7 +154,12 @@ fn func_needs_per_comdat_xdata(
 }
 
 fn build_retained_sets(module: &PreparedModule<'_>) -> (FxHashSet<ObjSymbolId>, FxHashSet<ObjSymbolId>) {
-    let raw_retained: FxHashSet<ObjSymbolId> = module.retained_symbols.iter().copied().collect();
+    let raw_retained: FxHashSet<ObjSymbolId> = module
+        .retained_symbols
+        .iter()
+        .chain(module.dllexport_symbols.iter())
+        .copied()
+        .collect();
     let mut retained_funcs = raw_retained.clone();
     let mut retained_data = raw_retained.clone();
     for alias in module.function_aliases.iter() {
@@ -295,44 +300,45 @@ fn plan_coff_comdats(
         vec![None; module.functions.len()];
     let mut data_groups: Vec<Option<(ComdatGroupKey, ComdatKind)>> = vec![None; module.data.len()];
 
-    // Priority 1: Mandatory explicit COMDATs (`Linkage::Weak` or caller-specified `comdat`).
-    let mut explicit_func_members: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Priority 1: Mandatory COMDATs (`Linkage::Weak` or caller-specified `comdat`).
+    let mut p1_func_members: BTreeMap<ComdatGroupKey, Vec<usize>> = BTreeMap::new();
     for (idx, func) in module.functions.iter().enumerate() {
-        if let Some(ref group_name) = func.comdat {
-            func_groups[idx] = Some((
-                ComdatGroupKey::Explicit(group_name.clone()),
-                ComdatKind::Any,
-            ));
-            explicit_func_members
-                .entry(group_name.clone())
-                .or_default()
-                .push(idx);
-        }
-    }
-    // Attach ungrouped SEH funclets/chained children to their parent's explicit COMDAT group
-    // so an explicit COMDAT discard can never leave a dangling chained unwind reference.
-    for (idx, func) in module.functions.iter().enumerate() {
-        if func_groups[idx].is_some() {
-            continue;
-        }
-        if let Some(&root_sym) = child_to_parent.get(&func.symbol.id)
-            && let Some(&root_idx) = func_idx_by_sym.get(&root_sym)
-            && let Some(ref group_name) = module.functions[root_idx].comdat
+        let key = if let Some(ref group_name) = func.comdat {
+            Some(ComdatGroupKey::Explicit(group_name.clone()))
+        } else if func.symbol.linkage == Linkage::Weak
+            && !child_to_parent
+                .get(&func.symbol.id)
+                .and_then(|root| func_idx_by_sym.get(root))
+                .is_some_and(|&ridx| {
+                    let rf = &module.functions[ridx];
+                    rf.comdat.is_some() || rf.symbol.linkage == Linkage::Weak
+                })
         {
-            func_groups[idx] = Some((
-                ComdatGroupKey::Explicit(group_name.clone()),
-                ComdatKind::Any,
-            ));
-            explicit_func_members
-                .entry(group_name.clone())
-                .or_default()
-                .push(idx);
+            Some(ComdatGroupKey::Func(func.symbol.id))
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            func_groups[idx] = Some((key.clone(), ComdatKind::Any));
+            p1_func_members.entry(key).or_default().push(idx);
         }
     }
-    // Elect the leader for every explicit group: prefer a non-child parent over a funclet
+    // Attach ungrouped SEH funclets/chained children to their parent's Priority 1 COMDAT
+    // so a COMDAT discard can never leave a dangling chained unwind reference.
+    for (idx, func) in module.functions.iter().enumerate() {
+        if func_groups[idx].is_none()
+            && let Some(&root_sym) = child_to_parent.get(&func.symbol.id)
+            && let Some(&root_idx) = func_idx_by_sym.get(&root_sym)
+            && let Some((key, kind)) = func_groups[root_idx].clone()
+        {
+            func_groups[idx] = Some((key.clone(), kind));
+            p1_func_members.entry(key).or_default().push(idx);
+        }
+    }
+    // Elect the leader for every Priority 1 group: prefer a non-child parent over a funclet
     // (avoiding alphabetical `'?' < '_'` leader inversion), then prefer external linkage.
     let mut group_leaders: BTreeMap<ComdatGroupKey, usize> = BTreeMap::new();
-    for (group_name, members) in &explicit_func_members {
+    for (group_key, members) in &p1_func_members {
         let leader_idx = members
             .iter()
             .copied()
@@ -342,20 +348,16 @@ fn plan_coff_comdats(
                     .get(&f.symbol.id)
                     .and_then(|root| func_idx_by_sym.get(root))
                     .is_some_and(|&ridx| {
-                        matches!(
-                            func_groups[ridx].as_ref(),
-                            Some((ComdatGroupKey::Explicit(g), _)) if g == group_name
-                        )
+                        func_groups[ridx].as_ref().is_some_and(|(g, _)| g == group_key)
                     });
-                let is_local = f.symbol.linkage == Linkage::Local;
-                (is_child, is_local, idx)
+                (is_child, f.symbol.linkage == Linkage::Local, idx)
             })
-            .expect("explicit COMDAT group is non-empty");
-        group_leaders.insert(ComdatGroupKey::Explicit(group_name.clone()), leader_idx);
+            .expect("Priority 1 COMDAT group is non-empty");
+        group_leaders.insert(group_key.clone(), leader_idx);
     }
 
     let mut priority1_sections: usize = 0;
-    for members in explicit_func_members.values() {
+    for members in p1_func_members.values() {
         let mut needs_xdata = false;
         for &idx in members {
             let f = &module.functions[idx];
@@ -365,12 +367,7 @@ fn plan_coff_comdats(
                 if func_needs_pdata(target.arch, f.unwind.as_ref(), is_cp) {
                     priority1_sections += 1;
                 }
-                if func_needs_per_comdat_xdata(
-                    target.arch,
-                    f.unwind.as_ref(),
-                    is_cp,
-                    module.personality,
-                ) {
+                if func_needs_per_comdat_xdata(target.arch, f.unwind.as_ref(), is_cp, module.personality) {
                     needs_xdata = true;
                 }
             }
@@ -381,13 +378,18 @@ fn plan_coff_comdats(
     }
 
     for (idx, data) in module.data.iter().enumerate() {
-        if data.symbol.linkage != Linkage::Common
-            && let Some(ref group_name) = data.comdat
-        {
-            data_groups[idx] = Some((
-                ComdatGroupKey::Explicit(group_name.clone()),
-                ComdatKind::Any,
-            ));
+        if data.symbol.linkage == Linkage::Common {
+            continue;
+        }
+        let key = if let Some(ref group_name) = data.comdat {
+            Some(ComdatGroupKey::Explicit(group_name.clone()))
+        } else if data.symbol.linkage == Linkage::Weak {
+            Some(ComdatGroupKey::Data(data.symbol.id))
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            data_groups[idx] = Some((key, ComdatKind::Any));
             priority1_sections += 1;
         }
     }
@@ -445,6 +447,8 @@ fn plan_coff_comdats(
 
     let mut remaining_budget =
         section_budget_cap.saturating_sub(reserved.saturating_add(priority1_sections));
+    let mut p2_sections: usize = 0;
+    let mut p3_sections: usize = 0;
 
     if options.emit_per_symbol_comdats {
         // Priority 2: Non-weak function COMDAT groups (parent + attached funclets atomically).
@@ -523,6 +527,7 @@ fn plan_coff_comdats(
                 }
                 group_leaders.insert(key, cand.root_idx);
                 remaining_budget -= cand.cost;
+                p2_sections = p2_sections.saturating_add(cand.cost);
             }
         }
 
@@ -568,6 +573,7 @@ fn plan_coff_comdats(
                 ComdatKind::NoDuplicates,
             ));
             remaining_budget -= 1;
+            p3_sections = p3_sections.saturating_add(1);
         }
     }
 
@@ -597,46 +603,85 @@ fn plan_coff_comdats(
     }
     debug_assert_eq!(func_emit_order.len(), module.functions.len());
 
+    let estimated_sections = reserved
+        .saturating_sub(COFF_BUDGET_HEADROOM)
+        .saturating_add(priority1_sections)
+        .saturating_add(p2_sections)
+        .saturating_add(p3_sections);
+
     CoffComdatPlan {
         func_groups,
         data_groups,
         func_emit_order,
         chained_parent_targets,
+        estimated_sections,
     }
 }
 
-/// Emits a complete PE/COFF 64-bit relocatable object file for `target`.
+/// Emits a complete PE/COFF 64-bit relocatable object file for `target`, automatically
+/// switching to `ANON_OBJECT_HEADER_BIGOBJ` whenever the section count exceeds `0xFEFF`.
 pub(crate) fn emit_coff(
     target: &TargetSpec,
     module: &PreparedModule<'_>,
     options: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    build_coff_object(target, module, options)?
-        .write()
-        .map_err(|e| ObjectError::EmitError(e.to_string()))
+    let plan = plan_coff_comdats(target, module, options, usize::MAX);
+    if plan.estimated_sections > HARD_COFF_SECTION_LIMIT {
+        return emit_coff_bigobj_with_plan(target, module, options, &plan);
+    }
+    match build_coff_object(target, module, options, &plan)? {
+        Some(obj) => obj.write().map_err(|e| ObjectError::EmitError(e.to_string())),
+        None => emit_coff_bigobj_with_plan(target, module, options, &plan),
+    }
 }
 
 pub(crate) fn emit_coff_to<W: std::io::Write + std::io::Seek>(
     target: &TargetSpec,
     module: &PreparedModule<'_>,
     options: &ObjectOptions,
-    sink: W,
+    mut sink: W,
 ) -> Result<(), ObjectError> {
-    let obj = build_coff_object(target, module, options)?;
-    let mut sb = object::write::StreamingBuffer::new(sink);
-    obj.emit(&mut sb)
-        .map_err(|e| ObjectError::EmitError(e.to_string()))?;
-    sb.result()
-        .map_err(|e| ObjectError::EmitError(format!("COFF stream write failed: {e}")))
+    let plan = plan_coff_comdats(target, module, options, usize::MAX);
+    if plan.estimated_sections > HARD_COFF_SECTION_LIMIT {
+        let bytes = emit_coff_bigobj_with_plan(target, module, options, &plan)?;
+        return sink
+            .write_all(&bytes)
+            .map_err(|e| ObjectError::EmitError(format!("COFF bigobj stream write failed: {e}")));
+    }
+    match build_coff_object(target, module, options, &plan)? {
+        Some(obj) => {
+            let mut sb = object::write::StreamingBuffer::new(sink);
+            obj.emit(&mut sb)
+                .map_err(|e| ObjectError::EmitError(e.to_string()))?;
+            sb.result()
+                .map_err(|e| ObjectError::EmitError(format!("COFF stream write failed: {e}")))
+        }
+        None => {
+            let bytes = emit_coff_bigobj_with_plan(target, module, options, &plan)?;
+            sink.write_all(&bytes)
+                .map_err(|e| ObjectError::EmitError(format!("COFF bigobj stream write failed: {e}")))
+        }
+    }
+}
+
+fn emit_coff_bigobj_with_plan(
+    target: &TargetSpec,
+    module: &PreparedModule<'_>,
+    options: &ObjectOptions,
+    plan: &CoffComdatPlan,
+) -> Result<Vec<u8>, ObjectError> {
+    let mut writer = BigObjWriter::new(target.arch)?;
+    populate_coff_backend(target, module, options, plan, &mut writer)?;
+    writer.write()
 }
 
 fn build_coff_object(
     target: &TargetSpec,
     module: &PreparedModule<'_>,
     options: &ObjectOptions,
-) -> Result<Object<'static>, ObjectError> {
-    let arch = target.arch;
-    let obj_arch = match arch {
+    plan: &CoffComdatPlan,
+) -> Result<Option<Object<'static>>, ObjectError> {
+    let obj_arch = match target.arch {
         Arch::X86_64 => Architecture::X86_64,
         Arch::AArch64 => Architecture::Aarch64,
         Arch::Wasm32 => {
@@ -645,21 +690,35 @@ fn build_coff_object(
             ));
         }
     };
-
-    let plan = plan_coff_comdats(target, module, options, MAX_COFF_SECTIONS);
     let mut obj = Object::new(BinaryFormat::Coff, obj_arch, Endianness::Little);
-    let mut section_ids: FxHashSet<SectionId> = FxHashSet::default();
+    let sec_count = populate_coff_backend(target, module, options, plan, &mut obj)?;
+    if sec_count > HARD_COFF_SECTION_LIMIT {
+        return Ok(None);
+    }
+    Ok(Some(obj))
+}
 
-    let mut sym_map: FxHashMap<ObjSymbolId, SymbolId> = FxHashMap::default();
-    let mut custom_sections: FxHashMap<Vec<u8>, SectionId> = FxHashMap::default();
-    let mut comdat_groups: BTreeMap<ComdatGroupKey, ComdatEntry> = BTreeMap::new();
+fn populate_coff_backend<B: CoffBackend>(
+    target: &TargetSpec,
+    module: &PreparedModule<'_>,
+    options: &ObjectOptions,
+    plan: &CoffComdatPlan,
+    obj: &mut B,
+) -> Result<usize, ObjectError> {
+    let arch = target.arch;
+    let mut section_ids: FxHashSet<B::SecId> = FxHashSet::default();
 
-    let mut cold_text_sec: Option<SectionId> = None;
-    let mut crt_init_sec: Option<SectionId> = None;
-    let mut crt_fini_sec: Option<SectionId> = None;
+    let mut sym_map: FxHashMap<ObjSymbolId, B::SymId> = FxHashMap::default();
+    let mut custom_sections: FxHashMap<Vec<u8>, B::SecId> = FxHashMap::default();
+    let mut comdat_groups: BTreeMap<ComdatGroupKey, ComdatEntry<B::SecId, B::SymId>> =
+        BTreeMap::new();
+
+    let mut cold_text_sec: Option<B::SecId> = None;
+    let mut crt_init_sec: Option<B::SecId> = None;
+    let mut crt_fini_sec: Option<B::SecId> = None;
 
     // 1. Emit defined functions in leader-first order for COMDAT groups.
-    let mut func_placements: FxHashMap<ObjSymbolId, (SectionId, u64, u64)> = FxHashMap::default();
+    let mut func_placements: FxHashMap<ObjSymbolId, (B::SecId, u64, u64)> = FxHashMap::default();
     let mut func_text_sections: FxHashMap<ObjSymbolId, Vec<u8>> = FxHashMap::default();
     let mut func_comdat_keys: FxHashMap<ObjSymbolId, ComdatGroupKey> = FxHashMap::default();
     for &idx in &plan.func_emit_order {
@@ -676,14 +735,14 @@ fn build_coff_object(
                 }
             });
             let name_bytes = sec_name.into_bytes();
-            let id = obj.add_section(Vec::new(), name_bytes.clone(), ObjSectionKind::Text);
+            let id = obj.add_section(name_bytes.clone(), ObjSectionKind::Text);
             section_ids.insert(id);
             obj.section_symbol(id);
             (id, name_bytes)
         } else if let Some(ref ov) = func.section_override {
             let name_bytes = ov.as_bytes().to_vec();
             let id = get_or_create_coff_section(
-                &mut obj,
+                obj,
                 &mut custom_sections,
                 &mut section_ids,
                 &name_bytes,
@@ -692,22 +751,18 @@ fn build_coff_object(
             (id, name_bytes)
         } else if options.cold_section_split && func.cold {
             let id = *cold_text_sec.get_or_insert_with(|| {
-                let s = obj.add_section(
-                    Vec::new(),
-                    b".text$unlikely".to_vec(),
-                    ObjSectionKind::Text,
-                );
+                let s = obj.add_section(b".text$unlikely".to_vec(), ObjSectionKind::Text);
                 section_ids.insert(s);
                 s
             });
             (id, b".text$unlikely".to_vec())
         } else {
-            let id = obj.section_id(StandardSection::Text);
+            let id = obj.standard_section(StandardSection::Text);
             section_ids.insert(id);
             (id, b".text".to_vec())
         };
 
-        let sym_id = add_coff_symbol(&mut obj, &func.symbol, false, in_comdat);
+        let sym_id = obj.add_symbol(&func.symbol, false, in_comdat);
         let offset = obj.add_symbol_data(sym_id, sec_id, &func.bytes, u64::from(func.align));
         let size = func.bytes.len() as u64;
         sym_map.insert(func.symbol.id, sym_id);
@@ -736,28 +791,19 @@ fn build_coff_object(
                 alias.target
             ))
         })?;
-        let sym_id = add_coff_symbol(&mut obj, &alias.symbol, false, false);
+        let sym_id = obj.add_symbol(&alias.symbol, false, false);
         obj.set_symbol_data(sym_id, sec_id, offset, size);
         sym_map.insert(alias.symbol.id, sym_id);
     }
 
     // 2. Emit defined data objects.
-    let mut data_placements: FxHashMap<ObjSymbolId, (SectionId, u64, u64)> = FxHashMap::default();
-    let mut bss_sizes: FxHashMap<SectionId, u64> = FxHashMap::default();
+    let mut data_placements: FxHashMap<ObjSymbolId, (B::SecId, u64, u64)> = FxHashMap::default();
+    let mut bss_sizes: FxHashMap<B::SecId, u64> = FxHashMap::default();
     let mut total_tls_bss_bytes: u64 = 0;
     for (idx, data) in module.data.iter().enumerate() {
         if data.symbol.linkage == Linkage::Common {
             let sym_id = obj.add_common_symbol(
-                Symbol {
-                    name: data.symbol.linker_name(ObjectFormat::Coff).into_bytes(),
-                    value: 0,
-                    size: 0,
-                    kind: ObjSymbolKind::Data,
-                    scope: SymbolScope::Dynamic,
-                    weak: false,
-                    section: SymbolSection::Undefined,
-                    flags: SymbolFlags::None,
-                },
+                data.symbol.linker_name(ObjectFormat::Coff).into_bytes(),
                 data.zero_fill_len,
                 u64::from(data.align),
             );
@@ -770,37 +816,25 @@ fn build_coff_object(
 
         let sec_id = if in_comdat {
             let (base, kind) = coff_data_section_base(&data.section);
-            let sec_name = data.section_override.clone().unwrap_or_else(|| {
-                if matches!(data.section, SectionKind::TlsData | SectionKind::TlsBss) {
-                    // PE/COFF TLS sections must sort strictly between `.tls` and `.tls$ZZZ`
-                    // (MSVC's `tlssup` sentinels); a `$<symbol>` suffix starting with `_`
-                    // (`0x5F > 'Z'`) would sort past `.tls$ZZZ`. Multiple COMDAT sections
-                    // may share the exact `.tls$` name.
-                    ".tls$".to_owned()
-                } else {
-                    format!("{base}$r")
-                }
+            let sec_name = data.section_override.clone().unwrap_or_else(|| match &data.section {
+                // PE/COFF TLS sections must sort strictly between `.tls` and `.tls$ZZZ`
+                // (MSVC's `tlssup` sentinels); a `$<symbol>` suffix starting with `_`
+                // (`0x5F > 'Z'`) would sort past `.tls$ZZZ`. Multiple COMDAT sections
+                // may share the exact `.tls$` name.
+                SectionKind::TlsData | SectionKind::TlsBss => ".tls$".to_owned(),
+                SectionKind::InitArray => ".CRT$XCU".to_owned(),
+                SectionKind::FiniArray => ".CRT$XTA".to_owned(),
+                SectionKind::Custom(name) => name.clone(),
+                _ => format!("{base}$r"),
             });
-            let id = obj.add_section(Vec::new(), sec_name.into_bytes(), kind);
+            let id = obj.add_section(sec_name.into_bytes(), kind);
             section_ids.insert(id);
-            if obj.section_flags(obj.section(id)) == SectionFlags::None {
-                obj.section_mut(id).flags = SectionFlags::Coff {
-                    characteristics: coff::IMAGE_SCN_CNT_INITIALIZED_DATA
-                        | coff::IMAGE_SCN_MEM_READ
-                        | coff::IMAGE_SCN_MEM_WRITE,
-                };
-            }
+            obj.ensure_custom_data_flags(id);
             obj.section_symbol(id);
             id
         } else if let Some(ref ov) = data.section_override {
             let (_, kind) = coff_data_section_base(&data.section);
-            get_or_create_coff_section(
-                &mut obj,
-                &mut custom_sections,
-                &mut section_ids,
-                ov.as_bytes(),
-                kind,
-            )
+            get_or_create_coff_section(obj, &mut custom_sections, &mut section_ids, ov.as_bytes(), kind)
         } else {
             let id = match &data.section {
                 SectionKind::Rodata
@@ -808,38 +842,30 @@ fn build_coff_object(
                 | SectionKind::Literal4
                 | SectionKind::Literal8
                 | SectionKind::Literal16
-                | SectionKind::DataRelRo => obj.section_id(StandardSection::ReadOnlyData),
-                SectionKind::Data => obj.section_id(StandardSection::Data),
-                SectionKind::Bss => obj.section_id(StandardSection::UninitializedData),
-                SectionKind::TlsData | SectionKind::TlsBss => obj.section_id(StandardSection::Tls),
+                | SectionKind::DataRelRo => obj.standard_section(StandardSection::ReadOnlyData),
+                SectionKind::Data => obj.standard_section(StandardSection::Data),
+                SectionKind::Bss => obj.standard_section(StandardSection::UninitializedData),
+                SectionKind::TlsData | SectionKind::TlsBss => obj.standard_section(StandardSection::Tls),
                 SectionKind::InitArray => *crt_init_sec.get_or_insert_with(|| {
-                    obj.add_section(
-                        Vec::new(),
-                        b".CRT$XCU".to_vec(),
-                        ObjSectionKind::ReadOnlyData,
-                    )
+                    obj.add_section(b".CRT$XCU".to_vec(), ObjSectionKind::ReadOnlyData)
                 }),
                 SectionKind::FiniArray => *crt_fini_sec.get_or_insert_with(|| {
-                    obj.add_section(
-                        Vec::new(),
-                        b".CRT$XTA".to_vec(),
-                        ObjSectionKind::ReadOnlyData,
-                    )
+                    obj.add_section(b".CRT$XTA".to_vec(), ObjSectionKind::ReadOnlyData)
                 }),
                 SectionKind::Custom(name) => get_or_create_coff_section(
-                    &mut obj,
+                    obj,
                     &mut custom_sections,
                     &mut section_ids,
                     name.as_bytes(),
                     ObjSectionKind::Data,
                 ),
-                SectionKind::Text | SectionKind::TextCold => obj.section_id(StandardSection::Text),
+                SectionKind::Text | SectionKind::TextCold => obj.standard_section(StandardSection::Text),
             };
             section_ids.insert(id);
             id
         };
 
-        let sym_id = add_coff_symbol(&mut obj, &data.symbol, false, in_comdat);
+        let sym_id = obj.add_symbol(&data.symbol, false, in_comdat);
         let (offset, size) = if data.section == SectionKind::Bss {
             let align_u64 = u64::from(data.align);
             let cur = bss_sizes.entry(sec_id).or_insert(0);
@@ -912,14 +938,14 @@ fn build_coff_object(
                 alias.target
             ))
         })?;
-        let sym_id = add_coff_symbol(&mut obj, &alias.symbol, false, false);
+        let sym_id = obj.add_symbol(&alias.symbol, false, false);
         obj.set_symbol_data(sym_id, sec_id, offset, size);
         sym_map.insert(alias.symbol.id, sym_id);
     }
 
     // 3. Emit external symbol declarations.
     for ext in module.extern_symbols.iter() {
-        let sym_id = add_coff_symbol(&mut obj, ext, true, false);
+        let sym_id = obj.add_symbol(ext, true, false);
         sym_map.insert(ext.id, sym_id);
     }
 
@@ -935,16 +961,7 @@ fn build_coff_object(
             let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
                 ObjectError::EmitError("COFF function relocation offset overflow".into())
             })?;
-            obj.add_relocation(
-                sec_id,
-                ObjReloc {
-                    offset: abs_off,
-                    symbol: target_sym,
-                    addend: adj_addend,
-                    flags: RelocationFlags::Coff { typ },
-                },
-            )
-            .map_err(|e| ObjectError::EmitError(e.to_string()))?;
+            obj.add_relocation(sec_id, abs_off, target_sym, typ, adj_addend)?;
         }
     }
 
@@ -962,16 +979,7 @@ fn build_coff_object(
             let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
                 ObjectError::EmitError("COFF data relocation offset overflow".into())
             })?;
-            obj.add_relocation(
-                sec_id,
-                ObjReloc {
-                    offset: abs_off,
-                    symbol: target_sym,
-                    addend: adj_addend,
-                    flags: RelocationFlags::Coff { typ },
-                },
-            )
-            .map_err(|e| ObjectError::EmitError(e.to_string()))?;
+            obj.add_relocation(sec_id, abs_off, target_sym, typ, adj_addend)?;
         }
     }
 
@@ -985,7 +993,7 @@ fn build_coff_object(
                 &plan.func_emit_order,
                 &func_comdat_keys,
                 &plan.chained_parent_targets,
-                &mut obj,
+                obj,
                 &sym_map,
                 &func_text_sections,
                 &mut comdat_groups,
@@ -996,7 +1004,7 @@ fn build_coff_object(
                     module,
                     &plan.func_emit_order,
                     &func_comdat_keys,
-                    &mut obj,
+                    obj,
                     &sym_map,
                     &func_text_sections,
                     &mut comdat_groups,
@@ -1014,15 +1022,11 @@ fn build_coff_object(
     // Register COFF COMDAT groups deterministically (including associative `.pdata`/`.xdata`
     // and outlined SEH funclet sections attached during unwind emission).
     for entry in comdat_groups.into_values() {
-        obj.add_comdat(Comdat {
-            kind: entry.kind,
-            symbol: entry.leader_sym,
-            sections: entry.sections,
-        });
+        obj.add_comdat(entry.kind, entry.leader_sym, entry.sections);
     }
 
-    // 5b. Emit `.drectve` `/INCLUDE:` directives for retained (`#[used]`) non-local symbols.
-    emit_coff_retained_directives(module, &mut obj, &mut section_ids)?;
+    // 5b. Emit `.drectve` `/INCLUDE:` (including local `#[used]` anchors) & `/EXPORT:` directives.
+    emit_coff_directives(module, obj, &sym_map, &mut section_ids)?;
 
     // 6. Emit debug sections (CodeView `.debug$T`/`.debug$S` or DWARF `.debug_*`).
     if let Some(debug_info) = module.debug_info {
@@ -1040,10 +1044,10 @@ fn build_coff_object(
         };
 
         if use_codeview {
-            emit_coff_codeview(arch, debug_info, module, &mut obj, &sym_map, &mut section_ids)?;
+            emit_coff_codeview(arch, debug_info, module, obj, &sym_map, &mut section_ids)?;
         }
         if use_dwarf {
-            emit_coff_dwarf(arch, debug_info, module, &mut obj, &sym_map, &mut section_ids)?;
+            emit_coff_dwarf(arch, debug_info, module, obj, &sym_map, &mut section_ids)?;
         }
     }
 
@@ -1052,105 +1056,16 @@ fn build_coff_object(
     if let Some(wzir) = module.embedded_wzir
         && !wzir.is_empty()
     {
-        let sec_id = obj.add_section(Vec::new(), b".wzir".to_vec(), ObjSectionKind::Other);
+        let sec_id = obj.add_section(b".wzir".to_vec(), ObjSectionKind::Other);
         section_ids.insert(sec_id);
-        obj.section_mut(sec_id).flags = SectionFlags::Coff {
-            characteristics: coff::IMAGE_SCN_CNT_INITIALIZED_DATA | coff::IMAGE_SCN_LNK_REMOVE,
-        };
+        obj.set_section_characteristics(
+            sec_id,
+            coff::IMAGE_SCN_CNT_INITIALIZED_DATA | coff::IMAGE_SCN_LNK_REMOVE,
+        );
         obj.append_section_data(sec_id, wzir, 1);
     }
 
-    if section_ids.len() > HARD_COFF_SECTION_LIMIT {
-        return Err(ObjectError::EmitError(format!(
-            "COFF section count {} exceeds non-bigobj limit {HARD_COFF_SECTION_LIMIT}",
-            section_ids.len()
-        )));
-    }
-
-    Ok(obj)
-}
-
-fn emit_coff_retained_directives(
-    module: &PreparedModule<'_>,
-    obj: &mut Object<'_>,
-    section_ids: &mut FxHashSet<SectionId>,
-) -> Result<(), ObjectError> {
-    if module.retained_symbols.is_empty() {
-        return Ok(());
-    }
-    let retained: FxHashSet<ObjSymbolId> = module.retained_symbols.iter().copied().collect();
-    let mut names: Vec<String> = Vec::new();
-    let mut push_if_retained = |decl: &SymbolDecl| {
-        if retained.contains(&decl.id) && decl.linkage != Linkage::Local {
-            names.push(decl.linker_name(ObjectFormat::Coff));
-        }
-    };
-    for f in module.functions.iter() {
-        push_if_retained(&f.symbol);
-    }
-    for a in module.function_aliases.iter() {
-        push_if_retained(&a.symbol);
-    }
-    for d in module.data.iter() {
-        push_if_retained(&d.symbol);
-    }
-    for a in module.data_aliases.iter() {
-        push_if_retained(&a.symbol);
-    }
-    if names.is_empty() {
-        return Ok(());
-    }
-    names.sort();
-    names.dedup();
-
-    let mut directives = Vec::new();
-    for name in names {
-        if name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-            return Err(ObjectError::EmitError(format!(
-                "COFF retained symbol `{name}` contains control characters forbidden in `.drectve`"
-            )));
-        }
-        directives.extend_from_slice(b" /INCLUDE:");
-        append_coff_directive_arg(&mut directives, &name);
-    }
-    let sec_id = obj.add_section(Vec::new(), b".drectve".to_vec(), ObjSectionKind::Linker);
-    section_ids.insert(sec_id);
-    obj.append_section_data(sec_id, &directives, 1);
-    Ok(())
-}
-
-/// Appends `arg` to a COFF `.drectve` command line using Win32 quoting rules so spaces,
-/// quotes, and trailing backslashes cannot break or inject linker directives.
-fn append_coff_directive_arg(out: &mut Vec<u8>, arg: &str) {
-    if !arg.bytes().any(|b| b.is_ascii_whitespace() || b == b'"') {
-        out.extend_from_slice(arg.as_bytes());
-        return;
-    }
-    out.push(b'"');
-    let mut backslashes = 0usize;
-    for b in arg.bytes() {
-        match b {
-            b'\\' => backslashes += 1,
-            b'"' => {
-                for _ in 0..(backslashes * 2 + 1) {
-                    out.push(b'\\');
-                }
-                out.push(b'"');
-                backslashes = 0;
-            }
-            other => {
-                for _ in 0..backslashes {
-                    out.push(b'\\');
-                }
-                backslashes = 0;
-                out.push(other);
-            }
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push(b'\\');
-    }
-    out.push(b'"');
+    Ok(section_ids.len())
 }
 
 /// Derives the `.pdata` section name matching a COFF text section's `$`-suffix
@@ -1168,33 +1083,33 @@ fn pdata_section_name_for_text(text_sec_name: &[u8]) -> Vec<u8> {
     }
 }
 
-fn get_or_create_pdata_section(
-    obj: &mut Object<'_>,
-    pdata_secs: &mut FxHashMap<Vec<u8>, SectionId>,
-    section_ids: &mut FxHashSet<SectionId>,
+fn get_or_create_pdata_section<B: CoffBackend>(
+    obj: &mut B,
+    pdata_secs: &mut FxHashMap<Vec<u8>, B::SecId>,
+    section_ids: &mut FxHashSet<B::SecId>,
     text_sec_name: &[u8],
-) -> SectionId {
+) -> B::SecId {
     let pdata_name = pdata_section_name_for_text(text_sec_name);
     if let Some(&id) = pdata_secs.get(&pdata_name) {
         return id;
     }
-    let id = obj.add_section(Vec::new(), pdata_name.clone(), ObjSectionKind::ReadOnlyData);
+    let id = obj.add_section(pdata_name.clone(), ObjSectionKind::ReadOnlyData);
     section_ids.insert(id);
     pdata_secs.insert(pdata_name, id);
     id
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_win64_unwind(
+fn emit_win64_unwind<B: CoffBackend>(
     module: &PreparedModule<'_>,
     func_emit_order: &[usize],
     func_comdat_keys: &FxHashMap<ObjSymbolId, ComdatGroupKey>,
     chained_parent_targets: &FxHashSet<ObjSymbolId>,
-    obj: &mut Object<'_>,
-    sym_map: &FxHashMap<ObjSymbolId, SymbolId>,
+    obj: &mut B,
+    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
     func_text_sections: &FxHashMap<ObjSymbolId, Vec<u8>>,
-    comdat_groups: &mut BTreeMap<ComdatGroupKey, ComdatEntry>,
-    section_ids: &mut FxHashSet<SectionId>,
+    comdat_groups: &mut BTreeMap<ComdatGroupKey, ComdatEntry<B::SecId, B::SymId>>,
+    section_ids: &mut FxHashSet<B::SecId>,
 ) -> Result<(), ObjectError> {
     let has_any = module.functions.iter().any(|f| {
         matches!(f.unwind, Some(UnwindRecord::Win64Unwind { .. }))
@@ -1205,26 +1120,25 @@ fn emit_win64_unwind(
         return Ok(());
     }
 
-    let mut pdata_secs: FxHashMap<Vec<u8>, SectionId> = FxHashMap::default();
-    let mut shared_xdata: Option<(SectionId, SymbolId)> = None;
+    let mut pdata_secs: FxHashMap<Vec<u8>, B::SecId> = FxHashMap::default();
+    let mut shared_xdata: Option<(B::SecId, B::SymId)> = None;
     let mut shared_xdata_dedup: FxHashMap<Vec<u8>, u64> = FxHashMap::default();
-    let mut comdat_xdata: FxHashMap<ComdatGroupKey, (SectionId, SymbolId)> = FxHashMap::default();
+    let mut comdat_xdata: FxHashMap<ComdatGroupKey, (B::SecId, B::SymId)> = FxHashMap::default();
     let addr32nb = coff::IMAGE_REL_AMD64_ADDR32NB;
 
-    let mut get_xdata_sec = |obj: &mut Object<'_>,
+    let mut get_xdata_sec = |obj: &mut B,
                              comdat: Option<&ComdatGroupKey>,
-                             comdat_groups: &mut BTreeMap<ComdatGroupKey, ComdatEntry>,
-                             section_ids: &mut FxHashSet<SectionId>|
-     -> (SectionId, SymbolId) {
+                             comdat_groups: &mut BTreeMap<
+                                 ComdatGroupKey,
+                                 ComdatEntry<B::SecId, B::SymId>,
+                             >,
+                             section_ids: &mut FxHashSet<B::SecId>|
+     -> (B::SecId, B::SymId) {
         if let Some(group) = comdat {
             if let Some(&pair) = comdat_xdata.get(group) {
                 return pair;
             }
-            let sec = obj.add_section(
-                Vec::new(),
-                b".xdata".to_vec(),
-                ObjSectionKind::ReadOnlyData,
-            );
+            let sec = obj.add_section(b".xdata".to_vec(), ObjSectionKind::ReadOnlyData);
             section_ids.insert(sec);
             let sym = obj.section_symbol(sec);
             if let Some(entry) = comdat_groups.get_mut(group) {
@@ -1234,11 +1148,7 @@ fn emit_win64_unwind(
             (sec, sym)
         } else {
             *shared_xdata.get_or_insert_with(|| {
-                let sec = obj.add_section(
-                    Vec::new(),
-                    b".xdata".to_vec(),
-                    ObjSectionKind::ReadOnlyData,
-                );
+                let sec = obj.add_section(b".xdata".to_vec(), ObjSectionKind::ReadOnlyData);
                 section_ids.insert(sec);
                 let sym = obj.section_symbol(sec);
                 (sec, sym)
@@ -1246,7 +1156,7 @@ fn emit_win64_unwind(
         }
     };
 
-    let mut xdata_locs: FxHashMap<ObjSymbolId, (SymbolId, u64)> = FxHashMap::default();
+    let mut xdata_locs: FxHashMap<ObjSymbolId, (B::SymId, u64)> = FxHashMap::default();
     let mut func_lengths: FxHashMap<ObjSymbolId, u64> = FxHashMap::default();
     for f in module.functions.iter() {
         func_lengths.insert(f.symbol.id, f.bytes.len() as u64);
@@ -1360,11 +1270,11 @@ fn emit_win64_unwind(
         if let Some(h_id) = effective_handler {
             let h_sym = resolve_sym(sym_map, h_id)?;
             let h_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
-            add_coff_reloc(obj, xdata_sec, h_off, h_sym, addr32nb, 0)?;
+            obj.add_relocation(xdata_sec, h_off, h_sym, addr32nb, 0)?;
 
             if let Some(fi_off) = func_info_off {
                 let fi_ref_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
-                add_coff_reloc(obj, xdata_sec, fi_ref_off, xdata_sym, addr32nb, fi_off as i64)?;
+                obj.add_relocation(xdata_sec, fi_ref_off, xdata_sym, addr32nb, fi_off as i64)?;
             }
         }
     }
@@ -1413,17 +1323,9 @@ fn emit_win64_unwind(
 
         // Chained RUNTIME_FUNCTION (12 bytes): BeginAddress, EndAddress, UnwindInfoAddress.
         let chain_off = obj.append_section_data(xdata_sec, &[0u8; 12], 4);
-        add_coff_reloc(obj, xdata_sec, chain_off, parent_sym, addr32nb, 0)?;
-        add_coff_reloc(
-            obj,
-            xdata_sec,
-            chain_off + 4,
-            parent_sym,
-            addr32nb,
-            parent_len as i64,
-        )?;
-        add_coff_reloc(
-            obj,
+        obj.add_relocation(xdata_sec, chain_off, parent_sym, addr32nb, 0)?;
+        obj.add_relocation(xdata_sec, chain_off + 4, parent_sym, addr32nb, parent_len as i64)?;
+        obj.add_relocation(
             xdata_sec,
             chain_off + 8,
             parent_xdata_sym,
@@ -1449,7 +1351,7 @@ fn emit_win64_unwind(
             .unwrap_or(b".text");
         let pdata_sec = if let Some(group) = func_comdat_keys.get(&func.symbol.id) {
             let pdata_name = pdata_section_name_for_text(text_name);
-            let sec = obj.add_section(Vec::new(), pdata_name, ObjSectionKind::ReadOnlyData);
+            let sec = obj.add_section(pdata_name, ObjSectionKind::ReadOnlyData);
             section_ids.insert(sec);
             obj.section_symbol(sec);
             if let Some(entry) = comdat_groups.get_mut(group) {
@@ -1460,23 +1362,9 @@ fn emit_win64_unwind(
             get_or_create_pdata_section(obj, &mut pdata_secs, section_ids, text_name)
         };
         let entry_off = obj.append_section_data(pdata_sec, &[0u8; 12], 4);
-        add_coff_reloc(obj, pdata_sec, entry_off, func_sym, addr32nb, 0)?;
-        add_coff_reloc(
-            obj,
-            pdata_sec,
-            entry_off + 4,
-            func_sym,
-            addr32nb,
-            func.bytes.len() as i64,
-        )?;
-        add_coff_reloc(
-            obj,
-            pdata_sec,
-            entry_off + 8,
-            xdata_sym,
-            addr32nb,
-            xdata_off as i64,
-        )?;
+        obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, 0)?;
+        obj.add_relocation(pdata_sec, entry_off + 4, func_sym, addr32nb, func.bytes.len() as i64)?;
+        obj.add_relocation(pdata_sec, entry_off + 8, xdata_sym, addr32nb, xdata_off as i64)?;
     }
 
     Ok(())
@@ -1589,15 +1477,15 @@ fn pack_uwop(prolog_offset: u8, op: u8, info: u8) -> u16 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_win_arm64_unwind(
+fn emit_win_arm64_unwind<B: CoffBackend>(
     module: &PreparedModule<'_>,
     func_emit_order: &[usize],
     func_comdat_keys: &FxHashMap<ObjSymbolId, ComdatGroupKey>,
-    obj: &mut Object<'_>,
-    sym_map: &FxHashMap<ObjSymbolId, SymbolId>,
+    obj: &mut B,
+    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
     func_text_sections: &FxHashMap<ObjSymbolId, Vec<u8>>,
-    comdat_groups: &mut BTreeMap<ComdatGroupKey, ComdatEntry>,
-    section_ids: &mut FxHashSet<SectionId>,
+    comdat_groups: &mut BTreeMap<ComdatGroupKey, ComdatEntry<B::SecId, B::SymId>>,
+    section_ids: &mut FxHashSet<B::SecId>,
 ) -> Result<(), ObjectError> {
     let has_any = module
         .functions
@@ -1607,10 +1495,10 @@ fn emit_win_arm64_unwind(
         return Ok(());
     }
 
-    let mut pdata_secs: FxHashMap<Vec<u8>, SectionId> = FxHashMap::default();
-    let mut xdata_sec_and_sym: Option<(SectionId, SymbolId)> = None;
+    let mut pdata_secs: FxHashMap<Vec<u8>, B::SecId> = FxHashMap::default();
+    let mut xdata_sec_and_sym: Option<(B::SecId, B::SymId)> = None;
     let mut shared_xdata_dedup: FxHashMap<Vec<u8>, u64> = FxHashMap::default();
-    let mut comdat_xdata: FxHashMap<ComdatGroupKey, (SectionId, SymbolId)> = FxHashMap::default();
+    let mut comdat_xdata: FxHashMap<ComdatGroupKey, (B::SecId, B::SymId)> = FxHashMap::default();
     let addr32nb = coff::IMAGE_REL_ARM64_ADDR32NB;
 
     for &idx in func_emit_order {
@@ -1631,7 +1519,7 @@ fn emit_win_arm64_unwind(
             .unwrap_or(b".text");
         let pdata_sec = if let Some(group) = comdat_key {
             let pdata_name = pdata_section_name_for_text(text_name);
-            let sec = obj.add_section(Vec::new(), pdata_name, ObjSectionKind::ReadOnlyData);
+            let sec = obj.add_section(pdata_name, ObjSectionKind::ReadOnlyData);
             section_ids.insert(sec);
             obj.section_symbol(sec);
             if let Some(entry) = comdat_groups.get_mut(group) {
@@ -1655,7 +1543,7 @@ fn emit_win_arm64_unwind(
                 let mut entry = [0u8; 8];
                 entry[4..8].copy_from_slice(&word.to_le_bytes());
                 let entry_off = obj.append_section_data(pdata_sec, &entry, 4);
-                add_coff_reloc(obj, pdata_sec, entry_off, func_sym, addr32nb, 0)?;
+                obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, 0)?;
             }
             _ => {
                 let is_plain = effective_handler.is_none() && seh_func_info.is_none();
@@ -1664,11 +1552,8 @@ fn emit_win_arm64_unwind(
                         if let Some(&pair) = comdat_xdata.get(group) {
                             pair
                         } else {
-                            let sec = obj.add_section(
-                                Vec::new(),
-                                b".xdata".to_vec(),
-                                ObjSectionKind::ReadOnlyData,
-                            );
+                            let sec =
+                                obj.add_section(b".xdata".to_vec(), ObjSectionKind::ReadOnlyData);
                             section_ids.insert(sec);
                             let sym = obj.section_symbol(sec);
                             if let Some(entry) = comdat_groups.get_mut(group) {
@@ -1679,11 +1564,8 @@ fn emit_win_arm64_unwind(
                         }
                     } else {
                         *xdata_sec_and_sym.get_or_insert_with(|| {
-                            let sec = obj.add_section(
-                                Vec::new(),
-                                b".xdata".to_vec(),
-                                ObjSectionKind::ReadOnlyData,
-                            );
+                            let sec =
+                                obj.add_section(b".xdata".to_vec(), ObjSectionKind::ReadOnlyData);
                             section_ids.insert(sec);
                             let sym = obj.section_symbol(sec);
                             (sec, sym)
@@ -1691,11 +1573,7 @@ fn emit_win_arm64_unwind(
                     }
                 } else {
                     *xdata_sec_and_sym.get_or_insert_with(|| {
-                        let sec = obj.add_section(
-                            Vec::new(),
-                            b".xdata".to_vec(),
-                            ObjSectionKind::ReadOnlyData,
-                        );
+                        let sec = obj.add_section(b".xdata".to_vec(), ObjSectionKind::ReadOnlyData);
                         section_ids.insert(sec);
                         let sym = obj.section_symbol(sec);
                         (sec, sym)
@@ -1716,22 +1594,8 @@ fn emit_win_arm64_unwind(
                     None
                 };
 
-                let (epilog_in_header, epilog_scopes, raw_codes) = match packed_or_xdata {
-                    WinArm64UnwindData::Extended {
-                        epilog_in_header,
-                        epilog_scopes,
-                        unwind_codes,
-                    } => (*epilog_in_header, epilog_scopes.as_slice(), unwind_codes.as_slice()),
-                    WinArm64UnwindData::Packed(_) => (true, &[][..], &[ARM64_UNWIND_END][..]),
-                };
-
-                let mut padded_codes = raw_codes.to_vec();
-                if padded_codes.is_empty() {
-                    padded_codes.push(ARM64_UNWIND_END);
-                }
-                while !padded_codes.len().is_multiple_of(4) {
-                    padded_codes.push(ARM64_UNWIND_END);
-                }
+                let (epilog_in_header, epilog_scopes, padded_codes) =
+                    crate::coff_arm64_unwind::resolve_win_arm64_xdata(packed_or_xdata)?;
                 let code_words = u32::try_from(padded_codes.len() / 4).map_err(|_| {
                     ObjectError::EmitError("WinArm64 unwind code_words overflow".into())
                 })?;
@@ -1801,12 +1665,11 @@ fn emit_win_arm64_unwind(
                 if let Some(h_id) = effective_handler {
                     let h_sym = resolve_sym(sym_map, h_id)?;
                     let h_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
-                    add_coff_reloc(obj, xdata_sec, h_off, h_sym, addr32nb, 0)?;
+                    obj.add_relocation(xdata_sec, h_off, h_sym, addr32nb, 0)?;
 
                     if let Some(fi_off) = func_info_off {
                         let fi_ref_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
-                        add_coff_reloc(
-                            obj,
+                        obj.add_relocation(
                             xdata_sec,
                             fi_ref_off,
                             xdata_sym,
@@ -1818,15 +1681,8 @@ fn emit_win_arm64_unwind(
 
                 // 8-byte `.pdata` record pointing to `.xdata`.
                 let entry_off = obj.append_section_data(pdata_sec, &[0u8; 8], 4);
-                add_coff_reloc(obj, pdata_sec, entry_off, func_sym, addr32nb, 0)?;
-                add_coff_reloc(
-                    obj,
-                    pdata_sec,
-                    entry_off + 4,
-                    xdata_sym,
-                    addr32nb,
-                    xdata_off as i64,
-                )?;
+                obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, 0)?;
+                obj.add_relocation(pdata_sec, entry_off + 4, xdata_sym, addr32nb, xdata_off as i64)?;
             }
         }
     }
@@ -1837,14 +1693,14 @@ fn emit_win_arm64_unwind(
 /// Emits an MSVC `__CxxFrameHandler3` `FuncInfo` table and its sub-tables
 /// (`UnwindMapEntry`, `TryBlockMapEntry`, `HandlerType`, `IPtoStateMapEntry`)
 /// into `.xdata`, returning the `.xdata` offset of the 40-byte `FuncInfo` header.
-fn emit_msvc_seh_func_info(
-    obj: &mut Object<'_>,
-    xdata_sec: SectionId,
-    xdata_sym: SymbolId,
-    func_sym: SymbolId,
+fn emit_msvc_seh_func_info<B: CoffBackend>(
+    obj: &mut B,
+    xdata_sec: B::SecId,
+    xdata_sym: B::SymId,
+    func_sym: B::SymId,
     addr32nb: u16,
     seh: &MsvcSehFuncInfo,
-    sym_map: &FxHashMap<ObjSymbolId, SymbolId>,
+    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
 ) -> Result<u64, ObjectError> {
     // 1. Emit UnwindMapEntry array (8 bytes each).
     let unwind_map_off = if !seh.unwind_map.is_empty() {
@@ -1858,7 +1714,7 @@ fn emit_msvc_seh_func_info(
             }
             if let Some(action_id) = entry.action {
                 let action_sym = resolve_sym(sym_map, action_id)?;
-                add_coff_reloc(obj, xdata_sec, off + 4, action_sym, addr32nb, 0)?;
+                obj.add_relocation(xdata_sec, off + 4, action_sym, addr32nb, 0)?;
             }
         }
         first_off
@@ -1887,10 +1743,10 @@ fn emit_msvc_seh_func_info(
             }
             if let Some(td_id) = h.type_desc {
                 let td_sym = resolve_sym(sym_map, td_id)?;
-                add_coff_reloc(obj, xdata_sec, off + 4, td_sym, addr32nb, 0)?;
+                obj.add_relocation(xdata_sec, off + 4, td_sym, addr32nb, 0)?;
             }
             let handler_sym = resolve_sym(sym_map, h.catch_handler)?;
-            add_coff_reloc(obj, xdata_sec, off + 12, handler_sym, addr32nb, 0)?;
+            obj.add_relocation(xdata_sec, off + 12, handler_sym, addr32nb, 0)?;
         }
         handler_array_offs.push(first_off);
     }
@@ -1909,7 +1765,7 @@ fn emit_msvc_seh_func_info(
                 first_off = Some(off);
             }
             if let Some(array_off) = h_off {
-                add_coff_reloc(obj, xdata_sec, off + 16, xdata_sym, addr32nb, array_off as i64)?;
+                obj.add_relocation(xdata_sec, off + 16, xdata_sym, addr32nb, array_off as i64)?;
             }
         }
         first_off
@@ -1927,14 +1783,7 @@ fn emit_msvc_seh_func_info(
             if first_off.is_none() {
                 first_off = Some(off);
             }
-            add_coff_reloc(
-                obj,
-                xdata_sec,
-                off,
-                func_sym,
-                addr32nb,
-                i64::from(entry.ip_offset),
-            )?;
+            obj.add_relocation(xdata_sec, off, func_sym, addr32nb, i64::from(entry.ip_offset))?;
         }
         first_off
     } else {
@@ -1956,33 +1805,33 @@ fn emit_msvc_seh_func_info(
 
     let fi_off = obj.append_section_data(xdata_sec, &fi, 4);
     if let Some(um_off) = unwind_map_off {
-        add_coff_reloc(obj, xdata_sec, fi_off + 8, xdata_sym, addr32nb, um_off as i64)?;
+        obj.add_relocation(xdata_sec, fi_off + 8, xdata_sym, addr32nb, um_off as i64)?;
     }
     if let Some(tb_off) = try_block_map_off {
-        add_coff_reloc(obj, xdata_sec, fi_off + 16, xdata_sym, addr32nb, tb_off as i64)?;
+        obj.add_relocation(xdata_sec, fi_off + 16, xdata_sym, addr32nb, tb_off as i64)?;
     }
     if let Some(ip_off) = ip_to_state_off {
-        add_coff_reloc(obj, xdata_sec, fi_off + 24, xdata_sym, addr32nb, ip_off as i64)?;
+        obj.add_relocation(xdata_sec, fi_off + 24, xdata_sym, addr32nb, ip_off as i64)?;
     }
 
     Ok(fi_off)
 }
 
-fn emit_coff_codeview(
+fn emit_coff_codeview<B: CoffBackend>(
     arch: Arch,
     debug_info: &crate::model::DebugInfo,
     module: &PreparedModule<'_>,
-    obj: &mut Object<'_>,
-    sym_map: &FxHashMap<ObjSymbolId, SymbolId>,
-    section_ids: &mut FxHashSet<SectionId>,
+    obj: &mut B,
+    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
+    section_ids: &mut FxHashSet<B::SecId>,
 ) -> Result<(), ObjectError> {
     let cv = build_codeview(arch, debug_info, &module.functions)?;
 
-    let debug_t = obj.add_section(Vec::new(), b".debug$T".to_vec(), ObjSectionKind::Debug);
+    let debug_t = obj.add_section(b".debug$T".to_vec(), ObjSectionKind::Debug);
     section_ids.insert(debug_t);
     obj.append_section_data(debug_t, &cv.debug_t, 4);
 
-    let debug_s = obj.add_section(Vec::new(), b".debug$S".to_vec(), ObjSectionKind::Debug);
+    let debug_s = obj.add_section(b".debug$S".to_vec(), ObjSectionKind::Debug);
     section_ids.insert(debug_s);
     obj.append_section_data(debug_s, &cv.debug_s, 4);
 
@@ -2002,30 +1851,26 @@ fn emit_coff_codeview(
             CvRelocKind::SecRel => (secrel_typ, r.addend),
             CvRelocKind::Section => (section_typ, 0),
         };
-        add_coff_reloc(obj, debug_s, u64::from(r.offset), target_sym, typ, addend)?;
+        obj.add_relocation(debug_s, u64::from(r.offset), target_sym, typ, addend)?;
     }
 
     Ok(())
 }
 
-fn emit_coff_dwarf(
+fn emit_coff_dwarf<B: CoffBackend>(
     arch: Arch,
     debug_info: &crate::model::DebugInfo,
     module: &PreparedModule<'_>,
-    obj: &mut Object<'_>,
-    sym_map: &FxHashMap<ObjSymbolId, SymbolId>,
-    section_ids: &mut FxHashSet<SectionId>,
+    obj: &mut B,
+    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
+    section_ids: &mut FxHashSet<B::SecId>,
 ) -> Result<(), ObjectError> {
     let built_dwarf = build_dwarf(arch, ObjectFormat::Coff, debug_info, &module.functions, None);
-    let mut dwarf_sec_syms: FxHashMap<DwarfSectionKind, SymbolId> = FxHashMap::default();
-    let mut dwarf_sec_ids: Vec<SectionId> = Vec::with_capacity(built_dwarf.sections.len());
+    let mut dwarf_sec_syms: FxHashMap<DwarfSectionKind, B::SymId> = FxHashMap::default();
+    let mut dwarf_sec_ids: Vec<B::SecId> = Vec::with_capacity(built_dwarf.sections.len());
 
     for dsec in &built_dwarf.sections {
-        let sec_id = obj.add_section(
-            Vec::new(),
-            dsec.kind.elf_coff_name().to_vec(),
-            ObjSectionKind::Debug,
-        );
+        let sec_id = obj.add_section(dsec.kind.elf_coff_name().to_vec(), ObjSectionKind::Debug);
         section_ids.insert(sec_id);
         obj.append_section_data(sec_id, &dsec.bytes, 1);
         let sec_sym = obj.section_symbol(sec_id);
@@ -2048,7 +1893,7 @@ fn emit_coff_dwarf(
             match r.target {
                 DwarfRelocTarget::CodeAddress { symbol, addend } => {
                     let target_sym = resolve_sym(sym_map, symbol)?;
-                    add_coff_reloc(obj, sec_id, u64::from(r.offset), target_sym, addr64_typ, addend)?;
+                    obj.add_relocation(sec_id, u64::from(r.offset), target_sym, addr64_typ, addend)?;
                 }
                 DwarfRelocTarget::DebugOffset { section, offset } => {
                     let target_sym = *dwarf_sec_syms.get(&section).ok_or_else(|| {
@@ -2056,8 +1901,7 @@ fn emit_coff_dwarf(
                             "missing COFF DWARF section symbol for {section:?}"
                         ))
                     })?;
-                    add_coff_reloc(
-                        obj,
+                    obj.add_relocation(
                         sec_id,
                         u64::from(r.offset),
                         target_sym,
@@ -2072,63 +1916,19 @@ fn emit_coff_dwarf(
     Ok(())
 }
 
-fn add_coff_symbol(
-    obj: &mut Object<'_>,
-    decl: &SymbolDecl,
-    is_extern: bool,
-    in_comdat: bool,
-) -> SymbolId {
-    let kind = match decl.kind {
-        SymbolKind::Function => ObjSymbolKind::Text,
-        SymbolKind::Data => ObjSymbolKind::Data,
-        SymbolKind::Tls => ObjSymbolKind::Tls,
-    };
-    let scope = if is_extern {
-        SymbolScope::Dynamic
-    } else if decl.linkage == Linkage::Local {
-        SymbolScope::Compilation
-    } else {
-        SymbolScope::Dynamic
-    };
-    // In PE/COFF, COMDAT `SELECT_ANY` deduplicates weak/inline definitions using a
-    // non-weak section symbol; non-COMDAT weak declarations use `IMAGE_SYM_CLASS_WEAK_EXTERNAL`.
-    let weak = if in_comdat {
-        false
-    } else {
-        matches!(decl.linkage, Linkage::Weak | Linkage::ExternalWeak) || decl.weak_import
-    };
-    obj.add_symbol(Symbol {
-        name: decl.linker_name(ObjectFormat::Coff).into_bytes(),
-        value: 0,
-        size: 0,
-        kind,
-        scope,
-        weak,
-        section: SymbolSection::Undefined,
-        flags: SymbolFlags::None,
-    })
-}
-
-fn get_or_create_coff_section(
-    obj: &mut Object<'_>,
-    map: &mut FxHashMap<Vec<u8>, SectionId>,
-    section_ids: &mut FxHashSet<SectionId>,
+fn get_or_create_coff_section<B: CoffBackend>(
+    obj: &mut B,
+    map: &mut FxHashMap<Vec<u8>, B::SecId>,
+    section_ids: &mut FxHashSet<B::SecId>,
     name: &[u8],
     kind: ObjSectionKind,
-) -> SectionId {
+) -> B::SecId {
     if let Some(&id) = map.get(name) {
         return id;
     }
-    let id = obj.add_section(Vec::new(), name.to_vec(), kind);
+    let id = obj.add_section(name.to_vec(), kind);
     section_ids.insert(id);
-    // Ensure COFF has explicit characteristics for any custom section kind.
-    if obj.section_flags(obj.section(id)) == SectionFlags::None {
-        obj.section_mut(id).flags = SectionFlags::Coff {
-            characteristics: coff::IMAGE_SCN_CNT_INITIALIZED_DATA
-                | coff::IMAGE_SCN_MEM_READ
-                | coff::IMAGE_SCN_MEM_WRITE,
-        };
-    }
+    obj.ensure_custom_data_flags(id);
     map.insert(name.to_vec(), id);
     id
 }
@@ -2140,37 +1940,19 @@ fn coff_data_section_base(section: &SectionKind) -> (&'static str, ObjSectionKin
         | SectionKind::Literal4
         | SectionKind::Literal8
         | SectionKind::Literal16
-        | SectionKind::DataRelRo => (".rdata", ObjSectionKind::ReadOnlyData),
+        | SectionKind::DataRelRo
+        | SectionKind::InitArray
+        | SectionKind::FiniArray => (".rdata", ObjSectionKind::ReadOnlyData),
         SectionKind::Bss => (".bss", ObjSectionKind::UninitializedData),
         SectionKind::TlsData | SectionKind::TlsBss => (".tls$", ObjSectionKind::Tls),
         _ => (".data", ObjSectionKind::Data),
     }
 }
 
-fn add_coff_reloc(
-    obj: &mut Object<'_>,
-    sec_id: SectionId,
-    offset: u64,
-    symbol: SymbolId,
-    typ: u16,
-    addend: i64,
-) -> Result<(), ObjectError> {
-    obj.add_relocation(
-        sec_id,
-        ObjReloc {
-            offset,
-            symbol,
-            addend,
-            flags: RelocationFlags::Coff { typ },
-        },
-    )
-    .map_err(|e| ObjectError::EmitError(e.to_string()))
-}
-
-fn resolve_sym(
-    map: &FxHashMap<ObjSymbolId, SymbolId>,
+fn resolve_sym<SymId: Copy>(
+    map: &FxHashMap<ObjSymbolId, SymId>,
     id: ObjSymbolId,
-) -> Result<SymbolId, ObjectError> {
+) -> Result<SymId, ObjectError> {
     map.get(&id).copied().ok_or_else(|| {
         ObjectError::UnresolvedSymbol {
             symbol: id,

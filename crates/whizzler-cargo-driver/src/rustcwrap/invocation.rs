@@ -142,18 +142,13 @@ impl RustcLine {
     }
 }
 
-/// Expands a single `@file` argument (newline-separated, as Cargo writes it). `None`
-/// when there are several, or the file cannot be read as UTF-8.
+/// Expands every `@file` argument (newline-separated, as Cargo writes it), in order.
+/// Returns `None` when any argument is not UTF-8 or a response file cannot be read as UTF-8.
 pub fn unfold_response_files(args: &[OsString]) -> Option<Vec<String>> {
     let mut out = Vec::with_capacity(args.len());
-    let mut seen_file = false;
     for arg in args {
         let text = arg.to_str()?;
         if let Some(file) = text.strip_prefix('@') {
-            if seen_file {
-                return None;
-            }
-            seen_file = true;
             let body = std::fs::read_to_string(file).ok()?;
             out.extend(body.lines().filter(|l| !l.is_empty()).map(str::to_string));
         } else {
@@ -377,17 +372,42 @@ mod tests {
     }
 
     #[test]
-    fn response_files_expand_once_and_fail_closed() {
-        let file = std::env::temp_dir().join(format!("wz-rsp-{}.args", std::process::id()));
-        std::fs::write(&file, "--crate-name\nfoo\nsrc/lib.rs\n").unwrap();
-        let mut at = OsString::from("@");
-        at.push(&file);
-        let unfolded = unfold_response_files(&[OsString::from("-v"), at.clone()]);
-        let twice = unfold_response_files(&[at.clone(), at]);
-        std::fs::remove_file(&file).ok();
-        assert_eq!(unfolded.as_deref(), Some(&["-v", "--crate-name", "foo", "src/lib.rs"].map(String::from)[..]));
-        assert_eq!(twice, None, "two response files");
+    fn response_files_expand_multiple_in_order_and_fail_closed() {
+        let dir = crate::chores::burrow::scratch_den("rsp-multi");
+        let file1 = dir.join("first.args");
+        let file2 = dir.join("second.args");
+        std::fs::write(&file1, "--crate-name\nfoo\r\n").unwrap();
+        std::fs::write(&file2, "--edition=2021\nsrc/lib.rs\n").unwrap();
+        let mut at1 = OsString::from("@");
+        at1.push(&file1);
+        let mut at2 = OsString::from("@");
+        at2.push(&file2);
+
+        let single = unfold_response_files(&[OsString::from("-v"), at1.clone()]);
+        assert_eq!(single.as_deref(), Some(&["-v", "--crate-name", "foo"].map(String::from)[..]));
+
+        let multi = unfold_response_files(&[
+            at1.clone(),
+            OsString::from("--crate-type"),
+            OsString::from("lib"),
+            at2.clone(),
+            OsString::from("-v"),
+        ]);
+        assert_eq!(
+            multi.as_deref(),
+            Some(&["--crate-name", "foo", "--crate-type", "lib", "--edition=2021", "src/lib.rs", "-v"].map(String::from)[..])
+        );
+
+        let repeated = unfold_response_files(&[at1.clone(), at1]);
+        assert_eq!(
+            repeated.as_deref(),
+            Some(&["--crate-name", "foo", "--crate-name", "foo"].map(String::from)[..])
+        );
+
+        // Missing response file anywhere in the arg list fails closed.
+        assert_eq!(unfold_response_files(&[at2, OsString::from("@/no/such/file")]), None);
         assert_eq!(unfold_response_files(&[OsString::from("@/no/such/file")]), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

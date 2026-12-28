@@ -930,9 +930,10 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.a.peephole_extra();
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
         if opt_level == OptLevel::Aggressive && !func_is_cold && !e.has_inline_asm {
-            e.a.align_hot_loop_headers_filtered(
-                (0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)),
-            );
+            let max_lbl = (0..nb).filter(|&b| !skip_block[b]).map(|b| e.labels[b].index() as usize + 1).max().unwrap_or(0);
+            let mut allow = vec![false; max_lbl];
+            for b in 0..nb { if !skip_block[b] { let blk = &l.vcode.blocks[b]; if !blk.cold && blk.loop_depth > 0 && blk.preds.iter().any(|&p| l.vcode.blocks[p.0 as usize].loop_depth < blk.loop_depth) { allow[e.labels[b].index() as usize] = true; } } }
+            e.a.align_hot_loop_headers_with_allow((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), Some(&allow));
         }
     }
 
@@ -1103,7 +1104,6 @@ impl Emitter<'_> {
                 return 0;
             }
         } else {
-            let win_pair_order = self.layout.os == Os::Windows;
             let win_realign_csr = self.layout.os == Os::Windows
                 && self.layout.realign > 0
                 && self.layout.csr_size > 0;
@@ -1118,37 +1118,7 @@ impl Emitter<'_> {
             if !win_realign_csr {
                 a.emit(A64Inst::mov(Size::X, Gpr::FP, Gpr::SP));
             }
-            for &(lo, hi) in &self.layout.gpr_pairs {
-                let (rt, rt2) = if win_pair_order {
-                    (Gpr::new(lo), Gpr::new(hi))
-                } else {
-                    (Gpr::new(hi), Gpr::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePair {
-                    op: PairOp::StpX,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PreIndex,
-                    offset: -16,
-                });
-            }
-            for &(lo, hi) in &self.layout.fpr_pairs {
-                let (rt, rt2) = if win_pair_order {
-                    (VReg::new(lo), VReg::new(hi))
-                } else {
-                    (VReg::new(hi), VReg::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePairFp {
-                    load: false,
-                    size: FpMemSize::D,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PreIndex,
-                    offset: -16,
-                });
-            }
+            crate::emit_frame::emit_classic_csr_saves(a, self.layout);
             if win_realign_csr {
                 // Establish `x29 = sp + csr_size` (pointing at `[caller_x29, x30]`) after CSR pushes
                 // so Windows `.xdata` `ADD_FP` restores `sp = x29 - csr_size` before popping CSRs.
@@ -1165,58 +1135,7 @@ impl Emitter<'_> {
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
         if self.layout.needs_probe() {
-            if self.layout.os == Os::Windows {
-                // Windows ARM64 probe protocol (spec 05 §7.1):
-                // `mov x15, #(total / 16); bl __chkstk; sub sp, sp, x15, lsl #4`.
-                let units = total / 16;
-                let seq = materialize_imm64(Gpr::new(15), units, Size::X);
-                for i in seq.iter() {
-                    a.emit(*i);
-                }
-                a.bl_sym(chkstk, 0);
-                setup_nops = seq.len() + 1;
-                a.emit(A64Inst::AddSubExtended {
-                    op: AddSubOp::Sub,
-                    size: Size::X,
-                    rd: Gpr::SP,
-                    rn: Gpr::SP,
-                    rm: Gpr::new(15),
-                    extend: Extend::Uxtx,
-                    amount: 4,
-                });
-            } else {
-                // Darwin probe protocol: size in bytes in x9; ___chkstk_darwin touches
-                // every page below sp. Do not reuse x9 after the call: statically linked
-                // `___chkstk_darwin_probe` implementations decrement x9 in place during
-                // their 4 KiB page loop, leaving x9 <= 0x1000 on return.
-                for i in materialize_imm64(Gpr::new(9), total, Size::X).iter() {
-                    a.emit(*i);
-                }
-                a.bl_sym(chkstk, 0);
-                if total & 0xfff == 0 && (total >> 12) < 4096 {
-                    a.emit(A64Inst::AddSubImm {
-                        op: AddSubOp::Sub,
-                        size: Size::X,
-                        rd: Gpr::SP,
-                        rn: Gpr::SP,
-                        imm12: (total >> 12) as u16,
-                        lsl12: true,
-                    });
-                } else {
-                    for i in materialize_imm64(X17, total, Size::X).iter() {
-                        a.emit(*i);
-                    }
-                    a.emit(A64Inst::AddSubExtended {
-                        op: AddSubOp::Sub,
-                        size: Size::X,
-                        rd: Gpr::SP,
-                        rn: Gpr::SP,
-                        rm: X17,
-                        extend: Extend::Uxtx,
-                        amount: 0,
-                    });
-                }
-            }
+            setup_nops = crate::emit_probe::emit_stack_probe(a, self.layout.os, chkstk, total);
         } else if total > 0 {
             if total < 4096 {
                 a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, total as u16));
@@ -1374,7 +1293,6 @@ impl Emitter<'_> {
             }
         } else {
             if !self.layout.sve.is_empty() { let mut w = Vec::new(); crate::emit_sve::emit_sve_epilogue_words(self.layout, &mut w); for word in w { a.emit(A64Inst::RawWord(word)); } }
-            let win_pair_order = self.layout.os == Os::Windows;
             if csr == 0 {
                 if !self.layout.can_elide_epilogue_mov_sp_fp() || self.has_inline_asm {
                     a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
@@ -1382,37 +1300,7 @@ impl Emitter<'_> {
             } else {
                 a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::FP, csr as u16));
             }
-            for &(lo, hi) in self.layout.fpr_pairs.iter().rev() {
-                let (rt, rt2) = if win_pair_order {
-                    (VReg::new(lo), VReg::new(hi))
-                } else {
-                    (VReg::new(hi), VReg::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePairFp {
-                    load: true,
-                    size: FpMemSize::D,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PostIndex,
-                    offset: 16,
-                });
-            }
-            for &(lo, hi) in self.layout.gpr_pairs.iter().rev() {
-                let (rt, rt2) = if win_pair_order {
-                    (Gpr::new(lo), Gpr::new(hi))
-                } else {
-                    (Gpr::new(hi), Gpr::new(lo))
-                };
-                a.emit(A64Inst::LoadStorePair {
-                    op: PairOp::LdpX,
-                    rt,
-                    rt2,
-                    rn: Gpr::SP,
-                    mode: PairMode::PostIndex,
-                    offset: 16,
-                });
-            }
+            crate::emit_frame::emit_classic_csr_restores(a, self.layout);
             a.emit(A64Inst::LoadStorePair {
                 op: PairOp::LdpX,
                 rt: Gpr::FP,
@@ -2698,11 +2586,11 @@ impl Emitter<'_> {
                 let d = gpr(self.op_reg(i, 0));
                 self.a.tls_elf_ie(d, X17, *sym);
             }
-            MKind::TlsElfDesc { sym } => {
+            MKind::TlsElfGd { sym } => {
                 self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
-                self.record_non_invoke_call();
-                self.a.tls_elf_desc(d, *sym);
+                let call_lbl = self.a.tls_elf_gd(d, *sym);
+                self.non_invoke_call_labels.push(call_lbl);
             }
             MKind::TlsWinArm64 { sym, tls_index } => {
                 self.x17_base = None;
@@ -4764,6 +4652,10 @@ impl Emitter<'_> {
                     self.a.bind(asm_labels[slot as usize]);
                 }
                 AsmStep::BranchSym(sym) => self.a.b_sym(sym, 0),
+                AsmStep::CallSym(sym) => {
+                    self.record_non_invoke_call();
+                    self.a.bl_sym(sym, 0);
+                }
                 AsmStep::Branch { cond, label_slot } => {
                     let target = asm_labels[label_slot as usize];
                     match cond {
@@ -5190,7 +5082,7 @@ fn is_post_index_barrier(kind: &MKind) -> bool {
             | MKind::InlineCopy { .. } | MKind::InlineCopyDyn { .. } | MKind::InlineCopySmall { .. }
             | MKind::InlineFill { .. }
             | MKind::InlineFillDyn { .. }
-            | MKind::Tlv { .. } | MKind::TlsElfDesc { .. } | MKind::TlsWinArm64 { .. } | MKind::VaStart
+            | MKind::Tlv { .. } | MKind::TlsElfGd { .. } | MKind::TlsWinArm64 { .. } | MKind::VaStart
             | MKind::AtomicRmwLlsc { .. }
             | MKind::AtomicCasLlsc { .. }
             | MKind::AtomicCas128Lse { .. }

@@ -252,6 +252,9 @@ fn calling_conv_variants_display_debug_and_resolution() {
         (CallingConv::PreserveMost, "preserve-most", "PreserveMost"),
         (CallingConv::PreserveAll, "preserve-all", "PreserveAll"),
         (CallingConv::Naked, "naked", "Naked"),
+        (CallingConv::Wasm, "wasm", "Wasm"),
+        (CallingConv::Vectorcall, "vectorcall", "Vectorcall"),
+        (CallingConv::EfiApi, "efiapi", "EfiApi"),
     ];
 
     for (cc, expected_display, expected_debug) in all_variants {
@@ -419,6 +422,9 @@ fn x86_64_feature_levels_and_set_algebra() {
         X86_64Features { avx512_vnni: true, ..v1 },
         X86_64Features { avx512_bf16: true, ..v1 },
         X86_64Features { avx512_vbmi2: true, ..v1 },
+        X86_64Features { avx_ifma: true, ..v1 },
+        X86_64Features { avx512_ifma: true, ..v1 },
+        X86_64Features { cx16: true, ..v1 },
         X86_64Features { xsave_xgetbv: true, ..v1 },
     ];
     let mut all_enabled = v1;
@@ -458,6 +464,8 @@ fn x86_64_feature_levels_and_set_algebra() {
             && all_enabled.supports_avx512_vnni()
             && all_enabled.supports_avx512_bf16()
             && all_enabled.supports_avx512_vbmi2()
+            && all_enabled.supports_avx_ifma()
+            && all_enabled.supports_avx512_ifma()
     );
 
     // Host probing succeeds cleanly

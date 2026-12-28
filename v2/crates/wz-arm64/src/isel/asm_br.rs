@@ -138,7 +138,15 @@ pub fn prepare_inline_asm_br(
         }
         match norm.as_str() {
             "cc" | "memory" | "nzcv" | "flags" | "fpsr" | "fpcr" | "ffr" => {}
-            "c" | "system" | "aapcs64" | "apple-aapcs64" | "apple_aapcs64" => {
+            "c"
+            | "c-unwind"
+            | "system"
+            | "system-unwind"
+            | "aapcs64"
+            | "aapcs64-unwind"
+            | "apple-aapcs64"
+            | "apple_aapcs64"
+            | "efiapi" => {
                 clobber_set = clobber_set.union(lower.call_clobber_set());
             }
             other => {

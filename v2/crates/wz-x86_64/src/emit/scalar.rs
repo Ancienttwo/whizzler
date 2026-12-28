@@ -212,6 +212,8 @@ pub(super) fn emit_scalar_inst(
         } => emit_lock_cmpxchg(asm, ctx, inst, *size, *addr),
         MKind::LockCmpXchg16B { addr } => emit_lock_cmpxchg16b(asm, ctx, inst, *addr),
         MKind::LockStore16B { addr } => emit_lock_store16b(asm, ctx, inst, *addr),
+        MKind::LockRmw128 { op, addr } => emit_lock_rmw128(asm, ctx, inst, *op, *addr),
+        MKind::Atomic128MinMaxLibcall { op, order, load_sym, cas_sym } => emit_atomic128_minmax_libcall(asm, ctx, inst, *op, *order, *load_sym, *cas_sym),
         MKind::Fence { order } => {
             if *order == AtomicOrder::SeqCst {
                 asm.mfence();
@@ -249,7 +251,7 @@ pub(super) fn emit_scalar_inst(
             asm.lea(GprSize::B64, dst, mem)?;
             Ok(())
         }
-        MKind::TlsAddr { sym, model } => super::variadic::emit_tls_addr(asm, ctx, inst, *sym, *model),
+        MKind::TlsAddr { sym, model } => super::tls::emit_tls_addr(asm, ctx, inst, *sym, *model),
         MKind::VaStart => super::variadic::emit_va_start(asm, ctx, inst),
 
         // --- Calls & Control-Flow Terminators ---
@@ -2579,87 +2581,6 @@ fn emit_lock_cmpxchg(
     Ok(())
 }
 
-fn offset_mem(mem: Mem, delta: i32) -> Result<Mem, CodegenError> {
-    let add = |d: i32| {
-        d.checked_add(delta).ok_or_else(|| {
-            CodegenError::new("wz-x86_64: memory displacement overflow in 128-bit atomic".to_owned())
-        })
-    };
-    match mem {
-        Mem::Base { base, disp, seg } => Ok(Mem::Base {
-            base,
-            disp: add(disp)?,
-            seg,
-        }),
-        Mem::BaseIndex {
-            base,
-            index,
-            scale,
-            disp,
-            seg,
-        } => Ok(Mem::BaseIndex {
-            base,
-            index,
-            scale,
-            disp: add(disp)?,
-            seg,
-        }),
-        Mem::IndexDisp {
-            index,
-            scale,
-            disp,
-            seg,
-        } => Ok(Mem::IndexDisp {
-            index,
-            scale,
-            disp: add(disp)?,
-            seg,
-        }),
-        Mem::RipLabel { label, addend } => Ok(Mem::RipLabel {
-            label,
-            addend: add(addend)?,
-        }),
-        Mem::RipSym { sym, reloc, addend } => Ok(Mem::RipSym {
-            sym,
-            reloc,
-            addend: addend.wrapping_add(i64::from(delta)),
-        }),
-    }
-}
-
-fn emit_lock_cmpxchg16b(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    addr: VAddr,
-) -> Result<(), CodegenError> {
-    let mem = resolve_vaddr(addr, ctx.alloc, inst, ctx.frame)?;
-    asm.cmpxchg16b(mem, true)?;
-    Ok(())
-}
-
-fn emit_lock_store16b(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    addr: VAddr,
-) -> Result<(), CodegenError> {
-    let mem = resolve_vaddr(addr, ctx.alloc, inst, ctx.frame)?;
-    if mem_uses_reg(&mem, Gpr::Rax) || mem_uses_reg(&mem, Gpr::Rdx) {
-        return Err(CodegenError::new(
-            "wz-x86_64: LockStore16B memory address must not use rax or rdx".to_owned(),
-        ));
-    }
-    let mem_hi = offset_mem(mem, 8)?;
-    asm.mov_rm(GprSize::B64, Gpr::Rax, mem)?;
-    asm.mov_rm(GprSize::B64, Gpr::Rdx, mem_hi)?;
-    let retry = asm.create_label();
-    asm.bind_label(retry);
-    asm.cmpxchg16b(mem, true)?;
-    asm.jcc_label(Cc::Ne, retry);
-    Ok(())
-}
-
 fn emit_inline_fill_pattern(
     asm: &mut Assembler,
     cfg: &EmitConfig,
@@ -3608,6 +3529,9 @@ fn emit_cpuid_xgetbv_probe(
     Ok(())
 }
 
+#[path = "atomic128.rs"]
+mod atomic128;
+use atomic128::{emit_atomic128_minmax_libcall, emit_lock_cmpxchg16b, emit_lock_rmw128, emit_lock_store16b};
 #[path = "inline_asm.rs"]
 mod inline_asm;
 use inline_asm::{emit_inline_asm, emit_inline_asm_br};

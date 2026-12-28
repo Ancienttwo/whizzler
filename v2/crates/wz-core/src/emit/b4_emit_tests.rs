@@ -739,6 +739,8 @@ fn outlined_stub_referencing_local_data_alias_in_extern_data_stays_local() {
             func_syms: Vec::new(),
             data_syms: vec![0, 1, 2],
             extern_data: vec![false, true, true],
+            dllimport_imp_func_syms: rustc_hash::FxHashMap::default(),
+            dllimport_imp_data_syms: rustc_hash::FxHashMap::default(),
             first_free_sym: 3,
         };
         let opts = EmitOptions {

@@ -210,6 +210,60 @@ fn self_image_path() -> Option<PathBuf> {
     None
 }
 
+fn candidate_core_paths_with(
+    self_path: Option<&Path>,
+    current_exe: Option<&Path>,
+    cargo_target_dir: Option<&Path>,
+    whizzler_home: Option<&Path>,
+    home: Option<&Path>,
+    userprofile: Option<&Path>,
+    leaf: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_if_new = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    if let Some(dir) = self_path.and_then(Path::parent) {
+        push_if_new(dir.join(leaf));
+        if let Some(parent) = dir.parent() {
+            push_if_new(parent.join(leaf));
+            push_if_new(parent.join("backend").join(leaf));
+            push_if_new(parent.join("release").join(leaf));
+            push_if_new(parent.join("debug").join(leaf));
+            if let Some(gp) = parent.parent() {
+                push_if_new(gp.join("release").join(leaf));
+                push_if_new(gp.join("debug").join(leaf));
+            }
+        }
+    }
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        push_if_new(dir.join(leaf));
+        if let Some(parent) = dir.parent() {
+            push_if_new(parent.join(leaf));
+            push_if_new(parent.join("backend").join(leaf));
+            push_if_new(parent.join("release").join(leaf));
+            push_if_new(parent.join("debug").join(leaf));
+        }
+    }
+    if let Some(td) = cargo_target_dir.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(td.join("release").join(leaf));
+        push_if_new(td.join("debug").join(leaf));
+    }
+    if let Some(wh) = whizzler_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(wh.join("backend").join(leaf));
+    }
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(h.join(".whizzler").join("backend").join(leaf));
+    }
+    if let Some(up) = userprofile.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(up.join(".whizzler").join("backend").join(leaf));
+    }
+    out
+}
+
 fn candidate_core_paths() -> Result<Vec<PathBuf>, String> {
     if let Some(explicit) = std::env::var_os(CORE_LIB_ENV) {
         let p = PathBuf::from(&explicit);
@@ -225,52 +279,21 @@ fn candidate_core_paths() -> Result<Vec<PathBuf>, String> {
         return Ok(vec![p]);
     }
 
-    let leaf = core_lib_filename();
-    let mut out = Vec::new();
-    let mut push_if_new = |p: PathBuf| {
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    };
-
-    if let Some(self_path) = self_image_path()
-        && let Some(dir) = self_path.parent()
-    {
-        push_if_new(dir.join(leaf));
-        if let Some(parent) = dir.parent() {
-            push_if_new(parent.join(leaf));
-            push_if_new(parent.join("backend").join(leaf));
-            push_if_new(parent.join("release").join(leaf));
-            push_if_new(parent.join("debug").join(leaf));
-            if let Some(gp) = parent.parent() {
-                push_if_new(gp.join("release").join(leaf));
-                push_if_new(gp.join("debug").join(leaf));
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        push_if_new(dir.join(leaf));
-        if let Some(parent) = dir.parent() {
-            push_if_new(parent.join(leaf));
-            push_if_new(parent.join("backend").join(leaf));
-            push_if_new(parent.join("release").join(leaf));
-            push_if_new(parent.join("debug").join(leaf));
-        }
-    }
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
-        let td = PathBuf::from(target_dir);
-        push_if_new(td.join("release").join(leaf));
-        push_if_new(td.join("debug").join(leaf));
-    }
-    if let Some(home) = std::env::var_os("WHIZZLER_HOME") {
-        push_if_new(PathBuf::from(home).join("backend").join(leaf));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        push_if_new(PathBuf::from(home).join(".whizzler").join("backend").join(leaf));
-    }
-    Ok(out)
+    let self_path = self_image_path();
+    let current_exe = std::env::current_exe().ok();
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let whizzler_home = std::env::var_os("WHIZZLER_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    Ok(candidate_core_paths_with(
+        self_path.as_deref(),
+        current_exe.as_deref(),
+        cargo_target_dir.as_deref(),
+        whizzler_home.as_deref(),
+        home.as_deref(),
+        userprofile.as_deref(),
+        core_lib_filename(),
+    ))
 }
 
 #[cfg(unix)]
@@ -767,6 +790,7 @@ pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 
 const WZCM_MAGIC: [u8; 4] = *b"WZCM";
 const WZCM_VERSION: u16 = 1;
+const WZCM_VERSION_V2: u16 = 2;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -783,6 +807,13 @@ fn put_u64(out: &mut Vec<u8>, v: u64) {
 fn put_str(out: &mut Vec<u8>, s: &str) {
     put_u32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
+}
+fn put_sorted_raw_ids(out: &mut Vec<u8>, mut ids: Vec<u32>) {
+    ids.sort_unstable();
+    put_u32(out, ids.len() as u32);
+    for raw in ids {
+        put_u32(out, raw);
+    }
 }
 
 fn linkage_to_u8(l: Linkage) -> u8 {
@@ -831,13 +862,17 @@ fn u8_to_visibility(b: u8) -> Result<Visibility, String> {
     }
 }
 
+/// Optional `WZCM` v1 flags bit indicating a trailing Windows DLL storage table
+/// (`dllimport_funcs`, `dllimport_data`, `dllexport_funcs`, `dllexport_data`).
+const WZCM_FLAG_DLL_STORAGE: u16 = 1 << 3;
+
 /// Encodes a [`WzModule`] into compact binary `WZCM` v1 bytes for `libwhizzler_core`.
 pub fn encode_wz_module_wire(m: &WzModule) -> Result<Vec<u8>, String> {
     let is_deferred_lazy = m.ir.global_asm.is_empty()
         && m.target_machine
             .as_ref()
             .is_some_and(|tm| tm.lazy_rlib || tm.defer_local_codegen);
-    encode_wz_module_parts_wire(
+    encode_wz_module_parts_wire_with_dll(
         &m.name,
         &m.ir,
         &m.extern_data,
@@ -849,6 +884,12 @@ pub fn encode_wz_module_wire(m: &WzModule) -> Result<Vec<u8>, String> {
         Some(&m.debug),
         m.pre_lto_only,
         is_deferred_lazy,
+        (
+            &m.dllimport_funcs,
+            &m.dllimport_data,
+            &m.dllexport_funcs,
+            &m.dllexport_data,
+        ),
     )
 }
 
@@ -866,12 +907,55 @@ pub fn encode_wz_module_parts_wire(
     pre_lto_only: bool,
     is_deferred_lazy: bool,
 ) -> Result<Vec<u8>, String> {
+    let empty_funcs = FxHashSet::default();
+    let empty_data = FxHashSet::default();
+    encode_wz_module_parts_wire_with_dll(
+        name,
+        ir,
+        extern_data,
+        data_link_sections,
+        fn_link_sections,
+        fn_aligns,
+        data_aliases,
+        used_symbols,
+        debug,
+        pre_lto_only,
+        is_deferred_lazy,
+        (&empty_funcs, &empty_data, &empty_funcs, &empty_data),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_wz_module_parts_wire_with_dll(
+    name: &str,
+    ir: &IrModule,
+    extern_data: &FxHashSet<DataId>,
+    data_link_sections: &FxHashMap<DataId, String>,
+    fn_link_sections: &FxHashMap<FuncId, String>,
+    fn_aligns: &FxHashMap<FuncId, u32>,
+    data_aliases: &[(DataId, DataId, Linkage, Visibility)],
+    used_symbols: &[String],
+    debug: Option<&DebugUnitInfo>,
+    pre_lto_only: bool,
+    is_deferred_lazy: bool,
+    dll: (
+        &FxHashSet<FuncId>,
+        &FxHashSet<DataId>,
+        &FxHashSet<FuncId>,
+        &FxHashSet<DataId>,
+    ),
+) -> Result<Vec<u8>, String> {
+    let (dllimport_funcs, dllimport_data, dllexport_funcs, dllexport_data) = dll;
     let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(&WZCM_MAGIC);
     put_u16(&mut out, WZCM_VERSION);
     let has_debug = debug.is_some_and(|d| {
         !d.is_empty() || !d.files.is_empty() || !d.scopes.is_empty() || !d.locs.is_empty()
     });
+    let has_dll = !dllimport_funcs.is_empty()
+        || !dllimport_data.is_empty()
+        || !dllexport_funcs.is_empty()
+        || !dllexport_data.is_empty();
     let mut flags = 0u16;
     if pre_lto_only {
         flags |= 1 << 0;
@@ -881,6 +965,9 @@ pub fn encode_wz_module_parts_wire(
     }
     if has_debug {
         flags |= 1 << 2;
+    }
+    if has_dll {
+        flags |= WZCM_FLAG_DLL_STORAGE;
     }
     put_u16(&mut out, flags);
     put_str(&mut out, name);
@@ -927,6 +1014,24 @@ pub fn encode_wz_module_parts_wire(
         && has_debug
     {
         encode_debug_unit_info(dbg, &mut out);
+    }
+    if has_dll {
+        put_sorted_raw_ids(
+            &mut out,
+            dllimport_funcs.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            dllimport_data.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            dllexport_funcs.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            dllexport_data.iter().map(|id| id.raw()).collect(),
+        );
     }
     Ok(out)
 }
@@ -1089,7 +1194,7 @@ pub fn decode_wz_module_wire(bytes: &[u8]) -> Result<WzModule, String> {
         return Err("invalid WZCM magic".to_owned());
     }
     let ver = r.u16()?;
-    if ver != WZCM_VERSION {
+    if ver != WZCM_VERSION && ver != WZCM_VERSION_V2 {
         return Err(format!("unsupported WZCM version {ver}"));
     }
     let flags = r.u16()?;
@@ -1133,6 +1238,24 @@ pub fn decode_wz_module_wire(bytes: &[u8]) -> Result<WzModule, String> {
     }
     if (flags & (1 << 2)) != 0 {
         m.debug = decode_debug_unit_info(&mut r)?;
+    }
+    if (flags & WZCM_FLAG_DLL_STORAGE) != 0 || (ver >= WZCM_VERSION_V2 && r.pos < r.buf.len()) {
+        let n_imp_f = r.u32()? as usize;
+        for _ in 0..n_imp_f {
+            m.dllimport_funcs.insert(FuncId::new(r.u32()?));
+        }
+        let n_imp_d = r.u32()? as usize;
+        for _ in 0..n_imp_d {
+            m.dllimport_data.insert(DataId::new(r.u32()?));
+        }
+        let n_exp_f = r.u32()? as usize;
+        for _ in 0..n_exp_f {
+            m.dllexport_funcs.insert(FuncId::new(r.u32()?));
+        }
+        let n_exp_d = r.u32()? as usize;
+        for _ in 0..n_exp_d {
+            m.dllexport_data.insert(DataId::new(r.u32()?));
+        }
     }
     Ok(m)
 }
@@ -1274,4 +1397,47 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
         });
     }
     Ok(dbg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate_core_paths_with;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn candidate_core_paths_discovers_userprofile_and_deduplicates() {
+        let leaf = "whizzler_core.dll";
+        let up = Path::new("C:\\Users\\alice");
+
+        // Windows cmd/PowerShell/MSBuild: `HOME` unset, `USERPROFILE` set.
+        let paths = candidate_core_paths_with(None, None, None, None, None, Some(up), leaf);
+        assert_eq!(
+            paths,
+            vec![up.join(".whizzler").join("backend").join(leaf)]
+        );
+
+        // Both `HOME` and `USERPROFILE` set to distinct directories: probe both in order.
+        let home = Path::new("/home/alice");
+        let both = candidate_core_paths_with(None, None, None, None, Some(home), Some(up), leaf);
+        assert_eq!(
+            both,
+            vec![
+                home.join(".whizzler").join("backend").join(leaf),
+                up.join(".whizzler").join("backend").join(leaf),
+            ]
+        );
+
+        // Identical `HOME` and `USERPROFILE`: deduplicated.
+        let dedup = candidate_core_paths_with(None, None, None, None, Some(up), Some(up), leaf);
+        assert_eq!(dedup, vec![up.join(".whizzler").join("backend").join(leaf)]);
+
+        // Empty `HOME` is ignored rather than probing a relative `.whizzler/backend/...` path.
+        let empty_home = PathBuf::new();
+        let skip_empty =
+            candidate_core_paths_with(None, None, None, None, Some(&empty_home), Some(up), leaf);
+        assert_eq!(
+            skip_empty,
+            vec![up.join(".whizzler").join("backend").join(leaf)]
+        );
+    }
 }

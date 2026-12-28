@@ -556,7 +556,7 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
         let driver = &job.programs[0];
         let meta = std::fs::metadata(driver).map_err(|e| format!("cannot stat {}: {e}", driver.display()))?;
         keyer.field("clippy-driver", driver.as_os_str().as_encoded_bytes());
-        keyer.field("clippy-stamp", format!("{:?}", crate::rustcwrap::wzid::FileStamp::of(&meta)));
+        keyer.field("clippy-stamp", format!("{:?}", crate::rustcwrap::wzid::FileStamp::of_path(driver, &meta)));
         for name in [names::CLIPPY_ARGS, names::CLIPPY_INTERNAL_ARGS, names::CLIPPY_CONF_DIR] {
             let value = job.base_env.get(name).map(|v| v.to_string_lossy().into_owned());
             if value.as_deref().is_some_and(|v| v.contains("clippy::cargo")) {

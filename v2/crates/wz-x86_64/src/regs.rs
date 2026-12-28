@@ -15,6 +15,7 @@
 use wz_regalloc::{ClassRegs, MachineEnv, PReg, PRegSet, RegClass};
 use wz_target::{CallingConv, TargetSpec, X86_64Features};
 
+use crate::abi::AbiKind;
 use crate::enc::regs::{Gpr, KReg, VecReg, VecWidth};
 
 /// Base `PReg` id of `Gpr64` (`0..16`).
@@ -43,6 +44,8 @@ pub const SCRATCH_KREG: KReg = KReg::K7;
 pub const WIN64_ARG_GPRS: [Gpr; 4] = [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9];
 /// Win64 positional FP/vector argument register indices (`xmm0..xmm3`).
 pub const WIN64_ARG_XMM_IDXS: [u8; 4] = [0, 1, 2, 3];
+/// Microsoft x64 `__vectorcall` FP/vector argument register indices (`xmm0..xmm5`).
+pub const VECTORCALL_ARG_XMM_IDXS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 
 /// System V AMD64 integer argument registers (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
 pub const SYSV64_ARG_GPRS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -72,6 +75,96 @@ pub const SYSV64_CALLEE_SAVED_GPRS: [Gpr; 6] = [
     Gpr::R14,
     Gpr::R15,
 ];
+
+/// `CallingConv::Cold` non-volatile GPRs (all GPRs except `rax`, `rsp`, `r10`, `r11`).
+pub const COLD_CALLEE_SAVED_GPRS: [Gpr; 12] = [
+    Gpr::Rbx,
+    Gpr::Rbp,
+    Gpr::Rcx,
+    Gpr::Rdx,
+    Gpr::Rsi,
+    Gpr::Rdi,
+    Gpr::R8,
+    Gpr::R9,
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+];
+
+/// `CallingConv::PreserveMost` / `CallingConv::PreserveAll` non-volatile GPRs
+/// (all GPRs except `rax`, `rsp`, `r11`).
+pub const PRESERVE_MOST_CALLEE_SAVED_GPRS: [Gpr; 13] = [
+    Gpr::Rbx,
+    Gpr::Rbp,
+    Gpr::Rcx,
+    Gpr::Rdx,
+    Gpr::Rsi,
+    Gpr::Rdi,
+    Gpr::R8,
+    Gpr::R9,
+    Gpr::R10,
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+];
+
+/// All 16 low-bank 128-bit XMM register indices (`xmm0..xmm15`), preserved by
+/// `CallingConv::Cold` and `CallingConv::PreserveAll`.
+pub const ALL_CALLEE_SAVED_XMM_IDXS: [u8; 16] =
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Returns the non-volatile GPRs (including `rbp`) for a function compiled with `(abi, cc)`.
+///
+/// Exact complement of [`call_clobbers`] on GPRs (excluding `rsp`).
+#[inline]
+pub const fn callee_saved_gprs(abi: AbiKind, cc: CallingConv) -> &'static [Gpr] {
+    match cc {
+        CallingConv::Cold => &COLD_CALLEE_SAVED_GPRS,
+        CallingConv::PreserveMost | CallingConv::PreserveAll => &PRESERVE_MOST_CALLEE_SAVED_GPRS,
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
+            &WIN64_CALLEE_SAVED_GPRS
+        }
+        CallingConv::SysV64 => &SYSV64_CALLEE_SAVED_GPRS,
+        _ => match abi {
+            AbiKind::Win64 => &WIN64_CALLEE_SAVED_GPRS,
+            AbiKind::SysV64 => &SYSV64_CALLEE_SAVED_GPRS,
+        },
+    }
+}
+
+/// Returns the non-volatile low-128-bit XMM register indices for a function compiled with `(abi, cc)`.
+///
+/// Exact complement of [`call_clobbers`] on `xmm0..=xmm15`.
+#[inline]
+pub const fn callee_saved_xmm_idxs(abi: AbiKind, cc: CallingConv) -> &'static [u8] {
+    match cc {
+        CallingConv::Cold | CallingConv::PreserveAll => &ALL_CALLEE_SAVED_XMM_IDXS,
+        CallingConv::PreserveMost => &[],
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
+            &WIN64_CALLEE_SAVED_XMM_IDXS
+        }
+        CallingConv::SysV64 => &[],
+        _ => match abi {
+            AbiKind::Win64 => &WIN64_CALLEE_SAVED_XMM_IDXS,
+            AbiKind::SysV64 => &[],
+        },
+    }
+}
+
+/// Returns the exact [`PRegSet`] of physical registers (`Gpr64` and low-128-bit `Vec128`)
+/// that a callee with `(abi, cc)` must preserve across calls.
+pub fn callee_saved_reg_set(abi: AbiKind, cc: CallingConv) -> PRegSet {
+    let mut set = PRegSet::empty();
+    for &g in callee_saved_gprs(abi, cc) {
+        set.insert(preg_gpr(g));
+    }
+    for &n in callee_saved_xmm_idxs(abi, cc) {
+        set.insert(preg_xmm(n));
+    }
+    set
+}
 
 /// Converts a general-purpose register to its `wz-regalloc` [`PReg`].
 #[inline]
@@ -222,13 +315,13 @@ pub fn win64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
 
     let has_avx = features.supports_avx();
     let has_avx512 = features.supports_avx512();
-    let has_avx512vl = has_avx512 && features.avx512vl;
 
-    // Vec128: xmm0..xmm5 caller-saved (+ xmm16..xmm31 on AVX-512VL), xmm6..xmm14 callee-saved, xmm15 scratch.
-    let mut xmm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_xmm).collect();
-    if has_avx512vl {
-        xmm_caller.extend((16..32u8).map(preg_xmm));
-    }
+    // Vec128: xmm0..xmm5 caller-saved, xmm6..xmm14 callee-saved, xmm15 scratch.
+    // Keep 128-bit and 256-bit register pools in low-16 (`0..15`): scalar FP and
+    // V128/V256 emitters use SSE/VEX encodings (many of which have no EVEX form
+    // without AVX-512BW/DQ or at all). Full 32-bank EVEX allocation is enabled on
+    // `RegClass::Vec512` (`zmm0..14`, `zmm16..31`).
+    let xmm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_xmm).collect();
     let xmm_callee: Vec<PReg> = (6..=14u8).map(preg_xmm).collect();
     env.classes[RegClass::Vec128.index()] = ClassRegs {
         preferred_caller_saved: xmm_caller,
@@ -236,12 +329,9 @@ pub fn win64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
         scratch: vec![preg_xmm(SCRATCH_VEC_IDX)],
     };
 
-    // Vec256: gated by AVX (OSXSAVE + XCR0[2:1] + AVX).
+    // Vec256: gated by AVX (OSXSAVE + XCR0[2:1] + AVX); kept in ymm0..ymm14 (VEX-safe).
     if has_avx {
-        let mut ymm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_ymm).collect();
-        if has_avx512vl {
-            ymm_caller.extend((16..32u8).map(preg_ymm));
-        }
+        let ymm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_ymm).collect();
         // Writing ymm6..ymm14 modifies the low 128-bit callee-saved xmm6..xmm14 on Win64.
         let ymm_callee: Vec<PReg> = (6..=14u8).map(preg_ymm).collect();
         env.classes[RegClass::Vec256.index()] = ClassRegs {
@@ -332,13 +422,9 @@ pub fn sysv64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
 
     let has_avx = features.supports_avx();
     let has_avx512 = features.supports_avx512();
-    let has_avx512vl = has_avx512 && features.avx512vl;
 
-    // Vec128: xmm8..xmm14 preferred first (not arg regs), then xmm7..xmm0, plus xmm16..xmm31 on VL.
+    // Vec128: xmm8..xmm14 preferred first (not arg regs), then xmm7..xmm0 (low-16 SSE/VEX-safe).
     let mut xmm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_xmm).collect();
-    if has_avx512vl {
-        xmm_caller.extend((16..32u8).map(preg_xmm));
-    }
     xmm_caller.extend((0..=7u8).rev().map(preg_xmm));
     env.classes[RegClass::Vec128.index()] = ClassRegs {
         preferred_caller_saved: xmm_caller,
@@ -348,9 +434,6 @@ pub fn sysv64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
 
     if has_avx {
         let mut ymm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_ymm).collect();
-        if has_avx512vl {
-            ymm_caller.extend((16..32u8).map(preg_ymm));
-        }
         ymm_caller.extend((0..=7u8).rev().map(preg_ymm));
         env.classes[RegClass::Vec256.index()] = ClassRegs {
             preferred_caller_saved: ymm_caller,
@@ -397,7 +480,173 @@ pub fn sysv64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
     env
 }
 
-/// Inserts all active vector/opmask call clobbers for a full-vector-clobbering convention.
+/// Builds the exact [`MachineEnv`] for a function definition with `(abi, cc, features, reserve_fp)`.
+///
+/// Standard `Win64`/`SysV64` conventions delegate directly to [`win64_env`]/[`sysv64_env`].
+/// `CallingConv::{Cold, PreserveMost, PreserveAll}` mark every non-clobbered GPR (and
+/// `xmm0..=xmm14` + overlapping `ymm`/`zmm` views for `Cold`/`PreserveAll`) as callee-saved
+/// so `wz-regalloc` and [`crate::frame::FrameLayout`] agree 100% with [`call_clobbers`].
+pub fn env_for_func(
+    abi: AbiKind,
+    cc: CallingConv,
+    features: X86_64Features,
+    reserve_fp: bool,
+) -> MachineEnv {
+    match cc {
+        CallingConv::Cold | CallingConv::PreserveMost | CallingConv::PreserveAll => {}
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
+            return win64_env(features, reserve_fp);
+        }
+        CallingConv::SysV64 => return sysv64_env(features, reserve_fp),
+        _ => {
+            return match abi {
+                AbiKind::Win64 => win64_env(features, reserve_fp),
+                AbiKind::SysV64 => sysv64_env(features, reserve_fp),
+            };
+        }
+    }
+
+    let mut env = MachineEnv::empty();
+    env.stack_align = 16;
+
+    let (gpr_caller, mut gpr_callee) = match cc {
+        CallingConv::Cold => (
+            vec![preg_gpr(Gpr::R10), preg_gpr(Gpr::Rax)],
+            vec![
+                preg_gpr(Gpr::Rbx),
+                preg_gpr(Gpr::R12),
+                preg_gpr(Gpr::R13),
+                preg_gpr(Gpr::R14),
+                preg_gpr(Gpr::R15),
+                preg_gpr(Gpr::R9),
+                preg_gpr(Gpr::R8),
+                preg_gpr(Gpr::Rdx),
+                preg_gpr(Gpr::Rcx),
+                preg_gpr(Gpr::Rsi),
+                preg_gpr(Gpr::Rdi),
+            ],
+        ),
+        CallingConv::PreserveMost | CallingConv::PreserveAll => (
+            vec![preg_gpr(Gpr::Rax)],
+            vec![
+                preg_gpr(Gpr::R10),
+                preg_gpr(Gpr::Rbx),
+                preg_gpr(Gpr::R12),
+                preg_gpr(Gpr::R13),
+                preg_gpr(Gpr::R14),
+                preg_gpr(Gpr::R15),
+                preg_gpr(Gpr::R9),
+                preg_gpr(Gpr::R8),
+                preg_gpr(Gpr::Rdx),
+                preg_gpr(Gpr::Rcx),
+                preg_gpr(Gpr::Rsi),
+                preg_gpr(Gpr::Rdi),
+            ],
+        ),
+        _ => unreachable!(),
+    };
+    if !reserve_fp {
+        gpr_callee.push(preg_gpr(Gpr::Rbp));
+    }
+    env.classes[RegClass::Gpr64.index()] = ClassRegs {
+        preferred_caller_saved: gpr_caller,
+        non_preferred_callee_saved: gpr_callee,
+        scratch: vec![preg_gpr(SCRATCH_GPR_ALLOC)],
+    };
+
+    let has_avx = features.supports_avx();
+    let has_avx512 = features.supports_avx512();
+    let preserves_xmm = matches!(cc, CallingConv::Cold | CallingConv::PreserveAll);
+
+    if preserves_xmm {
+        let mut xmm_callee: Vec<PReg> = (8..=14u8).rev().map(preg_xmm).collect();
+        xmm_callee.extend((0..=7u8).rev().map(preg_xmm));
+        env.classes[RegClass::Vec128.index()] = ClassRegs {
+            preferred_caller_saved: Vec::new(),
+            non_preferred_callee_saved: xmm_callee,
+            scratch: vec![preg_xmm(SCRATCH_VEC_IDX)],
+        };
+
+        if has_avx {
+            let mut ymm_callee: Vec<PReg> = (8..=14u8).rev().map(preg_ymm).collect();
+            ymm_callee.extend((0..=7u8).rev().map(preg_ymm));
+            env.classes[RegClass::Vec256.index()] = ClassRegs {
+                preferred_caller_saved: Vec::new(),
+                non_preferred_callee_saved: ymm_callee,
+                scratch: vec![preg_ymm(SCRATCH_VEC_IDX)],
+            };
+        }
+
+        if has_avx512 {
+            let zmm_caller: Vec<PReg> = (16..32u8).map(preg_zmm).collect();
+            let mut zmm_callee: Vec<PReg> = (8..=14u8).rev().map(preg_zmm).collect();
+            zmm_callee.extend((0..=7u8).rev().map(preg_zmm));
+            env.classes[RegClass::Vec512.index()] = ClassRegs {
+                preferred_caller_saved: zmm_caller,
+                non_preferred_callee_saved: zmm_callee,
+                scratch: vec![preg_zmm(SCRATCH_VEC_IDX)],
+            };
+        }
+    } else {
+        // `PreserveMost` preserves GPRs only; all XMM/YMM/ZMM registers are caller-saved.
+        let mut xmm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_xmm).collect();
+        xmm_caller.extend((0..=7u8).rev().map(preg_xmm));
+        env.classes[RegClass::Vec128.index()] = ClassRegs {
+            preferred_caller_saved: xmm_caller,
+            non_preferred_callee_saved: Vec::new(),
+            scratch: vec![preg_xmm(SCRATCH_VEC_IDX)],
+        };
+
+        if has_avx {
+            let mut ymm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_ymm).collect();
+            ymm_caller.extend((0..=7u8).rev().map(preg_ymm));
+            env.classes[RegClass::Vec256.index()] = ClassRegs {
+                preferred_caller_saved: ymm_caller,
+                non_preferred_callee_saved: Vec::new(),
+                scratch: vec![preg_ymm(SCRATCH_VEC_IDX)],
+            };
+        }
+
+        if has_avx512 {
+            let mut zmm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_zmm).collect();
+            zmm_caller.extend((16..32u8).map(preg_zmm));
+            zmm_caller.extend((0..=7u8).rev().map(preg_zmm));
+            env.classes[RegClass::Vec512.index()] = ClassRegs {
+                preferred_caller_saved: zmm_caller,
+                non_preferred_callee_saved: Vec::new(),
+                scratch: vec![preg_zmm(SCRATCH_VEC_IDX)],
+            };
+        }
+    }
+
+    if has_avx512 {
+        env.classes[RegClass::Predicate.index()] = ClassRegs {
+            preferred_caller_saved: [
+                KReg::K1,
+                KReg::K2,
+                KReg::K3,
+                KReg::K4,
+                KReg::K5,
+                KReg::K6,
+            ]
+            .into_iter()
+            .map(preg_k)
+            .collect(),
+            non_preferred_callee_saved: Vec::new(),
+            scratch: vec![preg_k(SCRATCH_KREG)],
+        };
+    }
+
+    env.reserved = PRegSet::empty()
+        .with(preg_gpr(Gpr::Rsp))
+        .with(preg_k(KReg::K0));
+    if reserve_fp {
+        env.reserved.insert(preg_gpr(Gpr::Rbp));
+    }
+
+    populate_vector_aliases(&mut env);
+    env
+}
 fn insert_all_vec_clobbers(set: &mut PRegSet, features: X86_64Features) {
     let has_avx = features.supports_avx();
     let has_avx512 = features.supports_avx512();
@@ -479,7 +728,7 @@ fn insert_win64_vec_clobbers(set: &mut PRegSet, features: X86_64Features) {
 pub fn call_clobbers(cc: CallingConv, features: X86_64Features) -> PRegSet {
     let mut set = PRegSet::empty();
     match cc {
-        CallingConv::Win64 => {
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
             for g in [
                 Gpr::Rax,
                 Gpr::Rcx,
@@ -684,13 +933,17 @@ mod tests {
                     !w.allocatable(RegClass::Predicate).is_empty(),
                     features.supports_avx512()
                 );
+                // Vec128 / Vec256 stay in low-16 so SSE/VEX emitters never get >= 16;
+                // Vec512 exposes the full 31-register EVEX bank (zmm0..14, zmm16..31).
+                assert!(!w.allocatable(RegClass::Vec128).contains(preg_xmm(16)));
+                assert!(!s.allocatable(RegClass::Vec256).contains(preg_ymm(20)));
                 assert_eq!(
-                    w.allocatable(RegClass::Vec128).contains(preg_xmm(16)),
-                    features.supports_avx512() && features.avx512vl
+                    w.allocatable(RegClass::Vec512).contains(preg_zmm(16)),
+                    features.supports_avx512()
                 );
                 assert_eq!(
-                    s.allocatable(RegClass::Vec256).contains(preg_ymm(20)),
-                    features.supports_avx512() && features.avx512vl
+                    s.allocatable(RegClass::Vec512).contains(preg_zmm(20)),
+                    features.supports_avx512()
                 );
                 assert!(!w.allocatable(RegClass::Predicate).contains(preg_k(KReg::K0)));
                 assert!(!s.allocatable(RegClass::Predicate).contains(preg_k(KReg::K0)));
@@ -757,5 +1010,108 @@ mod tests {
         let pa = call_clobbers(CallingConv::PreserveAll, base);
         assert!(!pa.contains(preg_gpr(Gpr::Rdi)));
         assert!(!pa.contains(preg_xmm(0)));
+    }
+
+    #[test]
+    fn env_for_func_validates_and_matches_call_clobbers_complement() {
+        let base = X86_64Features::baseline();
+        let configs = [
+            base,
+            X86_64Features::x86_64_v2(),
+            X86_64Features::x86_64_v3(),
+            X86_64Features::x86_64_v4(),
+        ];
+        let targets = [
+            (
+                AbiKind::SysV64,
+                TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap(),
+            ),
+            (
+                AbiKind::Win64,
+                TargetSpec::parse("x86_64-pc-windows-msvc").unwrap(),
+            ),
+        ];
+        let ccs = [
+            CallingConv::C,
+            CallingConv::Rust,
+            CallingConv::Win64,
+            CallingConv::Vectorcall,
+            CallingConv::EfiApi,
+            CallingConv::SysV64,
+            CallingConv::Cold,
+            CallingConv::PreserveMost,
+            CallingConv::PreserveAll,
+        ];
+
+        for (default_abi, target) in targets {
+            for cc in ccs {
+                let abi = AbiKind::from_target_and_cc(&target, cc).unwrap();
+                let clob = call_clobbers_for_target(&target, cc, base);
+                let cs = callee_saved_reg_set(abi, cc);
+
+                // Every non-RSP GPR is either call-clobbered or callee-saved, never both/neither.
+                for g in Gpr::ALL {
+                    if g == Gpr::Rsp {
+                        assert!(!cs.contains(preg_gpr(g)));
+                        continue;
+                    }
+                    let p = preg_gpr(g);
+                    assert_eq!(
+                        cs.contains(p),
+                        !clob.contains(p),
+                        "GPR {g} mismatch between callee_saved and call_clobbers for ({abi:?}, {cc:?})"
+                    );
+                }
+                // Every low-16 XMM register is either call-clobbered or callee-saved.
+                for n in 0..16u8 {
+                    let p = preg_xmm(n);
+                    assert_eq!(
+                        cs.contains(p),
+                        !clob.contains(p),
+                        "xmm{n} mismatch between callee_saved and call_clobbers for ({abi:?}, {cc:?})"
+                    );
+                }
+
+                // `env_for_func` must validate across every feature tier and `reserve_fp`,
+                // and expose the exact callee-saved set to regalloc.
+                for features in configs {
+                    for reserve_fp in [false, true] {
+                        let env = env_for_func(abi, cc, features, reserve_fp);
+                        assert!(
+                            env.validate().is_ok(),
+                            "env_for_func invalid for ({abi:?}, {cc:?}, {features:?}, fp={reserve_fp})"
+                        );
+                        let env_cs = env.callee_saved();
+                        for g in Gpr::ALL {
+                            if g == Gpr::Rsp || g == SCRATCH_GPR_ALLOC || (reserve_fp && g == Gpr::Rbp) {
+                                continue;
+                            }
+                            let p = preg_gpr(g);
+                            assert_eq!(
+                                env_cs.contains(p),
+                                cs.contains(p),
+                                "env GPR {g} callee-saved mismatch for ({abi:?}, {cc:?}, fp={reserve_fp})"
+                            );
+                        }
+                        for n in 0..15u8 {
+                            let p = preg_xmm(n);
+                            assert_eq!(
+                                env_cs.contains(p),
+                                cs.contains(p),
+                                "env xmm{n} callee-saved mismatch for ({abi:?}, {cc:?})"
+                            );
+                        }
+                    }
+                }
+            }
+            // Standard C on each platform must stay bit-identical to `win64_env` / `sysv64_env`.
+            assert_eq!(
+                env_for_func(default_abi, CallingConv::C, base, false),
+                match default_abi {
+                    AbiKind::Win64 => win64_env(base, false),
+                    AbiKind::SysV64 => sysv64_env(base, false),
+                }
+            );
+        }
     }
 }

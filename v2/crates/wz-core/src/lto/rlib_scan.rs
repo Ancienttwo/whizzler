@@ -976,6 +976,19 @@ pub fn collect_pure_exe_public_exports(
                 pub_exp.insert(d.name.clone());
             }
         }
+        for &fid in &im.meta.dllexport_funcs {
+            if let Some(f) = im.ir.defined_func(fid) {
+                pub_exp.insert(f.name.clone());
+            }
+        }
+        for alias_name in &im.meta.dllexport_func_aliases {
+            pub_exp.insert(alias_name.clone());
+        }
+        for &did in &im.meta.dllexport_data {
+            if let Some(d) = im.ir.data_objects.get(did.index()) {
+                pub_exp.insert(d.name.clone());
+            }
+        }
     }
     crate::lto::expand_root_name_variants(&mut pub_exp);
     pub_exp
@@ -1017,13 +1030,54 @@ pub fn add_standard_runtime_roots(roots: &mut HashSet<String>) {
     }
 }
 
-/// Replaces an eager+`.wzir` `.rlib` path inside `crate_info.used_crate_source` with a
-/// temp archive holding only its non-`.wzir` native object members (plus a 1-symbol dummy
-/// `.obj` when empty so MSVC `link.exe` never sees a 0-member archive) without mutating the
-/// original `.rlib` on disk.
-#[allow(clippy::too_many_arguments)]
-/// Writes a native-only `.rlib` archive containing only `native_members` (or returns `None`
-/// when all members were `.wzir` Rust CGUs).
+fn push_ar_header(ar: &mut Vec<u8>, name: &str, mode: &str, size: usize) {
+    let start = ar.len();
+    ar.extend_from_slice(
+        format!("{name:<16}{:<12}{:<6}{:<6}{mode:<8}{size:<10}`\n", 0, 0, 0).as_bytes(),
+    );
+    debug_assert_eq!(ar.len() - start, 60);
+}
+
+fn extract_archive_member_symbols(payload: &[u8]) -> (Vec<Vec<u8>>, bool) {
+    use object::{BinaryFormat, Object, ObjectSymbol, SymbolKind, SymbolSection};
+
+    let Ok(obj) = object::File::parse(payload) else {
+        return (Vec::new(), false);
+    };
+    let is_coff = obj.format() == BinaryFormat::Coff;
+    let mut syms: Vec<Vec<u8>> = Vec::new();
+    let mut seen: FxHashSet<&[u8]> = FxHashSet::default();
+    for sym in obj.symbols() {
+        if !sym.is_global() {
+            continue;
+        }
+        let is_defined = matches!(
+            sym.section(),
+            SymbolSection::Section(_) | SymbolSection::Common | SymbolSection::Absolute
+        ) || (is_coff && sym.is_weak() && !sym.is_undefined());
+        if !is_defined {
+            continue;
+        }
+        if matches!(sym.kind(), SymbolKind::Section | SymbolKind::File) {
+            continue;
+        }
+        let Ok(name_bytes) = sym.name_bytes() else {
+            continue;
+        };
+        if name_bytes.is_empty() || name_bytes.contains(&0) {
+            continue;
+        }
+        if seen.insert(name_bytes) {
+            syms.push(name_bytes.to_vec());
+        }
+    }
+    (syms, is_coff)
+}
+
+/// Writes a native-only `.rlib` archive containing only `native_members` together with a
+/// complete linker symbol index (GNU/SysV `/` 1st linker member, COFF 2nd linker member `/`
+/// on Windows/COFF archives, and BSD `__.SYMDEF SORTED` on Mach-O) or returns `None` when
+/// all members were `.wzir` Rust CGUs.
 pub fn write_native_only_rlib_archive(
     target: &TargetSpec,
     rlib_path_template: &str,
@@ -1035,62 +1089,248 @@ pub fn write_native_only_rlib_archive(
         return Ok(None);
     }
     let out_path = format_temp_artifact_path(rlib_path_template, &format!("{crate_name}.wz_native"));
+    let use_bsd = target.object_format() == ObjectFormat::MachO;
+
+    let mut any_coff_member = false;
+    let mut member_syms: Vec<Vec<Vec<u8>>> = Vec::with_capacity(native_members.len());
+    for (_, payload) in native_members {
+        let (syms, member_is_coff) = extract_archive_member_symbols(payload);
+        any_coff_member |= member_is_coff;
+        member_syms.push(syms);
+    }
+    let is_coff = !use_bsd && (target.object_format() == ObjectFormat::Coff || any_coff_member);
+
+    let mut all_syms: Vec<(usize, &[u8])> = Vec::new();
+    for (m_idx, syms) in member_syms.iter().enumerate() {
+        for sym in syms {
+            all_syms.push((m_idx, sym.as_slice()));
+        }
+    }
+    let sym_strtab_len: usize = all_syms.iter().map(|(_, s)| s.len() + 1).sum();
+
     let mut ar = Vec::new();
     ar.extend_from_slice(b"!<arch>\n");
-    let use_bsd = target.object_format() == ObjectFormat::MachO;
-    let mut long_names = Vec::new();
-    let mut long_offsets: Vec<(usize, usize)> = Vec::new();
-    if !use_bsd {
+
+    if use_bsd {
+        const BSD_SYMTAB_NAME: &[u8; 20] = b"__.SYMDEF SORTED\0\0\0\0";
+        let mut sorted_syms: Vec<(usize, &[u8])> = Vec::new();
+        let mut bsd_strtab: Vec<u8> = Vec::new();
+        let mut bsd_str_offsets: Vec<u32> = Vec::new();
+        let mut bsd_symtab_member_size = 0usize;
+        let mut bsd_symtab_total = 0usize;
+        if !all_syms.is_empty() {
+            sorted_syms = all_syms.clone();
+            sorted_syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)));
+            bsd_str_offsets.reserve(sorted_syms.len());
+            for &(_, name) in &sorted_syms {
+                bsd_str_offsets.push(bsd_strtab.len() as u32);
+                bsd_strtab.extend_from_slice(name);
+                bsd_strtab.push(0);
+            }
+            while !bsd_strtab.len().is_multiple_of(4) {
+                bsd_strtab.push(0);
+            }
+            let payload_len = 4 + 8 * sorted_syms.len() + 4 + bsd_strtab.len();
+            bsd_symtab_member_size = BSD_SYMTAB_NAME.len() + payload_len;
+            bsd_symtab_total = 60 + bsd_symtab_member_size + (bsd_symtab_member_size & 1);
+        }
+
+        let mut member_offsets: Vec<usize> = Vec::with_capacity(native_members.len());
+        let mut cur = 8 + bsd_symtab_total;
+        for (name, payload) in native_members {
+            member_offsets.push(cur);
+            let needs_bsd_ext =
+                name.len() > 16 || name.contains(' ') || !(cur + 60).is_multiple_of(8);
+            let total_size = if needs_bsd_ext {
+                let mut name_len = if name.ends_with('\0') {
+                    name.len()
+                } else {
+                    name.len() + 1
+                };
+                while !(cur + 60 + name_len).is_multiple_of(8) {
+                    name_len += 1;
+                }
+                name_len + payload.len()
+            } else {
+                payload.len()
+            };
+            cur += 60 + total_size + (total_size & 1);
+        }
+
+        let emit_bsd_symtab = !sorted_syms.is_empty()
+            && member_offsets.last().is_none_or(|&off| u32::try_from(off).is_ok())
+            && u32::try_from(bsd_strtab.len()).is_ok()
+            && sorted_syms
+                .len()
+                .checked_mul(8)
+                .and_then(|n| u32::try_from(n).ok())
+                .is_some();
+
+        if emit_bsd_symtab {
+            push_ar_header(&mut ar, "#1/20", "0", bsd_symtab_member_size);
+            ar.extend_from_slice(BSD_SYMTAB_NAME);
+            ar.extend_from_slice(&((sorted_syms.len() * 8) as u32).to_le_bytes());
+            for (&(m_idx, _), &str_off) in sorted_syms.iter().zip(bsd_str_offsets.iter()) {
+                ar.extend_from_slice(&str_off.to_le_bytes());
+                ar.extend_from_slice(&(member_offsets[m_idx] as u32).to_le_bytes());
+            }
+            ar.extend_from_slice(&(bsd_strtab.len() as u32).to_le_bytes());
+            ar.extend_from_slice(&bsd_strtab);
+            if bsd_symtab_member_size & 1 != 0 {
+                ar.push(b'\n');
+            }
+        }
+
+        for (i, (name, payload)) in native_members.iter().enumerate() {
+            if emit_bsd_symtab {
+                debug_assert_eq!(ar.len(), member_offsets[i]);
+            }
+            // Apple `ld64` requires 64-bit Mach-O archive member payloads to start at 8-byte
+            // aligned file offsets; BSD `#1/<N>` NUL-padded extended names guarantee alignment.
+            let needs_bsd_ext =
+                name.len() > 16 || name.contains(' ') || !(ar.len() + 60).is_multiple_of(8);
+            if needs_bsd_ext {
+                let mut name_bytes = name.as_bytes().to_vec();
+                if !name_bytes.ends_with(&[0]) {
+                    name_bytes.push(0);
+                }
+                while !(ar.len() + 60 + name_bytes.len()).is_multiple_of(8) {
+                    name_bytes.push(0);
+                }
+                let total_size = name_bytes.len() + payload.len();
+                let hdr_name = format!("#1/{}", name_bytes.len());
+                push_ar_header(&mut ar, &hdr_name, "100644", total_size);
+                ar.extend_from_slice(&name_bytes);
+                ar.extend_from_slice(payload);
+                if total_size & 1 != 0 {
+                    ar.push(b'\n');
+                }
+            } else {
+                push_ar_header(&mut ar, name, "100644", payload.len());
+                ar.extend_from_slice(payload);
+                if payload.len() & 1 != 0 {
+                    ar.push(b'\n');
+                }
+            }
+        }
+    } else {
+        let mut long_names = Vec::new();
+        let mut long_map: HashMap<usize, usize> = HashMap::new();
         for (i, (name, _)) in native_members.iter().enumerate() {
             if name.len() > 15 {
                 let off = long_names.len();
                 long_names.extend_from_slice(name.as_bytes());
-                long_names.extend_from_slice(b"/\n");
-                long_offsets.push((i, off));
+                if is_coff {
+                    long_names.push(0);
+                } else {
+                    long_names.extend_from_slice(b"/\n");
+                }
+                long_map.insert(i, off);
             }
         }
-        if !long_names.is_empty() {
-            ar.extend_from_slice(format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "//", 0, 0, 0, 0, long_names.len()).as_bytes());
-            ar.extend_from_slice(&long_names);
-            if long_names.len() % 2 == 1 {
-                ar.push(b'\n');
-            }
-        }
-    }
-    let long_map: HashMap<usize, usize> = long_offsets.into_iter().collect();
-    for (i, (name, payload)) in native_members.iter().enumerate() {
-        if use_bsd && (name.len() > 16 || name.contains(' ')) {
-            let mut name_bytes = name.as_bytes().to_vec();
-            while name_bytes.len() % 4 != 0 {
-                name_bytes.push(0);
-            }
-            let total_size = name_bytes.len() + payload.len();
-            let hdr_name = format!("#1/{}", name_bytes.len());
-            ar.extend_from_slice(
-                format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", hdr_name, 0, 0, 0, 0o100644, total_size).as_bytes()
-            );
-            ar.extend_from_slice(&name_bytes);
-            ar.extend_from_slice(payload);
-            if total_size % 2 == 1 {
-                ar.push(b'\n');
-            }
+        let long_names_total = if long_names.is_empty() {
+            0
         } else {
+            60 + long_names.len() + (long_names.len() & 1)
+        };
+
+        let emit_coff_second =
+            is_coff && !all_syms.is_empty() && native_members.len() <= u16::MAX as usize;
+        let symtab1_payload_len = if all_syms.is_empty() {
+            0
+        } else {
+            4 + 4 * all_syms.len() + sym_strtab_len
+        };
+        let symtab1_total = if all_syms.is_empty() {
+            0
+        } else {
+            60 + symtab1_payload_len + (symtab1_payload_len & 1)
+        };
+        let symtab2_payload_len = if emit_coff_second {
+            4 + 4 * native_members.len() + 4 + 2 * all_syms.len() + sym_strtab_len
+        } else {
+            0
+        };
+        let symtab2_total = if emit_coff_second {
+            60 + symtab2_payload_len + (symtab2_payload_len & 1)
+        } else {
+            0
+        };
+
+        let mut member_offsets: Vec<usize> = Vec::with_capacity(native_members.len());
+        let mut cur = 8 + symtab1_total + symtab2_total + long_names_total;
+        for (_, payload) in native_members {
+            member_offsets.push(cur);
+            cur += 60 + payload.len() + (payload.len() & 1);
+        }
+
+        let emit_symtab = !all_syms.is_empty()
+            && member_offsets.last().is_none_or(|&off| u32::try_from(off).is_ok())
+            && u32::try_from(all_syms.len()).is_ok();
+
+        if emit_symtab {
+            // 1st linker member `/` (big-endian SysV/GNU & COFF 1st linker member).
+            push_ar_header(&mut ar, "/", "0", symtab1_payload_len);
+            ar.extend_from_slice(&(all_syms.len() as u32).to_be_bytes());
+            for &(m_idx, _) in &all_syms {
+                ar.extend_from_slice(&(member_offsets[m_idx] as u32).to_be_bytes());
+            }
+            for &(_, name) in &all_syms {
+                ar.extend_from_slice(name);
+                ar.push(0);
+            }
+            if symtab1_payload_len & 1 != 0 {
+                ar.push(b'\n');
+            }
+
+            // COFF 2nd linker member `/` (little-endian sorted index for MSVC `link.exe`).
+            if emit_coff_second {
+                let mut sorted_syms = all_syms.clone();
+                sorted_syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)));
+                push_ar_header(&mut ar, "/", "0", symtab2_payload_len);
+                ar.extend_from_slice(&(native_members.len() as u32).to_le_bytes());
+                for &off in &member_offsets {
+                    ar.extend_from_slice(&(off as u32).to_le_bytes());
+                }
+                ar.extend_from_slice(&(sorted_syms.len() as u32).to_le_bytes());
+                for &(m_idx, _) in &sorted_syms {
+                    ar.extend_from_slice(&((m_idx + 1) as u16).to_le_bytes());
+                }
+                for &(_, name) in &sorted_syms {
+                    ar.extend_from_slice(name);
+                    ar.push(0);
+                }
+                if symtab2_payload_len & 1 != 0 {
+                    ar.push(b'\n');
+                }
+            }
+        }
+
+        if !long_names.is_empty() {
+            push_ar_header(&mut ar, "//", "0", long_names.len());
+            ar.extend_from_slice(&long_names);
+            if long_names.len() & 1 != 0 {
+                ar.push(b'\n');
+            }
+        }
+
+        for (i, (name, payload)) in native_members.iter().enumerate() {
+            if emit_symtab {
+                debug_assert_eq!(ar.len(), member_offsets[i]);
+            }
             let hdr_name = if let Some(&off) = long_map.get(&i) {
                 format!("/{off}")
-            } else if use_bsd {
-                name.clone()
             } else {
                 format!("{name}/")
             };
-            ar.extend_from_slice(
-                format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", hdr_name, 0, 0, 0, 0o100644, payload.len()).as_bytes()
-            );
+            push_ar_header(&mut ar, &hdr_name, "100644", payload.len());
             ar.extend_from_slice(payload);
-            if payload.len() % 2 == 1 {
+            if payload.len() & 1 != 0 {
                 ar.push(b'\n');
             }
         }
     }
+
     fs::write(&out_path, &ar)
         .map_err(|e| format!("failed to write native-only archive `{}`: {e}", out_path.display()))?;
     temp_archives.push(out_path.clone());

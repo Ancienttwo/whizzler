@@ -444,10 +444,11 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     let opts = PePatchOptions { allow_dead_stripped_roots: true, ..PePatchOptions::default() };
     match patch_pe_amd64_with_options(twin, &objs, &root_refs, &dir.symidx(), opts) {
         Ok(PatchOutcome::Patched(rep)) => {
-            if rep.functions_trampolined == 0 {
+            let patched = rep.functions_trampolined + rep.functions_patched_in_place;
+            if patched == 0 {
                 let _ = whizzler_depot::refresh_mtime(twin);
             }
-            GraftVerdict::Patched { image: twin.to_path_buf(), roots: rep.functions_trampolined }
+            GraftVerdict::Patched { image: twin.to_path_buf(), roots: patched }
         }
         Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
         Err(e) => GraftVerdict::Refused(e.to_string()),

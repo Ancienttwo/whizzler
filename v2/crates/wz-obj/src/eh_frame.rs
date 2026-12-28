@@ -51,6 +51,8 @@ pub(crate) enum EhRelocTarget {
 pub(crate) enum EhRelocKind {
     /// 32-bit PC-relative (`R_X86_64_PC32` / `R_AARCH64_PREL32`).
     PcRel32,
+    /// 32-bit PC-relative indirect pointer via hidden weak COMDAT `DW.ref.<sym>` on ELF.
+    ElfIndirectPcRel32,
     /// 64-bit PC-relative via Mach-O `SUBTRACTOR(section_start) + UNSIGNED(target, -offset)`.
     MachoPcRel64Sub,
     /// 32-bit PC-relative indirect GOT pointer (`ARM64_RELOC_POINTER_TO_GOT` / `X86_64_RELOC_GOT`).
@@ -116,6 +118,7 @@ pub(crate) fn build_itanium_lsda(lsda: &ItaniumLsda, format: ObjectFormat) -> Bu
 
     let ttype_reloc_kind = match format {
         ObjectFormat::MachO => EhRelocKind::MachoGotPcRel32,
+        ObjectFormat::Elf => EhRelocKind::ElfIndirectPcRel32,
         _ => EhRelocKind::PcRel32,
     };
 
@@ -124,7 +127,9 @@ pub(crate) fn build_itanium_lsda(lsda: &ItaniumLsda, format: ObjectFormat) -> Bu
         bytes.push(DW_EH_PE_OMIT);
     } else {
         let ttype_enc = match format {
-            ObjectFormat::MachO => DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4,
+            ObjectFormat::MachO | ObjectFormat::Elf => {
+                DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4
+            }
             _ => DW_EH_PE_PCREL | DW_EH_PE_SDATA4,
         };
         bytes.push(ttype_enc);
@@ -278,6 +283,12 @@ fn emit_cie(
             DW_EH_PE_PCREL | DW_EH_PE_ABSPTR,
             DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4,
             EhRelocKind::MachoGotPcRel32,
+        ),
+        ObjectFormat::Elf => (
+            DW_EH_PE_PCREL | DW_EH_PE_SDATA4,
+            DW_EH_PE_PCREL | DW_EH_PE_SDATA4,
+            DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4,
+            EhRelocKind::ElfIndirectPcRel32,
         ),
         _ => (
             DW_EH_PE_PCREL | DW_EH_PE_SDATA4,

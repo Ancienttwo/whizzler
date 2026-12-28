@@ -94,7 +94,7 @@ impl Lower<'_> {
             }
             match norm.as_str() {
                 "cc" | "memory" | "nzcv" | "flags" | "fpsr" | "fpcr" | "ffr" => {}
-                "c" | "system" | "aapcs64" | "apple-aapcs64" | "apple_aapcs64" => {
+                "c" | "c-unwind" | "system" | "system-unwind" | "aapcs64" | "aapcs64-unwind" | "apple-aapcs64" | "apple_aapcs64" | "efiapi" => {
                     clobber_set = clobber_set.union(self.call_clobber_set());
                 }
                 other => {
@@ -919,23 +919,21 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
         split_operands(rest)
     };
 
-    if mnemonic == "b" && ops.len() == 1 {
+    if matches!(mnemonic.as_str(), "b" | "bl") && ops.len() == 1 {
+        let is_call = mnemonic == "bl";
         if let Some((idx, None)) = parse_placeholder(ops[0]) {
             let Some(&ArgSlot::Function(sym)) = slots.get(idx) else {
                 return Err(CodegenError::unsupported("inline asm branch requires a function symbol"));
             };
-            return Ok(ParsedStmt::Step(AsmStep::BranchSym(sym)));
+            let step = if is_call { AsmStep::CallSym(sym) } else { AsmStep::BranchSym(sym) };
+            return Ok(ParsedStmt::Step(step));
         }
         let (label_num, forward) = parse_numeric_label_ref(ops[0])?;
-        return Ok(ParsedStmt::Branch {
-            cond: None,
-            label_num,
-            forward,
+        return Ok(if is_call {
+            ParsedStmt::Bl { label_num, forward }
+        } else {
+            ParsedStmt::Branch { cond: None, label_num, forward }
         });
-    }
-    if mnemonic == "bl" && ops.len() == 1 {
-        let (label_num, forward) = parse_numeric_label_ref(ops[0])?;
-        return Ok(ParsedStmt::Bl { label_num, forward });
     }
     if ops.len() == 1
         && let Some(cond_s) = mnemonic.strip_prefix("b.").or_else(|| {
@@ -3935,6 +3933,7 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
         }),
         AsmStep::Label(_) => Ok(()),
         AsmStep::BranchSym(_) => check(&A64Inst::B { offset: 0 }),
+        AsmStep::CallSym(_) => check(&A64Inst::Bl { offset: 0 }),
         AsmStep::Branch { cond, .. } => match cond {
             Some(cond) => check(&A64Inst::BCond { cond, offset: 0 }),
             None => check(&A64Inst::B { offset: 0 }),

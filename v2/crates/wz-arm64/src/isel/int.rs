@@ -1040,8 +1040,7 @@ impl Lower<'_> {
                 } else {
                     idx
                 };
-                let out = self.zext_from(fixed, bits);
-                self.set1(res, out);
+                self.set1(res, fixed);
                 return Ok(());
             }
         }

@@ -68,6 +68,7 @@ impl FunctionPass for MergeColdPanicsPass {
         }
         let mut trap_count = 0usize;
         let mut resume_count = 0usize;
+        let mut jump_count = 0usize;
         for bi in 1..func.blocks.len() {
             let last = func.blocks[bi].last_inst;
             if last.is_valid() {
@@ -78,15 +79,90 @@ impl FunctionPass for MergeColdPanicsPass {
                     Opcode::Resume => {
                         resume_count += 1;
                     }
+                    Opcode::Jump if func.blocks[bi].region.is_invalid() => {
+                        jump_count += 1;
+                    }
                     _ => {}
                 }
-                if trap_count >= 2 && resume_count >= 2 {
+                if trap_count >= 2 && resume_count >= 2 && jump_count >= 2 {
                     break;
                 }
             }
         }
-        if trap_count < 2 && resume_count < 2 {
+        let check_jump_calls = jump_count >= 2 && !func.aux_calls.is_empty();
+        if trap_count < 2 && resume_count < 2 && !check_jump_calls {
             return Ok(PreservedAnalyses::ALL);
+        }
+
+        let mut has_jump_call_pair = false;
+        if check_jump_calls {
+            let mut seen: Option<FxHashSet<(u32, u32)>> = None;
+            let mut first_pair: Option<(u32, u32)> = None;
+            for bi in 1..func.blocks.len() {
+                if func.blocks[bi].region.is_valid() {
+                    continue;
+                }
+                let last = func.blocks[bi].last_inst;
+                if last.is_invalid() || func.insts[last.index()].op != Opcode::Jump {
+                    continue;
+                }
+                let Some(&tgt_raw) = func.inst_raw_operands(&func.insts[last.index()]).first()
+                else {
+                    continue;
+                };
+                if tgt_raw == bi as u32 || tgt_raw == 0 {
+                    continue;
+                }
+                let mut n_insts = 0usize;
+                let mut first_callee = wz_ir::FuncId::INVALID;
+                let mut ok = true;
+                for iid in func.block_insts(BlockId::from_usize(bi)) {
+                    n_insts += 1;
+                    if n_insts > 24 {
+                        ok = false;
+                        break;
+                    }
+                    if iid == last {
+                        break;
+                    }
+                    let inst = &func.insts[iid.index()];
+                    if inst.op == Opcode::Phi || inst.op.is_eh_pad() {
+                        ok = false;
+                        break;
+                    }
+                    if inst.op == Opcode::Call && first_callee == wz_ir::FuncId::INVALID {
+                        if let Some(cd) = func.aux_calls.get(inst.aux as usize)
+                            && cd.funclet.is_none()
+                            && let CallTarget::Direct(fid) = cd.target
+                        {
+                            first_callee = fid;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && n_insts >= 2 && first_callee != wz_ir::FuncId::INVALID {
+                    let key = (tgt_raw, first_callee.raw());
+                    if let Some(ref mut set) = seen {
+                        if !set.insert(key) {
+                            has_jump_call_pair = true;
+                            break;
+                        }
+                    } else if let Some(prev) = first_pair {
+                        if prev == key {
+                            has_jump_call_pair = true;
+                            break;
+                        }
+                        let mut set = FxHashSet::default();
+                        set.insert(prev);
+                        set.insert(key);
+                        seen = Some(set);
+                    } else {
+                        first_pair = Some(key);
+                    }
+                }
+            }
         }
 
         let mut has_parametric_pair = false;
@@ -145,7 +221,7 @@ impl FunctionPass for MergeColdPanicsPass {
                 }
             }
         }
-        if !has_parametric_pair && resume_count < 2 {
+        if !has_parametric_pair && resume_count < 2 && !has_jump_call_pair {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -155,6 +231,21 @@ impl FunctionPass for MergeColdPanicsPass {
         if has_parametric_pair {
             let use_counts = value_use_counts(func);
             if merge_parametric_cold_panic_blocks(func, &cfg, &seh_colors, &use_counts) {
+                changed = true;
+            }
+        }
+        if has_jump_call_pair {
+            if changed {
+                cfg = CfgInfo::compute(func);
+                seh_colors = compute_seh_funclet_colors(func, &cfg);
+            }
+            let use_counts = value_use_counts(func);
+            if crate::passes::cfg_merge_cold_err::merge_cold_error_jump_blocks(
+                func,
+                &cfg,
+                &seh_colors,
+                &use_counts,
+            ) {
                 changed = true;
             }
         }
@@ -168,7 +259,9 @@ impl FunctionPass for MergeColdPanicsPass {
             }
         }
         if changed {
-            func.recompute_cfg();
+            if super::prune_dead_blocks_and_eh_pads(func).is_none() {
+                func.recompute_cfg();
+            }
             Ok(PreservedAnalyses::NONE)
         } else {
             Ok(PreservedAnalyses::ALL)

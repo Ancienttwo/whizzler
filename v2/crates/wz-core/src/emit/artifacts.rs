@@ -18,7 +18,7 @@ use super::{
     NoMachineBackendEmitter, NoopOptimizer, ObjectArtifactKind, SessionCodegenSettings,
     WFC6_NS_OBJECT, WasmEmitter, WzIrObjectEmitter, WzOptOptimizer, X86_64Emitter,
     active_content_cache, active_object_cache, compiler_build_id, default_emitter_for,
-    demote_available_externally_in_place, emit_lazy_stub_object, is_mono_cache_enabled_for,
+    demote_available_externally_for_module, emit_lazy_stub_object, is_mono_cache_enabled_for,
     maybe_dump_ir_module, object_cache_key_with_kind_inner,
 };
 
@@ -90,59 +90,24 @@ impl CoreTargetMachine {
         }
     }
 
-    fn run_opt_preserving_fn_meta(
+    /// Runs an IR optimizer closure while preserving function-keyed side tables
+    /// (`fn_link_sections`, `fn_aligns`, `dllimport_funcs`, `dllexport_funcs`, and
+    /// zero-byte ICF `dllexport_func_aliases`) across any `FuncId` compaction performed
+    /// by `wz-opt` / `BisimulationIcfPass`.
+    pub fn run_opt_preserving_fn_meta(
         module: &mut CoreModule,
         run: impl FnOnce(&mut IrModule) -> Result<(), String>,
     ) -> Result<(), String> {
-        let has_meta = !module.used_symbols.is_empty()
-            || !module.fn_link_sections.is_empty()
-            || !module.fn_aligns.is_empty();
-        let mut saved_sections: Vec<(String, String)> = Vec::new();
-        let mut saved_aligns: Vec<(String, u32)> = Vec::new();
-        if has_meta {
-            let used_set: FxHashSet<&str> =
-                module.used_symbols.iter().map(String::as_str).collect();
-            for func in &mut module.ir.functions {
-                let mut pin = used_set.contains(func.name.as_str());
-                if let Some(sec) = module.fn_link_sections.get(&func.id) {
-                    saved_sections.push((func.name.clone(), sec.clone()));
-                    pin = true;
-                }
-                if let Some(&al) = module.fn_aligns.get(&func.id) {
-                    saved_aligns.push((func.name.clone(), al));
-                    pin = true;
-                }
-                if pin {
-                    func.meta.pin_identity = true;
-                }
-            }
-        }
-        run(&mut module.ir)?;
-        if !saved_sections.is_empty() || !saved_aligns.is_empty() {
-            let by_name: rustc_hash::FxHashMap<&str, wz_ir::FuncId> = module
-                .ir
-                .functions
-                .iter()
-                .map(|f| (f.name.as_str(), f.id))
-                .collect();
-            if !saved_sections.is_empty() {
-                module.fn_link_sections.clear();
-                for (name, sec) in saved_sections {
-                    if let Some(&fid) = by_name.get(name.as_str()) {
-                        module.fn_link_sections.insert(fid, sec);
-                    }
-                }
-            }
-            if !saved_aligns.is_empty() {
-                module.fn_aligns.clear();
-                for (name, al) in saved_aligns {
-                    if let Some(&fid) = by_name.get(name.as_str()) {
-                        module.fn_aligns.insert(fid, al);
-                    }
-                }
-            }
-        }
-        Ok(())
+        run_opt_preserving_fn_meta_fields(
+            &mut module.ir,
+            &module.used_symbols,
+            &mut module.fn_link_sections,
+            &mut module.fn_aligns,
+            &mut module.dllimport_funcs,
+            &mut module.dllexport_funcs,
+            &mut module.dllexport_func_aliases,
+            run,
+        )
     }
 
     pub fn optimize_module_with_threads(
@@ -347,7 +312,7 @@ pub fn emit_module_artifacts_core(
     if paths.asm_path.is_some()
         || (paths.obj_path.is_some() && artifact_kind != ObjectArtifactKind::LazyStubWithWzir)
     {
-        demote_available_externally_in_place(&mut module.ir);
+        demote_available_externally_for_module(module);
     }
 
     if let Some(ref path) = paths.asm_path {
@@ -564,4 +529,135 @@ pub fn acquire_codegen_lease(
     } else {
         None
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_opt_preserving_fn_meta_fields(
+    ir: &mut IrModule,
+    used_symbols: &[String],
+    fn_link_sections: &mut rustc_hash::FxHashMap<wz_ir::FuncId, String>,
+    fn_aligns: &mut rustc_hash::FxHashMap<wz_ir::FuncId, u32>,
+    dllimport_funcs: &mut FxHashSet<wz_ir::FuncId>,
+    dllexport_funcs: &mut FxHashSet<wz_ir::FuncId>,
+    dllexport_func_aliases: &mut FxHashSet<String>,
+    run: impl FnOnce(&mut IrModule) -> Result<(), String>,
+) -> Result<(), String> {
+    let has_def_meta = !used_symbols.is_empty()
+        || !fn_link_sections.is_empty()
+        || !fn_aligns.is_empty()
+        || !dllexport_funcs.is_empty()
+        || !dllexport_func_aliases.is_empty();
+    let mut saved_sections: Vec<(String, String)> = Vec::new();
+    let mut saved_aligns: Vec<(String, u32)> = Vec::new();
+    let mut saved_dllexports: Vec<String> = Vec::new();
+    let mut saved_dllimports: Vec<String> = Vec::new();
+
+    if has_def_meta {
+        let used_set: FxHashSet<&str> = used_symbols.iter().map(String::as_str).collect();
+        for func in &mut ir.functions {
+            let mut pin = used_set.contains(func.name.as_str());
+            if let Some(sec) = fn_link_sections.get(&func.id) {
+                saved_sections.push((func.name.clone(), sec.clone()));
+                pin = true;
+            }
+            if let Some(&al) = fn_aligns.get(&func.id) {
+                saved_aligns.push((func.name.clone(), al));
+                pin = true;
+            }
+            if dllexport_funcs.contains(&func.id) {
+                saved_dllexports.push(func.name.clone());
+                // Pin local `dllexport` functions so dead-local pruning/ICF cannot drop them
+                // without emitting a named `FuncAlias`; externally visible `dllexport`
+                // functions may fold into zero-byte `FuncAlias`es tracked below.
+                if matches!(
+                    func.meta.linkage,
+                    wz_ir::Linkage::Internal | wz_ir::Linkage::Private
+                ) {
+                    pin = true;
+                }
+            }
+            if pin {
+                func.meta.pin_identity = true;
+            }
+        }
+        for name in dllexport_func_aliases.iter() {
+            saved_dllexports.push(name.clone());
+        }
+    }
+    if !dllimport_funcs.is_empty() {
+        for &fid in dllimport_funcs.iter() {
+            match ir.func_index.get(fid.index()).copied() {
+                Some(wz_ir::FuncEntry::Extern(ei)) => {
+                    saved_dllimports.push(ir.extern_funcs[ei as usize].name.clone());
+                }
+                Some(wz_ir::FuncEntry::Defined(fi))
+                    if ir.functions[fi as usize].meta.linkage
+                        == wz_ir::Linkage::AvailableExternally =>
+                {
+                    saved_dllimports.push(ir.functions[fi as usize].name.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    run(ir)?;
+
+    if !saved_sections.is_empty()
+        || !saved_aligns.is_empty()
+        || !saved_dllexports.is_empty()
+        || !dllexport_funcs.is_empty()
+        || !dllexport_func_aliases.is_empty()
+    {
+        let by_name: rustc_hash::FxHashMap<&str, wz_ir::FuncId> =
+            ir.functions.iter().map(|f| (f.name.as_str(), f.id)).collect();
+        if !saved_sections.is_empty() {
+            fn_link_sections.clear();
+            for (name, sec) in saved_sections {
+                if let Some(&fid) = by_name.get(name.as_str()) {
+                    fn_link_sections.insert(fid, sec);
+                }
+            }
+        }
+        if !saved_aligns.is_empty() {
+            fn_aligns.clear();
+            for (name, al) in saved_aligns {
+                if let Some(&fid) = by_name.get(name.as_str()) {
+                    fn_aligns.insert(fid, al);
+                }
+            }
+        }
+        if !saved_dllexports.is_empty()
+            || !dllexport_funcs.is_empty()
+            || !dllexport_func_aliases.is_empty()
+        {
+            let alias_names: FxHashSet<&str> =
+                ir.aliases.iter().map(|a| a.name.as_str()).collect();
+            dllexport_funcs.clear();
+            dllexport_func_aliases.clear();
+            for name in saved_dllexports {
+                if let Some(&fid) = by_name.get(name.as_str()) {
+                    dllexport_funcs.insert(fid);
+                } else if alias_names.contains(name.as_str()) {
+                    dllexport_func_aliases.insert(name);
+                }
+            }
+        }
+    }
+    if !saved_dllimports.is_empty() || !dllimport_funcs.is_empty() {
+        let mut ext_by_name: rustc_hash::FxHashMap<&str, wz_ir::FuncId> =
+            ir.extern_funcs.iter().map(|e| (e.name.as_str(), e.id)).collect();
+        for f in &ir.functions {
+            if f.meta.linkage == wz_ir::Linkage::AvailableExternally {
+                ext_by_name.entry(f.name.as_str()).or_insert(f.id);
+            }
+        }
+        dllimport_funcs.clear();
+        for name in saved_dllimports {
+            if let Some(&fid) = ext_by_name.get(name.as_str()) {
+                dllimport_funcs.insert(fid);
+            }
+        }
+    }
+    Ok(())
 }

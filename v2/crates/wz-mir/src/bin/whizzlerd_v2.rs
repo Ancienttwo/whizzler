@@ -51,6 +51,12 @@ extern crate rustc_session;
 extern crate rustc_span;
 #[path = "whizzlerd_v2/local_const.rs"]
 mod local_const;
+#[cfg(windows)]
+#[path = "whizzlerd_v2/win_mem.rs"]
+mod win_mem;
+#[cfg(windows)]
+#[path = "whizzlerd_v2/win_os.rs"]
+mod win_os;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -170,30 +176,7 @@ fn total_host_ram_bytes() -> Option<u64> {
 
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            dw_length: u32,
-            dw_memory_load: u32,
-            ull_total_phys: u64,
-            ull_avail_phys: u64,
-            ull_total_page_file: u64,
-            ull_avail_page_file: u64,
-            ull_total_virtual: u64,
-            ull_avail_virtual: u64,
-            ull_avail_extended_virtual: u64,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-        }
-        // SAFETY: plain-old-data Win32 struct zeroed with `dw_length` set.
-        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
-        status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ull_total_phys > 0 {
-            Some(status.ull_total_phys)
-        } else {
-            None
-        }
+        win_mem::total_host_ram_bytes()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -283,7 +266,12 @@ fn current_rss_bytes() -> Option<u64> {
         rss_pages.checked_mul(page_size as u64)
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        win_mem::current_rss_bytes()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
@@ -523,6 +511,11 @@ fn release_malloc_pages() {
     unsafe {
         libmimalloc_sys::mi_collect(true);
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim(0)` returns unused glibc heap arenas back to the kernel.
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
@@ -537,6 +530,8 @@ fn release_malloc_pages() {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
+    #[cfg(windows)]
+    win_mem::release_windows_memory();
 }
 
 /// Returns `true` when the rustc arguments select `-O0` (no optimization level flag, or
@@ -1603,44 +1598,48 @@ struct AbiFileFingerprint {
 
 impl AbiFileFingerprint {
     fn capture_with_quiescence(path: &Path, now: SystemTime) -> Option<(Self, bool)> {
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() {
-            return None;
+        #[cfg(windows)]
+        {
+            let id = rustc_codegen_whizzler_v2::win_fs::query_file_identity(path)?;
+            if !id.is_file {
+                return None;
+            }
+            let quiesced = id
+                .modified
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= DELTA_ABI_MTIME_QUIESCENCE);
+            Some((
+                Self { len: id.len, mtime_ns: id.mtime_ns, ctime_ns: id.ctime_ns, dev: id.dev, ino: id.ino },
+                quiesced,
+            ))
         }
-        let modified = meta.modified().ok();
-        let quiesced = modified
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age >= DELTA_ABI_MTIME_QUIESCENCE);
-        #[cfg(unix)]
-        let (mtime_ns, ctime_ns, dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (
-                i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-                meta.dev(),
-                meta.ino(),
-            )
-        };
-        #[cfg(not(unix))]
-        let (mtime_ns, ctime_ns, dev, ino) = {
-            let Some(m) = modified else {
+        #[cfg(not(windows))]
+        {
+            let meta = fs::metadata(path).ok()?;
+            if !meta.is_file() {
                 return None;
+            }
+            let modified = meta.modified().ok();
+            let quiesced = modified
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= DELTA_ABI_MTIME_QUIESCENCE);
+            #[cfg(unix)]
+            let (mtime_ns, ctime_ns, dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+                    i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                    meta.dev(),
+                    meta.ino(),
+                )
             };
-            let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) else {
-                return None;
+            #[cfg(not(unix))]
+            let (mtime_ns, ctime_ns, dev, ino) = {
+                let d = modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                (d.as_nanos() as i128, 0i128, 0u64, 0u64)
             };
-            (d.as_nanos() as i128, 0i128, 0u64, 0u64)
-        };
-        Some((
-            Self {
-                len: meta.len(),
-                mtime_ns,
-                ctime_ns,
-                dev,
-                ino,
-            },
-            quiesced,
-        ))
+            Some((Self { len: meta.len(), mtime_ns, ctime_ns, dev, ino }, quiesced))
+        }
     }
 }
 
@@ -2564,21 +2563,16 @@ mod win32_stdio {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        pub fn CreatePipe(
-            h_read_pipe: *mut *mut c_void,
-            h_write_pipe: *mut *mut c_void,
-            lp_pipe_attributes: *const c_void,
-            n_size: u32,
-        ) -> i32;
         pub fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
         pub fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
     }
 }
 
 /// Captures process stdout and stderr during a single serialized in-process rustc
-/// invocation on Windows via non-inheritable anonymous pipes (`CreatePipe` +
-/// `GetStdHandle` + `SetStdHandle`) and bounded reader threads, with panic-safe `Drop`
-/// restoration so handles never leak and stdio is always restored even across panics.
+/// invocation on Windows via inheritable-write / non-inheritable-read anonymous pipes
+/// (`CreatePipe` + `SetHandleInformation` + `GetStdHandle` + `SetStdHandle`) and bounded
+/// reader threads, with panic-safe `Drop` restoration so handles never leak and child
+/// processes with `Stdio::inherit()` keep valid stdout/stderr.
 #[cfg(windows)]
 struct CapturedStdio {
     saved_stdout: Option<std::os::windows::io::RawHandle>,
@@ -2595,41 +2589,7 @@ impl CapturedStdio {
         std::os::windows::io::OwnedHandle,
         std::os::windows::io::OwnedHandle,
     )> {
-        use std::os::windows::io::FromRawHandle;
-
-        let mut read_raw: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut write_raw: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: `read_raw` and `write_raw` are valid out-pointers; passing a null
-        // `SECURITY_ATTRIBUTES` creates non-inheritable handles so child processes never
-        // inherit the pipe read end.
-        let ok = unsafe {
-            win32_stdio::CreatePipe(
-                &mut read_raw,
-                &mut write_raw,
-                std::ptr::null(),
-                win32_stdio::PIPE_BUFFER_BYTES,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let invalid = std::ptr::without_provenance_mut(usize::MAX);
-        if read_raw.is_null()
-            || read_raw == invalid
-            || write_raw.is_null()
-            || write_raw == invalid
-        {
-            return Err(io::Error::other(
-                "CreatePipe succeeded but returned an invalid handle",
-            ));
-        }
-        // SAFETY: `CreatePipe` succeeded and populated two distinct newly-owned handles.
-        Ok(unsafe {
-            (
-                std::os::windows::io::OwnedHandle::from_raw_handle(read_raw),
-                std::os::windows::io::OwnedHandle::from_raw_handle(write_raw),
-            )
-        })
+        win_os::create_inheritable_write_pipe(win32_stdio::PIPE_BUFFER_BYTES)
     }
 
     fn start() -> io::Result<Self> {
@@ -3087,7 +3047,13 @@ fn execute_compile_request(
         && let Some((working_dir, finalized_dir)) = callbacks.pending_incr_finalize.take()
         && working_dir.join("dep-graph.bin").is_file()
         && working_dir.join("query-cache.bin").is_file()
-        && fs::rename(&working_dir, &finalized_dir).is_ok()
+        && {
+            #[cfg(windows)]
+            let res = win_os::rename_dir_replacing(&working_dir, &finalized_dir);
+            #[cfg(not(windows))]
+            let res = fs::rename(&working_dir, &finalized_dir);
+            res.is_ok()
+        }
     {
         let mut lock_name = working_dir.into_os_string();
         lock_name.push(".lock");
@@ -5296,10 +5262,10 @@ mod tests {
         drop(guard);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn current_rss_bytes_reports_positive_resident_size() {
-        let rss = current_rss_bytes().expect("current_rss_bytes must return Some on macOS/Linux");
+        let rss = current_rss_bytes().expect("current_rss_bytes must return Some on macOS/Linux/Windows");
         assert!(rss > 0, "expected positive RSS bytes, got {rss}");
     }
 

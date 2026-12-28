@@ -167,7 +167,7 @@ define_wire_reloc_kinds!(
         TlsGdX86: 0x010A,
         TlsIeX86: 0x010B,
         TlsLeX86: 0x010C,
-        TlsTlvX86: 0x010D,
+        TlsTlvX86: 0x010D, TlsLdX86: 0x010E, Dtpoff32X86: 0x010F,
     },
     arm64: {
         Arm64Branch26: 0x0200,
@@ -2330,24 +2330,44 @@ impl ByteEncoder {
             CallingConv::PreserveMost => 9,
             CallingConv::PreserveAll => 10,
             CallingConv::Naked => 11,
-            CallingConv::Wasm => 12,
+            CallingConv::Wasm => 12, CallingConv::Vectorcall => 13, CallingConv::EfiApi => 14,
         };
         self.u8(tag);
     }
 
     fn cpu_features(&mut self, feat: CpuFeatures) {
         match feat {
-            CpuFeatures::AArch64(a) => {
+            CpuFeatures::AArch64(wz_target::Arm64Features {
+                neon, dotprod, lse, fp16, crc, sha2, rcpc,
+                sve, sve2, f32mm, f64mm, i8mm, sve2_aes, sve2_sm4, sve2_sha3, sve2_bitperm,
+            }) => {
                 self.u8(0);
-                for f in [a.neon, a.dotprod, a.lse, a.fp16, a.crc, a.sha2, a.rcpc, a.sve, a.sve2, a.f32mm, a.f64mm, a.i8mm, a.sve2_aes, a.sve2_sm4, a.sve2_sha3, a.sve2_bitperm] { self.bool(f); }
+                for b in [
+                    neon, dotprod, lse, fp16, crc, sha2, rcpc,
+                    sve, sve2, f32mm, f64mm, i8mm, sve2_aes, sve2_sm4, sve2_sha3, sve2_bitperm,
+                ] { self.bool(b); }
             }
-            CpuFeatures::X86_64(x) => {
+            CpuFeatures::X86_64(wz_target::X86_64Features {
+                sse3, ssse3, sse41, sse42, popcnt, bmi1, bmi2, lzcnt, f16c, avx, avx2, fma,
+                avx512f, avx512bw, avx512dq, avx512vl, avx512vbmi, avx512vpopcntdq, avx_vnni,
+                avx512_vnni, avx512_bf16, avx512_vbmi2, avx_ifma, avx512_ifma, cx16, xsave_xgetbv,
+            }) => {
                 self.u8(1);
-                for f in [x.sse3, x.ssse3, x.sse41, x.sse42, x.popcnt, x.bmi1, x.bmi2, x.lzcnt, x.f16c, x.avx, x.avx2, x.fma, x.avx512f, x.avx512bw, x.avx512dq, x.avx512vl, x.avx512vbmi, x.avx512vpopcntdq, x.xsave_xgetbv] { self.bool(f); }
+                for b in [
+                    sse3, ssse3, sse41, sse42, popcnt, bmi1, bmi2, lzcnt, f16c, avx, avx2, fma,
+                    avx512f, avx512bw, avx512dq, avx512vl, avx512vbmi, avx512vpopcntdq, avx_vnni,
+                    avx512_vnni, avx512_bf16, avx512_vbmi2, avx_ifma, avx512_ifma, cx16, xsave_xgetbv,
+                ] { self.bool(b); }
             }
-            CpuFeatures::Wasm32(w) => {
+            CpuFeatures::Wasm32(wz_target::WasmFeatures {
+                simd128, bulk_memory, sign_ext, nontrapping_fptoint, mutable_globals, multivalue,
+                reference_types, tail_call, relaxed_simd, atomics, exception_handling,
+            }) => {
                 self.u8(2);
-                for f in [w.simd128, w.bulk_memory, w.sign_ext, w.nontrapping_fptoint, w.mutable_globals, w.multivalue, w.reference_types, w.tail_call, w.relaxed_simd, w.atomics, w.exception_handling] { self.bool(f); }
+                for b in [
+                    simd128, bulk_memory, sign_ext, nontrapping_fptoint, mutable_globals,
+                    multivalue, reference_types, tail_call, relaxed_simd, atomics, exception_handling,
+                ] { self.bool(b); }
             }
         }
     }

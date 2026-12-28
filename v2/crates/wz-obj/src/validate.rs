@@ -1118,7 +1118,12 @@ fn validate_reloc_addend(
         (ObjectFormat::Elf, Arch::X86_64, RelocKind::PcRel32Off3) => check_sub_bias(7, "ELF")?,
         (ObjectFormat::Elf, Arch::X86_64, RelocKind::PcRel32Off4) => check_sub_bias(8, "ELF")?,
         (ObjectFormat::Elf, Arch::X86_64, RelocKind::PcRel32Off5) => check_sub_bias(9, "ELF")?,
-        (ObjectFormat::Elf, Arch::X86_64, RelocKind::CallRel32 | RelocKind::GotPcRel32 | RelocKind::GotPcRelX32 | RelocKind::GotLoadPcRel32 | RelocKind::TlsGdX86 | RelocKind::TlsIeX86) => check_sub_bias(4, "ELF")?,
+        (
+            ObjectFormat::Elf,
+            Arch::X86_64,
+            RelocKind::CallRel32 | RelocKind::GotPcRel32 | RelocKind::GotPcRelX32
+            | RelocKind::GotLoadPcRel32 | RelocKind::TlsGdX86 | RelocKind::TlsLdX86 | RelocKind::TlsIeX86,
+        ) => check_sub_bias(4, "ELF")?,
         (ObjectFormat::Elf, Arch::AArch64, RelocKind::Arm64TlsGdCall) if reloc.addend != 0 => {
             return Err(ObjectError::InvalidRelocationAddend {
                 symbol: owner, kind: reloc.kind, addend: reloc.addend,

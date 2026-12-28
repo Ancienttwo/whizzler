@@ -11,7 +11,9 @@ use rustc_hash::FxHashMap;
 use wz_target::{Arch, ObjectFormat, TargetSpec};
 
 use crate::dwarf::{DwarfRelocTarget, DwarfSectionKind, build_dwarf};
-use crate::eh_frame::{EhRelocTarget, FdeInput, build_eh_frame, build_itanium_lsda};
+use crate::eh_frame::{
+    EhRelocKind, EhRelocTarget, FdeInput, build_eh_frame, build_itanium_lsda,
+};
 use crate::fold::PreparedModule;
 use crate::leb128::write_uleb128;
 use crate::model::{
@@ -156,7 +158,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     let mut symbols: Vec<ElfSymbol> = Vec::new();
     let mut sym_id_to_idx: FxHashMap<ObjSymbolId, usize> = FxHashMap::default();
     let mut standard_sections: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
-    let mut comdat_groups: BTreeMap<String, ComdatGroup> = BTreeMap::new();
+    let mut comdat_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
     // Helper: get or create a shared named section (non-COMDAT).
     let get_or_create_section = |sections: &mut Vec<ElfSection>,
@@ -217,7 +219,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         if retained_set.contains(&func.symbol.id) {
             sh_flags |= SHF_GNU_RETAIN;
         }
-        let sec_idx = if let Some(ref group_name) = func.comdat {
+        let sec_idx = if func.comdat.is_some() {
             sh_flags |= u64::from(elf::SHF_GROUP);
             let sec_name = func
                 .section_override
@@ -231,7 +233,6 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                 u64::from(func.align),
                 0,
             ));
-            let _ = group_name; // attached below after symbol creation
             idx
         } else if let Some(ref sec_name) = func.section_override {
             let idx = get_or_create_section(
@@ -245,7 +246,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
             );
             sections[idx].sh_flags |= sh_flags & SHF_GNU_RETAIN;
             idx
-        } else if options.cold_section_split && func.cold {
+        } else if (options.cold_section_split || options.emit_per_symbol_comdats) && func.cold {
             let cold_name = format!(".text.unlikely.{linker_name}");
             let idx = sections.len();
             sections.push(ElfSection::new(
@@ -256,8 +257,19 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                 0,
             ));
             idx
+        } else if options.emit_per_symbol_comdats {
+            let sec_name = format!(".text.{linker_name}");
+            let idx = sections.len();
+            sections.push(ElfSection::new(
+                sec_name.into_bytes(),
+                elf::SHT_PROGBITS,
+                sh_flags,
+                u64::from(func.align),
+                0,
+            ));
+            idx
         } else {
-            get_or_create_section(
+            let idx = get_or_create_section(
                 &mut sections,
                 &mut standard_sections,
                 b".text",
@@ -265,7 +277,9 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                 sh_flags,
                 u64::from(func.align),
                 0,
-            )
+            );
+            sections[idx].sh_flags |= sh_flags & SHF_GNU_RETAIN;
+            idx
         };
 
         let offset = sections[sec_idx].append_bytes(&func.bytes, u64::from(func.align))?;
@@ -284,11 +298,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         if let Some(ref group_name) = func.comdat {
             comdat_groups
                 .entry(group_name.clone())
-                .or_insert_with(|| ComdatGroup {
-                    signature_sym_idx: sym_idx,
-                    section_indices: Vec::new(),
-                })
-                .section_indices
+                .or_default()
                 .push(sec_idx);
         }
     }
@@ -331,12 +341,36 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
             sh_flags |= SHF_GNU_RETAIN;
         }
 
+        let is_merge_literal = (sh_flags & u64::from(elf::SHF_MERGE)) != 0;
+        let per_symbol_data = options.emit_per_symbol_comdats
+            && obj.section_override.is_none()
+            && !is_merge_literal
+            && !matches!(
+                obj.section,
+                SectionKind::InitArray
+                    | SectionKind::FiniArray
+                    | SectionKind::Custom(_)
+                    | SectionKind::Text
+                    | SectionKind::TextCold
+            );
+
         let sec_idx = if obj.comdat.is_some() {
             sh_flags |= u64::from(elf::SHF_GROUP);
             let sec_name = obj
                 .section_override
                 .clone()
                 .unwrap_or_else(|| format!("{default_name}.{linker_name}"));
+            let idx = sections.len();
+            sections.push(ElfSection::new(
+                sec_name.into_bytes(),
+                sh_type,
+                sh_flags,
+                u64::from(obj.align),
+                sh_entsize,
+            ));
+            idx
+        } else if per_symbol_data {
+            let sec_name = format!("{default_name}.{linker_name}");
             let idx = sections.len();
             sections.push(ElfSection::new(
                 sec_name.into_bytes(),
@@ -386,11 +420,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         if let Some(ref group_name) = obj.comdat {
             comdat_groups
                 .entry(group_name.clone())
-                .or_insert_with(|| ComdatGroup {
-                    signature_sym_idx: sym_idx,
-                    section_indices: Vec::new(),
-                })
-                .section_indices
+                .or_default()
                 .push(sec_idx);
         }
     }
@@ -468,9 +498,10 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     if options.unwind_info {
         let mut lsda_sec_syms: Vec<usize> = Vec::new();
         let mut fde_inputs: Vec<FdeInput<'_>> = Vec::new();
-        let pcrel32_type = match arch {
-            Arch::AArch64 => elf::R_AARCH64_PREL32,
-            Arch::X86_64 => elf::R_X86_64_PC32,
+        let mut dw_ref_syms: FxHashMap<usize, usize> = FxHashMap::default();
+        let (pcrel32_type, abs64_type) = match arch {
+            Arch::AArch64 => (elf::R_AARCH64_PREL32, elf::R_AARCH64_ABS64),
+            Arch::X86_64 => (elf::R_X86_64_PC32, elf::R_X86_64_64),
             Arch::Wasm32 => {
                 return Err(ObjectError::EmitError(
                     "ELF unwind emission is unsupported for wasm32".into(),
@@ -491,11 +522,14 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                         ".gcc_except_table.{}",
                         func.symbol.linker_name(ObjectFormat::Elf)
                     );
-                    let sec_idx = sections.len();
+                    let mut sh_flags = u64::from(elf::SHF_ALLOC);
+                    if func.comdat.is_some() {
+                        sh_flags |= u64::from(elf::SHF_GROUP);
+                    }
                     let mut sec = ElfSection::new(
                         sec_name.into_bytes(),
                         elf::SHT_PROGBITS,
-                        u64::from(elf::SHF_ALLOC),
+                        sh_flags,
                         4,
                         0,
                     );
@@ -503,15 +537,38 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                     for r in built.relocs {
                         if let EhRelocTarget::Symbol(sym_id) = r.target {
                             let target_sym = resolve_sym(&sym_id_to_idx, sym_id)?;
+                            let reloc_sym = match r.kind {
+                                EhRelocKind::ElfIndirectPcRel32 => ensure_dw_ref_slot(
+                                    target_sym,
+                                    abs64_type,
+                                    &mut sections,
+                                    &mut symbols,
+                                    &mut comdat_groups,
+                                    &mut dw_ref_syms,
+                                )?,
+                                EhRelocKind::PcRel32 => target_sym,
+                                EhRelocKind::MachoPcRel64Sub | EhRelocKind::MachoGotPcRel32 => {
+                                    return Err(ObjectError::EmitError(
+                                        "unexpected Mach-O relocation in ELF LSDA".into(),
+                                    ));
+                                }
+                            };
                             sec.relocs.push(ElfReloc {
                                 offset: u64::from(r.offset),
-                                sym_idx: target_sym,
+                                sym_idx: reloc_sym,
                                 r_type: pcrel32_type,
                                 addend: r.addend,
                             });
                         }
                     }
+                    let sec_idx = sections.len();
                     sections.push(sec);
+                    if let Some(ref group_name) = func.comdat {
+                        comdat_groups
+                            .entry(group_name.clone())
+                            .or_default()
+                            .push(sec_idx);
+                    }
                     let sec_sym = ensure_section_sym(&mut sections, &mut symbols, sec_idx);
                     let idx = lsda_sec_syms.len();
                     lsda_sec_syms.push(sec_sym);
@@ -542,15 +599,49 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
             );
             eh_sec.append_bytes(&built_eh.bytes, 4)?;
             for r in built_eh.relocs {
-                let target_sym = match r.target {
-                    EhRelocTarget::Symbol(sym_id) => resolve_sym(&sym_id_to_idx, sym_id)?,
-                    EhRelocTarget::Lsda(lsda_idx) => lsda_sec_syms[lsda_idx],
+                let (target_sym, addend) = match (r.target, r.kind) {
+                    (EhRelocTarget::Symbol(sym_id), EhRelocKind::ElfIndirectPcRel32) => {
+                        let raw_sym = resolve_sym(&sym_id_to_idx, sym_id)?;
+                        let dw_sym = ensure_dw_ref_slot(
+                            raw_sym,
+                            abs64_type,
+                            &mut sections,
+                            &mut symbols,
+                            &mut comdat_groups,
+                            &mut dw_ref_syms,
+                        )?;
+                        (dw_sym, r.addend)
+                    }
+                    (EhRelocTarget::Symbol(sym_id), EhRelocKind::PcRel32) => {
+                        if let Some(&(func_sec_idx, func_off, _)) = func_placements.get(&sym_id) {
+                            let sec_sym =
+                                ensure_section_sym(&mut sections, &mut symbols, func_sec_idx);
+                            let off_i64 = i64::try_from(func_off).map_err(|_| {
+                                ObjectError::EmitError("ELF FDE function offset overflow".into())
+                            })?;
+                            let total_addend = off_i64.checked_add(r.addend).ok_or_else(|| {
+                                ObjectError::EmitError("ELF FDE addend overflow".into())
+                            })?;
+                            (sec_sym, total_addend)
+                        } else {
+                            (resolve_sym(&sym_id_to_idx, sym_id)?, r.addend)
+                        }
+                    }
+                    (EhRelocTarget::Lsda(lsda_idx), EhRelocKind::PcRel32) => {
+                        (lsda_sec_syms[lsda_idx], r.addend)
+                    }
+                    _ => {
+                        return Err(ObjectError::EmitError(format!(
+                            "unexpected ELF .eh_frame relocation kind {:?}",
+                            r.kind
+                        )));
+                    }
                 };
                 eh_sec.relocs.push(ElfReloc {
                     offset: u64::from(r.offset),
                     sym_idx: target_sym,
                     r_type: pcrel32_type,
-                    addend: r.addend,
+                    addend,
                 });
             }
             sections.push(eh_sec);
@@ -645,6 +736,49 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         sections.push(wzir_sec);
     }
 
+    // 7c. Resolve every COMDAT group signature symbol to a non-local, non-section
+    //     symbol whose linker name exactly matches the group key.
+    let comdat_list: Vec<ComdatGroup> = if comdat_groups.is_empty() {
+        Vec::new()
+    } else {
+        let mut global_sym_by_name: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
+        for (idx, sym) in symbols.iter().enumerate() {
+            if !sym.is_local && !sym.is_section_sym && !sym.name.is_empty() {
+                global_sym_by_name.entry(sym.name.clone()).or_insert(idx);
+            }
+        }
+        let mut resolved = Vec::with_capacity(comdat_groups.len());
+        for (group_name, section_indices) in comdat_groups {
+            let first_sec = *section_indices.first().ok_or_else(|| {
+                ObjectError::EmitError(format!("empty ELF COMDAT group {group_name:?}"))
+            })?;
+            let signature_sym_idx =
+                if let Some(&idx) = global_sym_by_name.get(group_name.as_bytes()) {
+                    idx
+                } else {
+                    let idx = symbols.len();
+                    symbols.push(ElfSymbol {
+                        name: group_name.as_bytes().to_vec(),
+                        is_local: false,
+                        st_info: (elf::STB_WEAK << 4) | elf::STT_NOTYPE,
+                        st_other: elf::STV_HIDDEN,
+                        section: ElfSymSection::Section(first_sec),
+                        st_value: 0,
+                        st_size: 0,
+                        is_section_sym: false,
+                        address_significant: false,
+                    });
+                    global_sym_by_name.insert(group_name.into_bytes(), idx);
+                    idx
+                };
+            resolved.push(ComdatGroup {
+                signature_sym_idx,
+                section_indices,
+            });
+        }
+        resolved
+    };
+
     // 8. Serialize via `object::write::elf::Writer` (two-phase reserve & write).
     let rela_names: Vec<Vec<u8>> = sections
         .iter()
@@ -664,7 +798,6 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     writer.reserve_file_header();
 
     // Reserve COMDAT `.group` sections.
-    let comdat_list: Vec<&ComdatGroup> = comdat_groups.values().collect();
     let mut comdat_layout: Vec<(usize, StringId)> = Vec::with_capacity(comdat_list.len());
     for group in &comdat_list {
         writer.reserve_section_index();
@@ -932,6 +1065,60 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     Ok(())
 }
 
+fn ensure_dw_ref_slot(
+    target_sym: usize,
+    abs64_type: u32,
+    sections: &mut Vec<ElfSection>,
+    symbols: &mut Vec<ElfSymbol>,
+    comdat_groups: &mut BTreeMap<String, Vec<usize>>,
+    dw_ref_syms: &mut FxHashMap<usize, usize>,
+) -> Result<usize, ObjectError> {
+    if let Some(&dw_sym_idx) = dw_ref_syms.get(&target_sym) {
+        return Ok(dw_sym_idx);
+    }
+    let target_name = std::str::from_utf8(&symbols[target_sym].name).map_err(|e| {
+        ObjectError::EmitError(format!("non-UTF-8 ELF symbol name for DW.ref slot: {e}"))
+    })?;
+    let dw_ref_name = format!("DW.ref.{target_name}");
+    let dw_sec_name = format!(".data.{dw_ref_name}");
+
+    let mut dw_sec = ElfSection::new(
+        dw_sec_name.into_bytes(),
+        elf::SHT_PROGBITS,
+        u64::from(elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_GROUP),
+        8,
+        0,
+    );
+    dw_sec.append_bytes(&[0u8; 8], 8)?;
+    dw_sec.relocs.push(ElfReloc {
+        offset: 0,
+        sym_idx: target_sym,
+        r_type: abs64_type,
+        addend: 0,
+    });
+    let dw_sec_idx = sections.len();
+    sections.push(dw_sec);
+
+    let dw_sym_idx = symbols.len();
+    symbols.push(ElfSymbol {
+        name: dw_ref_name.as_bytes().to_vec(),
+        is_local: false,
+        st_info: (elf::STB_WEAK << 4) | elf::STT_OBJECT,
+        st_other: elf::STV_HIDDEN,
+        section: ElfSymSection::Section(dw_sec_idx),
+        st_value: 0,
+        st_size: 8,
+        is_section_sym: false,
+        address_significant: false,
+    });
+    comdat_groups
+        .entry(dw_ref_name)
+        .or_default()
+        .push(dw_sec_idx);
+    dw_ref_syms.insert(target_sym, dw_sym_idx);
+    Ok(dw_sym_idx)
+}
+
 fn push_defined_symbol(
     symbols: &mut Vec<ElfSymbol>,
     decl: &SymbolDecl,
@@ -1093,13 +1280,13 @@ fn elf_data_section_spec(section: &SectionKind, has_relocs: bool) -> (String, u3
             ".init_array".into(),
             elf::SHT_INIT_ARRAY,
             u64::from(elf::SHF_ALLOC | elf::SHF_WRITE),
-            0,
+            8,
         ),
         SectionKind::FiniArray => (
             ".fini_array".into(),
             elf::SHT_FINI_ARRAY,
             u64::from(elf::SHF_ALLOC | elf::SHF_WRITE),
-            0,
+            8,
         ),
         SectionKind::Custom(name) => (
             name.clone(),
@@ -1211,6 +1398,8 @@ fn map_elf_reloc(
         (Arch::X86_64, RelocKind::GotPcRelX32) => (elf::R_X86_64_GOTPCRELX, sub_bias(4)?),
         (Arch::X86_64, RelocKind::GotLoadPcRel32) => (elf::R_X86_64_REX_GOTPCRELX, sub_bias(4)?),
         (Arch::X86_64, RelocKind::TlsGdX86) => (elf::R_X86_64_TLSGD, sub_bias(4)?),
+        (Arch::X86_64, RelocKind::TlsLdX86) => (elf::R_X86_64_TLSLD, sub_bias(4)?),
+        (Arch::X86_64, RelocKind::Dtpoff32X86) => (elf::R_X86_64_DTPOFF32, addend),
         (Arch::X86_64, RelocKind::TlsIeX86) => (elf::R_X86_64_GOTTPOFF, sub_bias(4)?),
         (Arch::X86_64, RelocKind::TlsLeX86) => (elf::R_X86_64_TPOFF32, addend),
 

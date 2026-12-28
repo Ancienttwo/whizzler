@@ -517,6 +517,7 @@ version = "2.0.0"
 dependencies = [
  "blake3",
  "libc",
+ "object",
  "rustc-hash",
  "serde_json",
  "wz-arm64",

@@ -400,3 +400,62 @@ fn o0_selective_bodies_handles_upstream_o2_rlib_without_dedup_panic_or_retry() {
     assert!(kept_names.contains("needed_b"));
     assert!(!kept_names.contains("unused_o2_fn"));
 }
+
+#[test]
+fn native_only_rlib_archive_aligns_macho_members_to_8_bytes() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "wz_rlib_align_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let tmpl = dir.join("libfoo.rlib");
+    let members = vec![
+        ("lib.rmeta-link".to_string(), vec![0xCF, 0xFA, 0xED, 0xFE, 1, 2, 3, 4, 5]),
+        ("short.o".to_string(), vec![0xCF, 0xFA, 0xED, 0xFE, 9, 8, 7, 6]),
+        (
+            "very_long_member_name_exceeding_sixteen_bytes.o".to_string(),
+            vec![0xCF, 0xFA, 0xED, 0xFE, 1, 2, 3],
+        ),
+    ];
+    let mut temps = Vec::new();
+    let out = write_native_only_rlib_archive(
+        &target,
+        tmpl.to_str().unwrap(),
+        "foo",
+        &members,
+        &mut temps,
+    )
+    .unwrap()
+    .unwrap();
+    let data = std::fs::read(&out).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(data.starts_with(b"!<arch>\n"));
+    let mut pos = 8usize;
+    let mut seen = Vec::new();
+    while pos + 60 <= data.len() {
+        let hdr = std::str::from_utf8(&data[pos..pos + 60]).unwrap();
+        let raw_name = hdr[0..16].trim_end();
+        let total_size: usize = hdr[48..58].trim().parse().unwrap();
+        let body_start = pos + 60;
+        let (name, payload_start) = if let Some(rest) = raw_name.strip_prefix("#1/") {
+            let nlen: usize = rest.parse().unwrap();
+            let raw = &data[body_start..body_start + nlen];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            (std::str::from_utf8(&raw[..end]).unwrap().to_string(), body_start + nlen)
+        } else {
+            (raw_name.to_string(), body_start)
+        };
+        assert_eq!(payload_start % 8, 0, "Mach-O member `{name}` payload at offset {payload_start} is not 8-byte aligned");
+        seen.push(name);
+        pos = body_start + total_size + (total_size % 2);
+    }
+    assert_eq!(
+        seen,
+        vec![
+            "lib.rmeta-link",
+            "short.o",
+            "very_long_member_name_exceeding_sixteen_bytes.o"
+        ]
+    );
+}

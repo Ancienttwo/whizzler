@@ -878,6 +878,9 @@ pub(super) fn thread_partial_phi_merge_branches(
                         | Opcode::Select
                         | Opcode::ConstInt
                         | Opcode::ConstZero
+                        | Opcode::AddrOfSlot
+                        | Opcode::AddrOfGlobal
+                        | Opcode::PtrOffset
                         | Opcode::LifetimeStart
                         | Opcode::LifetimeEnd
                 )
@@ -1331,6 +1334,112 @@ pub(super) fn thread_partial_phi_merge_branches(
     changed
 }
 
+
+/// Computes `(known_zeros, known_ones, width)` for an integer SSA value `v` along incoming
+/// edge `pred -> m`, propagating known bits through `Phi` nodes in `m` and through shifts,
+/// masks, and casts (e.g., packed Rust `Result<u32, E>` values `(val << 32) | 0`).
+fn known_bits_along_pred(
+    func: &Function,
+    m: BlockId,
+    pred: BlockId,
+    v: ValueId,
+    depth: u8,
+) -> Option<(u128, u128, u8)> {
+    let bits = func.value_type(v)?.int_bits()?;
+    let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    if let Some((c, _)) = const_int_of(func, v) {
+        let cv = c & mask;
+        return Some(((!cv) & mask, cv, bits));
+    }
+    if depth >= 8 { return Some((0, 0, bits)); }
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) { return Some((0, 0, bits)); }
+    let def_iid = InstId::new(meta.def);
+    let def_bb = func.inst_links.get(def_iid.index())?.block;
+    let inst = func.insts[def_iid.index()];
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::Phi if def_bb == m => {
+            let mut inc_v = None;
+            func.for_each_phi_incoming(&inst, |p, val| {
+                if inc_v.is_none() && p == pred { inc_v = Some(val); }
+            });
+            known_bits_along_pred(func, m, pred, inc_v?, depth + 1)
+        }
+        Opcode::Shl if ops.len() >= 2 => {
+            if let Some((sh, _)) = const_int_of(func, ValueId::new(ops[1]))
+                && sh < u128::from(bits)
+            {
+                let sh32 = sh as u32;
+                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+                let lo = if sh32 == 0 { 0 } else { (1u128 << sh32) - 1 };
+                return Some((((az << sh32) | lo) & mask, (ao << sh32) & mask, bits));
+            }
+            Some((0, 0, bits))
+        }
+        Opcode::LShr if ops.len() >= 2 => {
+            if let Some((sh, _)) = const_int_of(func, ValueId::new(ops[1]))
+                && sh < u128::from(bits)
+            {
+                let sh32 = sh as u32;
+                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+                let hi = if sh32 == 0 { 0 } else { mask & !(mask >> sh32) };
+                return Some((((az >> sh32) | hi) & mask, (ao >> sh32) & mask, bits));
+            }
+            Some((0, 0, bits))
+        }
+        Opcode::And if ops.len() >= 2 => {
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            Some(((az | bz) & mask, (ao & bo) & mask, bits))
+        }
+        Opcode::Or if ops.len() >= 2 => {
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            Some(((az & bz) & mask, (ao | bo) & mask, bits))
+        }
+        Opcode::Xor if ops.len() >= 2 => {
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            Some((((az & bz) | (ao & bo)) & mask, ((az & bo) | (ao & bz)) & mask, bits))
+        }
+        Opcode::Not if !ops.is_empty() => {
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            Some((ao & mask, az & mask, bits))
+        }
+        Opcode::Trunc if !ops.is_empty() => {
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            Some((az & mask, ao & mask, bits))
+        }
+        Opcode::ZExt if !ops.is_empty() => {
+            let (az, ao, sw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let smask = if sw >= 128 { u128::MAX } else { (1u128 << sw) - 1 };
+            Some(((az | (mask & !smask)) & mask, ao & smask, bits))
+        }
+        Opcode::ICmp if ops.len() >= 2 && def_bb == m => {
+            let pred_cmp = ICmpPred::from_u16(inst.aux)?;
+            let (lz, lo, lw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let (rz, ro, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            let lmask = if lw >= 128 { u128::MAX } else { (1u128 << lw) - 1 };
+            let must_ne = ((lo & rz) | (lz & ro)) != 0;
+            let must_eq = (lz | lo) == lmask && (rz | ro) == lmask && lo == ro;
+            Some(match pred_cmp {
+                ICmpPred::Eq if must_eq => (0, 1, 1),
+                ICmpPred::Eq if must_ne => (1, 0, 1),
+                ICmpPred::Ne if must_ne => (0, 1, 1),
+                ICmpPred::Ne if must_eq => (1, 0, 1),
+                _ => (0, 0, 1),
+            })
+        }
+        _ => Some((0, 0, bits)),
+    }
+}
+
+/// Evaluates an `i1` branch condition `cond` in `m` along `pred -> m` using known bits.
+pub(super) fn eval_known_bits_cond_along_pred(func: &Function, m: BlockId, pred: BlockId, cond: ValueId) -> Option<bool> {
+    let (kz, ko, _) = known_bits_along_pred(func, m, pred, cond, 0)?;
+    if (ko & 1) != 0 { Some(true) } else if (kz & 1) != 0 { Some(false) } else { None }
+}
 
 #[cfg(test)]
 mod tests {

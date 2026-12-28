@@ -56,7 +56,7 @@ use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
 use crate::fault::DepotError;
 use crate::fsguard::{
     dock_leaf, has_exec_bit, has_quiesced, mint_owner_file, next_seq, open_regular_unfollowed, open_unfollowed, read_capped,
-    refresh_mtime, swap_in_owner_note, chmod_path, InodeStamp,
+    refresh_mtime, replace_file_moving_locked_aside, swap_in_owner_note, chmod_path, InodeStamp,
 };
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::latch::LatchKind;
@@ -1686,7 +1686,7 @@ impl Depot {
             let placed = (|| {
                 duplicate_into(&src, &temp)?;
                 chmod_path(&temp, if artifact.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
-                std::fs::rename(&temp, dir.join(leaf))
+                replace_file_moving_locked_aside(&temp, &dir.join(leaf))
             })();
             if let Err(e) = placed {
                 let _ = std::fs::remove_file(&temp);
@@ -2008,7 +2008,7 @@ impl Depot {
         Ok(Stored { artifacts, bound })
     }
 
-    /// Copies (or, on macOS/Linux, clones) `src` into `dock/<xx>/castcopy.*` while hashing it and
+    /// Copies (or, on macOS/Linux/Windows ReFS, clones) `src` into `dock/<xx>/castcopy.*` while hashing it and
     /// looking for the work-tree root, then publishes it as a bare object.
     fn stage_object(
         &self,
@@ -2027,7 +2027,7 @@ impl Depot {
             let mut scan = NeedleScan::new(needles);
             let mut hasher = Sha256::new();
             let mut size = 0u64;
-            let cloned = cfg!(any(target_os = "macos", target_os = "linux"))
+            let cloned = cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"))
                 && !clones_switched_off()
                 && reflink_or_fail(src, &staging).is_ok();
             let fail = |e: std::io::Error| format!("{}: {e}", src.display());

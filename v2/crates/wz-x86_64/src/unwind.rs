@@ -165,6 +165,11 @@ pub const fn dwarf_reg_x86_64(reg: Gpr) -> u16 {
     }
 }
 
+/// DWARF x86-64 XMM register number (`xmm0..=xmm15` -> `17..=32`, System V AMD64 ABI Table 3.36).
+pub const fn dwarf_xmm_reg_x86_64(xmm: u8) -> u16 {
+    17 + xmm as u16
+}
+
 /// Builds a System V AMD64 DWARF CFI unwind record from recorded prologue events.
 pub fn build_dwarf_cfi_unwind(events: &[PrologEvent]) -> UnwindRecord {
     let mut ops = Vec::new();
@@ -206,7 +211,17 @@ pub fn build_dwarf_cfi_unwind(events: &[PrologEvent]) -> UnwindRecord {
                     }
                 }
             }
-            PrologEvent::SaveXmm128 { .. } => {}
+            PrologEvent::SaveXmm128 {
+                xmm, stack_offset, ..
+            } => {
+                // `movaps [rsp + stack_offset], xmm{xmm}` stores the 128-bit register at
+                // `rsp + stack_offset == (CFA - cfa_off) + stack_offset`.
+                let cfa_rel = i64::from(stack_offset) - (cfa_off as i64);
+                ops.push(CfiOp::Offset {
+                    reg: dwarf_xmm_reg_x86_64(xmm),
+                    offset: cfa_rel,
+                });
+            }
         }
     }
 
@@ -364,6 +379,211 @@ mod tests {
                 ));
             }
             other => panic!("unexpected unwind record: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn win64_non_seh_uses_fp_prologue_orders_set_fp_reg_after_alloc_and_xmm_saves() {
+        use crate::emit::{EmitConfig, emit_function};
+        use crate::enc::Assembler;
+        use crate::enc::regs::{GprSize, Mem, VecReg};
+        use crate::frame::SehFrameKind;
+        use crate::regs::{preg_gpr, preg_xmm};
+        use crate::vcode::{MKind, VCode};
+        use wz_ir::StackSlot;
+        use wz_regalloc::AllocOutput;
+        use wz_target::{ObjectFormat, X86_64Features};
+
+        // Minimal valid VCode (single Ret block).
+        let mut vc = VCode::new();
+        let b0 = vc.begin_block(0);
+        vc.push_inst(MKind::Ret, &[]);
+        vc.end_block(b0, &[]);
+        vc.finalize_preds();
+        let mut alloc = AllocOutput::default();
+        let env = crate::regs::win64_env(X86_64Features::baseline(), true);
+        wz_regalloc::allocate_into(&vc, &env, &wz_regalloc::RegallocOptions::default(), &mut alloc)
+            .expect("regalloc");
+
+        let mut clobbered = PRegSet::empty();
+        clobbered.insert(preg_gpr(Gpr::Rbx));
+        clobbered.insert(preg_xmm(6));
+        clobbered.insert(preg_xmm(14));
+        let slots = [StackSlot {
+            size: 32,
+            align: 16,
+            addr_taken: false,
+            name: None,
+            scalable: false,
+        }];
+        let frame = FrameLayout::compute(
+            AbiKind::Win64,
+            &slots,
+            &SpillSlotTable::default(),
+            clobbered,
+            true,
+            0,
+            true,
+            false,
+        );
+        assert!(frame.uses_fp);
+        assert_eq!(frame.stack_realign, 0);
+        assert_eq!(frame.seh_kind, SehFrameKind::None);
+        assert_eq!(frame.saved_gprs, vec![Gpr::Rbx]);
+        assert_eq!(frame.saved_xmms.len(), 2);
+        assert!(frame.stack_alloc > 0);
+
+        let cfg = EmitConfig {
+            format: ObjectFormat::Coff,
+            pic: true,
+            features: X86_64Features::baseline(),
+            patchable_min_prefix: 0,
+            chkstk_sym: None,
+            returns_wide_avx: false,
+            emit_debug: false,
+            opt_size: false,
+            external_const_pool: false,
+        };
+        let emitted = emit_function(&vc, &alloc, &frame, &cfg).expect("emit win64 uses_fp");
+        match &emitted.unwind {
+            UnwindRecord::Win64Unwind {
+                prolog_size,
+                frame_reg,
+                frame_offset,
+                codes,
+                ..
+            } => {
+                assert_eq!(*frame_reg, Gpr::Rbp.enc());
+                assert_eq!(*frame_offset, 0);
+                // `codes` are sorted in descending `prolog_offset`: `SetFpReg` MUST be first
+                // (emitted last in the prologue, strictly after `SaveXmm128`, `Alloc*`, `PushNonVol`).
+                let set_fp_off = match codes.first() {
+                    Some(Win64UnwindCode::SetFpReg { prolog_offset }) => *prolog_offset,
+                    other => panic!("expected SetFpReg first in Win64 XDATA, got {other:?}"),
+                };
+                assert_eq!(set_fp_off, *prolog_size);
+
+                let alloc_off = codes
+                    .iter()
+                    .find_map(|c| match *c {
+                        Win64UnwindCode::AllocSmall { prolog_offset, .. }
+                        | Win64UnwindCode::AllocLarge { prolog_offset, .. } => Some(prolog_offset),
+                        _ => None,
+                    })
+                    .expect("missing Alloc unwind code");
+                let push_rbx_off = codes
+                    .iter()
+                    .find_map(|c| match *c {
+                        Win64UnwindCode::PushNonVol { prolog_offset, reg }
+                            if reg == Gpr::Rbx.enc() =>
+                        {
+                            Some(prolog_offset)
+                        }
+                        _ => None,
+                    })
+                    .expect("missing PushNonVol(Rbx)");
+                let push_rbp_off = codes
+                    .iter()
+                    .find_map(|c| match *c {
+                        Win64UnwindCode::PushNonVol { prolog_offset, reg }
+                            if reg == Gpr::Rbp.enc() =>
+                        {
+                            Some(prolog_offset)
+                        }
+                        _ => None,
+                    })
+                    .expect("missing PushNonVol(Rbp)");
+
+                assert!(
+                    push_rbp_off < push_rbx_off && push_rbx_off < alloc_off && alloc_off < set_fp_off,
+                    "expected push rbp < push rbx < alloc < set_fp_reg, got codes={codes:?}"
+                );
+
+                // Every `UWOP_SAVE_XMM128` must lie strictly between `Alloc*` and `SetFpReg`
+                // and match the exact `movaps [rsp + off], xmmK` instruction in the prologue.
+                let prolog_bytes = &emitted.bytes[..usize::from(*prolog_size)];
+                assert_eq!(
+                    &prolog_bytes[prolog_bytes.len() - 3..],
+                    &[0x48, 0x89, 0xE5],
+                    "Win64 non-SEH uses_fp prologue must end with `mov rbp, rsp`"
+                );
+                let mut seen_xmms = Vec::new();
+                for c in codes {
+                    if let Win64UnwindCode::SaveXmm128 {
+                        prolog_offset,
+                        reg,
+                        stack_offset,
+                    } = *c
+                    {
+                        assert!(
+                            alloc_off < prolog_offset && prolog_offset < set_fp_off,
+                            "SaveXmm128(xmm{reg}) must occur after Alloc and before SetFpReg: {codes:?}"
+                        );
+                        seen_xmms.push((reg, stack_offset as i32));
+                        let mut expected_asm = Assembler::new();
+                        expected_asm
+                            .movaps_mr(Mem::base(Gpr::Rsp, stack_offset as i32), VecReg::new(reg))
+                            .unwrap();
+                        let expected_bytes = expected_asm.finish(ObjectFormat::Coff).unwrap().bytes;
+                        let end = usize::from(prolog_offset);
+                        assert_eq!(
+                            &prolog_bytes[end - expected_bytes.len()..end],
+                            expected_bytes.as_slice(),
+                            "UWOP_SAVE_XMM128 offset {stack_offset} for xmm{reg} must match emitted movaps"
+                        );
+                    }
+                }
+                seen_xmms.sort_unstable();
+                assert_eq!(seen_xmms, frame.saved_xmms);
+            }
+            other => panic!("expected Win64Unwind, got {other:?}"),
+        }
+
+        // SysV64 (`Elf`) with `uses_fp` must remain unchanged: `push rbp; mov rbp, rsp` first.
+        let mut sysv_clob = PRegSet::empty();
+        sysv_clob.insert(preg_gpr(Gpr::Rbx));
+        let sysv_frame = FrameLayout::compute(
+            AbiKind::SysV64,
+            &slots,
+            &SpillSlotTable::default(),
+            sysv_clob,
+            true,
+            0,
+            true,
+            false,
+        );
+        let sysv_cfg = EmitConfig {
+            format: ObjectFormat::Elf,
+            ..cfg
+        };
+        let sysv_emitted = emit_function(&vc, &alloc, &sysv_frame, &sysv_cfg).expect("emit sysv64");
+        let mut expected_fp = Assembler::new();
+        expected_fp.push(Gpr::Rbp);
+        expected_fp.mov_rr(GprSize::B64, Gpr::Rbp, Gpr::Rsp).unwrap();
+        let fp_bytes = expected_fp.finish(ObjectFormat::Elf).unwrap().bytes;
+        assert_eq!(
+            &sysv_emitted.bytes[..fp_bytes.len()],
+            fp_bytes.as_slice(),
+            "SysV64 uses_fp must keep `push rbp; mov rbp, rsp` first"
+        );
+        match &sysv_emitted.unwind {
+            UnwindRecord::DwarfCfi { cfi_ops, .. } => {
+                let fp_pos = cfi_ops
+                    .iter()
+                    .position(|op| *op == CfiOp::DefCfaRegister(dwarf_reg_x86_64(Gpr::Rbp)))
+                    .expect("missing DefCfaRegister(rbp)");
+                let rbx_pos = cfi_ops
+                    .iter()
+                    .position(|op| {
+                        matches!(op, CfiOp::Offset { reg, .. } if *reg == dwarf_reg_x86_64(Gpr::Rbx))
+                    })
+                    .expect("missing Offset(rbx)");
+                assert!(
+                    fp_pos < rbx_pos,
+                    "SysV64 DWARF CFI must establish rbp before saving rbx: {cfi_ops:?}"
+                );
+            }
+            other => panic!("expected DwarfCfi, got {other:?}"),
         }
     }
 }

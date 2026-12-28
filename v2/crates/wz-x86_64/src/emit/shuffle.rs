@@ -5,12 +5,118 @@ use wz_target::X86_64Features;
 use crate::CodegenError;
 use crate::enc::Assembler;
 use crate::enc::encode::EvexConfig;
-use crate::enc::regs::{GprRm, GprSize, Mem, VecReg, VecRm, VecWidth};
-use crate::regs::SCRATCH_GPR_EMIT;
+use crate::enc::regs::{EvexMask, GprRm, GprSize, LabelId, Mem, VecReg, VecRm, VecWidth};
+use crate::regs::{SCRATCH_GPR_EMIT, SCRATCH_KREG};
 use crate::simd::{FallbackStrategy, ShuffleOp, ShufflePlan, UnpckKind};
 
 /// Reserved SIMD scratch register (`xmm15`/`ymm15`/`zmm15` from `regs.rs`).
 const VEC_SCRATCH: VecReg = VecReg(15);
+
+/// Emits a reg-reg EVEX instruction (`62 P0 P1 P2 op ModRM [imm8]`) supporting `zmm0..31`
+/// and opmasking. Used for AVX-512 shuffle/permute/rounding encodings not wrapped in `encode.rs`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_evex_rr(
+    asm: &mut Assembler,
+    mm: u8,
+    pp: u8,
+    w: bool,
+    opcode: u8,
+    cfg: EvexConfig,
+    reg: VecReg,
+    vvvv: VecReg,
+    rm: VecReg,
+    imm: Option<u8>,
+) {
+    let p0 = (u8::from(!reg.bit3()) << 7)
+        | (u8::from(!rm.bit4()) << 6)
+        | (u8::from(!rm.bit3()) << 5)
+        | (u8::from(!reg.bit4()) << 4)
+        | (mm & 0x07);
+    let p1 = (u8::from(w) << 7)
+        | (((!vvvv.enc()) & 0x0F) << 3)
+        | 0x04
+        | (pp & 0x03);
+    let p2 = (u8::from(cfg.mask.zeroing) << 7)
+        | ((cfg.width.evex_ll() & 0x03) << 5)
+        | (u8::from(!vvvv.bit4()) << 3)
+        | (cfg.mask.k.enc() & 0x07);
+    let modrm = 0xC0 | (reg.low3() << 3) | rm.low3();
+    if let Some(i) = imm {
+        asm.encoder_mut()
+            .emit_raw(&[0x62, p0, p1, p2, opcode, modrm, i]);
+    } else {
+        asm.encoder_mut()
+            .emit_raw(&[0x62, p0, p1, p2, opcode, modrm]);
+    }
+}
+
+/// Emits an EVEX reg-reg-mem(`rip+lbl`) instruction with no immediate byte (e.g. `vpshufb zmm, zmm, [rip+lbl]`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_evex_rip_label(
+    asm: &mut Assembler,
+    mm: u8,
+    pp: u8,
+    w: bool,
+    opcode: u8,
+    cfg: EvexConfig,
+    reg: VecReg,
+    vvvv: VecReg,
+    label: LabelId,
+) {
+    let p0 = (u8::from(!reg.bit3()) << 7)
+        | (1 << 6)
+        | (1 << 5)
+        | (u8::from(!reg.bit4()) << 4)
+        | (mm & 0x07);
+    let p1 = (u8::from(w) << 7)
+        | (((!vvvv.enc()) & 0x0F) << 3)
+        | 0x04
+        | (pp & 0x03);
+    let p2 = (u8::from(cfg.mask.zeroing) << 7)
+        | ((cfg.width.evex_ll() & 0x03) << 5)
+        | (u8::from(!vvvv.bit4()) << 3)
+        | (cfg.mask.k.enc() & 0x07);
+    let modrm = (reg.low3() << 3) | 5;
+    asm.encoder_mut()
+        .emit_raw(&[0x62, p0, p1, p2, opcode, modrm]);
+    let disp_off = asm.offset();
+    asm.encoder_mut().emit_raw(&[0, 0, 0, 0]);
+    asm.push_rip_label_fixup(disp_off, label, 0, 0);
+}
+
+/// Emits EVEX `vpshufb dst{k}{z}, src, [rip + lbl]` (`EVEX.512.66.0F38.WIG 00 /r`, AVX-512BW).
+pub(super) fn emit_evex_vpshufb_rip(
+    asm: &mut Assembler,
+    cfg: EvexConfig,
+    dst: VecReg,
+    src: VecReg,
+    label: LabelId,
+) {
+    emit_evex_rip_label(asm, 2, 1, false, 0x00, cfg, dst, src, label);
+}
+
+/// Emits EVEX `vpshufb dst{k}{z}, src1, src2` (`EVEX.66.0F38.WIG 00 /r`, AVX-512BW).
+pub(super) fn emit_evex_vpshufb_rr(
+    asm: &mut Assembler,
+    cfg: EvexConfig,
+    dst: VecReg,
+    src1: VecReg,
+    src2: VecReg,
+) {
+    emit_evex_rr(asm, 2, 1, false, 0x00, cfg, dst, src1, src2, None);
+}
+
+/// Emits EVEX `vshufi32x4 dst, src1, src2, imm8` (`EVEX.512.66.0F3A.W0 43 /r ib`, AVX-512F).
+pub(super) fn emit_evex_vshufi32x4(
+    asm: &mut Assembler,
+    cfg: EvexConfig,
+    dst: VecReg,
+    src1: VecReg,
+    src2: VecReg,
+    imm: u8,
+) {
+    emit_evex_rr(asm, 3, 1, false, 0x43, cfg, dst, src1, src2, Some(imm));
+}
 
 #[inline]
 fn pick_src(idx: u8, v0: VecReg, v1: VecReg) -> VecReg {
@@ -174,7 +280,19 @@ fn emit_one_shuffle_op(
                     asm.vpshufd(width, dst, VecRm::Reg(src), *imm)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 pshufd"));
+                    // EVEX.512.66.0F.W0 70 /r ib (`vpshufd`, AVX-512F)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        1,
+                        false,
+                        0x70,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        src,
+                        Some(*imm),
+                    );
                 }
             }
             Ok(())
@@ -189,7 +307,22 @@ fn emit_one_shuffle_op(
                     asm.vpshuflw(width, dst, VecRm::Reg(src), *imm)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 pshuflw"));
+                    if !features.avx512bw {
+                        return Err(CodegenError::unsupported("V512 pshuflw without AVX-512BW"));
+                    }
+                    // EVEX.512.F2.0F.WIG 70 /r ib (`vpshuflw`, AVX-512BW)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        3,
+                        false,
+                        0x70,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        src,
+                        Some(*imm),
+                    );
                 }
             }
             Ok(())
@@ -204,7 +337,22 @@ fn emit_one_shuffle_op(
                     asm.vpshufhw(width, dst, VecRm::Reg(src), *imm)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 pshufhw"));
+                    if !features.avx512bw {
+                        return Err(CodegenError::unsupported("V512 pshufhw without AVX-512BW"));
+                    }
+                    // EVEX.512.F3.0F.WIG 70 /r ib (`vpshufhw`, AVX-512BW)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        2,
+                        false,
+                        0x70,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        src,
+                        Some(*imm),
+                    );
                 }
             }
             Ok(())
@@ -219,7 +367,19 @@ fn emit_one_shuffle_op(
                     asm.vmovddup(width, dst, VecRm::Reg(src))?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 movddup"));
+                    // EVEX.512.F2.0F.W1 12 /r (`vmovddup`, AVX-512F)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        3,
+                        true,
+                        0x12,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        src,
+                        None,
+                    );
                 }
             }
             Ok(())
@@ -234,7 +394,19 @@ fn emit_one_shuffle_op(
                     asm.vmovsldup(width, dst, VecRm::Reg(src))?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 movsldup"));
+                    // EVEX.512.F3.0F.W0 12 /r (`vmovsldup`, AVX-512F)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        2,
+                        false,
+                        0x12,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        src,
+                        None,
+                    );
                 }
             }
             Ok(())
@@ -249,7 +421,19 @@ fn emit_one_shuffle_op(
                     asm.vmovshdup(width, dst, VecRm::Reg(src))?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 movshdup"));
+                    // EVEX.512.F3.0F.W0 16 /r (`vmovshdup`, AVX-512F)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        2,
+                        false,
+                        0x16,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        src,
+                        None,
+                    );
                 }
             }
             Ok(())
@@ -272,7 +456,19 @@ fn emit_one_shuffle_op(
                     asm.vshufps(width, dst, ra, VecRm::Reg(rb), *imm)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 shufps"));
+                    // EVEX.512.NP.0F.W0 C6 /r ib (`vshufps`, AVX-512F)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        0,
+                        false,
+                        0xC6,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        ra,
+                        rb,
+                        Some(*imm),
+                    );
                 }
             }
             Ok(())
@@ -295,7 +491,19 @@ fn emit_one_shuffle_op(
                     asm.vshufpd(width, dst, ra, VecRm::Reg(rb), *imm)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 shufpd"));
+                    // EVEX.512.66.0F.W1 C6 /r ib (`vshufpd`, AVX-512F)
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        1,
+                        true,
+                        0xC6,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        ra,
+                        rb,
+                        Some(*imm),
+                    );
                 }
             }
             Ok(())
@@ -335,7 +543,31 @@ fn emit_one_shuffle_op(
                     UnpckKind::HighQdq => asm.vpunpckhqdq(width, dst, ra, VecRm::Reg(rb))?,
                 },
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 punpck"));
+                    let (op, w, needs_bw) = match kind {
+                        UnpckKind::LowBw => (0x60u8, false, true),
+                        UnpckKind::HighBw => (0x68, false, true),
+                        UnpckKind::LowWd => (0x61, false, true),
+                        UnpckKind::HighWd => (0x69, false, true),
+                        UnpckKind::LowDq => (0x62, false, false),
+                        UnpckKind::HighDq => (0x6A, false, false),
+                        UnpckKind::LowQdq => (0x6C, true, false),
+                        UnpckKind::HighQdq => (0x6D, true, false),
+                    };
+                    if needs_bw && !features.avx512bw {
+                        return Err(CodegenError::unsupported("V512 punpck byte/word without AVX-512BW"));
+                    }
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        1,
+                        w,
+                        op,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        ra,
+                        rb,
+                        None,
+                    );
                 }
             }
             Ok(())
@@ -363,7 +595,19 @@ fn emit_one_shuffle_op(
                     asm.vshufpd(VecWidth::V256, dst, ra, VecRm::Reg(rb), 0x00)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 movlhps"));
+                    // EVEX `vpunpcklqdq` selects `(a.q0, b.q0)` in each 128-bit lane.
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        1,
+                        true,
+                        0x6C,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        ra,
+                        rb,
+                        None,
+                    );
                 }
             }
             Ok(())
@@ -391,7 +635,19 @@ fn emit_one_shuffle_op(
                     asm.vshufpd(VecWidth::V256, dst, rb, VecRm::Reg(ra), 0x0F)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 movhlps"));
+                    // EVEX `vshufpd zmm, b, a, 0xFF` selects `(b.q1, a.q1)` in each 128-bit lane.
+                    emit_evex_rr(
+                        asm,
+                        1,
+                        1,
+                        true,
+                        0xC6,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        rb,
+                        ra,
+                        Some(0xFF),
+                    );
                 }
             }
             Ok(())
@@ -415,7 +671,16 @@ fn emit_one_shuffle_op(
                     asm.vpblendw(width, dst, ra, VecRm::Reg(rb), *imm)?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 pblendw"));
+                    if !features.avx512bw {
+                        return Err(CodegenError::unsupported("V512 pblendw without AVX-512BW"));
+                    }
+                    // Replicate 8-bit lane mask across all 4 × 128-bit lanes (32 words) and use `vpblendmw`.
+                    let m32 = u32::from(*imm) * 0x0101_0101u32;
+                    asm.mov_ri32(GprSize::B32, SCRATCH_GPR_EMIT, m32 as i32);
+                    asm.kmovq_kr(SCRATCH_KREG, SCRATCH_GPR_EMIT);
+                    let cfg = EvexConfig::new(VecWidth::V512).with_mask(EvexMask::merge(SCRATCH_KREG));
+                    // EVEX.512.66.0F38.W1 66 /r (`vpblendmw zmm{k}, zmm_a, zmm_b`)
+                    emit_evex_rr(asm, 2, 1, true, 0x66, cfg, dst, ra, rb, None);
                 }
             }
             Ok(())
@@ -429,7 +694,26 @@ fn emit_one_shuffle_op(
         ShuffleOp::Palignr(a, b, imm) => {
             let ra = pick_src(*a, v0, v1);
             let rb = pick_src(*b, v0, v1);
-            if features.supports_avx2() || (width == VecWidth::V128 && features.supports_avx()) {
+            if width == VecWidth::V512 {
+                if !features.avx512bw {
+                    return Err(CodegenError::unsupported("V512 palignr without AVX-512BW"));
+                }
+                // EVEX.512.66.0F3A.WIG 0F /r ib (`vpalignr`, AVX-512BW)
+                emit_evex_rr(
+                    asm,
+                    3,
+                    1,
+                    false,
+                    0x0F,
+                    EvexConfig::new(VecWidth::V512),
+                    dst,
+                    ra,
+                    rb,
+                    Some(*imm),
+                );
+            } else if features.supports_avx2()
+                || (width == VecWidth::V128 && features.supports_avx())
+            {
                 asm.vpalignr(width, dst, ra, VecRm::Reg(rb), *imm)?;
             } else if width == VecWidth::V128 {
                 let rhs = if dst == rb && dst != ra {
@@ -562,8 +846,41 @@ fn emit_one_shuffle_op(
                 (8, VecWidth::V128 | VecWidth::V256) if features.supports_avx2() => {
                     asm.vpbroadcastq(width, dst, VecRm::Reg(sreg))?;
                 }
+                (1, VecWidth::V512) if features.supports_avx512() && features.avx512bw => {
+                    // EVEX.512.66.0F38.W0 78 /r (`vpbroadcastb zmm, xmm`, AVX-512BW)
+                    emit_evex_rr(
+                        asm,
+                        2,
+                        1,
+                        false,
+                        0x78,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        sreg,
+                        None,
+                    );
+                }
+                (2, VecWidth::V512) if features.supports_avx512() && features.avx512bw => {
+                    // EVEX.512.66.0F38.W0 79 /r (`vpbroadcastw zmm, xmm`, AVX-512BW)
+                    emit_evex_rr(
+                        asm,
+                        2,
+                        1,
+                        false,
+                        0x79,
+                        EvexConfig::new(VecWidth::V512),
+                        dst,
+                        VecReg(0),
+                        sreg,
+                        None,
+                    );
+                }
                 (4, VecWidth::V512) if features.supports_avx512() => {
                     asm.evex_vpbroadcastd(EvexConfig::new(VecWidth::V512), dst, VecRm::Reg(sreg))?;
+                }
+                (8, VecWidth::V512) if features.supports_avx512() => {
+                    asm.evex_vpbroadcastq(EvexConfig::new(VecWidth::V512), dst, VecRm::Reg(sreg))?;
                 }
                 (4, VecWidth::V128) => {
                     asm.pshufd(dst, VecRm::Reg(sreg), 0)?;
@@ -599,7 +916,10 @@ fn emit_one_shuffle_op(
                     asm.vpshufb(width, dst, sreg, VecRm::Mem(Mem::rip_label(lbl)))?;
                 }
                 VecWidth::V512 => {
-                    return Err(CodegenError::unsupported("V512 pshufb"));
+                    if !features.avx512bw {
+                        return Err(CodegenError::unsupported("V512 pshufb without AVX-512BW"));
+                    }
+                    emit_evex_vpshufb_rip(asm, EvexConfig::new(VecWidth::V512), dst, sreg, lbl);
                 }
             }
             Ok(())
@@ -716,7 +1036,19 @@ fn emit_one_shuffle_op(
         ShuffleOp::TwoSrcPshufbOr { ctrl0, ctrl1 } => {
             let lbl0 = asm.add_const_pool(width.bytes(), ctrl0.clone());
             let lbl1 = asm.add_const_pool(width.bytes(), ctrl1.clone());
-            if features.supports_avx2() || (width == VecWidth::V128 && features.supports_avx()) {
+            if width == VecWidth::V512 {
+                if !features.avx512bw {
+                    return Err(CodegenError::unsupported(
+                        "V512 TwoSrcPshufbOr without AVX-512BW",
+                    ));
+                }
+                let evex = EvexConfig::new(VecWidth::V512);
+                emit_evex_vpshufb_rip(asm, evex, VEC_SCRATCH, v1, lbl1);
+                emit_evex_vpshufb_rip(asm, evex, dst, v0, lbl0);
+                asm.evex_vpord(evex, dst, dst, VecRm::Reg(VEC_SCRATCH))?;
+            } else if features.supports_avx2()
+                || (width == VecWidth::V128 && features.supports_avx())
+            {
                 // `VEC_SCRATCH = vpshufb(v1, ctrl1); dst = vpshufb(v0, ctrl0); dst = vpor(dst, VEC_SCRATCH)`
                 // Order avoids clobbering `v1` when `dst == v1`.
                 asm.vpshufb(width, VEC_SCRATCH, v1, VecRm::Mem(Mem::rip_label(lbl1)))?;
@@ -1016,10 +1348,296 @@ fn emit_cross_lane_fallback(
             }
             Ok(())
         }
+        (FallbackStrategy::Avx512MaskZeroPerm, VecWidth::V512) if features.supports_avx512() => {
+            emit_v512_mask_zero_perm(asm, dst, v0, v1, byte_map, features)
+        }
         _ => Err(CodegenError::unsupported(
             "cross-lane shuffle fallback strategy for this ISA/width",
         )),
     }
+}
+
+fn as_elem_mask_v512(byte_map: &[i16], eb: usize) -> Option<Vec<i16>> {
+    if byte_map.len() != 64 || !64usize.is_multiple_of(eb) {
+        return None;
+    }
+    let lanes = 64 / eb;
+    let mut out = Vec::with_capacity(lanes);
+    for g in 0..lanes {
+        let first = byte_map[g * eb];
+        if first < 0 {
+            if (1..eb).any(|b| byte_map[g * eb + b] >= 0) {
+                return None;
+            }
+            out.push(-1);
+        } else {
+            let f = first as usize;
+            if !f.is_multiple_of(eb) {
+                return None;
+            }
+            if (1..eb).any(|b| byte_map[g * eb + b] != first + b as i16) {
+                return None;
+            }
+            out.push((f / eb) as i16);
+        }
+    }
+    Some(out)
+}
+
+/// Emits any arbitrary 512-bit 1- or 2-source shuffle with optional `-1` zero lanes:
+/// - `8B`/`4B` lanes: `vperm{q,d}` / `vpermi2{q,d}` with optional `{k}{z}` (AVX-512F).
+/// - `2B` lanes: `vpermw` / `vpermi2w` with optional `{k}{z}` (AVX-512BW).
+/// - `1B` lanes with `avx512vbmi`: `vpermb` / `vpermi2b` with optional `{k}{z}`.
+/// - `1B` lanes without `avx512vbmi` (standard `x86-64-v4`): 4-quarter `vshufi32x4` +
+///   `vpshufb` + `vpord` decomposition (skipping unused source-lane rotations).
+fn emit_v512_mask_zero_perm(
+    asm: &mut Assembler,
+    dst: VecReg,
+    v0: VecReg,
+    v1: VecReg,
+    byte_map: &[i16],
+    features: X86_64Features,
+) -> Result<(), CodegenError> {
+    if byte_map.len() != 64 {
+        return Err(CodegenError::unsupported("V512 fallback byte_map length != 64"));
+    }
+    if byte_map.iter().all(|&m| m < 0) {
+        return emit_vec_zero(asm, VecWidth::V512, dst, features);
+    }
+
+    // Try aligned element-granularity AVX-512 permute (`vperm*` / `vpermi2*` + `{k}{z}`).
+    for eb in [8usize, 4, 2, 1] {
+        let supported = match eb {
+            8 | 4 => true,
+            2 => features.avx512bw,
+            1 => features.avx512bw && features.avx512vbmi,
+            _ => false,
+        };
+        if !supported {
+            continue;
+        }
+        let Some(em) = as_elem_mask_v512(byte_map, eb) else {
+            continue;
+        };
+        let lanes = 64 / eb;
+        let has_zero = em.iter().any(|&e| e < 0);
+        let uses_v0 = em.iter().any(|&e| e >= 0 && (e as usize) < lanes);
+        let uses_v1 = em.iter().any(|&e| e >= 0 && (e as usize) >= lanes);
+        let mut k_bits = 0u64;
+        for (i, &e) in em.iter().enumerate() {
+            if e >= 0 {
+                k_bits |= 1u64 << i;
+            }
+        }
+        let evex = if has_zero {
+            match eb {
+                8 | 4 => {
+                    asm.mov_ri32(GprSize::B32, SCRATCH_GPR_EMIT, k_bits as i32);
+                    asm.kmovw_kr(SCRATCH_KREG, SCRATCH_GPR_EMIT);
+                }
+                2 => {
+                    asm.mov_ri32(GprSize::B32, SCRATCH_GPR_EMIT, k_bits as i32);
+                    asm.kmovq_kr(SCRATCH_KREG, SCRATCH_GPR_EMIT);
+                }
+                1 => {
+                    asm.mov_ri64(SCRATCH_GPR_EMIT, k_bits);
+                    asm.kmovq_kr(SCRATCH_KREG, SCRATCH_GPR_EMIT);
+                }
+                _ => unreachable!(),
+            }
+            EvexConfig::new(VecWidth::V512).with_mask(EvexMask::zero(SCRATCH_KREG))
+        } else {
+            EvexConfig::new(VecWidth::V512)
+        };
+
+        let mut raw = Vec::with_capacity(64);
+        let single_src = if !uses_v1 {
+            Some((v0, 0usize))
+        } else if !uses_v0 {
+            Some((v1, lanes))
+        } else {
+            None
+        };
+
+        if let Some((sreg, bias)) = single_src {
+            for &e in &em {
+                let idx = if e < 0 { 0u64 } else { (e as usize - bias) as u64 };
+                raw.extend_from_slice(&idx.to_le_bytes()[..eb]);
+            }
+            emit_vec_load_pool(asm, VecWidth::V512, VEC_SCRATCH, raw, features)?;
+            match eb {
+                1 => asm.evex_vpermb(evex, dst, VEC_SCRATCH, VecRm::Reg(sreg))?,
+                2 => asm.evex_vpermw(evex, dst, VEC_SCRATCH, VecRm::Reg(sreg))?,
+                4 => asm.evex_vpermd(evex, dst, VEC_SCRATCH, VecRm::Reg(sreg))?,
+                8 => asm.evex_vpermq(evex, dst, VEC_SCRATCH, VecRm::Reg(sreg))?,
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
+
+        // Two-source `vpermi2{b,w,d,q}`: preserve `v0`/`v1` if aliased with `dst`.
+        for &e in &em {
+            let idx = if e < 0 { 0u64 } else { e as u64 };
+            raw.extend_from_slice(&idx.to_le_bytes()[..eb]);
+        }
+        let (s0, s1) = if dst == v0 && dst == v1 {
+            emit_vec_mov(asm, VecWidth::V512, VEC_SCRATCH, v0, features)?;
+            (VEC_SCRATCH, VEC_SCRATCH)
+        } else if dst == v0 {
+            emit_vec_mov(asm, VecWidth::V512, VEC_SCRATCH, v0, features)?;
+            (VEC_SCRATCH, v1)
+        } else if dst == v1 {
+            emit_vec_mov(asm, VecWidth::V512, VEC_SCRATCH, v1, features)?;
+            (v0, VEC_SCRATCH)
+        } else {
+            (v0, v1)
+        };
+        emit_vec_load_pool(asm, VecWidth::V512, dst, raw, features)?;
+        match eb {
+            1 => asm.evex_vpermi2b(evex, dst, s0, VecRm::Reg(s1))?,
+            2 => asm.evex_vpermi2w(evex, dst, s0, VecRm::Reg(s1))?,
+            4 => asm.evex_vpermi2d(evex, dst, s0, VecRm::Reg(s1))?,
+            8 => asm.evex_vpermi2q(evex, dst, s0, VecRm::Reg(s1))?,
+            _ => unreachable!(),
+        }
+        return Ok(());
+    }
+
+    // Byte-granularity 512-bit shuffle without AVX-512VBMI (standard `x86-64-v4` with AVX-512BW):
+    // decompose into up to 4 × 128-bit lane rotations per source via `vshufi32x4` + `vpshufb` + `vpord`.
+    if !features.avx512bw {
+        return Err(CodegenError::unsupported(
+            "V512 byte shuffle fallback without AVX-512BW",
+        ));
+    }
+    const ROT_IMM: [u8; 4] = [0x00, 0x39, 0x4E, 0x93];
+    let mut ctrls = [[[0x80u8; 64]; 4]; 2];
+    let mut active = [[false; 4]; 2];
+    for (dst_b, &m) in byte_map.iter().enumerate().take(64) {
+        if m < 0 {
+            continue;
+        }
+        let dst_q = dst_b / 16;
+        let (src_idx, sb) = if m < 64 {
+            (0usize, m as usize)
+        } else {
+            (1usize, (m - 64) as usize)
+        };
+        let src_q = sb / 16;
+        let shift = (src_q + 4 - dst_q) & 3;
+        ctrls[src_idx][shift][dst_b] = (sb % 16) as u8;
+        active[src_idx][shift] = true;
+    }
+
+    let evex = EvexConfig::new(VecWidth::V512);
+    let mut have_acc = false;
+    let merge_shift = |asm: &mut Assembler,
+                       src: VecReg,
+                       shift: usize,
+                       ctrl: &[u8; 64],
+                       dst_reg: VecReg,
+                       acc_live: &mut bool|
+     -> Result<(), CodegenError> {
+        let lbl = asm.add_const_pool(64, ctrl.to_vec());
+        if shift == 0 {
+            if !*acc_live {
+                emit_evex_vpshufb_rip(asm, evex, dst_reg, src, lbl);
+                *acc_live = true;
+                return Ok(());
+            }
+            emit_evex_vpshufb_rip(asm, evex, VEC_SCRATCH, src, lbl);
+        } else {
+            emit_evex_vshufi32x4(asm, evex, VEC_SCRATCH, src, src, ROT_IMM[shift]);
+            if !*acc_live {
+                emit_evex_vpshufb_rip(asm, evex, dst_reg, VEC_SCRATCH, lbl);
+                *acc_live = true;
+                return Ok(());
+            }
+            emit_evex_vpshufb_rip(asm, evex, VEC_SCRATCH, VEC_SCRATCH, lbl);
+        }
+        asm.evex_vpord(evex, dst_reg, dst_reg, VecRm::Reg(VEC_SCRATCH))?;
+        Ok(())
+    };
+
+    if dst == v0 || dst == v1 {
+        // Consume the aliased source first (handles up to 2 active rotations in-place;
+        // `isel` uses `early_clobber_any(dst)` so `dst != v0 && dst != v1` in compiled code).
+        let (aliased_idx, other_idx, other_reg) = if dst == v0 && dst == v1 {
+            for s in 0..4 {
+                if active[1][s] {
+                    for b in 0..64 {
+                        if ctrls[0][s][b] >= 0x80 && ctrls[1][s][b] < 0x80 {
+                            ctrls[0][s][b] = ctrls[1][s][b];
+                        }
+                    }
+                    active[0][s] = true;
+                    active[1][s] = false;
+                }
+            }
+            (0usize, 1usize, v1)
+        } else if dst == v0 {
+            (0usize, 1usize, v1)
+        } else {
+            (1usize, 0usize, v0)
+        };
+        let active_shifts: Vec<usize> = (0..4).filter(|&s| active[aliased_idx][s]).collect();
+        match active_shifts.len() {
+            0 => {}
+            1 => {
+                let s = active_shifts[0];
+                let lbl = asm.add_const_pool(64, ctrls[aliased_idx][s].to_vec());
+                if s == 0 {
+                    emit_evex_vpshufb_rip(asm, evex, dst, dst, lbl);
+                } else {
+                    emit_evex_vshufi32x4(asm, evex, VEC_SCRATCH, dst, dst, ROT_IMM[s]);
+                    emit_evex_vpshufb_rip(asm, evex, dst, VEC_SCRATCH, lbl);
+                }
+                have_acc = true;
+            }
+            2 => {
+                let (s0, s1) = (active_shifts[0], active_shifts[1]);
+                let lbl0 = asm.add_const_pool(64, ctrls[aliased_idx][s0].to_vec());
+                let lbl1 = asm.add_const_pool(64, ctrls[aliased_idx][s1].to_vec());
+                // Compute `s1` into `VEC_SCRATCH` before overwriting `dst` with `s0`!
+                if s1 == 0 {
+                    emit_evex_vpshufb_rip(asm, evex, VEC_SCRATCH, dst, lbl1);
+                } else {
+                    emit_evex_vshufi32x4(asm, evex, VEC_SCRATCH, dst, dst, ROT_IMM[s1]);
+                    emit_evex_vpshufb_rip(asm, evex, VEC_SCRATCH, VEC_SCRATCH, lbl1);
+                }
+                if s0 == 0 {
+                    emit_evex_vpshufb_rip(asm, evex, dst, dst, lbl0);
+                } else {
+                    emit_evex_vshufi32x4(asm, evex, dst, dst, dst, ROT_IMM[s0]);
+                    emit_evex_vpshufb_rip(asm, evex, dst, dst, lbl0);
+                }
+                asm.evex_vpord(evex, dst, dst, VecRm::Reg(VEC_SCRATCH))?;
+                have_acc = true;
+            }
+            _ => {
+                return Err(CodegenError::unsupported(
+                    "aliased V512 3+-quarter byte shuffle without AVX-512VBMI",
+                ));
+            }
+        }
+        for s in 0..4 {
+            if active[other_idx][s] {
+                merge_shift(asm, other_reg, s, &ctrls[other_idx][s], dst, &mut have_acc)?;
+            }
+        }
+    } else {
+        for (src_idx, src_reg) in [(0usize, v0), (1usize, v1)] {
+            for s in 0..4 {
+                if active[src_idx][s] {
+                    merge_shift(asm, src_reg, s, &ctrls[src_idx][s], dst, &mut have_acc)?;
+                }
+            }
+        }
+    }
+    if !have_acc {
+        emit_vec_zero(asm, VecWidth::V512, dst, features)?;
+    }
+    Ok(())
 }
 
 fn extract_sse2_byte_to_r10(

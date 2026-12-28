@@ -12,7 +12,7 @@ use crate::cow::{reflink_or_fail, clones_switched_off, is_cross_device, wants_ha
 use crate::fault::{DepotError, DepotResult, IntegrityFault};
 use crate::fsguard::{
     chmod_path, has_exec_bit, mint_owner_file, open_regular_unfollowed, open_unfollowed, read_capped,
-    refresh_mtime_if_unshared,
+    refresh_mtime_if_unshared, replace_file_moving_locked_aside,
 };
 use crate::hexkey::{digest_file, digest_reader, hash_of_bytes, HexKey, STREAM_CHUNK_BYTES};
 use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_SQUEEZED};
@@ -23,7 +23,7 @@ use crate::squeeze::{
     SQUEEZE_HEADER_BYTES,
 };
 
-/// `WHIZZLER_STORE_PACK`: default-on packing switch (Unix only).
+/// `WHIZZLER_STORE_PACK`: default-on LZ4 packing switch (Unix and Windows).
 pub(crate) const ENV_STORE_PACK: &str = "WHIZZLER_STORE_PACK";
 
 const OBJECT_MODE: u32 = 0o444;
@@ -46,9 +46,9 @@ pub struct PutReceipt {
     pub reused: bool,
 }
 
-/// Packing is on by default on Unix and never used elsewhere.
+/// Packing is on by default on Unix and Windows (non-CoW filesystems such as ext4 and NTFS).
 pub(crate) fn packing_enabled() -> bool {
-    cfg!(unix) && default_on_flag_is_on(std::env::var_os(ENV_STORE_PACK).as_deref())
+    cfg!(any(unix, windows)) && default_on_flag_is_on(std::env::var_os(ENV_STORE_PACK).as_deref())
 }
 
 /// Streaming multi-needle substring detector that preserves matches straddling chunk
@@ -960,12 +960,9 @@ impl Depot {
                 let _ = refresh_mtime_if_unshared(&dest);
                 return Ok(true);
             }
-            #[cfg(not(unix))]
-            {
-                let _ = chmod_path(&dest, 0o644);
-                let _ = std::fs::remove_file(&dest);
-            }
-            std::fs::rename(staging, &dest).map(|_| false).map_err(|e| DepotError::io("replace", &dest, e))
+            replace_file_moving_locked_aside(staging, &dest)
+                .map(|_| false)
+                .map_err(|e| DepotError::io("replace", &dest, e))
         })();
         let _ = std::fs::remove_file(staging);
         result
@@ -1016,7 +1013,7 @@ impl Depot {
                 match std::fs::symlink_metadata(&dest) {
                     Err(_) => match std::fs::rename(staging, &dest) {
                         Ok(()) => return Ok(false),
-                        Err(e) => {
+                        Err(_) if std::fs::symlink_metadata(&dest).is_ok() => {
                             if !self.verify_reads()
                                 && let Ok(meta) = std::fs::symlink_metadata(&dest)
                                 && meta.is_file()
@@ -1025,8 +1022,8 @@ impl Depot {
                                 let _ = refresh_mtime_if_unshared(&dest);
                                 return Ok(true);
                             }
-                            return Err(DepotError::io("publish", &dest, e));
                         }
+                        Err(e) => return Err(DepotError::io("publish", &dest, e)),
                     },
                     Ok(meta) if !self.verify_reads() && meta.is_file() && meta.len() == size => {
                         let _ = refresh_mtime_if_unshared(&dest);
@@ -1039,12 +1036,9 @@ impl Depot {
                 let _ = refresh_mtime_if_unshared(&dest);
                 return Ok(true);
             }
-            #[cfg(not(unix))]
-            {
-                let _ = chmod_path(&dest, 0o644);
-                let _ = std::fs::remove_file(&dest);
-            }
-            std::fs::rename(staging, &dest).map(|_| false).map_err(|e| DepotError::io("replace", &dest, e))
+            replace_file_moving_locked_aside(staging, &dest)
+                .map(|_| false)
+                .map_err(|e| DepotError::io("replace", &dest, e))
         })();
         let _ = std::fs::remove_file(staging);
         result
@@ -1187,8 +1181,8 @@ impl Depot {
         crate::cow::bytecopy_into(src, staging).map(|_| Duplication::Copied)
     }
 
-    /// §11.4.2 step 1 on macOS and Linux: replace the caller's file with a fresh clone
-    /// of the stored object so both share blocks. True only if the replacement happened.
+    /// §11.4.2 step 1 on macOS, Linux, and Windows ReFS: replace the caller's file with a
+    /// fresh clone of the stored object so both share blocks. True only if the replacement happened.
     fn reclone_caller(&self, path: &Path, caller: &Metadata, key: &HexKey) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -1233,7 +1227,58 @@ impl Depot {
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let bare = self.bare_path(key);
+            let object = match std::fs::symlink_metadata(&bare) {
+                Ok(meta) if !clones_switched_off() && meta.is_file() => meta,
+                _ => return false,
+            };
+            if object.len() != caller.len()
+                || (caller.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || (object.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || crate::fsguard::win_path_supports_block_refcounting(&bare) != Some(true)
+            {
+                return false;
+            }
+            let (Ok((caller_stamp, caller_links)), Ok((obj_stamp, _))) =
+                (crate::fsguard::win_stamp_and_links(path), crate::fsguard::win_stamp_and_links(&bare))
+            else {
+                return false;
+            };
+            if caller_links != 1 || obj_stamp.dev == 0 || obj_stamp.dev != caller_stamp.dev {
+                return false;
+            }
+            let twin = crate::fsguard::scratch_twin(path);
+            let replaced = (|| -> io::Result<bool> {
+                reflink_or_fail(&bare, &twin)?;
+                let times = std::fs::FileTimes::new().set_accessed(caller.accessed()?).set_modified(caller.modified()?);
+                crate::fsguard::open_for_attrs_windows(&twin)?.set_times(times)?;
+                let (found, _) = digest_file(&twin)?;
+                if found != *key {
+                    return Ok(false);
+                }
+                let (now_stamp, now_links) = crate::fsguard::win_stamp_and_links(path)?;
+                if now_stamp != caller_stamp || now_links != caller_links {
+                    return Ok(false);
+                }
+                if caller.permissions().readonly() {
+                    std::fs::set_permissions(&twin, caller.permissions())?;
+                }
+                replace_file_moving_locked_aside(&twin, path)?;
+                Ok(true)
+            })();
+            match replaced {
+                Ok(true) => true,
+                _ => {
+                    crate::fsguard::remove_file_clearing_readonly(&twin);
+                    false
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (path, caller, key);
             false
@@ -1420,11 +1465,12 @@ mod tests {
         assert_eq!(std::fs::read(&bare).unwrap(), b"healthy bytes here");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn hoard_packs_when_clones_are_unavailable_and_plugin_path_stays_bare() {
         let mut env = EnvGuard::set(ENV_STORE_PACK, None);
         env.put(crate::cow::ENV_STORE_NO_CLONE, Some("1"));
+        assert!(packing_enabled(), "LZ4 packing must be enabled by default on Unix and Windows");
         let (_root, depot) = scratch_depot("hoard-pack");
         let work = scratch_dir("hoard-pack-work");
         let content: Vec<u8> = (0..64 * 1024).map(|i| (i % 7) as u8).collect();
@@ -1881,29 +1927,50 @@ mod tests {
     fn hoard_put_staged_file_digest_moves_in_place_on_ntfs_with_default_env() {
         use crate::fsguard::{win_path_supports_block_refcounting, InodeStamp};
 
+        let mut env = EnvGuard::set(ENV_STORE_PACK, None);
+        assert!(packing_enabled());
         let (_root, depot) = scratch_depot("hoard-ntfs-move");
         let stage = depot.base().join("dock").join("stage-ntfs-0");
         std::fs::create_dir_all(&stage).unwrap();
-        let staged = stage.join("libntfs-1.rlib");
-        let payload = vec![b'N'; 128 * 1024];
-        std::fs::write(&staged, &payload).unwrap();
 
-        if win_path_supports_block_refcounting(&staged) == Some(true) {
-            // On ReFS/Dev Drive, cloning is used; just verify ingestion succeeds.
+        if win_path_supports_block_refcounting(&stage) == Some(true) {
+            let staged = stage.join("librefs-1.rlib");
+            let payload = vec![b'N'; 128 * 1024];
+            std::fs::write(&staged, &payload).unwrap();
             let rec = depot.put_staged_file_digest(&staged).unwrap();
             assert_eq!(rec.key, hash_of_bytes(&payload));
             return;
         }
-        let before = InodeStamp::at(&staged).unwrap();
-        let rec = depot.put_staged_file_digest(&staged).unwrap();
-        assert_eq!(rec.key, hash_of_bytes(&payload));
-        assert!(!rec.reused);
-        assert!(!staged.exists(), "NTFS staged file must be renamed straight into bare/");
+        // Default env on NTFS: compressible >= 4 KiB files LZ4-pack into squeezed/, while
+        // sub-4 KiB files move straight into bare/ preserving exact NTFS file identity.
+        let staged_big = stage.join("libntfs-big.rlib");
+        let big = vec![b'N'; 128 * 1024];
+        std::fs::write(&staged_big, &big).unwrap();
+        let rec_big = depot.put_staged_file_digest(&staged_big).unwrap();
+        assert_eq!(rec_big.key, hash_of_bytes(&big));
+        assert_eq!(rec_big.form, ObjectForm::Squeezed);
+        assert_eq!(depot.read_object(&rec_big.key, Some(rec_big.size)).unwrap(), big);
+
+        let staged_small = stage.join("libntfs-small.rlib");
+        let small = vec![b's'; 2 * 1024];
+        std::fs::write(&staged_small, &small).unwrap();
+        let before_small = InodeStamp::at(&staged_small).unwrap();
+        let rec_small = depot.put_staged_file_digest(&staged_small).unwrap();
+        assert_eq!(rec_small.form, ObjectForm::Bare);
+        assert!(!staged_small.exists());
+        let after_small = InodeStamp::at(&depot.bare_path(&rec_small.key)).unwrap();
+        assert_eq!((after_small.dev, after_small.ino), (before_small.dev, before_small.ino));
+
+        // With packing disabled, large NTFS staged files move in place with zero second write.
+        env.put(ENV_STORE_PACK, Some("0"));
+        let staged_bare = stage.join("libntfs-bare.rlib");
+        let bare_payload = vec![b'B'; 128 * 1024];
+        std::fs::write(&staged_bare, &bare_payload).unwrap();
+        let before = InodeStamp::at(&staged_bare).unwrap();
+        let rec = depot.put_staged_file_digest(&staged_bare).unwrap();
+        assert_eq!((rec.key, rec.form, rec.reused), (hash_of_bytes(&bare_payload), ObjectForm::Bare, false));
+        assert!(!staged_bare.exists());
         let after = InodeStamp::at(&depot.bare_path(&rec.key)).unwrap();
-        assert_eq!(
-            (after.dev, after.ino),
-            (before.dev, before.ino),
-            "Windows NTFS default path must move-in-place with zero second file write"
-        );
+        assert_eq!((after.dev, after.ino), (before.dev, before.ino));
     }
 }

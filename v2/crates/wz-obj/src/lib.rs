@@ -12,6 +12,7 @@
 
 mod codeview;
 mod coff;
+mod coff_arm64_unwind;
 mod dwarf;
 mod eh_frame;
 mod elf;
@@ -26,6 +27,7 @@ mod validate;
 pub use codeview::{
     CV_SIGNATURE_C13, DEBUG_S_FILECHKSMS, DEBUG_S_LINES, DEBUG_S_STRINGTABLE, DEBUG_S_SYMBOLS,
 };
+pub use coff_arm64_unwind::unpack_win_arm64_packed_unwind;
 pub use elf::SHT_LLVM_ADDRSIG;
 pub use model::*;
 

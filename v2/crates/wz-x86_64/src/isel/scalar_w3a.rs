@@ -1,11 +1,116 @@
 //! Atomic, control-flow, EH, and Wave 3A magic division/remainder scalar lowering helpers.
 
 use super::*;
+use crate::abi::{ArgLoc, plan_call_abi};
+use wz_ir::Signature;
+use wz_target::{ObjectFormat, Os};
+
+/// Returns `true` when 128-bit atomics must lower to GCC/LLVM `__atomic_*_16` libcalls
+/// (baseline Linux x86-64 without `+cx16`).
+#[inline]
+fn use_atomic128_libcall(ctx: &LowerCtx<'_>) -> bool {
+    ctx.mi.module.target.os == Os::Linux && !ctx.features.cx16
+}
+
+/// Maps `wz_ir::AtomicOrder` to GCC/C11 `__ATOMIC_*` memory-order integers for libatomic.
+#[inline]
+const fn gcc_atomic_order(order: AtomicOrder) -> u64 {
+    match order {
+        AtomicOrder::Relaxed => 0,
+        AtomicOrder::Acquire => 2,
+        AtomicOrder::Release => 3,
+        AtomicOrder::AcqRel => 4,
+        AtomicOrder::SeqCst => 5,
+    }
+}
+
+/// Emits a SysV64 libatomic `__atomic_*_16` call taking flattened GPR arguments (supporting
+/// 128-bit `(lo, hi)` pairs) and returning 0, 1, or 2 GPRs.
+fn emit_atomic128_libcall(
+    ctx: &mut LowerCtx<'_>,
+    helper_name: &'static str,
+    params: Vec<TypeId>,
+    returns: Vec<TypeId>,
+    arg_vregs: &[VReg],
+    ret_vregs: &[VReg],
+) -> Result<(), CodegenError> {
+    ctx.flush_carry_before_clobber();
+    let cc = ctx.mi.module.target.default_c_call_conv();
+    let sig = Signature::new(params.clone(), returns, cc);
+    let layout = plan_call_abi(&ctx.mi.module.target, &sig, &params, None, ctx.features)?;
+    ctx.has_calls = true;
+    ctx.max_out_stack = ctx.max_out_stack.max(layout.outgoing_arg_bytes);
+
+    let mut call_ops = Vec::new();
+    let mut arg_idx = 0usize;
+    for slot in &layout.args {
+        for &loc in &slot.locs {
+            let ArgLoc::Reg(p) = loc else {
+                return Err(CodegenError::unsupported(
+                    "stack argument in 128-bit atomic libcall",
+                ));
+            };
+            let src = arg_vregs[arg_idx];
+            arg_idx += 1;
+            // Copy into a distinct VReg so aliased SSA operands (e.g. `vlo == vhi`)
+            // never attach conflicting Fixed constraints to the same VReg.
+            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(src), def_any(tmp)]);
+            call_ops.push(use_fixed(tmp, p));
+        }
+    }
+    if !ret_vregs.is_empty()
+        && let RetLoc::Regs(regs) = &layout.ret
+    {
+        for (&dst, &p) in ret_vregs.iter().zip(regs.iter()) {
+            call_ops.push(def_fixed(dst, p));
+        }
+    }
+    call_ops.push(Operand::CallClobberSet(layout.clobbers));
+    if ctx.vcode.uses_wide_avx {
+        ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
+    }
+    let sym = ctx.mi.helper_sym(helper_name);
+    ctx.vcode
+        .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
+    Ok(())
+}
+
+/// Ensures `CMPXCHG16B` is available for inline 128-bit atomics.
+///
+/// Windows x64 and Intel macOS architecturally require `cmpxchg16b` on all supported CPUs
+/// (matching LLVM/rustc on `x86_64-pc-windows-msvc` and `x86_64-apple-darwin`), while Linux
+/// baseline (`x86-64-v1`) without `+cx16` lowers to `__atomic_*_16` libcalls.
+fn require_cx16(ctx: &LowerCtx<'_>) -> Result<(), CodegenError> {
+    if ctx.features.cx16 || matches!(ctx.mi.module.target.os, Os::Windows | Os::MacOs) {
+        Ok(())
+    } else {
+        Err(CodegenError::unsupported(
+            "128-bit atomic requires x86-64 +cmpxchg16b (cx16)",
+        ))
+    }
+}
 
 pub(super) fn lower_atomic_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ptr = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let ty = ctx.result_ty(inst);
     if ty == TypeId::I128 {
+        if use_atomic128_libcall(ctx) {
+            let order = AtomicOrder::from_u8(inst.aux as u8).unwrap_or(AtomicOrder::SeqCst);
+            let base = ctx.val_reg(ptr)?;
+            let model = ctx.materialize_const(GprSize::B32, gcc_atomic_order(order));
+            let (dlo, dhi) = ctx.val_pair(inst.result)?;
+            return emit_atomic128_libcall(
+                ctx,
+                "__atomic_load_16",
+                vec![TypeId::PTR, TypeId::I32],
+                vec![TypeId::I128],
+                &[base, model],
+                &[dlo, dhi],
+            );
+        }
+        require_cx16(ctx)?;
         ctx.flush_carry_before_clobber();
         let base = ctx.val_reg(ptr)?;
         let (dlo, dhi) = ctx.val_pair(inst.result)?;
@@ -55,6 +160,21 @@ pub(super) fn lower_atomic_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(
     let val_v = ValueId::new(ops[1]);
     let ty = ctx.val_ty(val_v);
     if ty == TypeId::I128 {
+        if use_atomic128_libcall(ctx) {
+            let order = AtomicOrder::from_u8(inst.aux as u8).unwrap_or(AtomicOrder::SeqCst);
+            let base = ctx.val_reg(ptr)?;
+            let (vlo, vhi) = ctx.val_pair(val_v)?;
+            let model = ctx.materialize_const(GprSize::B32, gcc_atomic_order(order));
+            return emit_atomic128_libcall(
+                ctx,
+                "__atomic_store_16",
+                vec![TypeId::PTR, TypeId::I128, TypeId::I32],
+                Vec::new(),
+                &[base, vlo, vhi, model],
+                &[],
+            );
+        }
+        require_cx16(ctx)?;
         ctx.flush_carry_before_clobber();
         let base = ctx.val_reg(ptr)?;
         let (vlo, vhi) = ctx.val_pair(val_v)?;
@@ -103,13 +223,108 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     let ptr = ValueId::new(ops[0]);
     let val_v = ValueId::new(ops[1]);
     let ty = ctx.result_ty(inst);
-    if ty == TypeId::I128 || ty.is_float() {
+    if ty.is_float() {
         return Err(CodegenError::unsupported(&format!("atomic_rmw on {ty}")));
     }
     let rmw_op = AtomicRmwOp::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid AtomicRmwOp".to_owned()))?;
     if rmw_op == AtomicRmwOp::FAdd {
         return Err(CodegenError::unsupported("atomic_rmw fadd"));
+    }
+    if ty == TypeId::I128 {
+        if use_atomic128_libcall(ctx) {
+            let order = inst.flags.atomic_order().unwrap_or(AtomicOrder::SeqCst);
+            let base = ctx.val_reg(ptr)?;
+            let (vlo, vhi) = ctx.val_pair(val_v)?;
+            let (old_lo, old_hi) = ctx.val_pair(inst.result)?;
+            let direct_helper = match rmw_op {
+                AtomicRmwOp::Xchg => Some("__atomic_exchange_16"),
+                AtomicRmwOp::Add => Some("__atomic_fetch_add_16"),
+                AtomicRmwOp::Sub => Some("__atomic_fetch_sub_16"),
+                AtomicRmwOp::And => Some("__atomic_fetch_and_16"),
+                AtomicRmwOp::Or => Some("__atomic_fetch_or_16"),
+                AtomicRmwOp::Xor => Some("__atomic_fetch_xor_16"),
+                AtomicRmwOp::Nand => Some("__atomic_fetch_nand_16"),
+                AtomicRmwOp::Min | AtomicRmwOp::Max | AtomicRmwOp::UMin | AtomicRmwOp::UMax => None,
+                AtomicRmwOp::FAdd => unreachable!(),
+            };
+            if let Some(helper) = direct_helper {
+                let model = ctx.materialize_const(GprSize::B32, gcc_atomic_order(order));
+                return emit_atomic128_libcall(
+                    ctx,
+                    helper,
+                    vec![TypeId::PTR, TypeId::I128, TypeId::I32],
+                    vec![TypeId::I128],
+                    &[base, vlo, vhi, model],
+                    &[old_lo, old_hi],
+                );
+            }
+            // Min/Max/UMin/UMax via `__atomic_load_16` + `__atomic_compare_exchange_16` CAS loop.
+            let cc = ctx.mi.module.target.default_c_call_conv();
+            let clobbers = crate::regs::call_clobbers_for_target(
+                &ctx.mi.module.target,
+                cc,
+                ctx.features,
+            );
+            ctx.has_calls = true;
+            ctx.max_out_stack = ctx.max_out_stack.max(48);
+            let b_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+            let lo_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+            let hi_v = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(base), def_any(b_v)]);
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(vlo), def_any(lo_v)]);
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(vhi), def_any(hi_v)]);
+            let load_sym = ctx.mi.helper_sym("__atomic_load_16");
+            let cas_sym = ctx.mi.helper_sym("__atomic_compare_exchange_16");
+            ctx.vcode.push_inst(
+                MKind::Atomic128MinMaxLibcall {
+                    op: rmw_op,
+                    order,
+                    load_sym,
+                    cas_sym,
+                },
+                &[
+                    use_fixed(b_v, preg_gpr(Gpr::Rdi)),
+                    use_fixed(lo_v, preg_gpr(Gpr::Rsi)),
+                    use_fixed(hi_v, preg_gpr(Gpr::Rdx)),
+                    def_fixed(old_lo, preg_gpr(Gpr::Rax)),
+                    def_fixed(old_hi, preg_gpr(Gpr::Rdx)),
+                    Operand::CallClobberSet(clobbers),
+                ],
+            );
+            return Ok(());
+        }
+        require_cx16(ctx)?;
+        let base = ctx.val_reg(ptr)?;
+        let (vlo, vhi) = ctx.val_pair(val_v)?;
+        let (old_lo, old_hi) = ctx.val_pair(inst.result)?;
+        let tmp_bx = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let tmp_cx = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let addr = VAddr::BaseDisp {
+            base_op: 0,
+            disp: 0,
+            seg: None,
+        };
+        // `lock cmpxchg16b [mem]` uses `rdx:rax` for expected/old and `rcx:rbx` for desired.
+        // Marking all four as `EarlyClobber` fixed defs guarantees `base`, `vlo`, and `vhi` are
+        // allocated outside `{rax, rdx, rbx, rcx}` while permitting `vlo == vhi` or
+        // `base == vlo` aliasing (inputs are read-only across CAS retries).
+        ctx.vcode.push_inst(
+            MKind::LockRmw128 { op: rmw_op, addr },
+            &[
+                use_any(base),
+                use_any(vlo),
+                use_any(vhi),
+                Operand::EarlyClobber(old_lo, Constraint::Fixed(preg_gpr(Gpr::Rax))),
+                Operand::EarlyClobber(old_hi, Constraint::Fixed(preg_gpr(Gpr::Rdx))),
+                Operand::EarlyClobber(tmp_bx, Constraint::Fixed(preg_gpr(Gpr::Rbx))),
+                Operand::EarlyClobber(tmp_cx, Constraint::Fixed(preg_gpr(Gpr::Rcx))),
+            ],
+        );
+        return Ok(());
     }
     let order = inst
         .flags
@@ -184,6 +399,53 @@ pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result
     let desired_v = ValueId::new(ops[2]);
     let ty = ctx.val_ty(expected_v);
     if ty == TypeId::I128 {
+        if use_atomic128_libcall(ctx) {
+            let success = AtomicOrder::from_u8((inst.aux & 0xFF) as u8).unwrap_or(AtomicOrder::SeqCst);
+            let failure = AtomicOrder::from_u8((inst.aux >> 8) as u8).unwrap_or(AtomicOrder::Acquire);
+            let base = ctx.val_reg(ptr)?;
+            let (exp_lo, exp_hi) = ctx.val_pair(expected_v)?;
+            let (des_lo, des_hi) = ctx.val_pair(desired_v)?;
+            let (old_lo, old_hi, ok_dst) = ctx.val_triple(inst.result)?;
+            ctx.max_out_stack = ctx.max_out_stack.max(16);
+            ctx.emit_store_typed(exp_lo, TypeId::I64, VAddr::OutArg { disp: 0 }, &[])?;
+            ctx.emit_store_typed(exp_hi, TypeId::I64, VAddr::OutArg { disp: 8 }, &[])?;
+            let exp_ptr = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::LeaMem {
+                    addr: VAddr::OutArg { disp: 0 },
+                },
+                &[def_any(exp_ptr)],
+            );
+            let succ_v = ctx.materialize_const(GprSize::B32, gcc_atomic_order(success));
+            let fail_v = ctx.materialize_const(GprSize::B32, gcc_atomic_order(failure));
+            let raw_ok = ctx.vcode.new_vreg(RegClass::Gpr64);
+            emit_atomic128_libcall(
+                ctx,
+                "__atomic_compare_exchange_16",
+                vec![
+                    TypeId::PTR,
+                    TypeId::PTR,
+                    TypeId::I128,
+                    TypeId::I32,
+                    TypeId::I32,
+                ],
+                vec![TypeId::I8],
+                &[base, exp_ptr, des_lo, des_hi, succ_v, fail_v],
+                &[raw_ok],
+            )?;
+            ctx.vcode.push_inst(
+                MKind::MovExtend {
+                    src_size: GprSize::B8,
+                    dst_size: GprSize::B32,
+                    signed: false,
+                },
+                &[use_any(raw_ok), def_any(ok_dst)],
+            );
+            ctx.emit_load_typed(old_lo, TypeId::I64, VAddr::OutArg { disp: 0 }, &[])?;
+            ctx.emit_load_typed(old_hi, TypeId::I64, VAddr::OutArg { disp: 8 }, &[])?;
+            return Ok(());
+        }
+        require_cx16(ctx)?;
         let base = ctx.val_reg(ptr)?;
         let (exp_lo, exp_hi) = ctx.val_pair(expected_v)?;
         let (des_lo, des_hi) = ctx.val_pair(desired_v)?;

@@ -314,6 +314,15 @@ mod tests {
         let v2 = handoff(&[("__WHIZZLER_GEN_ENGINE", "whizzler-v2:aa")]);
         assert_eq!(decide(&v2, &line("--crate-name a a.rs --target x86_64-pc-windows-msvc")), Ok(()));
         assert_eq!(decide(&v2, &line("--crate-name a a.rs --target aarch64-pc-windows-msvc")), Ok(()));
+        assert_eq!(decide(&v2, &line("--crate-name a a.rs --target x86_64-unknown-linux-musl")), Ok(()));
+        assert_eq!(decide(&v2, &line("--crate-name a a.rs --target aarch64-unknown-linux-musl")), Ok(()));
+        for target in [
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "aarch64-pc-windows-msvc",
+        ] {
+            assert!(plugin_compiles_target(target), "plugin_compiles_target({target})");
+        }
         assert_eq!(decide(&v2, &line("--crate-name a a.rs --crate-type lib -l static=deck_paint")), Ok(()));
         assert_eq!(decide(&v2, &line("--crate-name a a.rs --crate-type lib -l static:+whole-archive=call_devices")), Ok(()));
         assert_eq!(decide(&v2, &line("--crate-name a a.rs --crate-type lib --target x86_64-pc-windows-msvc -l static=z")), Ok(()));

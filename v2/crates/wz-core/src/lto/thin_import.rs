@@ -348,6 +348,7 @@ pub fn hide_non_exported_exe_symbols(
         if hideable(func.meta.linkage)
             && func.meta.visibility != Visibility::Hidden
             && !keep_default(&func.name)
+            && !meta.dllexport_funcs.contains(&func.id)
             && !meta
                 .fn_link_sections
                 .get(&func.id)
@@ -361,6 +362,7 @@ pub fn hide_non_exported_exe_symbols(
         if hideable(alias.linkage)
             && alias.visibility != Visibility::Hidden
             && !keep_default(&alias.name)
+            && !meta.dllexport_func_aliases.contains(&alias.name)
         {
             alias.visibility = Visibility::Hidden;
             hidden_count += 1;
@@ -378,6 +380,7 @@ pub fn hide_non_exported_exe_symbols(
             if hideable(alias_link)
                 && alias_vis != Visibility::Hidden
                 && !keep_default(&d.name)
+                && !meta.dllexport_data.contains(&did)
             {
                 meta.data_aliases[a_idx].3 = Visibility::Hidden;
                 hidden_count += 1;
@@ -390,6 +393,7 @@ pub fn hide_non_exported_exe_symbols(
         if hideable(d.linkage)
             && d.visibility != Visibility::Hidden
             && !keep_default(&d.name)
+            && !meta.dllexport_data.contains(&did)
             && !meta
                 .data_link_sections
                 .get(&did)
@@ -424,6 +428,7 @@ pub fn internalize_partition_module(
     let alias_ids: FxHashSet<DataId> = meta.data_aliases.iter().map(|&(aid, _, _, _)| aid).collect();
     for func in &mut ir.functions {
         if !keep(&func.name)
+            && !meta.dllexport_funcs.contains(&func.id)
             && !meta
                 .fn_link_sections
                 .get(&func.id)
@@ -438,6 +443,7 @@ pub fn internalize_partition_module(
     }
     for alias in &mut ir.aliases {
         if !keep(&alias.name)
+            && !meta.dllexport_func_aliases.contains(&alias.name)
             && matches!(
                 alias.linkage,
                 Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
@@ -452,6 +458,7 @@ pub fn internalize_partition_module(
             continue;
         }
         if !keep(&d.name)
+            && !meta.dllexport_data.contains(&did)
             && !meta
                 .data_link_sections
                 .get(&did)
@@ -475,6 +482,42 @@ pub fn import_thin_functions<'a>(
     dst_idx: usize,
     plan: &[(usize, String)],
     get_mod: impl Fn(usize) -> Option<(&'a Module, &'a FxHashSet<DataId>)>,
+) {
+    let mut empty_dst_fn = FxHashSet::default();
+    let mut empty_dst_data = FxHashSet::default();
+    let empty_src_fn = FxHashSet::default();
+    let empty_src_data = FxHashSet::default();
+    import_thin_functions_with_dll(
+        dst_ir,
+        dst_extern_data,
+        &mut empty_dst_fn,
+        &mut empty_dst_data,
+        dst_idx,
+        plan,
+        |idx| get_mod(idx).map(|(ir, ext)| (ir, ext, &empty_src_fn, &empty_src_data)),
+    );
+}
+
+/// Like [`import_thin_functions`], also propagating `dllimport` storage-class metadata
+/// (`dllimport_funcs` / `dllimport_data`) from source modules onto any external function
+/// or data declarations referenced by imported bodies (while dropping `dllimport` on any
+/// destination extern upgraded to a local-unit `AvailableExternally` definition).
+#[allow(clippy::too_many_arguments)]
+pub fn import_thin_functions_with_dll<'a>(
+    dst_ir: &mut Module,
+    dst_extern_data: &mut FxHashSet<DataId>,
+    dst_dllimport_funcs: &mut FxHashSet<FuncId>,
+    dst_dllimport_data: &mut FxHashSet<DataId>,
+    dst_idx: usize,
+    plan: &[(usize, String)],
+    get_mod: impl Fn(
+        usize,
+    ) -> Option<(
+        &'a Module,
+        &'a FxHashSet<DataId>,
+        &'a FxHashSet<FuncId>,
+        &'a FxHashSet<DataId>,
+    )>,
 ) {
     if plan.is_empty() {
         return;
@@ -507,7 +550,9 @@ pub fn import_thin_functions<'a>(
         {
             continue;
         }
-        let Some((src_ir, src_ext_data)) = get_mod(*src_idx) else {
+        let Some((src_ir, src_ext_data, src_dllimport_funcs, src_dllimport_data)) =
+            get_mod(*src_idx)
+        else {
             continue;
         };
         let fn_index = src_fn_indices.entry(*src_idx).or_insert_with(|| {
@@ -564,8 +609,10 @@ pub fn import_thin_functions<'a>(
             }
             let Some(dfid) = resolve_global_func_ref(
                 dst_ir,
+                dst_dllimport_funcs,
                 &mut dst_funcs_by_name,
                 src_ir,
+                src_dllimport_funcs,
                 sfid,
             ) else {
                 ok = false;
@@ -581,12 +628,16 @@ pub fn import_thin_functions<'a>(
                 let Some(dfid) = resolve_or_clone_direct_func(
                     dst_ir,
                     dst_extern_data,
+                    dst_dllimport_funcs,
+                    dst_dllimport_data,
                     &mut dst_funcs_by_name,
                     &mut dst_data_by_name,
                     &mut cloned_rodata,
                     &mut cloned_funcs,
                     src_ir,
                     src_ext_data,
+                    src_dllimport_funcs,
+                    src_dllimport_data,
                     *src_idx,
                     dst_idx,
                     sfid,
@@ -606,11 +657,15 @@ pub fn import_thin_functions<'a>(
                 let Some(ddid) = import_or_clone_data(
                     dst_ir,
                     dst_extern_data,
+                    dst_dllimport_funcs,
+                    dst_dllimport_data,
                     &mut dst_funcs_by_name,
                     &mut dst_data_by_name,
                     &mut cloned_rodata,
                     src_ir,
                     src_ext_data,
+                    src_dllimport_funcs,
+                    src_dllimport_data,
                     *src_idx,
                     dst_idx,
                     sdid,
@@ -648,6 +703,8 @@ pub fn import_thin_functions<'a>(
         let new_fi = dst_ir.functions.len() as u32;
         dst_ir.functions.push(remapped);
         dst_ir.func_index[target_fid.index()] = FuncEntry::Defined(new_fi);
+        // Satisfied by a sibling definition inside the same LTO link unit -> never `dllimport`.
+        dst_dllimport_funcs.remove(&target_fid);
         if let Some((_, old_ei)) = existing_extern {
             upgraded_externs.insert(old_ei);
         }
@@ -675,27 +732,41 @@ pub fn import_thin_functions<'a>(
 
 pub(super) fn resolve_global_func_ref(
     dst_ir: &mut Module,
+    dst_dllimport_funcs: &mut FxHashSet<FuncId>,
     dst_funcs_by_name: &mut FxHashMap<String, FuncId>,
     src_ir: &Module,
+    src_dllimport_funcs: &FxHashSet<FuncId>,
     sfid: FuncId,
 ) -> Option<FuncId> {
-    let (sname, ssig, svis, simp) = match src_ir.func_index.get(sfid.index()).copied()? {
-        FuncEntry::Defined(rfi) => {
-            let rf = &src_ir.functions[rfi as usize];
-            if !matches!(
-                rf.meta.linkage,
-                Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
-            ) {
-                return None;
+    let (sname, ssig, svis, simp, src_is_dllimport) =
+        match src_ir.func_index.get(sfid.index()).copied()? {
+            FuncEntry::Defined(rfi) => {
+                let rf = &src_ir.functions[rfi as usize];
+                if !matches!(
+                    rf.meta.linkage,
+                    Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+                ) {
+                    return None;
+                }
+                (&rf.name, &rf.sig, rf.meta.visibility, None, false)
             }
-            (&rf.name, &rf.sig, rf.meta.visibility, None)
-        }
-        FuncEntry::Extern(rei) => {
-            let ext = &src_ir.extern_funcs[rei as usize];
-            (&ext.name, &ext.sig, ext.visibility, ext.import_module.as_deref())
-        }
-    };
+            FuncEntry::Extern(rei) => {
+                let ext = &src_ir.extern_funcs[rei as usize];
+                (
+                    &ext.name,
+                    &ext.sig,
+                    ext.visibility,
+                    ext.import_module.as_deref(),
+                    src_dllimport_funcs.contains(&sfid),
+                )
+            }
+        };
     if let Some(&existing) = dst_funcs_by_name.get(sname) {
+        if src_is_dllimport
+            && matches!(dst_ir.func_index[existing.index()], FuncEntry::Extern(_))
+        {
+            dst_dllimport_funcs.insert(existing);
+        }
         return Some(existing);
     }
     let new_fid = dst_ir.declare_extern_func(sname.clone(), ssig.clone());
@@ -703,6 +774,9 @@ pub(super) fn resolve_global_func_ref(
         dst_ir.extern_funcs[new_ei as usize].linkage = Linkage::External;
         dst_ir.extern_funcs[new_ei as usize].visibility = svis;
         dst_ir.extern_funcs[new_ei as usize].import_module = simp.map(str::to_owned);
+    }
+    if src_is_dllimport {
+        dst_dllimport_funcs.insert(new_fid);
     }
     dst_funcs_by_name.insert(sname.clone(), new_fid);
     Some(new_fid)
@@ -712,12 +786,16 @@ pub(super) fn resolve_global_func_ref(
 pub(super) fn resolve_or_clone_direct_func(
     dst_ir: &mut Module,
     dst_extern_data: &mut FxHashSet<DataId>,
+    dst_dllimport_funcs: &mut FxHashSet<FuncId>,
+    dst_dllimport_data: &mut FxHashSet<DataId>,
     dst_funcs_by_name: &mut FxHashMap<String, FuncId>,
     dst_data_by_name: &mut FxHashMap<String, DataId>,
     cloned_rodata: &mut FxHashMap<(usize, usize), DataId>,
     cloned_funcs: &mut FxHashMap<(usize, usize), FuncId>,
     src_ir: &Module,
     src_ext_data: &FxHashSet<DataId>,
+    src_dllimport_funcs: &FxHashSet<FuncId>,
+    src_dllimport_data: &FxHashSet<DataId>,
     src_idx: usize,
     dst_idx: usize,
     sfid: FuncId,
@@ -730,7 +808,14 @@ pub(super) fn resolve_or_clone_direct_func(
                 rf.meta.linkage,
                 Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
             ) {
-                return resolve_global_func_ref(dst_ir, dst_funcs_by_name, src_ir, sfid);
+                return resolve_global_func_ref(
+                    dst_ir,
+                    dst_dllimport_funcs,
+                    dst_funcs_by_name,
+                    src_ir,
+                    src_dllimport_funcs,
+                    sfid,
+                );
             }
             if let Some(&cached) = cloned_funcs.get(&(src_idx, rfi as usize)) {
                 return Some(cached);
@@ -754,9 +839,14 @@ pub(super) fn resolve_or_clone_direct_func(
                 if f_remap.contains_key(&afid) {
                     continue;
                 }
-                let Some(dfid) =
-                    resolve_global_func_ref(dst_ir, dst_funcs_by_name, src_ir, afid)
-                else {
+                let Some(dfid) = resolve_global_func_ref(
+                    dst_ir,
+                    dst_dllimport_funcs,
+                    dst_funcs_by_name,
+                    src_ir,
+                    src_dllimport_funcs,
+                    afid,
+                ) else {
                     ok = false;
                     break;
                 };
@@ -770,12 +860,16 @@ pub(super) fn resolve_or_clone_direct_func(
                     let Some(dfid) = resolve_or_clone_direct_func(
                         dst_ir,
                         dst_extern_data,
+                        dst_dllimport_funcs,
+                        dst_dllimport_data,
                         dst_funcs_by_name,
                         dst_data_by_name,
                         cloned_rodata,
                         cloned_funcs,
                         src_ir,
                         src_ext_data,
+                        src_dllimport_funcs,
+                        src_dllimport_data,
                         src_idx,
                         dst_idx,
                         dfid_src,
@@ -795,11 +889,15 @@ pub(super) fn resolve_or_clone_direct_func(
                     let Some(ddid) = import_or_clone_data(
                         dst_ir,
                         dst_extern_data,
+                        dst_dllimport_funcs,
+                        dst_dllimport_data,
                         dst_funcs_by_name,
                         dst_data_by_name,
                         cloned_rodata,
                         src_ir,
                         src_ext_data,
+                        src_dllimport_funcs,
+                        src_dllimport_data,
                         src_idx,
                         dst_idx,
                         sdid,
@@ -838,7 +936,14 @@ pub(super) fn resolve_or_clone_direct_func(
             dst_ir.func_index[new_fid.index()] = FuncEntry::Defined(new_fi);
             Some(new_fid)
         }
-        FuncEntry::Extern(_) => resolve_global_func_ref(dst_ir, dst_funcs_by_name, src_ir, sfid),
+        FuncEntry::Extern(_) => resolve_global_func_ref(
+            dst_ir,
+            dst_dllimport_funcs,
+            dst_funcs_by_name,
+            src_ir,
+            src_dllimport_funcs,
+            sfid,
+        ),
     }
 }
 
@@ -846,12 +951,20 @@ pub(super) fn resolve_or_clone_direct_func(
 /// reachable from any non-clone defined function, data relocation, or symbol alias, and
 /// compacts `module.func_index` / `module.functions` cleanly.
 pub fn gc_unreachable_thin_clones(module: &mut Module) {
+    let _ = gc_unreachable_thin_clones_with_remap(module);
+}
+
+/// Like [`gc_unreachable_thin_clones`], returning `Some(old_to_new_fid)` when `func_index`
+/// was compacted (with dropped clone slots set to [`FuncId::INVALID`]) so callers can remap
+/// `FuncId`-keyed side tables (`fn_link_sections`, `fn_aligns`, `dllimport_funcs`,
+/// `dllexport_funcs`).
+pub fn gc_unreachable_thin_clones_with_remap(module: &mut Module) -> Option<Vec<FuncId>> {
     let has_clones = module
         .functions
         .iter()
         .any(|f| f.name.starts_with(THIN_CLONED_FN_PREFIX));
     if !has_clones {
-        return;
+        return None;
     }
 
     let mut reachable: FxHashSet<FuncId> = FxHashSet::default();
@@ -894,11 +1007,11 @@ pub fn gc_unreachable_thin_clones(module: &mut Module) {
         .iter()
         .any(|f| f.name.starts_with(THIN_CLONED_FN_PREFIX) && !reachable.contains(&f.id));
     if !drop_any {
-        return;
+        return None;
     }
 
     let old_len = module.func_index.len();
-    let mut f_map: Vec<FuncId> = vec![FuncId::new(0); old_len];
+    let mut f_map: Vec<FuncId> = vec![FuncId::INVALID; old_len];
     let mut new_func_index: Vec<FuncEntry> = Vec::with_capacity(old_len);
     let mut new_functions: Vec<Function> = Vec::with_capacity(module.functions.len());
     let mut old_funcs: Vec<Option<Function>> =
@@ -948,23 +1061,29 @@ pub fn gc_unreachable_thin_clones(module: &mut Module) {
     }
     module.functions = new_functions;
     module.func_index = new_func_index;
+    Some(f_map)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import_or_clone_data(
     dst_ir: &mut Module,
     dst_extern_data: &mut FxHashSet<DataId>,
+    dst_dllimport_funcs: &mut FxHashSet<FuncId>,
+    dst_dllimport_data: &mut FxHashSet<DataId>,
     dst_funcs_by_name: &mut FxHashMap<String, FuncId>,
     dst_data_by_name: &mut FxHashMap<String, DataId>,
     cloned_rodata: &mut FxHashMap<(usize, usize), DataId>,
     src_ir: &Module,
     src_ext_data: &FxHashSet<DataId>,
+    src_dllimport_funcs: &FxHashSet<FuncId>,
+    src_dllimport_data: &FxHashSet<DataId>,
     src_idx: usize,
     dst_idx: usize,
     sdid: DataId,
     depth: usize,
 ) -> Option<DataId> {
     let sd = src_ir.data_objects.get(sdid.index())?;
+    let src_is_dllimport = src_ext_data.contains(&sdid) && src_dllimport_data.contains(&sdid);
     let is_global_vis = src_ext_data.contains(&sdid)
         || matches!(
             sd.linkage,
@@ -972,6 +1091,15 @@ pub(super) fn import_or_clone_data(
         );
     if is_global_vis {
         if let Some(&existing) = dst_data_by_name.get(&sd.name) {
+            if src_is_dllimport
+                && dst_extern_data.contains(&existing)
+                && dst_ir
+                    .data_objects
+                    .get(existing.index())
+                    .is_some_and(|d| d.linkage != Linkage::AvailableExternally)
+            {
+                dst_dllimport_data.insert(existing);
+            }
             return Some(existing);
         }
         let new_did = DataId::from_usize(dst_ir.data_objects.len());
@@ -982,6 +1110,9 @@ pub(super) fn import_or_clone_data(
         ext_obj.relocs.clear();
         dst_ir.data_objects.push(ext_obj);
         dst_extern_data.insert(new_did);
+        if src_is_dllimport {
+            dst_dllimport_data.insert(new_did);
+        }
         dst_data_by_name.insert(sd.name.clone(), new_did);
         return Some(new_did);
     }
@@ -999,11 +1130,15 @@ pub(super) fn import_or_clone_data(
                 let mapped = import_or_clone_data(
                     dst_ir,
                     dst_extern_data,
+                    dst_dllimport_funcs,
+                    dst_dllimport_data,
                     dst_funcs_by_name,
                     dst_data_by_name,
                     cloned_rodata,
                     src_ir,
                     src_ext_data,
+                    src_dllimport_funcs,
+                    src_dllimport_data,
                     src_idx,
                     dst_idx,
                     tdid,
@@ -1012,7 +1147,14 @@ pub(super) fn import_or_clone_data(
                 GlobalRef::Data(mapped)
             }
             GlobalRef::Func(tfid) => {
-                let dfid = resolve_global_func_ref(dst_ir, dst_funcs_by_name, src_ir, tfid)?;
+                let dfid = resolve_global_func_ref(
+                    dst_ir,
+                    dst_dllimport_funcs,
+                    dst_funcs_by_name,
+                    src_ir,
+                    src_dllimport_funcs,
+                    tfid,
+                )?;
                 GlobalRef::Func(dfid)
             }
         };

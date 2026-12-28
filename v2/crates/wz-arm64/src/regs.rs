@@ -18,7 +18,7 @@
 //!   so it treats them as callee-saved and preserves `d8..=d15` in the prologue.
 
 use wz_regalloc::{ClassRegs, MachineEnv, PReg, PRegSet, RegClass};
-use wz_target::Os;
+use wz_target::{CallingConv, Os};
 
 use crate::enc::sve::{PRegSve, ZReg};
 use crate::enc::{Gpr, VReg};
@@ -125,6 +125,139 @@ pub const CSR_GPR_PAIRS: [(u8, u8); 5] = [(19, 20), (21, 22), (23, 24), (25, 26)
 /// Callee-saved FP pairs in compact-unwind order (`d8..=d15`).
 pub const CSR_FPR_PAIRS: [(u8, u8); 4] = [(8, 9), (10, 11), (12, 13), (14, 15)];
 
+const STD_CSR_GPRS: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+const EXT_CSR_GPRS: [u8; 17] = [
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 9, 10, 11, 12, 13, 14, 15,
+];
+const STD_CSR_VREGS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+const ALL_CSR_VREGS: [u8; 32] = [
+    8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    0, 1, 2, 3, 4, 5, 6, 7,
+];
+
+/// Callee-saved GPR numbers for `cc` (excluding `x29`/`x30`, which are managed by the frame record).
+pub const fn callee_saved_gprs_for_cc(cc: CallingConv) -> &'static [u8] {
+    match cc {
+        CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll => &EXT_CSR_GPRS,
+        _ => &STD_CSR_GPRS,
+    }
+}
+
+/// Callee-saved SIMD/FP register numbers for `cc`.
+pub const fn callee_saved_vregs_for_cc(cc: CallingConv) -> &'static [u8] {
+    match cc {
+        CallingConv::PreserveAll => &ALL_CSR_VREGS,
+        _ => &STD_CSR_VREGS,
+    }
+}
+
+/// Returns `true` when `cc` preserves full 128-bit `q` vector registers rather than 64-bit `d` lows.
+pub const fn callee_saved_vregs_are_128bit(cc: CallingConv) -> bool {
+    matches!(cc, CallingConv::Cold | CallingConv::PreserveAll)
+}
+
+/// Exact set of callee-saved physical GPR and SIMD/FP registers for `cc`.
+pub fn callee_saved_reg_set_for_cc(cc: CallingConv) -> PRegSet {
+    let mut s = PRegSet::empty();
+    for &g in callee_saved_gprs_for_cc(cc) {
+        s.insert(px(g));
+    }
+    for &v in callee_saved_vregs_for_cc(cc) {
+        s.insert(pv(v));
+    }
+    s
+}
+
+/// Builds the AArch64 allocation environment for `(os, cc)`.
+pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
+    if !matches!(
+        cc,
+        CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll
+    ) {
+        return env_for_os(os);
+    }
+    let mut env = MachineEnv::empty();
+    env.stack_align = 16;
+    let mut gpr_caller = Vec::new();
+    if os == Os::Linux {
+        gpr_caller.push(px(18));
+    }
+    gpr_caller.push(px(8));
+    gpr_caller.extend((0..=7).rev().map(px));
+    let mut gpr_callee: Vec<PReg> = (19..=28).map(px).collect();
+    gpr_callee.extend((9..=15).map(px));
+    env.classes[RegClass::Gpr64.index()] = ClassRegs {
+        preferred_caller_saved: gpr_caller,
+        non_preferred_callee_saved: gpr_callee,
+        scratch: vec![px(16)],
+    };
+    if cc == CallingConv::PreserveAll {
+        let mut vec_callee: Vec<PReg> = (8..=15).map(pv).collect();
+        vec_callee.extend((16..=30).map(pv));
+        vec_callee.extend((0..=7).rev().map(pv));
+        env.classes[RegClass::Vec128.index()] = ClassRegs {
+            preferred_caller_saved: Vec::new(),
+            non_preferred_callee_saved: vec_callee,
+            scratch: vec![pv(31)],
+        };
+    } else {
+        let mut vec_caller: Vec<PReg> = (4..=7).rev().map(pv).collect();
+        vec_caller.extend((16..=30).map(pv));
+        vec_caller.extend((0..=3).rev().map(pv));
+        env.classes[RegClass::Vec128.index()] = ClassRegs {
+            preferred_caller_saved: vec_caller,
+            non_preferred_callee_saved: (8..=15).map(pv).collect(),
+            scratch: vec![pv(31)],
+        };
+    }
+    env.reserved = match os {
+        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
+        Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
+    };
+    env
+}
+
+/// Registers clobbered by a call under `cc` on Darwin / Windows ARM64.
+pub fn caller_clobbers_for_cc(cc: CallingConv) -> PRegSet {
+    caller_clobbers_for_os_and_cc(Os::MacOs, cc)
+}
+
+/// Registers clobbered by a call under `(os, cc)`.
+///
+/// Note: for `CallingConv::PreserveAll`, no vector registers are clobbered by default;
+/// call sites insert the call's actual return registers into the clobber set.
+pub fn caller_clobbers_for_os_and_cc(os: Os, cc: CallingConv) -> PRegSet {
+    match cc {
+        CallingConv::PreserveMost | CallingConv::Cold => {
+            let mut s = PRegSet::empty();
+            for n in 0..=8 {
+                s.insert(px(n));
+            }
+            if os == Os::Linux {
+                s.insert(px(18));
+            }
+            for n in 0..=7 {
+                s.insert(pv(n));
+            }
+            for n in 16..=30 {
+                s.insert(pv(n));
+            }
+            s
+        }
+        CallingConv::PreserveAll => {
+            let mut s = PRegSet::empty();
+            for n in 0..=8 {
+                s.insert(px(n));
+            }
+            if os == Os::Linux {
+                s.insert(px(18));
+            }
+            s
+        }
+        _ => call_clobbers_for_os(os),
+    }
+}
+
 /// Consecutive caller-saved vector register pair reserved as fixed operands for
 /// 2-register `tbl` shuffles (`{v28.16b, v29.16b}`).
 pub const VEC_TBL2_LO: PReg = pv(28);
@@ -229,7 +362,12 @@ pub fn tlv_clobbers() -> PRegSet {
 /// - Bidirectional `pz(n) <-> pv(n)` aliases for `n = 0..=31` (`has_aliases = true`),
 ///   since architectural `vN` is the low 128 bits of `zN`.
 pub fn arm64_sve_env(os: Os) -> MachineEnv {
-    let mut env = env_for_os(os);
+    arm64_sve_env_for_cc(os, CallingConv::C)
+}
+
+/// Builds the AArch64 SVE allocation environment for `(os, cc)`.
+pub fn arm64_sve_env_for_cc(os: Os, cc: CallingConv) -> MachineEnv {
+    let mut env = env_for_os_and_cc(os, cc);
 
     // Scalable Z bank: prefer caller-saved `z24..=z30`, then argument regs `z7..=z0`.
     // `z8..=z23` are SVE PCS callee-saved; `z31` is scratch (aliases `pv(31)` scratch).
@@ -285,7 +423,12 @@ pub fn sve_call_clobbers_for_os(os: Os) -> PRegSet {
 /// base-PCS callees only preserve `d8..=d15` (low 64 bits), so ALL `z0..=z30` and
 /// `p0..=p14` are clobbered across a non-SVE call.
 pub fn sve_base_pcs_call_clobbers_for_os(os: Os) -> PRegSet {
-    let mut s = call_clobbers_for_os(os);
+    sve_base_pcs_call_clobbers_for_os_and_cc(os, CallingConv::C)
+}
+
+/// Registers clobbered by a base-PCS call with calling convention `cc` from an SVE function.
+pub fn sve_base_pcs_call_clobbers_for_os_and_cc(os: Os, cc: CallingConv) -> PRegSet {
+    let mut s = caller_clobbers_for_os_and_cc(os, cc);
     for n in 0..=30 {
         s.insert(pz(n));
     }
@@ -293,4 +436,14 @@ pub fn sve_base_pcs_call_clobbers_for_os(os: Os) -> PRegSet {
         s.insert(pp(n));
     }
     s
+}
+
+/// Registers clobbered by Linux ELF64 AArch64 `TLSDESC` dynamic TLS access.
+///
+/// Per the AArch64 TLSDESC ABI, the resolver call (`blr x1`) clobbers only
+/// `x0`, `x30` (`lr`), and `NZCV`; the emitted sequence also uses `x1` for
+/// the resolver pointer and `mrs x1, tpidr_el0`. All other GPRs (`x2..=x29`)
+/// and all SIMD/FP registers (`v0..=v31`) are preserved.
+pub fn tlsdesc_clobbers() -> PRegSet {
+    PRegSet::from_slice(&[px(0), px(1)])
 }

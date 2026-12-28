@@ -204,6 +204,10 @@ pub enum CallingConv {
     Naked,
     /// WebAssembly C/basic ABI calling convention.
     Wasm,
+    /// Microsoft x64 `__vectorcall` calling convention (`xmm0..xmm5` vector/HVA args, `xmm0..xmm3` returns).
+    Vectorcall,
+    /// UEFI calling convention (`Win64` on x86-64, `Aapcs64` on AArch64).
+    EfiApi,
 }
 
 impl CallingConv {
@@ -223,6 +227,8 @@ impl CallingConv {
             Self::PreserveAll => "preserve-all",
             Self::Naked => "naked",
             Self::Wasm => "wasm",
+            Self::Vectorcall => "vectorcall",
+            Self::EfiApi => "efiapi",
         }
     }
 
@@ -694,6 +700,12 @@ pub struct X86_64Features {
     pub avx512_bf16: bool,
     /// AVX-512 Vector Byte Manipulation Instructions 2 (`VPCOMPRESSB/W`, `VPSHLD/VPSHRD`).
     pub avx512_vbmi2: bool,
+    /// AVX-IFMA (VEX-encoded 128/256-bit `VPMADD52LUQ`, `VPMADD52HUQ`).
+    pub avx_ifma: bool,
+    /// AVX-512 Integer Fused Multiply-Add (`VPMADD52LUQ`, `VPMADD52HUQ`).
+    pub avx512_ifma: bool,
+    /// 16-byte compare-and-swap (`CMPXCHG16B`, x86-64-v2 baseline).
+    pub cx16: bool,
     /// OS-enabled `XSAVE`/`OSXSAVE` and `XGETBV` extended register save-state support.
     ///
     /// Required to gate dynamic AVX/AVX2 (`YMM`) and AVX-512 (`ZMM`/opmask) execution.
@@ -726,6 +738,9 @@ impl X86_64Features {
             avx512_vnni: false,
             avx512_bf16: false,
             avx512_vbmi2: false,
+            avx_ifma: false,
+            avx512_ifma: false,
+            cx16: false,
             xsave_xgetbv: false,
         }
     }
@@ -749,6 +764,7 @@ impl X86_64Features {
             sse41: true,
             sse42: true,
             popcnt: true,
+            cx16: true,
             ..Self::baseline()
         }
     }
@@ -804,6 +820,9 @@ impl X86_64Features {
             avx512_vnni,
             avx512_bf16,
             avx512_vbmi2,
+            avx_ifma,
+            avx512_ifma,
+            cx16,
             xsave_xgetbv,
         } = *self;
         (!sse3 || superset.sse3)
@@ -828,6 +847,9 @@ impl X86_64Features {
             && (!avx512_vnni || superset.avx512_vnni)
             && (!avx512_bf16 || superset.avx512_bf16)
             && (!avx512_vbmi2 || superset.avx512_vbmi2)
+            && (!avx_ifma || superset.avx_ifma)
+            && (!avx512_ifma || superset.avx512_ifma)
+            && (!cx16 || superset.cx16)
             && (!xsave_xgetbv || superset.xsave_xgetbv)
     }
 
@@ -856,6 +878,9 @@ impl X86_64Features {
             avx512_vnni,
             avx512_bf16,
             avx512_vbmi2,
+            avx_ifma,
+            avx512_ifma,
+            cx16,
             xsave_xgetbv,
         } = *self;
         Self {
@@ -881,6 +906,9 @@ impl X86_64Features {
             avx512_vnni: avx512_vnni || other.avx512_vnni,
             avx512_bf16: avx512_bf16 || other.avx512_bf16,
             avx512_vbmi2: avx512_vbmi2 || other.avx512_vbmi2,
+            avx_ifma: avx_ifma || other.avx_ifma,
+            avx512_ifma: avx512_ifma || other.avx512_ifma,
+            cx16: cx16 || other.cx16,
             xsave_xgetbv: xsave_xgetbv || other.xsave_xgetbv,
         }
     }
@@ -910,6 +938,9 @@ impl X86_64Features {
             avx512_vnni,
             avx512_bf16,
             avx512_vbmi2,
+            avx_ifma,
+            avx512_ifma,
+            cx16,
             xsave_xgetbv,
         } = *self;
         Self {
@@ -935,6 +966,9 @@ impl X86_64Features {
             avx512_vnni: avx512_vnni && other.avx512_vnni,
             avx512_bf16: avx512_bf16 && other.avx512_bf16,
             avx512_vbmi2: avx512_vbmi2 && other.avx512_vbmi2,
+            avx_ifma: avx_ifma && other.avx_ifma,
+            avx512_ifma: avx512_ifma && other.avx512_ifma,
+            cx16: cx16 && other.cx16,
             xsave_xgetbv: xsave_xgetbv && other.xsave_xgetbv,
         }
     }
@@ -982,6 +1016,16 @@ impl X86_64Features {
     /// Returns `true` if AVX-512 VBMI2 is supported by both CPU and OS save-state.
     pub const fn supports_avx512_vbmi2(self) -> bool {
         self.supports_avx512() && self.avx512_vbmi2
+    }
+
+    /// Returns `true` if VEX AVX-IFMA is supported by both CPU and OS save-state.
+    pub const fn supports_avx_ifma(self) -> bool {
+        self.supports_avx2() && self.avx_ifma
+    }
+
+    /// Returns `true` if EVEX AVX-512 IFMA is supported by both CPU and OS save-state.
+    pub const fn supports_avx512_ifma(self) -> bool {
+        self.supports_avx512() && self.avx512_ifma
     }
 
     /// Returns the widest SIMD register tier usable with these features.
@@ -1032,6 +1076,9 @@ impl X86_64Features {
                 avx512_vnni: avx512f && std::arch::is_x86_feature_detected!("avx512vnni"),
                 avx512_bf16: avx512f && std::arch::is_x86_feature_detected!("avx512bf16"),
                 avx512_vbmi2: avx512f && std::arch::is_x86_feature_detected!("avx512vbmi2"),
+                avx_ifma: avx2 && std::arch::is_x86_feature_detected!("avxifma"),
+                avx512_ifma: avx512f && std::arch::is_x86_feature_detected!("avx512ifma"),
+                cx16: std::arch::is_x86_feature_detected!("cmpxchg16b"),
                 xsave_xgetbv: avx || avx2 || avx512f,
             }
         }

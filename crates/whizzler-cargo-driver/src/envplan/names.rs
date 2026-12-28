@@ -110,8 +110,12 @@ pub const BACKEND_BLAKE3: &str = "__WHIZZLER_BACKEND_BLAKE3";
 pub const MACOS_LINKER: &str = "__WHIZZLER_MACOS_LINKER";
 /// Cached resolved macOS Xcode/CLT `ld` (`ld64`) path for direct linking without clang driver overhead.
 pub const MACOS_LD: &str = "__WHIZZLER_MACOS_LD";
-/// Resolved fast linker policy/tool handed from frontdesk to `rustcwrap` (`auto|ld64|wild|mold|lld|system` or resolved path).
+/// Resolved fast linker policy/tool handed from frontdesk to `rustcwrap`
+/// (`ld64|wild|mold|lld|lld-link|auto:lld-link|system`).
 pub const FAST_LINKER: &str = "__WHIZZLER_FAST_LINKER";
+/// Value of [`FAST_LINKER`] when `LinkerChoice::Auto` detected `lld-link` on Windows MSVC:
+/// preserves PE64 `splice` (`link.exe`) for dev executables while using `lld-link` elsewhere.
+pub const FAST_LINKER_AUTO_LLD_LINK: &str = "auto:lld-link";
 /// Set to `1` when fail-closed auto dev-dylib eligibility is enabled for third-party `-O0` registry crates.
 pub const DEV_DYLIB_ACTIVE: &str = "__WHIZZLER_DEV_DYLIB_ACTIVE";
 pub const GEN_EH: &str = "__WHIZZLER_GEN_EH";

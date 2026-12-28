@@ -35,7 +35,7 @@ fn toolchain_binary(program: &Path, now: SystemTime) -> Option<FileStamp> {
         return None;
     }
     let meta = std::fs::metadata(&real).ok()?;
-    whizzler_depot::has_quiesced(&meta, now).then(|| FileStamp::of(&meta))
+    whizzler_depot::has_quiesced(&meta, now).then(|| FileStamp::of_path(&real, &meta))
 }
 
 /// True for pure `rustc` version queries (`-vV`, `-v -V`, `-V`, `--version`,

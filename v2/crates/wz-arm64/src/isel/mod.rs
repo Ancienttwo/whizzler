@@ -29,9 +29,11 @@ mod hoist;
 mod mem_small;
 mod simd_lane;
 pub(crate) mod sve;
+mod tls;
 mod variadic;
 
 pub(crate) use simd::match_vec_movi_bytes;
+pub use tls::ElfTlsModel;
 
 use wz_ir::{
     AsmOperandKind, AtomicOrder, BlockId, DataSection, EhAux, EhClause, FuncEntry, Function,
@@ -141,7 +143,7 @@ pub struct ModuleInfo<'a> {
     pub data_syms: &'a [SymRef],
     pub extern_data: &'a [bool],
     pub pic: bool,
-    pub tls_dynamic: bool,
+    pub tls_model: ElfTlsModel,
     pub helpers: Vec<Helper>,
     /// Module-local frameless `__wz_copy_dyn_32` helper symbol when not in JIT/patchable mode.
     pub copy_dyn_32_sym: Option<SymRef>,
@@ -157,7 +159,8 @@ impl<'a> ModuleInfo<'a> {
         let mut next = ctx.first_free_sym;
         let chkstk_name = match m.target.os {
             Os::MacOs => "__chkstk_darwin",
-            Os::Windows | Os::Linux | Os::Wasi | Os::Unknown => "__chkstk",
+            Os::Windows | Os::Wasi | Os::Unknown => "__chkstk",
+            Os::Linux => "",
         };
         let mut found: [Option<wz_ir::FuncId>; HELPER_NAMES.len()] = [None; HELPER_NAMES.len()];
         let mut match_helper = |name: &str, fid: wz_ir::FuncId| {
@@ -168,7 +171,7 @@ impl<'a> ModuleInfo<'a> {
                     } else {
                         default_name
                     };
-                    if name == wanted {
+                    if !wanted.is_empty() && name == wanted {
                         found[idx] = Some(fid);
                         break;
                     }
@@ -243,7 +246,7 @@ impl<'a> ModuleInfo<'a> {
             data_syms: ctx.data_syms,
             extern_data: ctx.extern_data,
             pic: ctx.pic,
-            tls_dynamic: false,
+            tls_model: ElfTlsModel::Auto,
             helpers,
             copy_dyn_32_sym,
             data_sym_aligns,
@@ -251,9 +254,8 @@ impl<'a> ModuleInfo<'a> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn with_tls_dynamic(mut self, dynamic: bool) -> Self {
-        self.tls_dynamic = dynamic;
+    pub fn with_tls_model(mut self, tls_model: ElfTlsModel) -> Self {
+        self.tls_model = tls_model;
         self
     }
 
@@ -2215,7 +2217,7 @@ impl<'a> Lower<'a> {
             MKind::Call { .. }
                 | MKind::Invoke { .. }
                 | MKind::Tlv { .. }
-                | MKind::TlsElfDesc { .. }
+                | MKind::TlsElfGd { .. }
                 | MKind::InlineCopyDyn { .. }
         );
         if is_call {
@@ -3738,54 +3740,39 @@ impl<'a> Lower<'a> {
     fn resolve_non_tls_global(&self, is_func: bool, raw: u32) -> Result<Option<(SymRef, bool)>, CodegenError> {
         let m = self.mi.m;
         let fmt = m.target.object_format();
+        let elf_pic = fmt == ObjectFormat::Elf && self.mi.pic;
+        let is_interp = |l: wz_ir::Linkage, v: wz_ir::Visibility| {
+            !matches!(l, wz_ir::Linkage::Internal | wz_ir::Linkage::Private)
+                && matches!(v, wz_ir::Visibility::Default)
+        };
         if is_func {
             let fid = wz_ir::FuncId::new(raw);
-            let sym = *self
-                .mi
-                .func_syms
-                .get(fid.index())
+            let sym = *self.mi.func_syms.get(fid.index())
                 .ok_or_else(|| CodegenError::new("wz-arm64: bad function id".into()))?;
-            let defined = matches!(m.func_index.get(fid.index()), Some(FuncEntry::Defined(_)));
-            Ok(Some((sym, !defined && fmt != ObjectFormat::Coff)))
+            let got = match m.func_index.get(fid.index()) {
+                Some(FuncEntry::Defined(fi)) => elf_pic
+                    && m.functions.get(*fi as usize).is_none_or(|f| is_interp(f.meta.linkage, f.meta.visibility)),
+                _ => fmt != ObjectFormat::Coff,
+            };
+            Ok(Some((sym, got)))
         } else {
             let idx = raw as usize;
-            let d = m
-                .data_objects
-                .get(idx)
+            let d = m.data_objects.get(idx)
                 .ok_or_else(|| CodegenError::new("wz-arm64: bad data id".into()))?;
             if d.section == DataSection::Tls {
                 return Ok(None);
             }
-            let sym = self.mi.data_syms[idx];
-            Ok(Some((sym, self.mi.data_is_extern(idx) && fmt != ObjectFormat::Coff)))
+            let got = fmt != ObjectFormat::Coff
+                && (self.mi.data_is_extern(idx) || (elf_pic && is_interp(d.linkage, d.visibility)));
+            Ok(Some((self.mi.data_syms[idx], got)))
         }
     }
 
     fn global_addr(&mut self, is_func: bool, raw: u32) -> Result<VReg, CodegenError> {
-        let m = self.mi.m;
-        let fmt = m.target.object_format();
-        let (sym, got) = if is_func {
-            let fid = wz_ir::FuncId::new(raw);
-            let sym = *self
-                .mi
-                .func_syms
-                .get(fid.index())
-                .ok_or_else(|| CodegenError::new("wz-arm64: bad function id".into()))?;
-            let defined = matches!(m.func_index.get(fid.index()), Some(FuncEntry::Defined(_)));
-            (sym, !defined && fmt != ObjectFormat::Coff)
-        } else {
-            let idx = raw as usize;
-            let d = m
-                .data_objects
-                .get(idx)
-                .ok_or_else(|| CodegenError::new("wz-arm64: bad data id".into()))?;
-            let sym = self.mi.data_syms[idx];
-            if d.section == DataSection::Tls {
-                return self.lower_tls_global(idx, sym);
-            }
-            (sym, self.mi.data_is_extern(idx) && fmt != ObjectFormat::Coff)
-        };
-        Ok(self.sym_addr(sym, 0, got))
+        match self.resolve_non_tls_global(is_func, raw)? {
+            Some((sym, got)) => Ok(self.sym_addr(sym, 0, got)),
+            None => self.lower_tls_addr(raw as usize, self.mi.data_syms[raw as usize]),
+        }
     }
 
     pub(crate) fn sym_addr(&mut self, sym: SymRef, addend: i64, got: bool) -> VReg {
@@ -3803,13 +3790,17 @@ impl<'a> Lower<'a> {
 
     /// Registers clobbered by an ordinary call in this function.
     pub(crate) fn call_clobber_set(&self) -> wz_regalloc::PRegSet {
-        let os = self.mi.m.target.os;
+        self.call_clobber_set_for_cc(wz_target::CallingConv::C)
+    }
+
+    /// Registers clobbered by a call with `cc` in this function.
+    pub(crate) fn call_clobber_set_for_cc(&self, cc: wz_target::CallingConv) -> wz_regalloc::PRegSet {
         let mut c = if self.has_sve {
-            crate::regs::sve_base_pcs_call_clobbers_for_os(os)
+            crate::regs::sve_base_pcs_call_clobbers_for_os_and_cc(self.mi.m.target.os, cc)
         } else {
-            crate::regs::call_clobbers_for_os(os)
+            crate::regs::caller_clobbers_for_os_and_cc(self.mi.m.target.os, cc)
         };
-        if self.has_v128 {
+        if self.has_v128 && !crate::regs::callee_saved_vregs_are_128bit(cc) {
             for n in 8..=15 {
                 c.insert(crate::regs::pv(n));
             }
@@ -3824,7 +3815,7 @@ impl<'a> Lower<'a> {
         {
             crate::regs::sve_call_clobbers_for_os(self.mi.m.target.os)
         } else {
-            self.call_clobber_set()
+            self.call_clobber_set_for_cc(sig.calling_conv)
         }
     }
 

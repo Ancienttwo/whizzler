@@ -674,6 +674,7 @@ impl<'tcx> StaticCodegenMethods for WzCodegenCx<'tcx> {
             st.extern_data.insert(did);
         } else {
             st.extern_data.remove(&did);
+            st.dllimport_data.remove(&did);
         }
         let obj = &mut st.module.data_objects[did.index()];
         obj.align = obj.align.max(align);

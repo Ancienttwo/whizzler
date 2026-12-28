@@ -1,14 +1,12 @@
 //! C-variadic function lowering (`VaStart` & prologue layout) for `wz-x86_64`.
 
-use wz_ir::{DataId, Function, Inst, ParamKind, TypeId, ValueId};
-use wz_regalloc::{Operand, RegClass, VReg};
-use wz_target::{CallingConv, ObjectFormat};
+use wz_ir::{Function, Inst, ParamKind, TypeId, ValueId};
+use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
 use crate::abi::{AbiKind, ArgLoc, FuncAbiLayout, RetLoc};
 use crate::enc::regs::Gpr;
-use crate::regs::{call_clobbers, preg_gpr};
-use crate::vcode::{MKind, TlsModel, VAddr, VariadicPrologueInfo, def_any, def_fixed, use_any};
+use crate::vcode::{MKind, VAddr, VariadicPrologueInfo, def_any, def_fixed, use_any};
 
 use super::{LowerCtx, ValRep};
 
@@ -48,10 +46,13 @@ pub(super) fn lower_entry_params(ctx: &mut LowerCtx<'_>) -> Result<(), CodegenEr
                     vec![(v0, TypeId::I64), (v1, TypeId::I64)]
                 }
             }
-            ValRep::Triple(v0, v1, v2) => {
-                let t1 = pty.pair_elements().map_or(TypeId::I64, |(_, b)| b);
-                vec![(v0, TypeId::I64), (v1, TypeId::I64), (v2, t1)]
-            }
+            ValRep::Triple(v0, v1, v2) => match pty.multi_elements() {
+                Some((elem, _)) => vec![(v0, elem), (v1, elem), (v2, elem)],
+                None => {
+                    let t1 = pty.pair_elements().map_or(TypeId::I64, |(_, b)| b);
+                    vec![(v0, TypeId::I64), (v1, TypeId::I64), (v2, t1)]
+                }
+            },
         };
 
         for (&loc, (vreg, part_ty)) in slot.locs.iter().zip(vregs) {
@@ -175,89 +176,4 @@ pub(super) fn lower_va_start(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), C
     let ptr = ctx.val_reg(ptr_v)?;
     ctx.vcode.push_inst(MKind::VaStart, &[use_any(ptr)]);
     Ok(())
-}
-
-/// Lowers `Opcode::AddrOfGlobal` for `DataSection::Tls` across ELF64 (GD/LE/IE),
-/// Mach-O TLV, and Win64 PE/COFF.
-pub(super) fn lower_tls_global(
-    ctx: &mut LowerCtx<'_>,
-    did: DataId,
-    inst: Inst,
-) -> Result<(), CodegenError> {
-    let (sym, is_ext) = ctx.mi.data_sym(did)?;
-    let dst = ctx.val_reg(inst.result)?;
-    match ctx.mi.module.target.object_format() {
-        ObjectFormat::Elf => {
-            if ctx.mi.tls_dynamic {
-                ctx.flush_carry_before_clobber();
-                ctx.has_calls = true;
-                if ctx.vcode.uses_wide_avx {
-                    ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
-                }
-                let tls_get_addr = ctx.mi.helper_sym("__tls_get_addr");
-                let clobbers = call_clobbers(CallingConv::SysV64, ctx.features);
-                ctx.vcode.push_inst(
-                    MKind::TlsAddr {
-                        sym,
-                        model: TlsModel::ElfGd { tls_get_addr },
-                    },
-                    &[
-                        def_fixed(dst, preg_gpr(Gpr::Rax)),
-                        Operand::CallClobberSet(clobbers),
-                    ],
-                );
-            } else if !ctx.mi.pic && !is_ext {
-                ctx.vcode.push_inst(
-                    MKind::TlsAddr {
-                        sym,
-                        model: TlsModel::ElfLe,
-                    },
-                    &[def_any(dst)],
-                );
-            } else {
-                ctx.flush_carry_before_clobber();
-                ctx.vcode.push_inst(
-                    MKind::TlsAddr {
-                        sym,
-                        model: TlsModel::ElfIe,
-                    },
-                    &[def_any(dst)],
-                );
-            }
-            Ok(())
-        }
-        ObjectFormat::MachO => {
-            ctx.flush_carry_before_clobber();
-            ctx.has_calls = true;
-            if ctx.vcode.uses_wide_avx {
-                ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
-            }
-            let clobbers = call_clobbers(CallingConv::SysV64, ctx.features);
-            ctx.vcode.push_inst(
-                MKind::TlsAddr {
-                    sym,
-                    model: TlsModel::MachoTlv,
-                },
-                &[
-                    def_fixed(dst, preg_gpr(Gpr::Rax)),
-                    Operand::CallClobberSet(clobbers),
-                ],
-            );
-            Ok(())
-        }
-        ObjectFormat::Coff => {
-            let tls_index = ctx.mi.tls_index_sym();
-            ctx.vcode.push_inst(
-                MKind::TlsAddr {
-                    sym,
-                    model: TlsModel::CoffWin64 { tls_index },
-                },
-                &[def_any(dst)],
-            );
-            Ok(())
-        }
-        ObjectFormat::Wasm => Err(CodegenError::new(
-            "wz-x86_64: unsupported Wasm object format for TLS".to_owned(),
-        )),
-    }
 }

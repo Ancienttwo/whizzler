@@ -461,7 +461,7 @@ fn emit_overlap_chunk_blocks(
     func: &mut Function,
     bb: BlockId,
     cont_bb: BlockId,
-    region: RegionId,
+    _region: RegionId,
     p1: ValueId,
     p2: ValueId,
     len_v: ValueId,
@@ -596,17 +596,9 @@ fn emit_overlap_chunk_blocks(
         return;
     }
 
-    let first_diff_bb = func.create_block();
-    let second_bb = func.create_block();
-    func.blocks[first_diff_bb.index()].region = region;
-    func.blocks[second_bb.index()].region = region;
-
-    let eq0 = append_icmp(func, bb, ICmpPred::Eq, a0, b0);
-    append_branch(func, bb, eq0, second_bb, first_diff_bb);
-
     let aw0 = append_val_inst(
         func,
-        first_diff_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[a0.raw()],
@@ -615,20 +607,16 @@ fn emit_overlap_chunk_blocks(
     );
     let bw0 = append_val_inst(
         func,
-        first_diff_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[b0.raw()],
         0,
         ValueFlags::NONE,
     );
-    let res0 = emit_word_cmp_result(func, first_diff_bb, aw0, bw0, res_ty, false);
-    append_jump(func, first_diff_bb, cont_bb);
-    incomings.push((first_diff_bb, res0));
-
     let aw1 = append_val_inst(
         func,
-        second_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[a1.raw()],
@@ -637,16 +625,35 @@ fn emit_overlap_chunk_blocks(
     );
     let bw1 = append_val_inst(
         func,
-        second_bb,
+        bb,
         Opcode::Bswap,
         word_ty,
         &[b1.raw()],
         0,
         ValueFlags::NONE,
     );
-    let res1 = emit_word_cmp_result(func, second_bb, aw1, bw1, res_ty, true);
-    append_jump(func, second_bb, cont_bb);
-    incomings.push((second_bb, res1));
+    let ne0 = append_icmp(func, bb, ICmpPred::Ne, a0, b0);
+    let fa = append_val_inst(
+        func,
+        bb,
+        Opcode::Select,
+        word_ty,
+        &[ne0.raw(), aw0.raw(), aw1.raw()],
+        0,
+        ValueFlags::NONE,
+    );
+    let fb = append_val_inst(
+        func,
+        bb,
+        Opcode::Select,
+        word_ty,
+        &[ne0.raw(), bw0.raw(), bw1.raw()],
+        0,
+        ValueFlags::NONE,
+    );
+    let res = emit_word_cmp_result(func, bb, fa, fb, res_ty, true);
+    append_jump(func, bb, cont_bb);
+    incomings.push((bb, res));
 }
 
 fn expand_memcmp_site(func: &mut Function, s: MemcmpSite) {
@@ -891,8 +898,12 @@ mod tests {
             // aux_consts via ops_start (not aux=0 -> aux_consts[0]).
             let _seed = fb.const_int(TypeId::I64, 16);
             let (a, b, n) = (fb.param(0), fb.param(1), fb.param(2));
+            // Pre-populate aux_consts[0] = 1 so any ConstInt with wrong ops_start=0 fails immediately.
+            let c1_pre = fb.const_int(TypeId::I64, 1);
+            let n_eff = fb.binop(Opcode::Add, InstFlags::NONE, n, c1_pre);
+            let n_orig = fb.binop(Opcode::Sub, InstFlags::NONE, n_eff, c1_pre);
             let r = fb
-                .call(memcmp_fn, &[a, b, n], TypeId::I32, None, None)
+                .call(memcmp_fn, &[a, b, n_orig], TypeId::I32, None, None)
                 .unwrap();
             fb.ret(&[r]);
             fb.finish();

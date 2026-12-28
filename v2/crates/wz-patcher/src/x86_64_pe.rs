@@ -26,9 +26,9 @@
 //! redefined exported `.rdata` statics, custom sections, TLS definitions, slack
 //! exhaustion, or unsupported relocations return [`PatchOutcome::Fallback`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use object::pe;
@@ -40,6 +40,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::PatchError;
 use crate::arm64_macho::{PatchOutcome, PatchReport};
+use crate::x86_64_pe_ext::{
+    ClassifiedPeRoots, IMAGE_DIRECTORY_ENTRY_IMPORT, PeIatTable, PeRootClassification,
+    apply_coff_x86_64_reloc, classify_pe_roots, collect_delta_ref_summary,
+    extract_coff_text_func_spans, parse_pe_iat_from_file, pdata_entry_targets_skipped_section,
+    plan_comdat_and_weak_dedup, read_base_pdata_state, read_base_reloc_state, read_pe_headers,
+    validate_coff_sections_and_exports,
+};
 
 pub const PE_PATCH_TEXT_SIZE: usize = 4 * 1024 * 1024; // 4 MiB RX slack
 pub const PE_PATCH_DATA_SIZE: usize = 1024 * 1024; // 1 MiB RW slack
@@ -67,7 +74,7 @@ const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
-const IMAGE_REL_BASED_DIR64: u16 = 10;
+pub(crate) const IMAGE_REL_BASED_DIR64: u16 = 10;
 
 // ---------------------------------------------------------------------------
 // Little-endian & hashing helpers
@@ -84,7 +91,7 @@ fn read_le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
 }
 
 #[inline]
-fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
+pub(crate) fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
     let b: [u8; 4] = buf
         .get(off..off + 4)
         .ok_or_else(|| format!("out-of-bounds u32 read at {off:#x}"))?
@@ -94,7 +101,7 @@ fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
 }
 
 #[inline]
-fn read_le_u64(buf: &[u8], off: usize) -> Result<u64, String> {
+pub(crate) fn read_le_u64(buf: &[u8], off: usize) -> Result<u64, String> {
     let b: [u8; 8] = buf
         .get(off..off + 8)
         .ok_or_else(|| format!("out-of-bounds u64 read at {off:#x}"))?
@@ -207,7 +214,7 @@ impl PeSection {
         std::str::from_utf8(&self.name[..end]).unwrap_or("")
     }
 
-    fn rva_to_file_off(&self, rva: u32) -> Option<usize> {
+    pub(crate) fn rva_to_file_off(&self, rva: u32) -> Option<usize> {
         let span = self.virtual_size.max(self.size_of_raw_data);
         if rva >= self.virtual_address && rva < self.virtual_address.saturating_add(span) {
             let delta = rva - self.virtual_address;
@@ -231,15 +238,17 @@ pub(crate) struct PeInfo {
     section_alignment: u32,
     file_alignment: u32,
     size_of_headers: u32,
-    dll_characteristics: u16,
+    pub(crate) dll_characteristics: u16,
+    pub(crate) import_rva: u32,
+    pub(crate) import_size: u32,
     security_size: u32,
-    exception_rva: u32,
-    exception_size: u32,
-    basereloc_rva: u32,
-    basereloc_size: u32,
+    pub(crate) exception_rva: u32,
+    pub(crate) exception_size: u32,
+    pub(crate) basereloc_rva: u32,
+    pub(crate) basereloc_size: u32,
     debug_rva: u32,
     debug_size: u32,
-    sections: Vec<PeSection>,
+    pub(crate) sections: Vec<PeSection>,
 }
 
 impl PeInfo {
@@ -290,6 +299,7 @@ impl PeInfo {
             let o = data_dir_off + idx * 8;
             Ok((read_le_u32(buf, o)?, read_le_u32(buf, o + 4)?))
         };
+        let (import_rva, import_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_IMPORT)?;
         let (exception_rva, exception_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?;
         let (_, security_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_SECURITY)?;
         let (basereloc_rva, basereloc_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)?;
@@ -326,6 +336,8 @@ impl PeInfo {
             file_alignment,
             size_of_headers,
             dll_characteristics,
+            import_rva,
+            import_size,
             security_size,
             exception_rva,
             exception_size,
@@ -345,12 +357,19 @@ impl PeInfo {
         self.sections.iter().find(|s| s.name_str() == ".text")
     }
 
-    fn rva_to_file_off(&self, rva: u32) -> Option<usize> {
+    pub(crate) fn rva_to_file_off(&self, rva: u32) -> Option<usize> {
         self.sections.iter().find_map(|s| s.rva_to_file_off(rva))
     }
 
-    fn section_containing_rva(&self, rva: u32) -> Option<&PeSection> {
+    pub(crate) fn section_containing_rva(&self, rva: u32) -> Option<&PeSection> {
         self.sections.iter().find(|s| {
+            let span = s.virtual_size.max(s.size_of_raw_data);
+            rva >= s.virtual_address && rva < s.virtual_address.saturating_add(span)
+        })
+    }
+
+    pub(crate) fn section_index_containing_rva(&self, rva: u32) -> Option<usize> {
+        self.sections.iter().position(|s| {
             let span = s.virtual_size.max(s.size_of_raw_data);
             rva >= s.virtual_address && rva < s.virtual_address.saturating_add(span)
         })
@@ -958,7 +977,7 @@ pub fn prepare_patchable_pe_base(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetBucket {
+pub(crate) enum TargetBucket {
     Text,
     Data,
     Xdata,
@@ -978,7 +997,7 @@ fn is_standard_section(name: &str, prefix: &str) -> bool {
     name == prefix || name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('$'))
 }
 
-fn classify_coff_section(
+pub(crate) fn classify_coff_section(
     sec: &object::read::coff::CoffSection<'_, '_>,
 ) -> Result<Option<TargetBucket>, String> {
     let name = sec.name().unwrap_or("");
@@ -1031,50 +1050,28 @@ fn classify_coff_section(
     Ok(None)
 }
 
-fn encode_dir64_base_relocs(rvas: &[u32]) -> Vec<u8> {
-    if rvas.is_empty() {
-        return Vec::new();
-    }
-    let mut sorted = rvas.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut pages: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
-    for rva in sorted {
-        let page = rva & !0xFFF;
-        let off = (rva & 0xFFF) as u16;
-        pages
-            .entry(page)
-            .or_default()
-            .push((IMAGE_REL_BASED_DIR64 << 12) | off);
-    }
-    let mut out = Vec::new();
-    for (page_rva, mut entries) in pages {
-        if !entries.len().is_multiple_of(2) {
-            entries.push(0); // IMAGE_REL_BASED_ABSOLUTE padding to 4-byte boundary
-        }
-        let block_size = (8 + entries.len() * 2) as u32;
-        out.extend_from_slice(&page_rva.to_le_bytes());
-        out.extend_from_slice(&block_size.to_le_bytes());
-        for e in entries {
-            out.extend_from_slice(&e.to_le_bytes());
-        }
-    }
-    out
-}
-
 /// Options controlling PE32+ x86-64 trampoline patching.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PePatchOptions {
     /// When `true`, emit 14-byte indirect absolute trampolines
     /// (`FF 25 00 00 00 00 <u64 target_va>`, with an `IMAGE_REL_BASED_DIR64`
     /// base relocation for ASLR safety) even when the displacement fits in
     /// signed 32 bits. Requires `slot_size >= 14`.
     pub wide_trampolines: bool,
-    /// When `true`, required roots defined in delta `.text` that are absent from
-    /// the base PE symbol index (stripped by MSVC `/OPT:REF`) are skipped rather
-    /// than forcing a full-link fallback. Ambiguous duplicate-named static symbols
-    /// still fail closed.
+    /// When `true` (default), required roots defined in delta `.text` that are
+    /// absent from the base PE symbol index (stripped by MSVC `/OPT:REF`) are
+    /// skipped rather than forcing a full-link fallback. Ambiguous
+    /// duplicate-named static symbols still fail closed.
     pub allow_dead_stripped_roots: bool,
+}
+
+impl Default for PePatchOptions {
+    fn default() -> Self {
+        Self {
+            wide_trampolines: false,
+            allow_dead_stripped_roots: true,
+        }
+    }
 }
 
 /// Encoded x86-64 PE32+ entry trampoline.
@@ -1172,7 +1169,7 @@ pub fn patch_pe_amd64_with_options(
         )));
     };
 
-    // Read only the PE headers (first 64 KiB) to parse sections & directories in <0.1ms.
+    // Read complete PE headers (supporting `SizeOfHeaders > 64 KiB`).
     let mut exe_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1182,11 +1179,7 @@ pub fn patch_pe_amd64_with_options(
         .metadata()
         .map_err(|e| PatchError::io(format!("stat {}", exe_path.display()), e))?
         .len() as usize;
-    let hdr_len = file_len.min(64 * 1024);
-    let mut hdr_buf = vec![0u8; hdr_len];
-    exe_file
-        .read_exact(&mut hdr_buf)
-        .map_err(|e| PatchError::io(format!("read PE headers {}", exe_path.display()), e))?;
+    let hdr_buf = read_pe_headers(&mut exe_file, file_len, &exe_path.display().to_string())?;
 
     let pe = match PeInfo::parse(&hdr_buf) {
         Ok(p) => p,
@@ -1210,6 +1203,20 @@ pub fn patch_pe_amd64_with_options(
             "PE is not prepared with .wztxt/.wzdat/.wzrel/.wzpda".into(),
         ));
     };
+
+    // Read base `.pdata` & `.reloc` state (filtering out any prior delta patch entries so
+    // sequential in-place re-patches reset `.wzpda` / `.wzrel` cleanly).
+    let base_pdata = match read_base_pdata_state(&pe, &wztxt, &wzpda, &mut exe_file, file_len) {
+        Ok(s) => s,
+        Err(PatchError::Format(reason)) => return Ok(PatchOutcome::Fallback(reason)),
+        Err(e) => return Err(e),
+    };
+    let base_relocs =
+        match read_base_reloc_state(&pe, &wztxt, &wzdat, &wzrel, &mut exe_file, file_len) {
+            Ok(s) => s,
+            Err(PatchError::Format(reason)) => return Ok(PatchOutcome::Fallback(reason)),
+            Err(e) => return Err(e),
+        };
 
     // Read all delta COFF objects into memory.
     let mut obj_buffers: Vec<Vec<u8>> = Vec::with_capacity(obj_paths.len());
@@ -1235,206 +1242,48 @@ pub fn patch_pe_amd64_with_options(
         coffs.push(cf);
     }
 
-    // Phase 1: Place all code/rdata/xdata/pdata sections from every delta object.
-    let mut text_buf: Vec<u8> = Vec::new();
-    let mut data_buf: Vec<u8> = Vec::new();
-    let mut pdata_buf: Vec<u8> = Vec::new();
-    let mut placed_sections: Vec<PlacedSection> = Vec::new();
-    let mut section_rvas: FxHashMap<(usize, object::SectionIndex), (TargetBucket, usize, u32)> =
-        FxHashMap::default();
-
-    for (obj_idx, cf) in coffs.iter().enumerate() {
-        for sec in cf.sections() {
-            let bucket = match classify_coff_section(&sec) {
-                Ok(Some(b)) => b,
-                Ok(None) => continue,
-                Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
-            };
-            let align = match bucket {
-                TargetBucket::Text => (sec.align() as usize).clamp(16, 4096),
-                TargetBucket::Data => (sec.align() as usize).clamp(1, 4096),
-                TargetBucket::Xdata => (sec.align() as usize).clamp(4, 4096),
-                TargetBucket::Pdata => 4,
-            };
-            let raw_data = sec.data().unwrap_or(&[]);
-            let sec_len = (sec.size() as usize).max(raw_data.len());
-            if sec_len == 0 {
-                continue;
-            }
-            let (offset_in_bucket, rva) = match bucket {
-                TargetBucket::Text => {
-                    let off = align_up_usize(text_buf.len(), align);
-                    if off + sec_len > wztxt.size_of_raw_data as usize {
-                        return Ok(PatchOutcome::Fallback(
-                            "delta code exceeds .wztxt slack".into(),
-                        ));
-                    }
-                    text_buf.resize(off, 0xCC);
-                    text_buf.extend_from_slice(raw_data);
-                    if sec_len > raw_data.len() {
-                        text_buf.resize(off + sec_len, 0xCC);
-                    }
-                    (off, wztxt.virtual_address + off as u32)
-                }
-                TargetBucket::Data | TargetBucket::Xdata => {
-                    let off = align_up_usize(data_buf.len(), align);
-                    if off + sec_len > wzdat.size_of_raw_data as usize {
-                        return Ok(PatchOutcome::Fallback(
-                            "delta data exceeds .wzdat slack".into(),
-                        ));
-                    }
-                    data_buf.resize(off, 0);
-                    data_buf.extend_from_slice(raw_data);
-                    if sec_len > raw_data.len() {
-                        data_buf.resize(off + sec_len, 0);
-                    }
-                    (off, wzdat.virtual_address + off as u32)
-                }
-                TargetBucket::Pdata => {
-                    if !sec_len.is_multiple_of(12) {
-                        return Ok(PatchOutcome::Fallback(format!(
-                            "delta .pdata section size ({sec_len}) is not a multiple of 12"
-                        )));
-                    }
-                    let off = pdata_buf.len();
-                    pdata_buf.extend_from_slice(raw_data);
-                    if sec_len > raw_data.len() {
-                        pdata_buf.resize(off + sec_len, 0);
-                    }
-                    (
-                        off,
-                        wzpda
-                            .virtual_address
-                            .wrapping_add(pe.exception_size)
-                            .wrapping_add(off as u32),
-                    )
-                }
-            };
-            placed_sections.push(PlacedSection {
-                obj_idx,
-                sec_idx: sec.index(),
-                bucket,
-                offset_in_bucket,
-                rva,
-                len: sec_len,
-            });
-            section_rvas.insert((obj_idx, sec.index()), (bucket, offset_in_bucket, rva));
-        }
+    // Deduplicate COMDAT groups (`IMAGE_SCN_LNK_COMDAT`) and weak symbols across objects.
+    let dedup = plan_comdat_and_weak_dedup(&coffs);
+    if let Err(reason) = validate_coff_sections_and_exports(&coffs, &dedup, &symidx) {
+        return Ok(PatchOutcome::Fallback(reason));
     }
 
-    // Phase 2: Index defined symbols (per-object local + cross-object global).
-    let mut local_sym_rvas: FxHashMap<(usize, object::SymbolIndex), u32> = FxHashMap::default();
-    let mut global_def_rvas: FxHashMap<String, (u32, TargetBucket)> = FxHashMap::default();
-    let mut external_code_defs: Vec<(String, u32)> = Vec::new();
+    // Extract defined code spans (global AND static/local) and classify roots into:
+    // dead-stripped skips, in-place leaf overwrites / unchanged skips, or `.wztxt` trampolines.
+    let ref_summary = collect_delta_ref_summary(&coffs, &dedup.skipped_sections);
+    let func_spans =
+        extract_coff_text_func_spans(&coffs, &dedup.skipped_sections, &dedup.skipped_symbols);
 
-    for (obj_idx, cf) in coffs.iter().enumerate() {
-        for sym in cf.symbols() {
-            let Some(sec_idx) = sym.section_index() else {
-                continue;
-            };
-            let Some(&(bucket, _, sec_rva)) = section_rvas.get(&(obj_idx, sec_idx)) else {
-                continue;
-            };
-            let sym_rva = sec_rva.wrapping_add(sym.address() as u32);
-            local_sym_rvas.insert((obj_idx, sym.index()), sym_rva);
-            if let Ok(name) = sym.name()
-                && !name.is_empty()
-                && sym.kind() != SymbolKind::Section
-                && sym.kind() != SymbolKind::File
-                && sym.is_global()
-            {
-                if bucket == TargetBucket::Data && symidx.lookup_bytes(name.as_bytes()).is_some() {
-                    return Ok(PatchOutcome::Fallback(format!(
-                        "delta object redefines exported .rdata symbol `{name}`"
-                    )));
-                }
-                global_def_rvas
-                    .entry(name.to_string())
-                    .or_insert((sym_rva, bucket));
-                if bucket == TargetBucket::Text {
-                    external_code_defs.push((name.to_string(), sym_rva));
-                }
-            }
-        }
-    }
+    let mut iat_cache: Option<PeIatTable> = None;
+    let ClassifiedPeRoots {
+        in_place_patches,
+        handled_in_place_syms,
+        trampoline_specs,
+        skipped_dead_roots,
+        unchanged_roots,
+    } = match classify_pe_roots(
+        &pe,
+        &text_sec,
+        &coffs,
+        required_roots,
+        &func_spans,
+        &symidx,
+        &mut iat_cache,
+        &mut exe_file,
+        file_len,
+        &base_pdata,
+        &base_relocs,
+        &ref_summary,
+        options,
+    )? {
+        PeRootClassification::Ready(classified) => classified,
+        PeRootClassification::Fallback(reason) => return Ok(PatchOutcome::Fallback(reason)),
+    };
 
-    // Phase 3: Determine root functions to trampoline and verify every root exists in `.text`.
-    let min_slot_size: u32 = if options.wide_trampolines { 14 } else { 5 };
-    let mut roots_to_patch: Vec<(String, u32, SymLookup)> = Vec::new();
-    let mut seen_roots: FxHashSet<String> = FxHashSet::default();
-    let mut skipped_dead_roots: usize = 0;
-
-    for &root_name in required_roots {
-        if !seen_roots.insert(root_name.to_string()) {
-            continue;
-        }
-        let Some(&(new_rva, bucket)) = global_def_rvas.get(root_name) else {
-            return Ok(PatchOutcome::Fallback(format!(
-                "required root `{root_name}` not defined in delta object"
-            )));
-        };
-        if bucket != TargetBucket::Text {
-            return Ok(PatchOutcome::Fallback(format!(
-                "required root `{root_name}` is not in executable section"
-            )));
-        }
-        let base_sym = match symidx.lookup_raw_bytes(root_name.as_bytes()) {
-            Some(sym) if sym.ambiguous() => {
-                return Ok(PatchOutcome::Fallback(format!(
-                    "required root `{root_name}` is ambiguous across multiple RVAs in base PE symbol index"
-                )));
-            }
-            Some(sym) => sym,
-            None if options.allow_dead_stripped_roots => {
-                skipped_dead_roots += 1;
-                continue;
-            }
-            None => {
-                return Ok(PatchOutcome::Fallback(format!(
-                    "required root `{root_name}` not found in base PE symbol index"
-                )));
-            }
-        };
-        if !base_sym.in_text() {
-            return Ok(PatchOutcome::Fallback(format!(
-                "required root `{root_name}` is not in base .text"
-            )));
-        }
-        if base_sym.aliased_text() {
-            return Ok(PatchOutcome::Fallback(format!(
-                "required root `{root_name}` shares .text RVA with another symbol"
-            )));
-        }
-        if base_sym.slot_size < min_slot_size {
-            return Ok(PatchOutcome::Fallback(format!(
-                "required root `{root_name}` slot too small for {min_slot_size}-byte trampoline ({}B)",
-                base_sym.slot_size
-            )));
-        }
-        roots_to_patch.push((root_name.to_string(), new_rva, base_sym));
-    }
-
-    for (name, new_rva) in external_code_defs {
-        if !seen_roots.insert(name.clone()) {
-            continue;
-        }
-        if let Some(base_sym) = symidx.lookup_bytes(name.as_bytes())
-            && base_sym.in_text()
-        {
-            if base_sym.aliased_text() || base_sym.slot_size < min_slot_size {
-                return Ok(PatchOutcome::Fallback(format!(
-                    "root `{name}` cannot be trampolined safely (aliased={}, slot={}B, need>={min_slot_size}B)",
-                    base_sym.aliased_text(),
-                    base_sym.slot_size
-                )));
-            }
-            roots_to_patch.push((name, new_rva, base_sym));
-        }
-    }
-    if roots_to_patch.is_empty() {
-        if skipped_dead_roots > 0 {
+    if trampoline_specs.is_empty() && in_place_patches.is_empty() {
+        if skipped_dead_roots > 0 || unchanged_roots > 0 {
             return Ok(PatchOutcome::Patched(PatchReport {
-                functions_unchanged: skipped_dead_roots,
+                functions_unchanged: skipped_dead_roots + unchanged_roots,
                 functions_patched_in_place: 0,
                 functions_trampolined: 0,
                 patch_segment_bytes: 0,
@@ -1446,51 +1295,216 @@ pub fn patch_pe_amd64_with_options(
         ));
     }
 
-    // Phase 4: Apply COFF x86-64 relocations inside `.wztxt`, `.wzdat`, and `.pdata`.
+    // Phase 1-4: Place sections into `.wztxt`/`.wzdat`/`.pdata` and resolve relocations
+    // only when at least one function requires `.wztxt` placement & trampolining.
+    let mut text_buf: Vec<u8> = Vec::new();
+    let mut data_buf: Vec<u8> = Vec::new();
+    let mut pdata_buf: Vec<u8> = Vec::new();
+    let mut pdata_chunk_kept: Vec<bool> = Vec::new();
     let mut new_dir64_rvas: Vec<u32> = Vec::new();
-    for placed in &placed_sections {
-        let cf = &coffs[placed.obj_idx];
-        let Ok(sec) = cf.section_by_index(placed.sec_idx) else {
-            continue;
-        };
-        let target_slice = match placed.bucket {
-            TargetBucket::Text => {
-                &mut text_buf[placed.offset_in_bucket..placed.offset_in_bucket + placed.len]
-            }
-            TargetBucket::Data | TargetBucket::Xdata => {
-                &mut data_buf[placed.offset_in_bucket..placed.offset_in_bucket + placed.len]
-            }
-            TargetBucket::Pdata => {
-                &mut pdata_buf[placed.offset_in_bucket..placed.offset_in_bucket + placed.len]
-            }
-        };
+    let mut trampolines: Vec<(u64, Vec<u8>)> = Vec::with_capacity(trampoline_specs.len());
+    let mut overwritten_text_ranges: Vec<(u32, u32)> = Vec::new();
+    for p in &in_place_patches {
+        overwritten_text_ranges.push((p.base_rva, p.base_rva.saturating_add(p.slot_size as u32)));
+    }
 
-        for (rel_off, rel) in sec.relocations() {
-            let patch_off = rel_off as usize;
-            let patch_rva = placed.rva.wrapping_add(rel_off as u32);
-
-            let r_type = match rel.flags() {
-                RelocationFlags::Coff { typ } => typ,
-                other => {
-                    return Ok(PatchOutcome::Fallback(format!(
-                        "unexpected non-COFF relocation {other:?}"
-                    )));
+    if !trampoline_specs.is_empty() {
+        let mut secs_with_unhandled_code: FxHashSet<(usize, object::SectionIndex)> =
+            FxHashSet::default();
+        for spans in func_spans.values() {
+            for sp in spans {
+                if !handled_in_place_syms.contains(&(sp.obj_idx, sp.sym_idx)) {
+                    secs_with_unhandled_code.insert((sp.obj_idx, sp.sec_idx));
                 }
-            };
-            if r_type == pe::IMAGE_REL_AMD64_ABSOLUTE {
+            }
+        }
+        let mut secs_with_any_in_place: FxHashSet<(usize, object::SectionIndex)> =
+            FxHashSet::default();
+        for spans in func_spans.values() {
+            for sp in spans {
+                if handled_in_place_syms.contains(&(sp.obj_idx, sp.sym_idx)) {
+                    secs_with_any_in_place.insert((sp.obj_idx, sp.sec_idx));
+                }
+            }
+        }
+
+        let mut placed_sections: Vec<PlacedSection> = Vec::new();
+        let mut section_rvas: FxHashMap<(usize, object::SectionIndex), (TargetBucket, usize, u32)> =
+            FxHashMap::default();
+        let base_pdata_len = base_pdata.base_byte_len();
+
+        for (obj_idx, cf) in coffs.iter().enumerate() {
+            for sec in cf.sections() {
+                if dedup.skipped_sections.contains(&(obj_idx, sec.index())) {
+                    continue;
+                }
+                let bucket = match classify_coff_section(&sec) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => continue,
+                    Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+                };
+                if bucket == TargetBucket::Text
+                    && secs_with_any_in_place.contains(&(obj_idx, sec.index()))
+                    && !secs_with_unhandled_code.contains(&(obj_idx, sec.index()))
+                {
+                    continue;
+                }
+                let align = match bucket {
+                    TargetBucket::Text => (sec.align() as usize).clamp(16, 4096),
+                    TargetBucket::Data => (sec.align() as usize).clamp(1, 4096),
+                    TargetBucket::Xdata => (sec.align() as usize).clamp(4, 4096),
+                    TargetBucket::Pdata => 4,
+                };
+                let raw_data = sec.data().unwrap_or(&[]);
+                let sec_len = (sec.size() as usize).max(raw_data.len());
+                if sec_len == 0 {
+                    continue;
+                }
+                let (offset_in_bucket, rva) = match bucket {
+                    TargetBucket::Text => {
+                        let off = align_up_usize(text_buf.len(), align);
+                        if off + sec_len > wztxt.size_of_raw_data as usize {
+                            return Ok(PatchOutcome::Fallback(
+                                "delta code exceeds .wztxt slack".into(),
+                            ));
+                        }
+                        text_buf.resize(off, 0xCC);
+                        text_buf.extend_from_slice(raw_data);
+                        if sec_len > raw_data.len() {
+                            text_buf.resize(off + sec_len, 0xCC);
+                        }
+                        (off, wztxt.virtual_address + off as u32)
+                    }
+                    TargetBucket::Data | TargetBucket::Xdata => {
+                        let off = align_up_usize(data_buf.len(), align);
+                        if off + sec_len > wzdat.size_of_raw_data as usize {
+                            return Ok(PatchOutcome::Fallback(
+                                "delta data exceeds .wzdat slack".into(),
+                            ));
+                        }
+                        data_buf.resize(off, 0);
+                        data_buf.extend_from_slice(raw_data);
+                        if sec_len > raw_data.len() {
+                            data_buf.resize(off + sec_len, 0);
+                        }
+                        (off, wzdat.virtual_address + off as u32)
+                    }
+                    TargetBucket::Pdata => {
+                        let off = pdata_buf.len();
+                        pdata_buf.extend_from_slice(raw_data);
+                        if sec_len > raw_data.len() {
+                            pdata_buf.resize(off + sec_len, 0);
+                        }
+                        for chunk_idx in 0..(sec_len / 12) {
+                            let skip = pdata_entry_targets_skipped_section(
+                                cf,
+                                obj_idx,
+                                &sec,
+                                chunk_idx * 12,
+                                &dedup.skipped_sections,
+                            );
+                            pdata_chunk_kept.push(!skip);
+                        }
+                        (
+                            off,
+                            wzpda
+                                .virtual_address
+                                .wrapping_add(base_pdata_len)
+                                .wrapping_add(off as u32),
+                        )
+                    }
+                };
+                placed_sections.push(PlacedSection {
+                    obj_idx,
+                    sec_idx: sec.index(),
+                    bucket,
+                    offset_in_bucket,
+                    rva,
+                    len: sec_len,
+                });
+                section_rvas.insert((obj_idx, sec.index()), (bucket, offset_in_bucket, rva));
+            }
+        }
+
+        // Phase 2: Index defined symbols (per-object local + cross-object global).
+        let mut local_sym_rvas: FxHashMap<(usize, object::SymbolIndex), u32> = FxHashMap::default();
+        let mut global_def_rvas: FxHashMap<String, u32> = FxHashMap::default();
+
+        for (obj_idx, cf) in coffs.iter().enumerate() {
+            for sym in cf.symbols() {
+                if dedup.skipped_symbols.contains(&(obj_idx, sym.index())) {
+                    continue;
+                }
+                let Some(sec_idx) = sym.section_index() else {
+                    continue;
+                };
+                let Some(&(_, _, sec_rva)) = section_rvas.get(&(obj_idx, sec_idx)) else {
+                    continue;
+                };
+                let sym_rva = sec_rva.wrapping_add(sym.address() as u32);
+                local_sym_rvas.insert((obj_idx, sym.index()), sym_rva);
+                if let Ok(name) = sym.name()
+                    && !name.is_empty()
+                    && sym.kind() != SymbolKind::Section
+                    && sym.kind() != SymbolKind::File
+                    && (sym.is_global() || sym.is_weak())
+                {
+                    global_def_rvas.entry(name.to_string()).or_insert(sym_rva);
+                }
+            }
+        }
+
+        // Phase 4: Apply COFF x86-64 relocations inside `.wztxt`, `.wzdat`, and `.pdata`.
+        for placed in &placed_sections {
+            let cf = &coffs[placed.obj_idx];
+            let Ok(sec) = cf.section_by_index(placed.sec_idx) else {
                 continue;
-            }
-
-            let target_sym_idx = match rel.target() {
-                object::RelocationTarget::Symbol(idx) => idx,
-                other => {
-                    return Ok(PatchOutcome::Fallback(format!(
-                        "unsupported relocation target {other:?}"
-                    )));
+            };
+            let target_slice = match placed.bucket {
+                TargetBucket::Text => {
+                    &mut text_buf[placed.offset_in_bucket..placed.offset_in_bucket + placed.len]
+                }
+                TargetBucket::Data | TargetBucket::Xdata => {
+                    &mut data_buf[placed.offset_in_bucket..placed.offset_in_bucket + placed.len]
+                }
+                TargetBucket::Pdata => {
+                    &mut pdata_buf[placed.offset_in_bucket..placed.offset_in_bucket + placed.len]
                 }
             };
-            let target_rva =
-                if let Some(&local_rva) = local_sym_rvas.get(&(placed.obj_idx, target_sym_idx)) {
+
+            for (rel_off, rel) in sec.relocations() {
+                let patch_off = rel_off as usize;
+                if placed.bucket == TargetBucket::Pdata {
+                    let global_chunk = (placed.offset_in_bucket + patch_off) / 12;
+                    if !pdata_chunk_kept.get(global_chunk).copied().unwrap_or(false) {
+                        continue;
+                    }
+                }
+                let patch_rva = placed.rva.wrapping_add(rel_off as u32);
+
+                let r_type = match rel.flags() {
+                    RelocationFlags::Coff { typ } => typ,
+                    other => {
+                        return Ok(PatchOutcome::Fallback(format!(
+                            "unexpected non-COFF relocation {other:?}"
+                        )));
+                    }
+                };
+                if r_type == pe::IMAGE_REL_AMD64_ABSOLUTE {
+                    continue;
+                }
+
+                let target_sym_idx = match rel.target() {
+                    object::RelocationTarget::Symbol(idx) => idx,
+                    other => {
+                        return Ok(PatchOutcome::Fallback(format!(
+                            "unsupported relocation target {other:?}"
+                        )));
+                    }
+                };
+                let target_rva = if let Some(&local_rva) =
+                    local_sym_rvas.get(&(placed.obj_idx, target_sym_idx))
+                {
                     local_rva
                 } else {
                     let Ok(sym) = cf.symbol_by_index(target_sym_idx) else {
@@ -1503,199 +1517,143 @@ pub fn patch_pe_amd64_with_options(
                             "relocation references unnamed symbol".into(),
                         ));
                     };
-                    if let Some(&(rva, _)) = global_def_rvas.get(name) {
+                    if let Some(&rva) = global_def_rvas.get(name) {
                         rva
                     } else if let Some(base_sym) = symidx.lookup_bytes(name.as_bytes()) {
                         base_sym.rva
                     } else {
-                        return Ok(PatchOutcome::Fallback(format!("unresolved symbol `{name}`")));
+                        let iat = iat_cache.get_or_insert_with(|| {
+                            parse_pe_iat_from_file(&pe, &mut exe_file, file_len)
+                        });
+                        if let Some(iat_rva) = iat.lookup_imp(name) {
+                            iat_rva
+                        } else {
+                            return Ok(PatchOutcome::Fallback(format!(
+                                "unresolved symbol `{name}`"
+                            )));
+                        }
                     }
                 };
 
-            match r_type {
-                pe::IMAGE_REL_AMD64_REL32
-                | pe::IMAGE_REL_AMD64_REL32_1
-                | pe::IMAGE_REL_AMD64_REL32_2
-                | pe::IMAGE_REL_AMD64_REL32_3
-                | pe::IMAGE_REL_AMD64_REL32_4
-                | pe::IMAGE_REL_AMD64_REL32_5 => {
-                    if patch_off + 4 > target_slice.len() {
-                        return Ok(PatchOutcome::Fallback(
-                            "REL32 relocation out of section bounds".into(),
-                        ));
-                    }
-                    let inline_addend = i32::from_le_bytes(
-                        target_slice[patch_off..patch_off + 4].try_into().unwrap(),
-                    ) as i64;
-                    let extra = (r_type - pe::IMAGE_REL_AMD64_REL32) as i64;
-                    let disp =
-                        (target_rva as i64) - ((patch_rva as i64) + 4 + extra) + inline_addend;
-                    let Ok(disp32) = i32::try_from(disp) else {
-                        return Ok(PatchOutcome::Fallback(format!(
-                            "REL32 displacement out of range: {disp}"
-                        )));
-                    };
-                    target_slice[patch_off..patch_off + 4].copy_from_slice(&disp32.to_le_bytes());
-                }
-                pe::IMAGE_REL_AMD64_ADDR64 => {
-                    if placed.bucket == TargetBucket::Pdata {
-                        return Ok(PatchOutcome::Fallback(
-                            "unexpected ADDR64 relocation in .pdata".into(),
-                        ));
-                    }
-                    if patch_off + 8 > target_slice.len() {
-                        return Ok(PatchOutcome::Fallback(
-                            "ADDR64 relocation out of section bounds".into(),
-                        ));
-                    }
-                    let inline_addend = u64::from_le_bytes(
-                        target_slice[patch_off..patch_off + 8].try_into().unwrap(),
-                    );
-                    let va = pe
-                        .image_base
-                        .wrapping_add(target_rva as u64)
-                        .wrapping_add(inline_addend);
-                    target_slice[patch_off..patch_off + 8].copy_from_slice(&va.to_le_bytes());
-                    new_dir64_rvas.push(patch_rva);
-                }
-                pe::IMAGE_REL_AMD64_ADDR32NB => {
-                    if patch_off + 4 > target_slice.len() {
-                        return Ok(PatchOutcome::Fallback(
-                            "ADDR32NB relocation out of section bounds".into(),
-                        ));
-                    }
-                    let inline_addend = i32::from_le_bytes(
-                        target_slice[patch_off..patch_off + 4].try_into().unwrap(),
-                    ) as i64;
-                    let val = (target_rva as i64 + inline_addend) as u32;
-                    target_slice[patch_off..patch_off + 4].copy_from_slice(&val.to_le_bytes());
-                }
-                pe::IMAGE_REL_AMD64_SECREL => {
-                    if patch_off + 4 > target_slice.len() {
-                        return Ok(PatchOutcome::Fallback(
-                            "SECREL relocation out of section bounds".into(),
-                        ));
-                    }
-                    let Some(owner_sec) = pe.section_containing_rva(target_rva) else {
-                        return Ok(PatchOutcome::Fallback(format!(
-                            "SECREL target RVA {target_rva:#x} not inside any PE section"
-                        )));
-                    };
-                    let inline_addend = i32::from_le_bytes(
-                        target_slice[patch_off..patch_off + 4].try_into().unwrap(),
-                    ) as i64;
-                    let secrel =
-                        ((target_rva - owner_sec.virtual_address) as i64 + inline_addend) as u32;
-                    target_slice[patch_off..patch_off + 4].copy_from_slice(&secrel.to_le_bytes());
-                }
-                other => {
-                    return Ok(PatchOutcome::Fallback(format!(
-                        "unsupported COFF x86-64 relocation type {other:#x}"
-                    )));
+                if let Err(reason) = apply_coff_x86_64_reloc(
+                    &pe,
+                    target_slice,
+                    patch_off,
+                    patch_rva,
+                    r_type,
+                    target_rva,
+                    placed.bucket == TargetBucket::Pdata,
+                    &mut new_dir64_rvas,
+                ) {
+                    return Ok(PatchOutcome::Fallback(reason));
                 }
             }
         }
+
+        // Phase 5: Compute entry trampolines (5B `E9 rel32` or 14B wide DIR64).
+        for (name, span, base_sym) in &trampoline_specs {
+            let Some(&new_rva) = local_sym_rvas.get(&(span.obj_idx, span.sym_idx)) else {
+                return Ok(PatchOutcome::Fallback(format!(
+                    "trampoline root `{name}` was not placed in .wztxt"
+                )));
+            };
+            let Some(file_off) = text_sec.rva_to_file_off(base_sym.rva) else {
+                return Ok(PatchOutcome::Fallback(format!(
+                    "root `{name}` RVA {:#x} outside .text raw data",
+                    base_sym.rva
+                )));
+            };
+            let tramp = match encode_pe_x86_64_trampoline(
+                pe.image_base,
+                base_sym.rva,
+                new_rva,
+                base_sym.slot_size,
+                options.wide_trampolines,
+            ) {
+                Ok(t) => t,
+                Err(reason) => {
+                    return Ok(PatchOutcome::Fallback(format!("root `{name}` {reason}")));
+                }
+            };
+            let rel_in_text = base_sym.rva - text_sec.virtual_address;
+            if file_off
+                .checked_add(tramp.bytes.len())
+                .is_none_or(|end| end > file_len)
+                || rel_in_text
+                    .checked_add(tramp.bytes.len() as u32)
+                    .is_none_or(|end| end > text_sec.size_of_raw_data)
+            {
+                return Ok(PatchOutcome::Fallback(format!(
+                    "root `{name}` trampoline out of .text / file bounds"
+                )));
+            }
+            overwritten_text_ranges.push((
+                base_sym.rva,
+                base_sym.rva.saturating_add(tramp.bytes.len() as u32),
+            ));
+            if let Some(dir64_rva) = tramp.dir64_reloc_rva {
+                new_dir64_rvas.push(dir64_rva);
+            }
+            trampolines.push((file_off as u64, tramp.bytes));
+        }
     }
 
-    // Phase 5: Compute all entry trampolines (5B `E9 rel32` or 14B wide `FF 25 00 00 00 00 <va64>`)
-    // before encoding ASLR DIR64 base relocations so wide trampolines register their 8B target slots.
-    let mut trampolines: Vec<(u64, Vec<u8>)> = Vec::with_capacity(roots_to_patch.len());
-    for (name, new_rva, base_sym) in &roots_to_patch {
-        let Some(file_off) = text_sec.rva_to_file_off(base_sym.rva) else {
-            return Ok(PatchOutcome::Fallback(format!(
-                "root `{name}` RVA {:#x} outside .text raw data",
-                base_sym.rva
-            )));
-        };
-        let tramp = match encode_pe_x86_64_trampoline(
-            pe.image_base,
-            base_sym.rva,
-            *new_rva,
-            base_sym.slot_size,
-            options.wide_trampolines,
-        ) {
-            Ok(t) => t,
-            Err(reason) => return Ok(PatchOutcome::Fallback(format!("root `{name}` {reason}"))),
-        };
-        let rel_in_text = base_sym.rva - text_sec.virtual_address;
-        if file_off
-            .checked_add(tramp.bytes.len())
-            .is_none_or(|end| end > file_len)
-            || rel_in_text
-                .checked_add(tramp.bytes.len() as u32)
-                .is_none_or(|end| end > text_sec.size_of_raw_data)
-        {
-            return Ok(PatchOutcome::Fallback(format!(
-                "root `{name}` trampoline out of .text / file bounds"
-            )));
+    // Phase 5b: Rebuild `.wzrel` cleanly (stripping prior delta blocks & deduplicating).
+    let dynamic_base = (pe.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0;
+    let has_overwritten_reloc = overwritten_text_ranges
+        .iter()
+        .any(|&(s, e)| base_relocs.has_reloc_in_range(s, e));
+    let rebuilt_wzrel =
+        if dynamic_base && (!new_dir64_rvas.is_empty() || base_relocs.had_prior_delta || has_overwritten_reloc) {
+        let (bytes, changed) =
+            base_relocs.rebuild_wzrel(&overwritten_text_ranges, &new_dir64_rvas);
+        if changed {
+            if bytes.len() > wzrel.size_of_raw_data as usize {
+                return Ok(PatchOutcome::Fallback(
+                    "DIR64 base relocations exceed .wzrel slack".into(),
+                ));
+            }
+            if pe::IMAGE_DIRECTORY_ENTRY_BASERELOC >= pe.num_data_dirs {
+                return Ok(PatchOutcome::Fallback(
+                    "PE has no BASERELOC data directory slot".into(),
+                ));
+            }
+            Some(bytes)
+        } else {
+            None
         }
-        if let Some(dir64_rva) = tramp.dir64_reloc_rva {
-            new_dir64_rvas.push(dir64_rva);
-        }
-        trampolines.push((file_off as u64, tramp.bytes));
-    }
-
-    // Phase 5b: Prepare ASLR DIR64 base-relocation extension if any ADDR64 or wide-trampoline
-    // slots were emitted.
-    let needs_basereloc_update = !new_dir64_rvas.is_empty()
-        && (pe.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0;
-    let extra_reloc_bytes = if needs_basereloc_update {
-        let encoded = encode_dir64_base_relocs(&new_dir64_rvas);
-        let new_total = (pe.basereloc_size as usize) + encoded.len();
-        if new_total > wzrel.size_of_raw_data as usize {
-            return Ok(PatchOutcome::Fallback(
-                "DIR64 base relocations exceed .wzrel slack".into(),
-            ));
-        }
-        if pe::IMAGE_DIRECTORY_ENTRY_BASERELOC >= pe.num_data_dirs {
-            return Ok(PatchOutcome::Fallback(
-                "PE has no BASERELOC data directory slot".into(),
-            ));
-        }
-        encoded
     } else {
-        Vec::new()
+        None
     };
 
-    // Phase 6: Validate and sort new Win64 `.pdata` RUNTIME_FUNCTION entries for `.wztxt`.
-    let sorted_pdata_bytes = if !pdata_buf.is_empty() {
-        if !pe.exception_size.is_multiple_of(12) {
-            return Ok(PatchOutcome::Fallback(
-                "base PE EXCEPTION directory size is not a multiple of 12".into(),
-            ));
-        }
+    // Phase 6: Validate, sort, and rebuild `.wzpda` (base entries + new delta entries).
+    let kept_delta_pdata: Vec<(u32, u32, u32)> = pdata_buf
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| pdata_chunk_kept.get(idx).copied().unwrap_or(true))
+        .map(|(_, c)| {
+            (
+                u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                u32::from_le_bytes(c[4..8].try_into().unwrap()),
+                u32::from_le_bytes(c[8..12].try_into().unwrap()),
+            )
+        })
+        .collect();
+    let rebuilt_wzpda = if !kept_delta_pdata.is_empty() || base_pdata.had_prior_delta {
         if pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION >= pe.num_data_dirs {
             return Ok(PatchOutcome::Fallback(
                 "PE has no EXCEPTION data directory slot".into(),
             ));
         }
-        let mut entries: Vec<(u32, u32, u32)> = pdata_buf
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|c| {
-                (
-                    u32::from_le_bytes(c[0..4].try_into().unwrap()),
-                    u32::from_le_bytes(c[4..8].try_into().unwrap()),
-                    u32::from_le_bytes(c[8..12].try_into().unwrap()),
-                )
-            })
-            .collect();
+        let mut entries = kept_delta_pdata;
         entries.sort_unstable_by_key(|&(begin, _, _)| begin);
         let wztxt_start = wztxt.virtual_address;
         let wztxt_end = wztxt
             .virtual_address
             .saturating_add(wztxt.size_of_raw_data);
-        let mut prev_end = 0u32;
-        if pe.exception_size >= 12 {
-            let last_off = (wzpda.pointer_to_raw_data + pe.exception_size - 12) as u64;
-            let mut last_raw = [0u8; 12];
-            exe_file
-                .seek(SeekFrom::Start(last_off))
-                .and_then(|_| exe_file.read_exact(&mut last_raw))
-                .map_err(|e| PatchError::io("read last .wzpda entry", e))?;
-            prev_end = u32::from_le_bytes(last_raw[4..8].try_into().unwrap());
-        }
+        let mut prev_end = base_pdata.last_end();
         for &(begin, end, _unwind) in &entries {
             if begin >= end || begin < wztxt_start || end > wztxt_end || begin < prev_end {
                 return Ok(PatchOutcome::Fallback(format!(
@@ -1704,23 +1662,24 @@ pub fn patch_pe_amd64_with_options(
             }
             prev_end = end;
         }
-        let mut out = Vec::with_capacity(entries.len() * 12);
-        for (begin, end, unwind) in entries {
-            out.extend_from_slice(&begin.to_le_bytes());
-            out.extend_from_slice(&end.to_le_bytes());
-            out.extend_from_slice(&unwind.to_le_bytes());
-        }
-        if (pe.exception_size as usize) + out.len() > wzpda.size_of_raw_data as usize {
+        let total_len = (base_pdata.base_entries.len() + entries.len()) * 12;
+        if total_len > wzpda.size_of_raw_data as usize {
             return Ok(PatchOutcome::Fallback(
                 "delta .pdata entries exceed .wzpda slack".into(),
             ));
         }
-        out
+        let mut out = Vec::with_capacity(total_len);
+        for &(begin, end, unwind) in base_pdata.base_entries.iter().chain(entries.iter()) {
+            out.extend_from_slice(&begin.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+            out.extend_from_slice(&unwind.to_le_bytes());
+        }
+        Some(out)
     } else {
-        Vec::new()
+        None
     };
 
-    // Phase 7: Sparse in-place writes to `exe_path` (only touched slack bytes + 5B trampolines).
+    // Phase 7: Sparse in-place writes to `exe_path`.
     if !text_buf.is_empty() {
         exe_file
             .seek(SeekFrom::Start(wztxt.pointer_to_raw_data as u64))
@@ -1733,43 +1692,71 @@ pub fn patch_pe_amd64_with_options(
             .and_then(|_| exe_file.write_all(&data_buf))
             .map_err(|e| PatchError::io("write .wzdat", e))?;
     }
-    if needs_basereloc_update && !extra_reloc_bytes.is_empty() {
-        let write_off = (wzrel.pointer_to_raw_data + pe.basereloc_size) as u64;
+    if let Some(reloc_bytes) = rebuilt_wzrel {
         exe_file
-            .seek(SeekFrom::Start(write_off))
-            .and_then(|_| exe_file.write_all(&extra_reloc_bytes))
+            .seek(SeekFrom::Start(wzrel.pointer_to_raw_data as u64))
+            .and_then(|_| exe_file.write_all(&reloc_bytes))
             .map_err(|e| PatchError::io("write .wzrel", e))?;
+        if pe.basereloc_rva == wzrel.virtual_address
+            && (reloc_bytes.len() as u32) < pe.basereloc_size
+        {
+            let tail = vec![0u8; (pe.basereloc_size as usize) - reloc_bytes.len()];
+            exe_file
+                .write_all(&tail)
+                .map_err(|e| PatchError::io("zero stale .wzrel tail", e))?;
+        }
         let dir_off = (pe.data_dir_off + pe::IMAGE_DIRECTORY_ENTRY_BASERELOC * 8) as u64;
         let mut dir_bytes = [0u8; 8];
-        write_le_u32(&mut dir_bytes, 0, wzrel.virtual_address);
-        write_le_u32(
-            &mut dir_bytes,
-            4,
-            pe.basereloc_size + extra_reloc_bytes.len() as u32,
-        );
+        let dir_rva = if reloc_bytes.is_empty() {
+            0
+        } else {
+            wzrel.virtual_address
+        };
+        write_le_u32(&mut dir_bytes, 0, dir_rva);
+        write_le_u32(&mut dir_bytes, 4, reloc_bytes.len() as u32);
         exe_file
             .seek(SeekFrom::Start(dir_off))
             .and_then(|_| exe_file.write_all(&dir_bytes))
             .map_err(|e| PatchError::io("update BASERELOC dir", e))?;
     }
-    if !sorted_pdata_bytes.is_empty() {
-        let write_off = (wzpda.pointer_to_raw_data + pe.exception_size) as u64;
+    if let Some(pdata_bytes) = rebuilt_wzpda {
         exe_file
-            .seek(SeekFrom::Start(write_off))
-            .and_then(|_| exe_file.write_all(&sorted_pdata_bytes))
+            .seek(SeekFrom::Start(wzpda.pointer_to_raw_data as u64))
+            .and_then(|_| exe_file.write_all(&pdata_bytes))
             .map_err(|e| PatchError::io("write .wzpda", e))?;
+        if pe.exception_rva == wzpda.virtual_address
+            && (pdata_bytes.len() as u32) < pe.exception_size
+        {
+            let tail = vec![0u8; (pe.exception_size as usize) - pdata_bytes.len()];
+            exe_file
+                .write_all(&tail)
+                .map_err(|e| PatchError::io("zero stale .wzpda tail", e))?;
+        }
         let dir_off = (pe.data_dir_off + pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8) as u64;
         let mut dir_bytes = [0u8; 8];
-        write_le_u32(&mut dir_bytes, 0, wzpda.virtual_address);
-        write_le_u32(
-            &mut dir_bytes,
-            4,
-            pe.exception_size + sorted_pdata_bytes.len() as u32,
-        );
+        let dir_rva = if pdata_bytes.is_empty() {
+            0
+        } else {
+            wzpda.virtual_address
+        };
+        write_le_u32(&mut dir_bytes, 0, dir_rva);
+        write_le_u32(&mut dir_bytes, 4, pdata_bytes.len() as u32);
         exe_file
             .seek(SeekFrom::Start(dir_off))
             .and_then(|_| exe_file.write_all(&dir_bytes))
             .map_err(|e| PatchError::io("update EXCEPTION dir", e))?;
+    }
+    for patch in &in_place_patches {
+        exe_file
+            .seek(SeekFrom::Start(patch.file_off))
+            .and_then(|_| exe_file.write_all(&patch.bytes))
+            .map_err(|e| PatchError::io(format!("write in-place at {:#x}", patch.file_off), e))?;
+        if patch.bytes.len() < patch.slot_size {
+            let pad = vec![0xCCu8; patch.slot_size - patch.bytes.len()];
+            exe_file
+                .write_all(&pad)
+                .map_err(|e| PatchError::io("pad in-place slot", e))?;
+        }
     }
     for (file_off, jmp) in &trampolines {
         exe_file
@@ -1782,8 +1769,8 @@ pub fn patch_pe_amd64_with_options(
         .map_err(|e| PatchError::io(format!("flush {}", exe_path.display()), e))?;
 
     Ok(PatchOutcome::Patched(PatchReport {
-        functions_unchanged: skipped_dead_roots,
-        functions_patched_in_place: 0,
+        functions_unchanged: skipped_dead_roots + unchanged_roots,
+        functions_patched_in_place: in_place_patches.len(),
         functions_trampolined: trampolines.len(),
         patch_segment_bytes: (text_buf.len() + data_buf.len()) as u64,
         code_signature_updated: false,

@@ -43,18 +43,61 @@ impl FlagFileStamp {
                     _ => 0,
                 }
             }
+            let mod_ns = since_epoch_ns(meta.modified());
             FlagFileStamp {
                 dev: 0,
                 ino: 0,
                 len: meta.len(),
-                mod_ns: since_epoch_ns(meta.modified()),
-                chg_ns: since_epoch_ns(meta.created()),
+                mod_ns,
+                chg_ns: mod_ns,
             }
+        }
+    }
+
+    /// Reads `(dev, ino, len, mod_ns, chg_ns)` for a verified regular file, populating
+    /// NTFS volume serial, file index, and `ChangeTime` via `InodeStamp::at` on Windows.
+    fn of_path(path: &Path, meta: &Metadata) -> FlagFileStamp {
+        #[cfg(windows)]
+        {
+            if let Ok(s) = whizzler_depot::InodeStamp::at(path) {
+                return FlagFileStamp {
+                    dev: s.dev,
+                    ino: s.ino,
+                    len: s.len,
+                    mod_ns: s.mtime_ns,
+                    chg_ns: s.ctime_ns,
+                };
+            }
+            Self::of(meta)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Self::of(meta)
         }
     }
 }
 
-#[cfg(unix)]
+fn stamp_quiesced(meta: &Metadata, stamp: FlagFileStamp, now: SystemTime) -> bool {
+    if !whizzler_depot::has_quiesced(meta, now) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let Ok(now_ns) = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos() as i128) else {
+            return false;
+        };
+        let latest = stamp.mod_ns.max(stamp.chg_ns);
+        latest > 0 && now_ns - latest > 20_000_000
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = stamp;
+        true
+    }
+}
+
+#[cfg(any(unix, windows))]
 const FLAGFILE_MEMO_VER: &str = "v1";
 
 fn process_memo() -> &'static Mutex<HashMap<FlagFileStamp, HexKey>> {
@@ -66,18 +109,18 @@ fn home_memo_dir() -> PathBuf {
     whizzler_depot::home_base().join("cache").join("flagfiles")
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn disk_memo_slot(memo_dir: &Path, stamp: FlagFileStamp) -> PathBuf {
     memo_dir.join(format!("{:x}-{:x}.sha", stamp.dev, stamp.ino))
 }
 
 fn read_disk_memo(memo_dir: &Path, stamp: FlagFileStamp) -> Option<HexKey> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (memo_dir, stamp);
         None
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let text = std::fs::read_to_string(disk_memo_slot(memo_dir, stamp)).ok()?;
         let mut parts = text.split_ascii_whitespace();
@@ -104,11 +147,11 @@ fn read_disk_memo(memo_dir: &Path, stamp: FlagFileStamp) -> Option<HexKey> {
 }
 
 fn write_disk_memo(memo_dir: &Path, stamp: FlagFileStamp, sha: &HexKey) {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (memo_dir, stamp, sha);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if whizzler_depot::mint_owner_dirs(memo_dir).is_err() {
             return;
@@ -144,8 +187,8 @@ fn digest_flag_file_at(
     if !meta.file_type().is_file() {
         return digest_file(path).map(|(sha, _)| sha);
     }
-    let stamp = FlagFileStamp::of(&meta);
-    if stamp.ino == 0 || !whizzler_depot::has_quiesced(&meta, now) {
+    let stamp = FlagFileStamp::of_path(path, &meta);
+    if stamp.ino == 0 || !stamp_quiesced(&meta, stamp, now) {
         return digest_file(path).map(|(sha, _)| sha);
     }
     if use_process_memo
@@ -162,9 +205,9 @@ fn digest_flag_file_at(
     let (sha, len) = digest_file(path)?;
     if let Ok(after) = std::fs::symlink_metadata(path)
         && after.file_type().is_file()
-        && FlagFileStamp::of(&after) == stamp
+        && FlagFileStamp::of_path(path, &after) == stamp
         && len == stamp.len
-        && whizzler_depot::has_quiesced(&after, now)
+        && stamp_quiesced(&after, stamp, now)
     {
         if use_process_memo {
             process_memo().lock().unwrap_or_else(|p| p.into_inner()).insert(stamp, sha);
@@ -297,7 +340,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn flagfile_memo_reuses_settled_disk_entry_and_invalidates_on_change() {
         let dir = std::env::temp_dir().join(format!("wz-flagfile-memo-{}", std::process::id()));
@@ -306,6 +349,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tool = dir.join("fake-clang");
         std::fs::write(&tool, b"clang binary bytes v1").unwrap();
+        let orig_mtime = std::fs::metadata(&tool).unwrap().modified().unwrap();
         let expected = digest_file(&tool).unwrap().0;
 
         // Unsettled file must not write a disk memo.
@@ -313,11 +357,14 @@ mod tests {
         assert_eq!(unsettled, expected);
         assert!(!memo_dir.exists(), "unsettled file must not populate memo dir");
 
-        // Settled file writes `<memo_dir>/<dev>-<ino>.sha`.
+        // Settled file writes `<memo_dir>/<dev>-<ino>.sha` with non-zero dev/ino/chg_ns.
         let far_later = SystemTime::now() + std::time::Duration::from_secs(3600);
         let settled = digest_flag_file_at(&tool, &memo_dir, far_later, false).unwrap();
         assert_eq!(settled, expected);
-        let stamp = FlagFileStamp::of(&std::fs::symlink_metadata(&tool).unwrap());
+        let stamp = FlagFileStamp::of_path(&tool, &std::fs::symlink_metadata(&tool).unwrap());
+        assert_ne!(stamp.dev, 0, "dev must be populated: {stamp:?}");
+        assert_ne!(stamp.ino, 0, "ino must be populated: {stamp:?}");
+        assert!(stamp.chg_ns > 0, "chg_ns must be populated: {stamp:?}");
         let slot = disk_memo_slot(&memo_dir, stamp);
         assert!(slot.is_file(), "expected memo slot {}", slot.display());
 
@@ -326,17 +373,32 @@ mod tests {
         write_disk_memo(&memo_dir, stamp, &sentinel);
         assert_eq!(digest_flag_file_at(&tool, &memo_dir, far_later, false).unwrap(), sentinel);
 
-        // Mutating the file invalidates the disk memo and recomputes the true digest.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Same-size, same-mtime in-place overwrite invalidates the memo via ctime / ChangeTime.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        std::fs::write(&tool, b"clang binary bytes v9").unwrap();
+        std::fs::File::options().write(true).open(&tool).unwrap().set_modified(orig_mtime).unwrap();
+        let spoofed_stamp = FlagFileStamp::of_path(&tool, &std::fs::symlink_metadata(&tool).unwrap());
+        assert_eq!(spoofed_stamp.len, stamp.len);
+        assert_eq!(spoofed_stamp.mod_ns, stamp.mod_ns);
+        assert!(spoofed_stamp.chg_ns > stamp.chg_ns, "chg_ns must advance on same-size/same-mtime overwrite");
+        let after_spoof = digest_flag_file_at(&tool, &memo_dir, far_later, false).unwrap();
+        assert_ne!(after_spoof, sentinel);
+        assert_eq!(after_spoof, digest_file(&tool).unwrap().0);
+
+        // Mutating the file length invalidates the disk memo and recomputes the true digest.
+        std::thread::sleep(std::time::Duration::from_millis(35));
         std::fs::write(&tool, b"clang binary bytes v2 (different)").unwrap();
         let updated = digest_flag_file_at(&tool, &memo_dir, far_later, false).unwrap();
         assert_ne!(updated, sentinel);
         assert_eq!(updated, digest_file(&tool).unwrap().0);
 
         // Symlink falls through to `digest_file` (`O_NOFOLLOW` error).
-        let link = dir.join("clang-link");
-        std::os::unix::fs::symlink(&tool, &link).unwrap();
-        assert!(digest_flag_file_at(&link, &memo_dir, far_later, false).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.join("clang-link");
+            std::os::unix::fs::symlink(&tool, &link).unwrap();
+            assert!(digest_flag_file_at(&link, &memo_dir, far_later, false).is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

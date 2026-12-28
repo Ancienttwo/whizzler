@@ -22,9 +22,8 @@
 use std::fmt;
 
 use crate::FxHashMap;
-#[path = "asm_tls.rs"]
-mod asm_tls;
 mod pc_relative;
+mod tls;
 use pc_relative::PcRelative;
 use super::encode::{encode, try_encode};
 use super::inst::{A64Inst, AddSubOp, AddrMode, LdStOp, LitOp, RegExtend};
@@ -723,33 +722,6 @@ impl Assembler {
                 );
             }
         }
-    }
-
-    /// Darwin thread-local variable access: leaves the address of `sym` in
-    /// `x0` (`adrp x0, sym@TLVPPAGE; ldr x0, [x0, sym@TLVPPAGEOFF];
-    /// ldr x8, [x0]; blr x8`). Clobbers `x0`, `x8`, `x16`, `x17`, `x30`, NZCV.
-    pub fn tlv_addr(&mut self, sym: SymRef) {
-        let x0 = Gpr::new(0);
-        let x8 = Gpr::new(8);
-        self.emit_reloc(A64Inst::Adrp { rd: x0, pages: 0 }, RelocKind::TlvpLoadPage21, sym, 0);
-        self.emit_reloc(
-            A64Inst::LoadStore {
-                op: LdStOp::LdrX,
-                rt: x0,
-                rn: x0,
-                mode: AddrMode::Scaled(0),
-            },
-            RelocKind::TlvpLoadPageOff12,
-            sym,
-            0,
-        );
-        self.emit(A64Inst::LoadStore {
-            op: LdStOp::LdrX,
-            rt: x8,
-            rn: x0,
-            mode: AddrMode::Scaled(0),
-        });
-        self.emit(A64Inst::Blr { rn: x8 });
     }
 
     /// Emits a jump-table dispatch on the 64-bit `index` (already
@@ -2227,7 +2199,7 @@ impl Assembler {
                         ..
                     }
                     | Item::Reloc {
-                        kind: RelocKind::Call26 | RelocKind::Branch26,
+                        kind: RelocKind::Call26 | RelocKind::Branch26 | RelocKind::TlsGdCall,
                         ..
                     } => return true,
                     Item::Reloc { .. } | Item::PoolLoad { .. } | Item::PcRel { .. } => {}
@@ -4954,7 +4926,7 @@ pub(super) fn flags_dead_at(items: &[Item], start: usize, max_steps: usize) -> b
                 }
             }
             Item::Reloc {
-                kind: RelocKind::Call26 | RelocKind::Branch26,
+                kind: RelocKind::Call26 | RelocKind::Branch26 | RelocKind::TlsGdCall,
                 ..
             } => return true,
             Item::Reloc { .. } | Item::PoolLoad { .. } | Item::PcRel { .. } => {}

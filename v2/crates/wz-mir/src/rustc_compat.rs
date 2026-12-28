@@ -238,7 +238,10 @@ pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
     };
     let abi = match os {
         Os::MacOs | Os::Unknown => Abi::Default,
-        Os::Windows => Abi::Msvc,
+        Os::Windows => match target.env {
+            RustcEnv::Gnu => Abi::Gnu,
+            _ => Abi::Msvc,
+        },
         Os::Wasi => Abi::WasiP1,
         Os::Linux => match target.env {
             RustcEnv::Musl => Abi::Musl,
@@ -261,24 +264,47 @@ pub fn target_spec_from_sess(sess: &Session) -> TargetSpec {
     spec
 }
 
-/// Parses a `wz_target::TargetSpec` from an architecture string and platform hints
-/// (used in worker paths that only have [`rustc_codegen_ssa::back::write::CodegenContext`]).
+/// Parses a `wz_target::TargetSpec` from an architecture string, platform hints,
+/// and optional target triple (used in worker paths that only have
+/// [`rustc_codegen_ssa::back::write::CodegenContext`]).
 pub fn target_spec_from_cgcx(
     arch_name: &str,
     is_like_darwin: bool,
     is_pe_coff: bool,
+    target_triple: Option<&str>,
 ) -> TargetSpec {
     let arch = match arch_name {
         "aarch64" | "arm64" => Arch::AArch64,
         "wasm32" => Arch::Wasm32,
         _ => Arch::X86_64,
     };
+    let has_env = |predicate: fn(&str) -> bool| {
+        target_triple.is_some_and(|triple| triple.split('-').any(predicate))
+    };
     let (os, abi) = if arch == Arch::Wasm32 {
-        (Os::Unknown, Abi::Default)
+        if has_env(|p| {
+            p.as_bytes()
+                .get(..4)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"wasi"))
+        }) {
+            (Os::Wasi, Abi::WasiP1)
+        } else {
+            (Os::Unknown, Abi::Default)
+        }
     } else if is_like_darwin {
         (Os::MacOs, Abi::Default)
     } else if is_pe_coff {
-        (Os::Windows, Abi::Msvc)
+        if has_env(|p| p.eq_ignore_ascii_case("gnu") || p.eq_ignore_ascii_case("gnullvm")) {
+            (Os::Windows, Abi::Gnu)
+        } else {
+            (Os::Windows, Abi::Msvc)
+        }
+    } else if has_env(|p| {
+        p.as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"musl"))
+    }) {
+        (Os::Linux, Abi::Musl)
     } else {
         (Os::Linux, Abi::Gnu)
     };
@@ -324,6 +350,10 @@ pub fn effective_fn_opt_level(
 }
 
 /// Maps a `rustc_abi::CanonAbi` to the authoritative [`wz_target::CallingConv`].
+///
+/// Note: `rustc_target::spec::AbiMap` canonicalizes `extern "efiapi"` before
+/// reaching `CanonAbi` (`CanonAbi::X86(X86Call::Win64)` on `x86_64`,
+/// `CanonAbi::C` on `aarch64`), so `CanonAbi` has no separate `EfiApi` variant.
 pub fn calling_conv_from_canon_abi(conv: CanonAbi, target: &TargetSpec) -> CallingConv {
     match conv {
         CanonAbi::C => target.default_c_call_conv(),
@@ -334,11 +364,16 @@ pub fn calling_conv_from_canon_abi(conv: CanonAbi, target: &TargetSpec) -> Calli
         CanonAbi::Custom => CallingConv::Naked,
         CanonAbi::X86(X86Call::SysV64) => CallingConv::SysV64,
         CanonAbi::X86(X86Call::Win64) => CallingConv::Win64,
-        CanonAbi::X86(X86Call::Fastcall | X86Call::Vectorcall) => CallingConv::Fast,
-        CanonAbi::Interrupt(_) => CallingConv::PreserveAll,
-        CanonAbi::Arm(_) | CanonAbi::Swift | CanonAbi::GpuKernel | CanonAbi::X86(_) => {
-            target.default_c_call_conv()
+        CanonAbi::X86(X86Call::Vectorcall) => CallingConv::Vectorcall,
+        CanonAbi::X86(X86Call::Stdcall | X86Call::Fastcall | X86Call::Thiscall) => {
+            if target.os == Os::Windows {
+                CallingConv::Win64
+            } else {
+                target.default_c_call_conv()
+            }
         }
+        CanonAbi::Interrupt(_) => CallingConv::PreserveAll,
+        CanonAbi::Arm(_) | CanonAbi::Swift | CanonAbi::GpuKernel => target.default_c_call_conv(),
     }
 }
 
@@ -527,6 +562,7 @@ pub fn cpu_features_from_symbols<'a>(
                             clear_avx_dependents(&mut f);
                         }
                         "popcnt" => f.popcnt = false,
+                        "cmpxchg16b" | "cx16" => f.cx16 = false,
                         "bmi1" => f.bmi1 = false,
                         "bmi2" => f.bmi2 = false,
                         "lzcnt" => f.lzcnt = false,
@@ -539,9 +575,11 @@ pub fn cpu_features_from_symbols<'a>(
                         "avx2" => {
                             f.avx2 = false;
                             f.avx_vnni = false;
+                            f.avx_ifma = false;
                             clear_avx512_dependents(&mut f);
                         }
                         "avxvnni" | "avx_vnni" => f.avx_vnni = false,
+                        "avxifma" | "avx_ifma" => f.avx_ifma = false,
                         "fma" => f.fma = false,
                         "avx512f" => clear_avx512_dependents(&mut f),
                         "avx512bw" => f.avx512bw = false,
@@ -550,6 +588,7 @@ pub fn cpu_features_from_symbols<'a>(
                         "avx512vbmi" => f.avx512vbmi = false,
                         "avx512vbmi2" => f.avx512_vbmi2 = false,
                         "avx512vnni" => f.avx512_vnni = false,
+                        "avx512ifma" => f.avx512_ifma = false,
                         "avx512bf16" => f.avx512_bf16 = false,
                         "avx512vpopcntdq" => f.avx512vpopcntdq = false,
                         _ => {}
@@ -575,6 +614,7 @@ pub fn cpu_features_from_symbols<'a>(
                         f.sse42 = true;
                     }
                     "popcnt" => f.popcnt = true,
+                    "cmpxchg16b" | "cx16" => f.cx16 = true,
                     "bmi1" => f.bmi1 = true,
                     "bmi2" => f.bmi2 = true,
                     "lzcnt" => f.lzcnt = true,
@@ -591,14 +631,27 @@ pub fn cpu_features_from_symbols<'a>(
                         f.avx2 = true;
                         f.avx_vnni = true;
                     }
+                    "avxifma" | "avx_ifma" => {
+                        enable_avx_prereqs(&mut f);
+                        f.avx2 = true;
+                        f.avx_ifma = true;
+                    }
+                    "avxvnniint8" | "avxvnniint16" | "avxneconvert" => {
+                        enable_avx_prereqs(&mut f);
+                        f.avx2 = true;
+                    }
                     "fma" => {
                         enable_avx_prereqs(&mut f);
                         f.fma = true;
                     }
-                    "avx512f" => {
+                    "avx512f" | "avx512cd" | "avx512vp2intersect" => {
                         enable_avx512_prereqs(&mut f);
                     }
-                    "avx512bw" => {
+                    "avx512ifma" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512_ifma = true;
+                    }
+                    "avx512bw" | "avx512bitalg" => {
                         enable_avx512_prereqs(&mut f);
                         f.avx512bw = true;
                     }
@@ -612,10 +665,12 @@ pub fn cpu_features_from_symbols<'a>(
                     }
                     "avx512vbmi" => {
                         enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
                         f.avx512vbmi = true;
                     }
                     "avx512vbmi2" => {
                         enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
                         f.avx512_vbmi2 = true;
                     }
                     "avx512vnni" => {
@@ -624,13 +679,36 @@ pub fn cpu_features_from_symbols<'a>(
                     }
                     "avx512bf16" => {
                         enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
                         f.avx512_bf16 = true;
                     }
                     "avx512vpopcntdq" => {
                         enable_avx512_prereqs(&mut f);
                         f.avx512vpopcntdq = true;
                     }
-                    "xsave" | "xsaveopt" | "xsavec" | "xsaves" | "xgetbv" => {
+                    "avx512fp16" | "amx-avx512" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
+                        f.avx512dq = true;
+                        f.avx512vl = true;
+                        f.f16c = true;
+                    }
+                    "avx10.1" | "avx10.2" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
+                        f.avx512dq = true;
+                        f.avx512vl = true;
+                        f.avx512vbmi = true;
+                        f.avx512_vbmi2 = true;
+                        f.avx512_vnni = true;
+                        f.avx512_ifma = true;
+                        f.avx512_bf16 = true;
+                        f.avx512vpopcntdq = true;
+                        f.f16c = true;
+                    }
+                    "xsave" | "xsaveopt" | "xsavec" | "xsaves" | "xgetbv" | "amx-tile"
+                    | "amx-bf16" | "amx-int8" | "amx-fp16" | "amx-complex" | "amx-fp8"
+                    | "amx-movrs" => {
                         f.xsave_xgetbv = true;
                     }
                     _ => {}
@@ -709,6 +787,7 @@ fn clear_avx_dependents(f: &mut X86_64Features) {
     f.avx = false;
     f.avx2 = false;
     f.avx_vnni = false;
+    f.avx_ifma = false;
     f.fma = false;
     f.f16c = false;
     clear_avx512_dependents(f);
@@ -722,6 +801,7 @@ fn clear_avx512_dependents(f: &mut X86_64Features) {
     f.avx512vbmi = false;
     f.avx512_vbmi2 = false;
     f.avx512_vnni = false;
+    f.avx512_ifma = false;
     f.avx512_bf16 = false;
     f.avx512vpopcntdq = false;
 }
@@ -1012,5 +1092,205 @@ mod tests {
             );
             assert_eq!(effective_fn_opt_level(sess, None), sess);
         }
+    }
+
+    #[test]
+    fn cpu_features_from_symbols_x86_ifma_positive_negative_and_avx10() {
+        let CpuFeatures::X86_64(avx_ifma) = cpu_features_from_symbols(Arch::X86_64, ["+avxifma"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(avx_ifma.avx_ifma && avx_ifma.avx2 && !avx_ifma.avx512_ifma && !avx_ifma.avx512f);
+
+        let CpuFeatures::X86_64(evex_ifma) =
+            cpu_features_from_symbols(Arch::X86_64, ["+avx512ifma", "+avx512vl"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(evex_ifma.avx512_ifma && evex_ifma.avx512f && evex_ifma.avx512vl && !evex_ifma.avx_ifma);
+
+        let CpuFeatures::X86_64(cleared) = cpu_features_from_symbols(
+            Arch::X86_64,
+            ["+avx512ifma", "+avxifma", "-avx512f"],
+        ) else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!cleared.avx512f && !cleared.avx512_ifma && cleared.avx_ifma);
+
+        let CpuFeatures::X86_64(no_avx) =
+            cpu_features_from_symbols(Arch::X86_64, ["+avxifma", "-avx"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!no_avx.avx && !no_avx.avx_ifma);
+
+        let CpuFeatures::X86_64(avx10) =
+            cpu_features_from_symbols(Arch::X86_64, ["+avx10.1", "-avx512ifma"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(avx10.avx512f && avx10.avx512vl && avx10.avx512_vnni && !avx10.avx512_ifma);
+    }
+
+    #[test]
+    fn cpu_features_from_symbols_x86_cmpxchg16b_positive_negative_and_v2() {
+        let CpuFeatures::X86_64(base) = cpu_features_from_symbols(Arch::X86_64, ["sse3"]) else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!base.cx16);
+
+        for sym in ["+cmpxchg16b", "cmpxchg16b", "+cx16", "cx16"] {
+            let CpuFeatures::X86_64(enabled) = cpu_features_from_symbols(Arch::X86_64, [sym])
+            else {
+                panic!("expected x86_64 features");
+            };
+            assert!(enabled.cx16, "expected cx16=true for {sym}");
+        }
+
+        let CpuFeatures::X86_64(disabled) =
+            cpu_features_from_symbols(Arch::X86_64, ["+cmpxchg16b", "-cmpxchg16b"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!disabled.cx16);
+
+        let CpuFeatures::X86_64(disabled_alias) =
+            cpu_features_from_symbols(Arch::X86_64, ["+cx16", "-cx16"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!disabled_alias.cx16);
+
+        let CpuFeatures::X86_64(re_enabled) =
+            cpu_features_from_symbols(Arch::X86_64, ["-cmpxchg16b", "+cmpxchg16b"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(re_enabled.cx16);
+
+        for cpu in ["x86-64-v2", "x86-64-v3", "x86-64-v4"] {
+            let expanded = crate::driver::expand_x86_64_target_cpu(cpu);
+            let CpuFeatures::X86_64(v) =
+                cpu_features_from_symbols(Arch::X86_64, expanded.iter().copied())
+            else {
+                panic!("expected x86_64 features");
+            };
+            assert!(v.cx16, "expected cx16=true for {cpu}");
+        }
+    }
+
+    #[test]
+    fn target_spec_from_rustc_and_cgcx_preserve_windows_gnu_and_linux_musl_abis() {
+        use rustc_target::spec::TargetTuple;
+
+        let win_gnu_x86 =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "x86_64-pc-windows-gnu",
+            )));
+        assert_eq!((win_gnu_x86.arch, win_gnu_x86.os, win_gnu_x86.abi), (Arch::X86_64, Os::Windows, Abi::Gnu));
+
+        // Builtin ARM64 MinGW target (`aarch64-pc-windows-gnullvm`) uses `Env::Gnu`
+        // and `llvm_target = "aarch64-pc-windows-gnu"`.
+        let win_gnu_arm =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "aarch64-pc-windows-gnullvm",
+            )));
+        assert_eq!((win_gnu_arm.arch, win_gnu_arm.os, win_gnu_arm.abi), (Arch::AArch64, Os::Windows, Abi::Gnu));
+
+        let win_msvc_x86 =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "x86_64-pc-windows-msvc",
+            )));
+        assert_eq!((win_msvc_x86.arch, win_msvc_x86.os, win_msvc_x86.abi), (Arch::X86_64, Os::Windows, Abi::Msvc));
+
+        let linux_musl_x86 =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "x86_64-unknown-linux-musl",
+            )));
+        assert_eq!((linux_musl_x86.arch, linux_musl_x86.os, linux_musl_x86.abi), (Arch::X86_64, Os::Linux, Abi::Musl));
+
+        let linux_musl_arm =
+            target_spec_from_rustc(&Target::expect_builtin(&TargetTuple::from_tuple(
+                "aarch64-unknown-linux-musl",
+            )));
+        assert_eq!((linux_musl_arm.arch, linux_musl_arm.os, linux_musl_arm.abi), (Arch::AArch64, Os::Linux, Abi::Musl));
+
+        // Verify `target_spec_from_cgcx` preserves the same ABIs across all triples.
+        let cgcx_cases = [
+            ("x86_64", false, true, Some("x86_64-pc-windows-gnu"), Arch::X86_64, Os::Windows, Abi::Gnu),
+            ("aarch64", false, true, Some("aarch64-pc-windows-gnu"), Arch::AArch64, Os::Windows, Abi::Gnu),
+            ("aarch64", false, true, Some("aarch64-pc-windows-gnullvm"), Arch::AArch64, Os::Windows, Abi::Gnu),
+            ("x86_64", false, true, Some("x86_64-pc-windows-msvc"), Arch::X86_64, Os::Windows, Abi::Msvc),
+            ("x86_64", false, true, None, Arch::X86_64, Os::Windows, Abi::Msvc),
+            ("x86_64", false, false, Some("x86_64-unknown-linux-musl"), Arch::X86_64, Os::Linux, Abi::Musl),
+            ("aarch64", false, false, Some("aarch64-unknown-linux-musl"), Arch::AArch64, Os::Linux, Abi::Musl),
+            ("x86_64", false, false, Some("x86_64-unknown-linux-gnu"), Arch::X86_64, Os::Linux, Abi::Gnu),
+            ("aarch64", true, false, Some("aarch64-apple-darwin"), Arch::AArch64, Os::MacOs, Abi::Default),
+            ("wasm32", false, false, Some("wasm32-wasip1"), Arch::Wasm32, Os::Wasi, Abi::WasiP1),
+        ];
+        for (arch_s, darwin, pe, triple, exp_arch, exp_os, exp_abi) in cgcx_cases {
+            let spec = target_spec_from_cgcx(arch_s, darwin, pe, triple);
+            assert_eq!(
+                (spec.arch, spec.os, spec.abi),
+                (exp_arch, exp_os, exp_abi),
+                "target_spec_from_cgcx mismatch for {triple:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn calling_conv_from_canon_abi_maps_windows_vectorcall_legacy_x86_and_efiapi() {
+        let win_msvc_x64 = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let win_gnu_x64 = TargetSpec::parse("x86_64-pc-windows-gnu").unwrap();
+        let win_msvc_arm = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
+        let lin_x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mac_arm = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // `Vectorcall` maps directly to `CallingConv::Vectorcall` (never `CallingConv::Fast`).
+        for target in [&win_msvc_x64, &win_gnu_x64, &lin_x64] {
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(X86Call::Vectorcall), target),
+                CallingConv::Vectorcall
+            );
+        }
+
+        // Legacy x86 Windows ABIs (`stdcall`, `fastcall`, `thiscall`) map to `Win64` on Windows
+        // and the target's default C ABI elsewhere — never `CallingConv::Fast`.
+        for x86_cc in [X86Call::Stdcall, X86Call::Fastcall, X86Call::Thiscall] {
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &win_msvc_x64),
+                CallingConv::Win64
+            );
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &win_gnu_x64),
+                CallingConv::Win64
+            );
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &lin_x64),
+                CallingConv::SysV64
+            );
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &mac_arm),
+                CallingConv::AppleAapcs64
+            );
+        }
+
+        // `extern "efiapi"` is canonicalized by rustc to `X86(Win64)` on x86_64 and `C` on aarch64.
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::X86(X86Call::Win64), &win_msvc_x64),
+            CallingConv::Win64
+        );
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::X86(X86Call::Win64), &lin_x64),
+            CallingConv::Win64
+        );
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::C, &win_msvc_arm),
+            CallingConv::Aapcs64
+        );
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::X86(X86Call::SysV64), &win_msvc_x64),
+            CallingConv::SysV64
+        );
     }
 }

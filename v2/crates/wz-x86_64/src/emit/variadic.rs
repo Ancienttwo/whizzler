@@ -1,17 +1,17 @@
-//! x86-64 C-variadic prologue, `VaStart`, and TLS emission helpers.
+//! x86-64 C-variadic prologue and `VaStart` emission helpers.
 
 use wz_regalloc::Inst;
+use wz_target::ObjectFormat;
 
 use crate::CodegenError;
 use crate::enc::Assembler;
-use crate::enc::encode::AluOp as EncAluOp;
-use crate::enc::regs::{Cc, Gpr, GprSize, Mem, Scale, SymRef, SymReloc, VecReg};
+use crate::enc::regs::{Cc, Gpr, GprSize, Mem, VecReg};
 use crate::frame::FrameLayout;
 use crate::regs::{SCRATCH_GPR_EMIT, SYSV64_ARG_GPRS, WIN64_ARG_GPRS};
-use crate::vcode::{TlsModel, VariadicPrologueInfo};
+use crate::vcode::VariadicPrologueInfo;
 
 use super::EmitCtx;
-use super::scalar::{def_gpr, use_gpr};
+use super::scalar::use_gpr;
 
 /// Emits the C-variadic register-save prologue immediately after `emit_prologue` (before block 0).
 ///
@@ -22,6 +22,7 @@ pub(super) fn emit_variadic_prologue(
     asm: &mut Assembler,
     info: VariadicPrologueInfo,
     frame: &FrameLayout,
+    format: ObjectFormat,
 ) -> Result<(), CodegenError> {
     match info {
         VariadicPrologueInfo::SysV64 { fixed_gp, .. } => {
@@ -51,7 +52,7 @@ pub(super) fn emit_variadic_prologue(
             // Home anonymous register parameters `rcx/rdx/r8/r9` into caller's 32B shadow space.
             for (i, &gpr) in WIN64_ARG_GPRS.iter().enumerate() {
                 if (i as u8) >= fixed_slots {
-                    let disp = frame.caller_stack_arg_rbp_offset((i as i32) * 8);
+                    let disp = frame.caller_stack_arg_rbp_offset((i as i32) * 8, format);
                     asm.mov_mr(GprSize::B64, Mem::base(Gpr::Rbp, disp), gpr)?;
                 }
             }
@@ -89,7 +90,7 @@ pub(super) fn emit_va_start(
             let fp_off = 48 + i32::from(fixed_xmm) * 16;
             let ovf_disp = ctx
                 .frame
-                .caller_stack_arg_rbp_offset(fixed_stack_offset as i32);
+                .caller_stack_arg_rbp_offset(fixed_stack_offset as i32, ctx.cfg.format);
 
             asm.mov_mi(GprSize::B32, Mem::base(ptr, 0), gp_off)?;
             asm.mov_mi(GprSize::B32, Mem::base(ptr, 4), fp_off)?;
@@ -114,68 +115,11 @@ pub(super) fn emit_va_start(
             } else {
                 fixed_stack_offset as i32
             };
-            let disp = ctx.frame.caller_stack_arg_rbp_offset(first_va_disp);
+            let disp = ctx
+                .frame
+                .caller_stack_arg_rbp_offset(first_va_disp, ctx.cfg.format);
             asm.lea(GprSize::B64, SCRATCH_GPR_EMIT, Mem::base(Gpr::Rbp, disp))?;
             asm.mov_mr(GprSize::B64, Mem::base(ptr, 0), SCRATCH_GPR_EMIT)?;
-            Ok(())
-        }
-    }
-}
-
-/// Emits `MKind::TlsAddr` across ELF64 (GD/LE/IE), Mach-O TLV, and Win64 COFF.
-pub(super) fn emit_tls_addr(
-    asm: &mut Assembler,
-    ctx: &EmitCtx<'_>,
-    inst: Inst,
-    sym: SymRef,
-    model: TlsModel,
-) -> Result<(), CodegenError> {
-    match model {
-        TlsModel::ElfGd { tls_get_addr } => {
-            // 16-byte linker-relaxable ELF64 General-Dynamic sequence (returns address in `rax`).
-            asm.tls_gd_x86(sym, tls_get_addr);
-            Ok(())
-        }
-        TlsModel::ElfLe => {
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_fs_zero(dst);
-            asm.lea_tls_le(dst, sym, 0);
-            Ok(())
-        }
-        TlsModel::ElfIe => {
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_fs_zero(dst);
-            asm.alu_rm(
-                EncAluOp::Add,
-                GprSize::B64,
-                dst,
-                Mem::rip_sym(sym, SymReloc::TlsIe, 0),
-            )?;
-            Ok(())
-        }
-        TlsModel::MachoTlv => {
-            asm.mov_rm(
-                GprSize::B64,
-                Gpr::Rdi,
-                Mem::rip_sym(sym, SymReloc::TlsTlv, 0),
-            )?;
-            asm.call_mem(Mem::base(Gpr::Rdi, 0))?;
-            Ok(())
-        }
-        TlsModel::CoffWin64 { tls_index } => {
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.mov_rm(
-                GprSize::B32,
-                SCRATCH_GPR_EMIT,
-                Mem::rip_sym(tls_index, SymReloc::PcRel, 0),
-            )?;
-            asm.mov_gs_disp32(dst, 0x58);
-            asm.mov_rm(
-                GprSize::B64,
-                dst,
-                Mem::base_index(dst, SCRATCH_GPR_EMIT, Scale::S8, 0),
-            )?;
-            asm.lea_coff_secrel(dst, sym, 0);
             Ok(())
         }
     }

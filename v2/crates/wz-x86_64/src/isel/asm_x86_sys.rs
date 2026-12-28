@@ -140,15 +140,15 @@ fn rec_gpr(r: AsmRegRef, out_gprs: &mut PRegSet) {
     }
 }
 
-fn rec_vec(r: AsmVecRegRef, out_vec_banks: &mut u16) {
+fn rec_vec(r: AsmVecRegRef, out_vec_banks: &mut u32) {
     if let AsmVecRegRef::Fixed(v) = r
-        && v.enc() < 16
+        && v.enc() < 32
     {
-        *out_vec_banks |= 1u16 << v.enc();
+        *out_vec_banks |= 1u32 << v.enc();
     }
 }
 
-fn rec_op(op: &AsmOperand, out_gprs: &mut PRegSet, out_vec_banks: &mut u16) {
+fn rec_op(op: &AsmOperand, out_gprs: &mut PRegSet, out_vec_banks: &mut u32) {
     match *op {
         AsmOperand::Reg { reg, .. } => rec_gpr(reg, out_gprs),
         AsmOperand::MemBaseDisp { base, .. } => rec_gpr(base, out_gprs),
@@ -160,7 +160,7 @@ fn rec_op(op: &AsmOperand, out_gprs: &mut PRegSet, out_vec_banks: &mut u16) {
 pub(super) fn collect_sys_literal_fixed_regs(
     inst: &SysAsmInst,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match inst {
@@ -226,7 +226,7 @@ pub(super) fn collect_sys_literal_fixed_regs(
             rec_vec(*src1, out_vec_banks);
             rec_vec(*src2, out_vec_banks);
             out_gprs.insert(preg_gpr(Gpr::Rax));
-            *out_vec_banks |= 1u16 << 0;
+            *out_vec_banks |= 1u32 << 0;
         }
         SysAsmInst::AesKl { dst, mem, .. } => {
             rec_vec(*dst, out_vec_banks);
@@ -236,7 +236,7 @@ pub(super) fn collect_sys_literal_fixed_regs(
             for &g in &usage.gprs {
                 out_gprs.insert(preg_gpr(g));
             }
-            *out_vec_banks |= usage.vec_banks;
+            *out_vec_banks |= u32::from(usage.vec_banks);
             if usage.uses_wide_avx {
                 *uses_wide_avx = true;
             }
@@ -1086,7 +1086,7 @@ mod tests {
         } else {
             rest.split(',').map(str::trim).collect()
         };
-        let inst = try_parse_ext_statement(&mnem, None, &raw_ops, AsmPrefixes::default(), false, &[])?
+        let inst = try_parse_ext_statement(&mnem, None, &raw_ops, AsmPrefixes::default(), false, &[], false, false)?
             .expect("expected ext asm inst");
         let mut asm = Assembler::new();
         let mut rg = |r: AsmRegRef| match r {
@@ -1136,6 +1136,8 @@ mod tests {
             AsmPrefixes::default(),
             false,
             &[],
+            false,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -1396,6 +1398,8 @@ mod tests {
             AsmPrefixes::default(),
             att_syntax,
             &[],
+            false,
+            false,
         )?
         .expect("expected ext asm inst");
         let mut asm = Assembler::new();
@@ -1527,7 +1531,7 @@ mod tests {
             panic!("expected TableEncoded SysAsmInst");
         };
         let mut gprs = PRegSet::empty();
-        let mut vec_banks = 0u16;
+        let mut vec_banks = 0u32;
         let mut uses_wide_avx = false;
         collect_sys_literal_fixed_regs(mulx_sys, &mut gprs, &mut vec_banks, &mut uses_wide_avx);
         for g in [Gpr::R8, Gpr::R9, Gpr::R10, Gpr::Rdx] {
@@ -1547,7 +1551,7 @@ mod tests {
             panic!("expected TableEncoded SysAsmInst");
         };
         let mut gprs2 = PRegSet::empty();
-        let mut vec_banks2 = 0u16;
+        let mut vec_banks2 = 0u32;
         let mut uses_wide_avx2 = false;
         collect_sys_literal_fixed_regs(
             avx512_sys,

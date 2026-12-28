@@ -152,9 +152,14 @@ pub fn merge_and_icf_post_late_partitions(
     if opt_level != OptLevel::None {
         let has_meta = !merged_meta.used_symbols.is_empty()
             || !merged_meta.fn_link_sections.is_empty()
-            || !merged_meta.fn_aligns.is_empty();
+            || !merged_meta.fn_aligns.is_empty()
+            || !merged_meta.dllimport_funcs.is_empty()
+            || !merged_meta.dllexport_funcs.is_empty()
+            || !merged_meta.dllexport_func_aliases.is_empty();
         let mut saved_sections: Vec<(String, String)> = Vec::new();
         let mut saved_aligns: Vec<(String, u32)> = Vec::new();
+        let mut saved_dllexports: Vec<String> = Vec::new();
+        let mut saved_dllimports: Vec<String> = Vec::new();
         let mut pinned_names: FxHashSet<String> = FxHashSet::default();
         if has_meta {
             let used_set: HashSet<&str> =
@@ -169,9 +174,32 @@ pub fn merge_and_icf_post_late_partitions(
                     saved_aligns.push((func.name.clone(), align));
                     pin = true;
                 }
+                if merged_meta.dllexport_funcs.contains(&func.id) {
+                    saved_dllexports.push(func.name.clone());
+                    if is_local_linkage(func.meta.linkage) {
+                        pin = true;
+                    }
+                }
                 if pin && !func.meta.pin_identity {
                     func.meta.pin_identity = true;
                     pinned_names.insert(func.name.clone());
+                }
+            }
+            for name in &merged_meta.dllexport_func_aliases {
+                saved_dllexports.push(name.clone());
+            }
+            for &fid in &merged_meta.dllimport_funcs {
+                match merged_ir.func_index.get(fid.index()).copied() {
+                    Some(FuncEntry::Extern(ei)) => {
+                        saved_dllimports.push(merged_ir.extern_funcs[ei as usize].name.clone());
+                    }
+                    Some(FuncEntry::Defined(fi))
+                        if merged_ir.functions[fi as usize].meta.linkage
+                            == Linkage::AvailableExternally =>
+                    {
+                        saved_dllimports.push(merged_ir.functions[fi as usize].name.clone());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -371,6 +399,40 @@ pub fn merge_and_icf_post_late_partitions(
                     }
                 }
             }
+            if !saved_dllexports.is_empty()
+                || !merged_meta.dllexport_funcs.is_empty()
+                || !merged_meta.dllexport_func_aliases.is_empty()
+            {
+                let alias_names: FxHashSet<&str> =
+                    merged_ir.aliases.iter().map(|a| a.name.as_str()).collect();
+                merged_meta.dllexport_funcs.clear();
+                merged_meta.dllexport_func_aliases.clear();
+                for name in saved_dllexports {
+                    if let Some(&fid) = name_to_fid.get(name.as_str()) {
+                        merged_meta.dllexport_funcs.insert(fid);
+                    } else if alias_names.contains(name.as_str()) {
+                        merged_meta.dllexport_func_aliases.insert(name);
+                    }
+                }
+            }
+            if !saved_dllimports.is_empty() || !merged_meta.dllimport_funcs.is_empty() {
+                let mut ext_by_name: FxHashMap<&str, FuncId> = merged_ir
+                    .extern_funcs
+                    .iter()
+                    .map(|e| (e.name.as_str(), e.id))
+                    .collect();
+                for f in &merged_ir.functions {
+                    if f.meta.linkage == Linkage::AvailableExternally {
+                        ext_by_name.entry(f.name.as_str()).or_insert(f.id);
+                    }
+                }
+                merged_meta.dllimport_funcs.clear();
+                for name in saved_dllimports {
+                    if let Some(&fid) = ext_by_name.get(name.as_str()) {
+                        merged_meta.dllimport_funcs.insert(fid);
+                    }
+                }
+            }
         }
         icf_res.map_err(|e| format!("post-late FatLTO global ICF failed: {e}"))?;
     }
@@ -404,10 +466,45 @@ pub(super) fn merge_lto_modules_inner(
     let is_root = |name: &str| exp_roots.as_ref().is_some_and(|roots| roots.contains(name));
 
     let mut all_used: FxHashSet<String> = FxHashSet::default();
+    let mut all_dllexport_fns: FxHashSet<String> = FxHashSet::default();
+    let mut all_dllexport_data: FxHashSet<String> = FxHashSet::default();
+    let mut all_dllimport_fns: FxHashSet<String> = FxHashSet::default();
+    let mut all_dllimport_data: FxHashSet<String> = FxHashSet::default();
     for m in &inputs {
         for sym in &m.meta.used_symbols {
             if all_used.insert(sym.clone()) {
                 merged_meta.used_symbols.push(sym.clone());
+            }
+        }
+        for &fid in &m.meta.dllexport_funcs {
+            if let Some(f) = m.ir.defined_func(fid) {
+                all_dllexport_fns.insert(f.name.clone());
+            }
+        }
+        for name in &m.meta.dllexport_func_aliases {
+            all_dllexport_fns.insert(name.clone());
+        }
+        for &fid in &m.meta.dllimport_funcs {
+            match m.ir.func_index.get(fid.index()).copied() {
+                Some(FuncEntry::Extern(ei)) => {
+                    all_dllimport_fns.insert(m.ir.extern_funcs[ei as usize].name.clone());
+                }
+                Some(FuncEntry::Defined(fi))
+                    if m.ir.functions[fi as usize].meta.linkage == Linkage::AvailableExternally =>
+                {
+                    all_dllimport_fns.insert(m.ir.functions[fi as usize].name.clone());
+                }
+                _ => {}
+            }
+        }
+        for &did in &m.meta.dllexport_data {
+            if let Some(d) = m.ir.data_objects.get(did.index()) {
+                all_dllexport_data.insert(d.name.clone());
+            }
+        }
+        for &did in &m.meta.dllimport_data {
+            if let Some(d) = m.ir.data_objects.get(did.index()) {
+                all_dllimport_data.insert(d.name.clone());
             }
         }
     }
@@ -507,6 +604,9 @@ pub(super) fn merge_lto_modules_inner(
                 if let Some(&align) = im.meta.fn_aligns.get(&f.id) {
                     merged_meta.fn_aligns.insert(new_id, align);
                 }
+                if all_dllexport_fns.contains(&f.name) {
+                    merged_meta.dllexport_funcs.insert(new_id);
+                }
             }
         }
     }
@@ -554,6 +654,7 @@ pub(super) fn merge_lto_modules_inner(
                     && !is_ext
                     && !is_root(&d.name)
                     && !all_used.contains(&d.name)
+                    && !all_dllexport_data.contains(&d.name)
                     && !im
                         .meta
                         .data_link_sections
@@ -583,6 +684,13 @@ pub(super) fn merge_lto_modules_inner(
                 }
                 if is_alias {
                     merged_data_alias_ids.insert(new_id);
+                }
+                if !is_ext && all_dllexport_data.contains(&d.name) {
+                    merged_meta.dllexport_data.insert(new_id);
+                } else if is_ext && !is_alias && all_dllimport_data.contains(&d.name) {
+                    // Only truly external data retains `dllimport`; if another module in this
+                    // LTO unit defined `d.name`, `is_ext` is false so local definitions bind directly.
+                    merged_meta.dllimport_data.insert(new_id);
                 }
                 if let Some(sec) = im.meta.data_link_sections.get(&old_did) {
                     merged_meta.data_link_sections.insert(new_id, sec.clone());
@@ -630,6 +738,11 @@ pub(super) fn merge_lto_modules_inner(
                     merged.extern_funcs[new_ei as usize].visibility = visibility;
                     merged.extern_funcs[new_ei as usize].import_module =
                         import_module.map(str::to_owned);
+                }
+                // Only symbols that remain truly external across the merged LTO unit keep `dllimport`;
+                // any symbol satisfied by a local definition/alias in `merged_funcs_by_name` is called directly.
+                if all_dllimport_fns.contains(name) {
+                    merged_meta.dllimport_funcs.insert(new_id);
                 }
                 merged_funcs_by_name.insert(name.clone(), new_id);
                 new_id
@@ -694,6 +807,7 @@ pub(super) fn merge_lto_modules_inner(
             if exp_roots.is_some()
                 && !is_root(alias_name)
                 && !all_used.contains(alias_name)
+                && !all_dllexport_data.contains(alias_name)
                 && matches!(
                     alias_link,
                     Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
@@ -737,6 +851,7 @@ pub(super) fn merge_lto_modules_inner(
             if exp_roots.is_some()
                 && !is_root(&remapped.name)
                 && !all_used.contains(&remapped.name)
+                && !all_dllexport_fns.contains(&remapped.name)
                 && !im
                     .meta
                     .fn_link_sections
@@ -765,12 +880,16 @@ pub(super) fn merge_lto_modules_inner(
             if exp_roots.is_some()
                 && !is_root(&alias.name)
                 && !all_used.contains(&alias.name)
+                && !all_dllexport_fns.contains(&alias.name)
                 && matches!(
                     linkage,
                     Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
                 )
             {
                 linkage = Linkage::Internal;
+            }
+            if all_dllexport_fns.contains(&alias.name) {
+                merged_meta.dllexport_func_aliases.insert(alias.name.clone());
             }
             merged.aliases.push(FuncAlias {
                 name: alias.name.clone(),
@@ -1023,18 +1142,25 @@ pub(super) fn select_with_body_check(
         }
     }
 
-    // Seed per-module `used_symbols`, custom/init linker sections, and intrinsic
-    // root data sections (`InitArray`, `PgoCnt`, `PgoMeta`, matching `gc.rs`).
+    // Seed per-module `used_symbols`, `dllexport_*`, custom/init linker sections, and
+    // intrinsic root data sections (`InitArray`, `PgoCnt`, `PgoMeta`, matching `gc.rs`).
     for (m_idx, im) in inputs.iter().enumerate() {
         let used: HashSet<&str> = im.meta.used_symbols.iter().map(String::as_str).collect();
-        if !used.is_empty() || !im.meta.fn_link_sections.is_empty() {
+        if !used.is_empty()
+            || !im.meta.fn_link_sections.is_empty()
+            || !im.meta.dllexport_funcs.is_empty()
+            || !im.meta.dllexport_func_aliases.is_empty()
+        {
             for (fi, f) in im.ir.functions.iter().enumerate() {
                 let sec_root = im
                     .meta
                     .fn_link_sections
                     .get(&f.id)
                     .is_some_and(|s| is_root_link_section(s));
-                if used.contains(f.name.as_str()) || sec_root {
+                if used.contains(f.name.as_str())
+                    || sec_root
+                    || im.meta.dllexport_funcs.contains(&f.id)
+                {
                     if let Some(&(om, ofi, _)) = fn_owner.get(&f.name)
                         && !is_local_linkage(f.meta.linkage)
                     {
@@ -1057,7 +1183,9 @@ pub(super) fn select_with_body_check(
                 }
             }
             for (ai, a) in im.ir.aliases.iter().enumerate() {
-                if used.contains(a.name.as_str()) {
+                if used.contains(a.name.as_str())
+                    || im.meta.dllexport_func_aliases.contains(&a.name)
+                {
                     if let Some(&(om, oai)) = fn_alias_owner.get(&a.name)
                         && !is_local_linkage(a.linkage)
                     {
@@ -1096,7 +1224,10 @@ pub(super) fn select_with_body_check(
                 .data_link_sections
                 .get(&did)
                 .is_some_and(|s| is_root_link_section(s));
-            if used.contains(d.name.as_str()) || sec_root {
+            if used.contains(d.name.as_str())
+                || sec_root
+                || im.meta.dllexport_data.contains(&did)
+            {
                 let eff_link = data_alias_links[m_idx]
                     .get(&did)
                     .copied()

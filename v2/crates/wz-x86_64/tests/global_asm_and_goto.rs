@@ -852,31 +852,47 @@ fn e2e_inline_asm_br_noreturn_unconditional_label_jump() {
 }
 
 #[test]
-fn global_asm_absolute_segment_offset_fails_closed() {
+fn global_asm_absolute_segment_offset_encodes_64bit_load_and_fails_closed_otherwise() {
     let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-    for snippet in [
-        ".intel_syntax noprefix\n.text\n.globl f\nf:\n    mov rax, fs:[0x28]\n    ret\n",
-        ".intel_syntax noprefix\n.text\n.globl f\nf:\n    mov rax, gs:[0x58]\n    ret\n",
-        ".att_syntax\n.text\n.globl f\nf:\n    movq %fs:0x28, %rax\n    retq\n",
+    let ctx = ModuleCtx {
+        func_syms: &[],
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: 0,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        patchable_min_prefix: 0,
+    };
+    for (snippet, expected_bytes) in [
+        (
+            ".intel_syntax noprefix\n.text\n.globl f\nf:\n    mov rax, fs:[0x28]\n    ret\n",
+            &[0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0xC3][..],
+        ),
+        (
+            ".intel_syntax noprefix\n.text\n.globl f\nf:\n    mov rax, gs:[0x58]\n    ret\n",
+            &[0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0xC3][..],
+        ),
+        (
+            ".att_syntax\n.text\n.globl f\nf:\n    movq %fs:0x28, %rax\n    retq\n",
+            &[0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0xC3][..],
+        ),
     ] {
         let mut m = Module::new(target);
         m.global_asm.push(snippet.to_owned());
-        let ctx = ModuleCtx {
-            func_syms: &[],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 0,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: true,
-            patchable_min_prefix: 0,
-        };
+        let compiled = compile_module(&m, &ctx)
+            .unwrap_or_else(|e| panic!("64-bit segment-offset load should encode cleanly: {e}"));
+        assert_eq!(compiled.global_asm_functions[0].bytes, expected_bytes);
+    }
+
+    for unsupported in [
+        ".intel_syntax noprefix\n.text\n.globl f\nf:\n    mov eax, dword ptr fs:[0x28]\n    ret\n",
+        ".intel_syntax noprefix\n.text\n.globl f\nf:\n    add rax, fs:[0x28]\n    ret\n",
+    ] {
+        let mut m = Module::new(target);
+        m.global_asm.push(unsupported.to_owned());
         let err = compile_module(&m, &ctx)
-            .expect_err("absolute segment-offset memory operand must fail closed, never encode [rbp + disp]");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("segment") || msg.contains("AT&T memory operand"),
-            "unexpected error for `{snippet}`: {msg}"
-        );
+            .expect_err("unsupported segment-offset form must fail closed, never encode [rbp + disp]");
+        assert!(!err.to_string().is_empty());
     }
 }

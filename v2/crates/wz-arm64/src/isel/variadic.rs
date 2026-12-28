@@ -1,15 +1,14 @@
-//! ARM64 C-variadic lowering (`lower_entry`, `VaStart`) and TLS global addressing
-//! (`MachO TLV`, `ELF LE/IE/TLSDESC`, `Windows ARM64 COFF TLS`).
+//! ARM64 C-variadic lowering (`lower_entry`, `VaStart`).
 
 use wz_ir::{Inst, ValueId};
-use wz_regalloc::{PRegSet, VReg};
-use wz_target::{ObjectFormat, Os};
+use wz_regalloc::VReg;
+use wz_target::Os;
 
-use super::{HelperId, Lower, int_bits};
+use super::{Lower, int_bits};
 use crate::CodegenError;
 use crate::abi::{self, Part, type_parts};
-use crate::enc::{A64Inst, ElemSize, FpSize, Size, SymRef};
-use crate::regs::{is_vec, px};
+use crate::enc::{A64Inst, ElemSize, FpSize, Size};
+use crate::regs::is_vec;
 use crate::vcode::{MKind, OpList, VariadicInfo, def_fixed};
 
 impl Lower<'_> {
@@ -30,10 +29,12 @@ impl Lower<'_> {
                 Os::MacOs => VariadicInfo::DarwinAapcs64 {
                     fixed_stack_off: plan.raw_stack_off,
                 },
-                Os::Windows => VariadicInfo::WindowsArm64 {
-                    fixed_ngrn: plan.ngrn,
-                    fixed_stack_off: plan.raw_stack_off,
-                },
+                Os::Windows if f.sig.calling_conv != wz_target::CallingConv::EfiApi => {
+                    VariadicInfo::WindowsArm64 {
+                        fixed_ngrn: plan.ngrn,
+                        fixed_stack_off: plan.raw_stack_off,
+                    }
+                }
                 _ => {
                     let gr_bytes = (u32::from(8 - plan.ngrn) * 8).next_multiple_of(16);
                     let vr_bytes = u32::from(8 - plan.nsrn) * 16;
@@ -163,65 +164,6 @@ impl Lower<'_> {
         self.emit(MKind::VaStart, o);
         Ok(())
     }
-
-    /// Lowers `AddrOfGlobal` for `DataSection::Tls` across Mach-O, ELF64 (LE/IE/TLSDESC),
-    /// and Windows ARM64 PE/COFF.
-    pub(super) fn lower_tls_global(
-        &mut self,
-        idx: usize,
-        sym: SymRef,
-    ) -> Result<VReg, CodegenError> {
-        let fmt = self.mi.m.target.object_format();
-        match fmt {
-            ObjectFormat::MachO => {
-                let x0 = self.new_g();
-                let mut o = OpList::default();
-                o.raw(def_fixed(x0, px(0)));
-                o.clobbers = Some(crate::regs::tlv_clobbers());
-                self.emit(MKind::Tlv { sym }, o);
-                let r = self.new_g();
-                self.mov(r, x0);
-                Ok(r)
-            }
-            ObjectFormat::Elf => {
-                if self.mi.tls_dynamic {
-                    // TLSDESC clobbers `x0`, `x1`, `x30` (LR), and NZCV flags; return in `x0`.
-                    let x0 = self.new_g();
-                    let mut o = OpList::default();
-                    o.raw(def_fixed(x0, px(0)));
-                    let mut clobbers = PRegSet::empty();
-                    clobbers.insert(px(0));
-                    clobbers.insert(px(1));
-                    clobbers.insert(px(30));
-                    o.clobbers = Some(clobbers);
-                    self.emit(MKind::TlsElfDesc { sym }, o);
-                    let r = self.new_g();
-                    self.mov(r, x0);
-                    Ok(r)
-                } else {
-                    let r = self.new_g();
-                    let mut o = OpList::default();
-                    o.dg(r);
-                    let is_extern = self.mi.data_is_extern(idx);
-                    if !self.mi.pic && !is_extern {
-                        self.emit(MKind::TlsElfLe { sym }, o);
-                    } else {
-                        self.emit(MKind::TlsElfIe { sym }, o);
-                    }
-                    Ok(r)
-                }
-            }
-            ObjectFormat::Coff => {
-                let tls_index = self.mi.helper(HelperId::TlsIndex);
-                let r = self.new_g();
-                let mut o = OpList::default();
-                o.dg(r);
-                self.emit(MKind::TlsWinArm64 { sym, tls_index }, o);
-                Ok(r)
-            }
-            ObjectFormat::Wasm => Err(CodegenError::unsupported("Wasm TLS in wz-arm64")),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -264,7 +206,7 @@ mod tests {
             patchable_min_prefix: 0,
             outline_size_opt: false,
         };
-        let mi = ModuleInfo::new(&m, &ctx).with_tls_dynamic(true);
+        let mi = ModuleInfo::new(&m, &ctx).with_tls_model(crate::isel::ElfTlsModel::GeneralDynamic);
         let lowered = lower_function(&mi, &m.functions[0]).expect("lower TLSDESC");
         assert!(lowered.has_calls, "TLSDESC blr x1 must mark has_calls");
         let env = crate::regs::env_for_os(linux.os);

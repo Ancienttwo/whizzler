@@ -22,6 +22,8 @@ pub mod cfg;
 mod emit;
 mod emit_copy;
 mod emit_copy_small;
+mod emit_frame;
+mod emit_probe;
 pub mod emit_sve;
 pub mod enc;
 pub mod frame;
@@ -296,6 +298,7 @@ pub struct CompiledModule {
     pub global_asm_weak_externs: Vec<SymRef>,
 }
 
+pub use isel::ElfTlsModel;
 pub use isel::Helper as HelperEntry;
 
 /// Read-only symbol and compilation metadata passed to [`MonoBodyHook`] per function.
@@ -427,6 +430,25 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     )
 }
 
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level`
+/// using the specified Linux ELF64 TLS access model (`tls_model`).
+pub fn compile_module_with_tls_model(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    tls_model: ElfTlsModel,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
+        module,
+        ctx,
+        opt_level,
+        None,
+        1,
+        None,
+        tls_model,
+    )
+}
+
 /// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
 /// optional per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads, and
 /// an optional cross-partition set of provably-nounwind external symbol names.
@@ -437,6 +459,31 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     mono_cache: Option<&dyn MonoBodyHook>,
     threads: usize,
     extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
+        module,
+        ctx,
+        opt_level,
+        mono_cache,
+        threads,
+        extern_nounwind,
+        ElfTlsModel::Auto,
+    )
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
+/// optional per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads,
+/// an optional cross-partition set of provably-nounwind external symbol names, and an explicit
+/// Linux ELF64 [`ElfTlsModel`].
+#[allow(clippy::too_many_arguments)]
+pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    mono_cache: Option<&dyn MonoBodyHook>,
+    threads: usize,
+    extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+    tls_model: ElfTlsModel,
 ) -> Result<CompiledModule, CodegenError> {
     if module.target.arch != Arch::AArch64
         || !matches!(module.target.os, Os::MacOs | Os::Linux | Os::Windows)
@@ -449,7 +496,7 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     if ctx.func_syms.len() < module.func_index.len() || ctx.data_syms.len() < module.data_objects.len() {
         return Err(CodegenError::new("wz-arm64: symbol tables shorter than the module".into()));
     }
-    let mi = isel::ModuleInfo::new(module, ctx);
+    let mi = isel::ModuleInfo::new(module, ctx).with_tls_model(tls_model);
     let skip_nounwind = matches!(opt_level, OptLevel::None | OptLevel::Less);
     let nounwind_syms = if skip_nounwind {
         None
@@ -521,7 +568,12 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     // Keep mono_cache active across `-O2`/`-O3`/`-Os`/`-Oz`: hooks implementing
     // `lookup_with_meta`/`store_with_meta` persist `OutlineFuncMeta` across hits
     // (while legacy hooks fall back to `code_end = 0`, which outlining safely skips).
-    let active_hook = mono_cache;
+    // Disable mono_cache when an explicit non-default ELF TLS model is requested.
+    let active_hook = if tls_model != ElfTlsModel::Auto {
+        None
+    } else {
+        mono_cache
+    };
     let sym_ctx = MonoSymContext {
         module,
         func_syms: mi.func_syms,
@@ -822,7 +874,7 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     }
     let mut helper_externs = Vec::new();
     for h in mi.helpers.iter() {
-        if h.declared_by_module {
+        if h.declared_by_module || h.name.is_empty() {
             continue;
         }
         let bit = h.sym.0.checked_sub(helper_base).map(|d| d as usize);
@@ -1005,10 +1057,20 @@ pub fn compile_module_to_jit_bundle(
 }
 
 fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    static MACOS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
-    static LINUX: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
-    static WINDOWS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
-    let slot = match os {
+    cached_prepared_env_for_cc(os, wz_target::CallingConv::C)
+}
+
+fn cached_prepared_env_for_cc(
+    os: Os,
+    cc: wz_target::CallingConv,
+) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
+    static MACOS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    let os_slots = match os {
         Os::MacOs => &MACOS,
         Os::Linux => &LINUX,
         Os::Windows => &WINDOWS,
@@ -1016,8 +1078,16 @@ fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, Code
             return Err(CodegenError::unsupported("Wasm OS in wz-arm64"));
         }
     };
-    match slot.get_or_init(|| {
-        wz_regalloc::PreparedEnv::new(regs::env_for_os(os)).map_err(|e| e.to_string())
+    let (cc_idx, canon_cc) = match cc {
+        wz_target::CallingConv::PreserveMost | wz_target::CallingConv::Cold => {
+            (1, wz_target::CallingConv::PreserveMost)
+        }
+        wz_target::CallingConv::PreserveAll => (2, wz_target::CallingConv::PreserveAll),
+        _ => (0, wz_target::CallingConv::C),
+    };
+    match os_slots[cc_idx].get_or_init(|| {
+        wz_regalloc::PreparedEnv::new(regs::env_for_os_and_cc(os, canon_cc))
+            .map_err(|e| e.to_string())
     }) {
         Ok(env) => Ok(env),
         Err(msg) => Err(CodegenError::new(format!(
@@ -1026,19 +1096,32 @@ fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, Code
     }
 }
 
-fn cached_prepared_sve_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    static LINUX: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
-    static WINDOWS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
+fn cached_prepared_sve_env_for_cc(
+    os: Os,
+    cc: wz_target::CallingConv,
+) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
+    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
     emit_sve::ensure_sve_target_allowed(os)?;
-    let slot = match os {
+    let os_slots = match os {
         Os::Linux => &LINUX,
         Os::Windows => &WINDOWS,
         Os::MacOs | Os::Wasi | Os::Unknown => {
             return Err(CodegenError::unsupported("non-streaming SVE on this OS"));
         }
     };
-    match slot.get_or_init(|| {
-        wz_regalloc::PreparedEnv::new(regs::arm64_sve_env(os)).map_err(|e| e.to_string())
+    let (cc_idx, canon_cc) = match cc {
+        wz_target::CallingConv::PreserveMost | wz_target::CallingConv::Cold => {
+            (1, wz_target::CallingConv::PreserveMost)
+        }
+        wz_target::CallingConv::PreserveAll => (2, wz_target::CallingConv::PreserveAll),
+        _ => (0, wz_target::CallingConv::C),
+    };
+    match os_slots[cc_idx].get_or_init(|| {
+        wz_regalloc::PreparedEnv::new(regs::arm64_sve_env_for_cc(os, canon_cc))
+            .map_err(|e| e.to_string())
     }) {
         Ok(env) => Ok(env),
         Err(msg) => Err(CodegenError::new(format!(
@@ -1400,9 +1483,17 @@ fn compile_one(
     let os = mi.m.target.os;
     let format = mi.m.target.object_format();
     let uses_sve = isel::sve::function_uses_sve(f);
-    let active_env = if uses_sve {
+    let has_custom_cc = matches!(
+        f.sig.calling_conv,
+        wz_target::CallingConv::PreserveMost
+            | wz_target::CallingConv::Cold
+            | wz_target::CallingConv::PreserveAll
+    );
+    let func_env = if uses_sve {
         emit_sve::ensure_sve_target_allowed(os)?;
-        cached_prepared_sve_env(os)?
+        cached_prepared_sve_env_for_cc(os, f.sig.calling_conv)?
+    } else if has_custom_cc {
+        cached_prepared_env_for_cc(os, f.sig.calling_conv)?
     } else {
         env
     };
@@ -1414,14 +1505,24 @@ fn compile_one(
         verify: ctx.verify_regalloc,
         validate_input: ctx.verify_regalloc,
     };
-    wz_regalloc::allocate_into_prepared_with_scratch(&lowered.vcode, active_env, &opts, o0_scratch, alloc)
+    wz_regalloc::allocate_into_prepared_with_scratch(&lowered.vcode, func_env, &opts, o0_scratch, alloc)
         .map_err(|e| CodegenError::new(format!("wz-arm64: register allocation failed: {e}")))?;
-    let layout = frame::FrameLayout::compute_with_opt_and_cold(
+    let mut ret_regs = wz_regalloc::PRegSet::empty();
+    if let Ok(planned) = abi::plan_rets(&f.sig.returns) {
+        for regs in planned {
+            for p in regs {
+                ret_regs.insert(p);
+            }
+        }
+    }
+    let layout = frame::FrameLayout::compute_with_opt_cold_and_cc(
         &lowered,
         alloc,
         os,
         opt_level,
         f.meta.cold,
+        f.sig.calling_conv,
+        ret_regs,
     );
     let emitted = emit::emit_function_with_opt_syms_and_scratch(
         mi,

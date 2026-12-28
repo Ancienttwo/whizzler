@@ -426,3 +426,83 @@ fn remap_terminator_targets(
         _ => {}
     }
 }
+
+/// Collapses a trivial 2-block straight-line `bb0 -> Jump(bb1)` function into a
+/// single entry block `bb0` so `-O0` builds hit `wz-regalloc`'s zero-heap 1-block
+/// fast path directly and avoid an unnecessary block jump.
+pub(crate) fn collapse_trivial_two_block_func(
+    func: &mut Function,
+    debug: &mut crate::debuginfo::DebugUnitInfo,
+) {
+    if func.blocks.len() != 2 || !func.regions.is_empty() || !func.branch_weights.is_empty() {
+        return;
+    }
+    let bb0 = BlockId::new(0);
+    let bb1 = BlockId::new(1);
+    let last0 = func.blocks[0].last_inst;
+    let first1 = func.blocks[1].first_inst;
+    let last1 = func.blocks[1].last_inst;
+    if last0.is_invalid() || first1.is_invalid() || last1.is_invalid() {
+        return;
+    }
+    let term0 = func.insts[last0.index()];
+    if term0.op != Opcode::Jump
+        || func.inst_raw_operands(&term0).first().copied() != Some(bb1.raw())
+    {
+        return;
+    }
+    let first1_op = func.insts[first1.index()].op;
+    if first1_op == Opcode::Phi || first1_op.is_eh_pad() {
+        return;
+    }
+    let term1_op = func.insts[last1.index()].op;
+    if !matches!(
+        term1_op,
+        Opcode::Return | Opcode::Unreachable | Opcode::Trap | Opcode::TailCall | Opcode::Resume
+    ) {
+        return;
+    }
+    // Detach `last0` (`Jump(bb1)`) from `bb0`.
+    let prev0 = func.inst_links[last0.index()].prev;
+    if prev0.is_valid() {
+        func.inst_links[prev0.index()].next = InstId::INVALID;
+        func.blocks[0].last_inst = prev0;
+    } else {
+        func.blocks[0].first_inst = InstId::INVALID;
+        func.blocks[0].last_inst = InstId::INVALID;
+    }
+    func.inst_links[last0.index()] = wz_ir::InstLink::default();
+    func.insts[last0.index()] = Inst {
+        op: Opcode::Unreachable,
+        flags: InstFlags::NONE,
+        result: ValueId::INVALID,
+        ops_start: 0,
+        ops_len: 0,
+        aux: 0,
+    };
+    // Splice `bb1`'s linked list onto the tail of `bb0`.
+    let mut cur = first1;
+    while cur.is_valid() {
+        func.inst_links[cur.index()].block = bb0;
+        cur = func.inst_links[cur.index()].next;
+    }
+    let tail0 = func.blocks[0].last_inst;
+    if tail0.is_valid() {
+        func.inst_links[tail0.index()].next = first1;
+        func.inst_links[first1.index()].prev = tail0;
+        func.blocks[0].last_inst = last1;
+    } else {
+        func.blocks[0].first_inst = first1;
+        func.blocks[0].last_inst = last1;
+    }
+    func.blocks.pop();
+    func.recompute_cfg();
+    if !debug.var_bindings.is_empty() {
+        let fid = func.id;
+        for b in &mut debug.var_bindings {
+            if b.func == fid && b.block == bb1 {
+                b.block = bb0;
+            }
+        }
+    }
+}

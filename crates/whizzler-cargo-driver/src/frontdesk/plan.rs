@@ -1,8 +1,11 @@
 //! Planning a build (§2.6, §4.2): reading the Cargo words, profiles and the LTO
 //! mapping, and handing the depot and the codegen policy to every child.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
@@ -344,12 +347,74 @@ pub fn user_lto_is_active(value: Option<&str>) -> bool {
     !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
+/// Probes whether the active C compiler driver (`$CC`, defaulting to `cc`) accepts
+/// `-fuse-ld=<linker_name>` by running `<cc> -fuse-ld=<linker_name> -Wl,--version`.
+/// Results are cached in memory per `(cc, PATH, linker_name)`.
+pub fn cc_supports_fuse_ld(linker_name: &str) -> bool {
+    let cc_env = std::env::var_os("CC");
+    let path_var = std::env::var_os(names::PATH);
+    let pathext = std::env::var_os(names::PATHEXT);
+    cc_supports_fuse_ld_in(linker_name, cc_env.as_deref(), path_var.as_deref(), pathext.as_deref())
+}
+
+fn cc_supports_fuse_ld_in(
+    linker_name: &str,
+    cc_env: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+) -> bool {
+    use crate::toolfacts::run::{find_on_path, run_bounded};
+
+    type FuseLdCacheKey = (OsString, Option<OsString>, String);
+    static CACHE: OnceLock<Mutex<HashMap<FuseLdCacheKey, bool>>> = OnceLock::new();
+
+    let cc = cc_env
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .unwrap_or(OsStr::new("cc"));
+    let key = (cc.to_os_string(), path_var.map(OsStr::to_os_string), linker_name.to_string());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+
+    let cc_path = Path::new(cc);
+    let program = if cc_path.components().count() <= 1 {
+        if let Some(p) = path_var {
+            let Some(found) = cc.to_str().and_then(|name| find_on_path(name, Some(p), pathext)) else {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(key, false);
+                }
+                return false;
+            };
+            found
+        } else {
+            cc_path.to_path_buf()
+        }
+    } else {
+        cc_path.to_path_buf()
+    };
+
+    let mut cmd = std::process::Command::new(&program);
+    cmd.arg(format!("-fuse-ld={linker_name}")).arg("-Wl,--version");
+    if let Some(p) = path_var {
+        cmd.env(names::PATH, p);
+    }
+    let supported = run_bounded(&mut cmd, Duration::from_secs(3)).is_ok_and(|out| out.status.success());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, supported);
+    }
+    supported
+}
+
 /// Resolves the fastest available linker for the requested [`crate::seams::LinkerChoice`]
 /// on `host` (only for native host builds; cross-targets stay untouched).
 ///
-/// - macOS: `"ld64"` (`auto`/`ld64`), `"lld"` (if `ld64.lld` / `rust-lld` found), or `"system"`
-/// - Linux: `wild` -> `mold` -> `lld` (`ld.lld` / `rust-lld`) -> `"system"`
-/// - Windows: `lld-link` -> `"system"` (`link.exe`)
+/// - macOS: `"ld64"` (`auto`/`ld64`), `"lld"` (if `ld64.lld` found), or `"system"`
+/// - Linux: `wild` -> `mold` -> `lld` (`ld.lld` / `lld`), each verified via `cc -fuse-ld=<ld>`, -> `"system"`
+/// - Windows MSVC (`*-windows-msvc`): `"auto:lld-link"` (`auto`) / `"lld-link"` (explicit `lld`) -> `"system"` (`link.exe`)
+/// - Windows GNU (`*-windows-gnu`, MinGW): `"system"` (never forces MSVC `lld-link`)
 pub fn resolve_fast_linker(
     choice: crate::seams::LinkerChoice,
     host: &str,
@@ -357,6 +422,23 @@ pub fn resolve_fast_linker(
     path_var: Option<&OsStr>,
     pathext: Option<&OsStr>,
 ) -> Option<&'static str> {
+    let cc_env = std::env::var_os("CC");
+    resolve_fast_linker_with_probe(choice, host, targets, path_var, pathext, |linker| {
+        cc_supports_fuse_ld_in(linker, cc_env.as_deref(), path_var, pathext)
+    })
+}
+
+pub(crate) fn resolve_fast_linker_with_probe<F>(
+    choice: crate::seams::LinkerChoice,
+    host: &str,
+    targets: &[String],
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+    mut driver_supports_fuse_ld: F,
+) -> Option<&'static str>
+where
+    F: FnMut(&str) -> bool,
+{
     use crate::seams::LinkerChoice;
     use crate::toolfacts::run::find_on_path;
 
@@ -364,40 +446,44 @@ pub fn resolve_fast_linker(
     if targets.iter().any(|t| t != host) {
         return None;
     }
+    let effective_target = targets.first().map_or(host, String::as_str);
     match choice {
         LinkerChoice::System => Some("system"),
-        LinkerChoice::Ld64 => host.contains("-apple-darwin").then_some("ld64"),
+        LinkerChoice::Ld64 => effective_target.contains("-apple-darwin").then_some("ld64"),
         LinkerChoice::Wild => find_on_path("wild", path_var, pathext).map(|_| "wild"),
         LinkerChoice::Mold => find_on_path("mold", path_var, pathext).map(|_| "mold"),
         LinkerChoice::Lld => {
-            if host.contains("-windows-") {
+            if effective_target.ends_with("-windows-msvc") {
                 find_on_path("lld-link", path_var, pathext).map(|_| "lld-link")
-            } else if host.contains("-apple-darwin") {
+            } else if effective_target.contains("-apple-darwin") {
                 find_on_path("ld64.lld", path_var, pathext).map(|_| "lld")
-            } else {
+            } else if !effective_target.contains("-windows-") {
                 find_on_path("ld.lld", path_var, pathext)
                     .or_else(|| find_on_path("lld", path_var, pathext))
                     .map(|_| "lld")
+            } else {
+                None
             }
         }
         LinkerChoice::Auto => {
-            if host.contains("-apple-darwin") {
+            if effective_target.contains("-apple-darwin") {
                 Some("ld64")
-            } else if host.contains("-linux-") {
-                if find_on_path("wild", path_var, pathext).is_some() {
+            } else if effective_target.contains("-linux-") {
+                if find_on_path("wild", path_var, pathext).is_some() && driver_supports_fuse_ld("wild") {
                     Some("wild")
-                } else if find_on_path("mold", path_var, pathext).is_some() {
+                } else if find_on_path("mold", path_var, pathext).is_some() && driver_supports_fuse_ld("mold") {
                     Some("mold")
-                } else if find_on_path("ld.lld", path_var, pathext).is_some()
-                    || find_on_path("lld", path_var, pathext).is_some()
+                } else if (find_on_path("ld.lld", path_var, pathext).is_some()
+                    || find_on_path("lld", path_var, pathext).is_some())
+                    && driver_supports_fuse_ld("lld")
                 {
                     Some("lld")
                 } else {
                     Some("system")
                 }
-            } else if host.contains("-windows-") {
+            } else if effective_target.ends_with("-windows-msvc") {
                 if find_on_path("lld-link", path_var, pathext).is_some() {
-                    Some("lld-link")
+                    Some(names::FAST_LINKER_AUTO_LLD_LINK)
                 } else {
                     Some("system")
                 }
@@ -818,5 +904,146 @@ mod tests {
         assert_eq!(lazy_libs_policy(true, false, true), Some("0"));
         assert_eq!(lazy_libs_policy(false, true, false), Some("0"));
         assert_eq!(lazy_libs_policy(false, true, true), Some("0"));
+    }
+
+    #[test]
+    fn windows_linker_resolution_skips_mingw_and_marks_auto_lld_link() {
+        use crate::seams::LinkerChoice;
+
+        let dir = crate::chores::burrow::scratch_den("win-fast-linker");
+        let lld_leaf = if cfg!(windows) { "lld-link.exe" } else { "lld-link" };
+        crate::chores::burrow::plant_files(&dir, &[(lld_leaf, b"stub")]);
+        #[cfg(unix)]
+        crate::chores::burrow::chmod(&dir.join(lld_leaf), 0o755);
+        let path_var = dir.clone().into_os_string();
+        let pathext = OsStr::new(".EXE;.CMD;.BAT");
+
+        // MSVC Auto marks auto-selected lld-link so PE64 splice stays enabled for dev exes.
+        assert_eq!(
+            resolve_fast_linker(LinkerChoice::Auto, "x86_64-pc-windows-msvc", &[], Some(&path_var), Some(pathext)),
+            Some(names::FAST_LINKER_AUTO_LLD_LINK)
+        );
+        // Explicit `--linker lld` / `--linker lld-link` resolves to explicit `"lld-link"`.
+        assert_eq!(
+            resolve_fast_linker(LinkerChoice::Lld, "x86_64-pc-windows-msvc", &[], Some(&path_var), Some(pathext)),
+            Some("lld-link")
+        );
+        assert_eq!(LinkerChoice::parse("lld-link"), Some(LinkerChoice::Lld));
+        // MinGW (`windows-gnu`) NEVER selects MSVC `lld-link`, even when `lld-link` is on PATH.
+        assert_eq!(
+            resolve_fast_linker(LinkerChoice::Auto, "x86_64-pc-windows-gnu", &[], Some(&path_var), Some(pathext)),
+            Some("system")
+        );
+        assert_eq!(
+            resolve_fast_linker(LinkerChoice::Lld, "x86_64-pc-windows-gnu", &[], Some(&path_var), Some(pathext)),
+            None
+        );
+        // Cross-compiling from MSVC to MinGW stays untouched (`None`).
+        assert_eq!(
+            resolve_fast_linker(
+                LinkerChoice::Auto,
+                "x86_64-pc-windows-msvc",
+                &["x86_64-pc-windows-gnu".into()],
+                Some(&path_var),
+                Some(pathext),
+            ),
+            None
+        );
+        // Without `lld-link` on PATH, MSVC Auto falls back to `"system"`.
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            resolve_fast_linker(
+                LinkerChoice::Auto,
+                "x86_64-pc-windows-msvc",
+                &[],
+                Some(empty.as_os_str()),
+                Some(pathext),
+            ),
+            Some("system")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_auto_linker_falls_back_when_cc_driver_rejects_fuse_ld() {
+        use crate::seams::LinkerChoice;
+
+        let dir = crate::chores::burrow::scratch_den("linux-fuse-ld");
+        let tools = ["wild", "mold", "ld.lld"];
+        for tool in tools {
+            crate::chores::burrow::plant_files(&dir, &[(tool, b"stub")]);
+            #[cfg(unix)]
+            crate::chores::burrow::chmod(&dir.join(tool), 0o755);
+        }
+        let path_var = dir.clone().into_os_string();
+        let pathext = OsStr::new(".EXE");
+
+        // All three on PATH: driver accepts only `lld` -> skips `wild` and `mold`, selects `lld`.
+        let mut probed = Vec::new();
+        let picked = resolve_fast_linker_with_probe(
+            LinkerChoice::Auto,
+            "x86_64-unknown-linux-gnu",
+            &[],
+            Some(&path_var),
+            Some(pathext),
+            |name| {
+                probed.push(name.to_string());
+                name == "lld"
+            },
+        );
+        assert_eq!(picked, Some("lld"));
+        assert_eq!(probed, vec!["wild", "mold", "lld"]);
+
+        // Driver rejects `wild` (e.g. GCC) but accepts `mold` -> picks `mold` without probing `lld`.
+        let mut probed = Vec::new();
+        let picked = resolve_fast_linker_with_probe(
+            LinkerChoice::Auto,
+            "x86_64-unknown-linux-gnu",
+            &[],
+            Some(&path_var),
+            Some(pathext),
+            |name| {
+                probed.push(name.to_string());
+                name == "mold"
+            },
+        );
+        assert_eq!(picked, Some("mold"));
+        assert_eq!(probed, vec!["wild", "mold"]);
+
+        // Driver rejects all three -> falls back to `"system"`.
+        let picked = resolve_fast_linker_with_probe(
+            LinkerChoice::Auto,
+            "x86_64-unknown-linux-gnu",
+            &[],
+            Some(&path_var),
+            Some(pathext),
+            |_| false,
+        );
+        assert_eq!(picked, Some("system"));
+
+        // Missing `cc` on PATH fails the real probe cleanly without spawning.
+        assert!(!cc_supports_fuse_ld_in("mold", None, Some(&path_var), Some(pathext)));
+        assert!(!cc_supports_fuse_ld_in("mold", Some(OsStr::new("/no/such/cc-binary")), Some(&path_var), Some(pathext)));
+
+        #[cfg(unix)]
+        {
+            let count_file = dir.join("cc-count");
+            let fake_cc = dir.join("fake-cc");
+            let script = format!(
+                "#!/bin/sh\necho x >> '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    -fuse-ld=mold) exit 0 ;;\n  esac\ndone\nexit 1\n",
+                count_file.display()
+            );
+            std::fs::write(&fake_cc, script).unwrap();
+            crate::chores::burrow::chmod(&fake_cc, 0o755);
+            assert!(cc_supports_fuse_ld_in("mold", Some(fake_cc.as_os_str()), Some(&path_var), None));
+            assert!(cc_supports_fuse_ld_in("mold", Some(fake_cc.as_os_str()), Some(&path_var), None));
+            assert!(!cc_supports_fuse_ld_in("wild", Some(fake_cc.as_os_str()), Some(&path_var), None));
+            // `mold` was probed once (second call hit the cache) + `wild` once = 2 total runs.
+            let runs = std::fs::read_to_string(&count_file).unwrap().lines().count();
+            assert_eq!(runs, 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

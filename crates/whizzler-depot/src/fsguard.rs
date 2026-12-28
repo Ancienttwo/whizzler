@@ -126,12 +126,76 @@ fn swap_in_owner(path: &Path, bytes: &[u8], flush: bool) -> io::Result<()> {
             file.sync_all()?;
         }
         drop(file);
-        std::fs::rename(&twin, path)
+        replace_file_moving_locked_aside(&twin, path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&twin);
     }
     result
+}
+
+/// Removes a file on Windows, clearing `FILE_ATTRIBUTE_READONLY` first if needed.
+#[cfg(windows)]
+pub(crate) fn remove_file_clearing_readonly(path: &Path) {
+    if std::fs::remove_file(path).is_err()
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.permissions().readonly()
+    {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(path, perms);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Atomically replaces `dest` with `src`. On Windows, when `dest` is locked, mapped, or
+/// read-only and direct rename fails with access/sharing/exists errors, moves `dest`
+/// aside to a unique sibling `.wz-old-<pid>-<seq>` first, renames `src` into `dest`
+/// (rolling back `aside -> dest` on failure), and best-effort removes the aside file.
+pub(crate) fn replace_file_moving_locked_aside(src: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dest)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+
+        match std::fs::rename(src, dest) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if (err.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_ALREADY_EXISTS)
+                    ))
+                    && std::fs::symlink_metadata(dest).is_ok() =>
+            {
+                let name = format!(".wz-old-{}-{}", std::process::id(), next_seq());
+                let aside = match dest.parent() {
+                    Some(parent) => parent.join(name),
+                    None => PathBuf::from(name),
+                };
+                if std::fs::rename(dest, &aside).is_err() {
+                    return Err(err);
+                }
+                match std::fs::rename(src, dest) {
+                    Ok(()) => {
+                        remove_file_clearing_readonly(&aside);
+                        Ok(())
+                    }
+                    Err(place_err) => {
+                        let _ = std::fs::rename(&aside, dest);
+                        Err(place_err)
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Opens for reading without following a final symlink and without blocking on a
@@ -473,8 +537,9 @@ pub fn refresh_mtime(path: &Path) -> io::Result<bool> {
 }
 
 /// Like [`refresh_mtime`], but leaves the file untouched and returns `Ok(false)` when
-/// it shares an inode with another hard link (`nlink > 1` on Unix), preventing LRU or
-/// restore touches from mutating `mtime`/`ctime` on live hard-linked build artifacts.
+/// it shares an inode/file-id with another hard link (`nlink > 1` on Unix,
+/// `nNumberOfLinks > 1` on Windows), preventing LRU or restore touches from mutating
+/// `mtime`/`ctime` on live hard-linked build artifacts.
 pub(crate) fn refresh_mtime_if_unshared(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
@@ -487,14 +552,45 @@ pub(crate) fn refresh_mtime_if_unshared(path: &Path) -> io::Result<bool> {
         stamp_file_now(&file)?;
         Ok(true)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+        const FILE_SHARE_ALL: u32 = 0x0000_0007;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !meta.is_file()
+        {
+            return Ok(false);
+        }
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let info = win_handle_info(file.as_raw_handle().cast())?;
+        if (info.attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 || info.links > 1 {
+            return Ok(false);
+        }
+        file.set_modified(SystemTime::now())?;
+        Ok(true)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         refresh_mtime(path)
     }
 }
 
 #[cfg(windows)]
-fn open_for_attrs_windows(path: &Path) -> io::Result<File> {
+pub(crate) fn open_for_attrs_windows(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -688,7 +784,15 @@ fn walk_names(root: &Path, names: &[OsString], create: bool) -> DepotResult<bool
             attempt = std::fs::symlink_metadata(&walked);
         }
         let meta = attempt.map_err(|e| DepotError::io("inspect", &walked, e))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if meta.file_type().is_symlink() || is_reparse || !meta.is_dir() {
             return Err(DepotError::UnsafePath(walked));
         }
     }
@@ -791,17 +895,61 @@ pub fn same_file_identity(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct NtfsFileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct NtfsHandleInfo {
+    attrs: u32,
+    _creation: NtfsFileTime,
+    _access: NtfsFileTime,
+    write: NtfsFileTime,
+    volume_serial: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+#[cfg(windows)]
+fn win_handle_info(handle: *mut std::ffi::c_void) -> io::Result<NtfsHandleInfo> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut NtfsHandleInfo) -> i32;
+    }
+    let mut info = NtfsHandleInfo::default();
+    // SAFETY: valid handle and zeroed output buffer.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+#[cfg(windows)]
 fn win_ntfs_stamp(path: &Path) -> io::Result<InodeStamp> {
-    win_ntfs_stamp_inner(path, false)
+    win_ntfs_stamp_inner(path, false).map(|(stamp, _)| stamp)
 }
 
 #[cfg(windows)]
 fn win_ntfs_stamp_followed(path: &Path) -> io::Result<InodeStamp> {
-    win_ntfs_stamp_inner(path, true)
+    win_ntfs_stamp_inner(path, true).map(|(stamp, _)| stamp)
+}
+
+/// Reads NTFS/ReFS identity, timestamps, and hard-link count without following a final reparse point.
+#[cfg(windows)]
+pub(crate) fn win_stamp_and_links(path: &Path) -> io::Result<(InodeStamp, u32)> {
+    win_ntfs_stamp_inner(path, false)
 }
 
 #[cfg(windows)]
-fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<InodeStamp> {
+fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<(InodeStamp, u32)> {
     use std::ffi::c_void;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -815,28 +963,6 @@ fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<InodeStam
 
     #[repr(C)]
     #[derive(Default)]
-    struct NtfsFileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct NtfsHandleInfo {
-        attrs: u32,
-        creation: NtfsFileTime,
-        access: NtfsFileTime,
-        write: NtfsFileTime,
-        volume_serial: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
     struct NtfsBasicInfo {
         creation: i64,
         access: i64,
@@ -847,7 +973,6 @@ fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<InodeStam
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut NtfsHandleInfo) -> i32;
         fn GetFileInformationByHandleEx(handle: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
     }
 
@@ -857,11 +982,7 @@ fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<InodeStam
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
     };
     let file = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_ALL).custom_flags(flags).open(path)?;
-    let mut handle_info = NtfsHandleInfo::default();
-    // SAFETY: valid handle and zeroed output buffer.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut handle_info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let handle_info = win_handle_info(file.as_raw_handle().cast())?;
     let mut basic = NtfsBasicInfo::default();
     // SAFETY: valid handle and sized output buffer for FileBasicInfo.
     let got_basic = unsafe {
@@ -878,7 +999,7 @@ fn win_ntfs_stamp_inner(path: &Path, follow_links: bool) -> io::Result<InodeStam
     let ctime_ns = to_unix_ns(if got_basic { basic.change } else { write_ft });
     let len = ((handle_info.size_high as u64) << 32) | (handle_info.size_low as u64);
     let ino = ((handle_info.index_high as u64) << 32) | (handle_info.index_low as u64);
-    Ok(InodeStamp { dev: u64::from(handle_info.volume_serial), ino, len, mtime_ns, ctime_ns })
+    Ok((InodeStamp { dev: u64::from(handle_info.volume_serial), ino, len, mtime_ns, ctime_ns }, handle_info.links))
 }
 
 /// Returns whether the volume backing `handle` advertises `FILE_SUPPORTS_BLOCK_REFCOUNTING`
@@ -1093,7 +1214,7 @@ mod tests {
         assert!(!straddles_devices(&dir, &dir.join("missing/child")));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn fsguard_refresh_mtime_if_unshared_skips_hard_linked_files() {
         let dir = scratch_dir("fsguard-mtime-unshared");
@@ -1105,7 +1226,7 @@ mod tests {
 
         // nlink == 1: advances mtime and returns Ok(true).
         let before = InodeStamp::at(&file).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(30));
         assert!(refresh_mtime_if_unshared(&file).unwrap());
         let after = InodeStamp::at(&file).unwrap();
         assert!(after.mtime_ns > before.mtime_ns, "unshared file mtime must advance");
@@ -1116,7 +1237,7 @@ mod tests {
         std::fs::hard_link(&file, &sibling).unwrap();
         let before_file = InodeStamp::at(&file).unwrap();
         let before_sibling = InodeStamp::at(&sibling).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(30));
         assert!(!refresh_mtime_if_unshared(&file).unwrap());
         assert_eq!(InodeStamp::at(&file).unwrap(), before_file);
         assert_eq!(InodeStamp::at(&sibling).unwrap(), before_sibling);
@@ -1125,6 +1246,157 @@ mod tests {
         std::fs::remove_file(&sibling).unwrap();
         assert!(refresh_mtime_if_unshared(&file).unwrap());
         assert!(InodeStamp::at(&file).unwrap().mtime_ns > before_file.mtime_ns);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fsguard_replace_file_moving_locked_aside_replaces_readonly_and_mapped_files() {
+        use std::ffi::c_void;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_READ_DATA: u32 = 0x0000_0001;
+        const FILE_EXECUTE: u32 = 0x0000_0020;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const PAGE_READONLY: u32 = 0x02;
+        const SEC_IMAGE: u32 = 0x0100_0000;
+        const FILE_MAP_READ: u32 = 0x0004;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(
+                file: *mut c_void,
+                attrs: *mut c_void,
+                protect: u32,
+                max_high: u32,
+                max_low: u32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn MapViewOfFile(
+                mapping: *mut c_void,
+                access: u32,
+                off_high: u32,
+                off_low: u32,
+                bytes: usize,
+            ) -> *mut c_void;
+            fn UnmapViewOfFile(addr: *const c_void) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        let dir = scratch_dir("fsguard-move-aside");
+
+        // 1. Read-only destination is moved aside and cleanly removed after replacement.
+        let ro_dest = dir.join("readonly.bin");
+        let ro_src = dir.join("readonly.new");
+        std::fs::write(&ro_dest, b"old-ro").unwrap();
+        let mut perms = std::fs::metadata(&ro_dest).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_dest, perms).unwrap();
+        std::fs::write(&ro_src, b"new-ro").unwrap();
+        replace_file_moving_locked_aside(&ro_src, &ro_dest).unwrap();
+        assert_eq!(std::fs::read(&ro_dest).unwrap(), b"new-ro");
+        assert!(!ro_src.exists());
+        let has_aside = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".wz-old-"));
+        assert!(!has_aside, "unlocked read-only aside file must be cleaned up");
+
+        // 2. Open reader without FILE_SHARE_DELETE fails cleanly and preserves both files.
+        let lock_dest = dir.join("exclusive.bin");
+        let lock_src = dir.join("exclusive.new");
+        std::fs::write(&lock_dest, b"locked-old").unwrap();
+        std::fs::write(&lock_src, b"locked-new").unwrap();
+        let hold = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&lock_dest)
+            .unwrap();
+        assert!(replace_file_moving_locked_aside(&lock_src, &lock_dest).is_err());
+        assert_eq!(std::fs::read(&lock_dest).unwrap(), b"locked-old");
+        assert_eq!(std::fs::read(&lock_src).unwrap(), b"locked-new");
+        drop(hold);
+        replace_file_moving_locked_aside(&lock_src, &lock_dest).unwrap();
+        assert_eq!(std::fs::read(&lock_dest).unwrap(), b"locked-new");
+
+        // 3. Open reader with FILE_SHARE_READ | FILE_SHARE_DELETE (and mapped PE image when
+        //    available) is moved aside and replaced while the active handle keeps old bytes.
+        let mapped_dest = dir.join("mapped.exe");
+        let mapped_src = dir.join("mapped.new");
+        let pe_bytes = std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok());
+        if let Some(exe_bytes) = pe_bytes {
+            std::fs::write(&mapped_dest, &exe_bytes).unwrap();
+            std::fs::write(&mapped_src, b"replacement-exe-bytes").unwrap();
+            let img_file = OpenOptions::new()
+                .access_mode(FILE_READ_DATA | FILE_EXECUTE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(&mapped_dest)
+                .unwrap();
+            // SAFETY: valid file handle; null security attributes and name.
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    img_file.as_raw_handle().cast(),
+                    std::ptr::null_mut(),
+                    PAGE_READONLY | SEC_IMAGE,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            let view = if !mapping.is_null() {
+                // SAFETY: valid section mapping handle.
+                unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) }
+            } else {
+                std::ptr::null_mut()
+            };
+            if !view.is_null() {
+                // Direct rename must fail while the PE image section is mapped.
+                assert!(std::fs::rename(&mapped_src, &mapped_dest).is_err());
+            }
+            let replaced = replace_file_moving_locked_aside(&mapped_src, &mapped_dest);
+            if !view.is_null() {
+                // SAFETY: `view` came from `MapViewOfFile`.
+                unsafe { UnmapViewOfFile(view) };
+            }
+            if !mapping.is_null() {
+                // SAFETY: `mapping` came from `CreateFileMappingW`.
+                unsafe { CloseHandle(mapping) };
+            }
+            drop(img_file);
+            replaced.expect("replace_file_moving_locked_aside must replace mapped executable");
+            assert_eq!(std::fs::read(&mapped_dest).unwrap(), b"replacement-exe-bytes");
+            assert!(!mapped_src.exists());
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                if entry.file_name().to_string_lossy().starts_with(".wz-old-") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fsguard_walk_names_rejects_ntfs_junction() {
+        let dir = scratch_dir("fsguard-junction");
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let outside = real.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(real.join("a")).unwrap();
+        let junction = real.join("a").join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            assert!(matches!(
+                anchor_walk(&real, Path::new("a/junc/c"), true),
+                Err(DepotError::UnsafePath(_))
+            ));
+            assert!(!outside.join("c").exists());
+            let _ = std::fs::remove_dir(&junction);
+        }
     }
 
     #[cfg(windows)]

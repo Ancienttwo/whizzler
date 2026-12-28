@@ -77,14 +77,21 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     }
     let first = argv.get(1).map(OsString::as_os_str);
     let internal_mode = first.and_then(internal_mode_of);
-    if marker(names::ROLE_RUSTDOC) && internal_mode.is_none() && first.is_some_and(starts_with_dash) {
+    if marker(names::ROLE_RUSTDOC) && internal_mode.is_none() && first.is_some_and(starts_with_dash_or_at) {
         return Role::RustdocWrapper;
     }
     if let Some(mode) = internal_mode {
         return mode;
     }
     let first_is_rustc = first.is_some_and(names_rustc);
-    if marker(names::ROLE_LINK) && !first_is_rustc {
+    let first_is_rustdoc = first.is_some_and(names_rustdoc);
+    if marker(names::ROLE_RUSTDOC)
+        && first_is_rustdoc
+        && (reads_as_rustc(&argv[2..]) || is_version_probe(&argv[2..]) || is_target_info_probe(&argv[2..]))
+    {
+        return Role::RustdocWrapper;
+    }
+    if marker(names::ROLE_LINK) && !first_is_rustc && !first_is_rustdoc {
         return Role::Linker;
     }
     let layered = argv.get(2).is_some_and(|second| names_rustc(second));
@@ -96,10 +103,11 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     if first.is_some_and(is_rustc_path) {
         return Role::RustcWrapper;
     }
-    // With RUSTC unset too, Cargo runs `whizzler rustc -vV` (and compiles the same way):
-    // a bare `rustc` is wrapper mode inside Cargo, outside a whizzler session, when the
-    // rest reads as a compiler command line. Otherwise it is `whizzler rustc` (cargo rustc).
-    let bare_rustc = first.is_some_and(|f| f == "rustc") && !marker(names::SESSION);
+    // With RUSTC unset too, Cargo runs `whizzler rustc -vV` (or `rustc.exe` on Windows):
+    // a bare `rustc` / `rustc.exe` is wrapper mode inside Cargo, outside a whizzler session,
+    // when the rest reads as a compiler command line. Otherwise it is `whizzler rustc` (cargo rustc).
+    let bare_rustc = first.is_some_and(|f| is_bare_program(f, "rustc") || is_bare_program(f, "clippy-driver"))
+        && !marker(names::SESSION);
     if bare_rustc && env(names::CARGO).is_some() && reads_as_rustc(&argv[2..]) {
         return Role::RustcWrapper;
     }
@@ -107,6 +115,17 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     // probes run without `CARGO` set on stable Cargo; their shape alone marks a compiler call.
     if bare_rustc && (is_version_probe(&argv[2..]) || is_target_info_probe(&argv[2..])) {
         return Role::RustcWrapper;
+    }
+    // Hand-set `RUSTDOC_WRAPPER=whizzler`: `<path to rustdoc[.exe]> …` or bare `rustdoc[.exe]`.
+    if first.is_some_and(is_rustdoc_path) {
+        return Role::RustdocWrapper;
+    }
+    let bare_rustdoc = first.is_some_and(|f| is_bare_program(f, "rustdoc")) && !marker(names::SESSION);
+    if bare_rustdoc && env(names::CARGO).is_some() && reads_as_rustc(&argv[2..]) {
+        return Role::RustdocWrapper;
+    }
+    if bare_rustdoc && (is_version_probe(&argv[2..]) || is_target_info_probe(&argv[2..])) {
+        return Role::RustdocWrapper;
     }
     Role::UserCommand
 }
@@ -145,6 +164,26 @@ fn is_rustc_path(arg: &OsStr) -> bool {
     names_rustc(arg) && path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && path.is_file()
 }
 
+/// A path (not a bare word) to an existing rustdoc executable.
+fn is_rustdoc_path(arg: &OsStr) -> bool {
+    let path = std::path::Path::new(arg);
+    names_rustdoc(arg) && path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && path.is_file()
+}
+
+/// True when `arg` is a bare program name (no directory separator) matching `stem`,
+/// accepting a case-insensitive `.exe` suffix (e.g. `rustc`, `rustc.exe`, `RUSTC.EXE`).
+fn is_bare_program(arg: &OsStr, stem: &str) -> bool {
+    let Some(text) = arg.to_str() else {
+        return false;
+    };
+    if text.contains(['/', '\\']) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stripped == stem
+}
+
 fn internal_mode_of(arg: &OsStr) -> Option<Role> {
     if arg == MODE_BUILD_SCRIPT {
         Some(Role::BuildScriptShim)
@@ -161,8 +200,9 @@ fn internal_mode_of(arg: &OsStr) -> Option<Role> {
     }
 }
 
-fn starts_with_dash(arg: &OsStr) -> bool {
-    arg.as_encoded_bytes().first() == Some(&b'-')
+fn starts_with_dash_or_at(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    bytes.first() == Some(&b'-') || (bytes.first() == Some(&b'@') && bytes.len() > 1)
 }
 
 /// The file name of a program path as lossy text, without `.exe` on Windows.
@@ -183,11 +223,18 @@ fn leaf_is(leaf: &str, name: &str) -> bool {
 }
 
 /// True when the argument's file name is `rustc` or `clippy-driver`
-/// (case-insensitive, with `.exe` on Windows).
+/// (case-insensitive, with optional `.exe`).
 pub fn names_rustc(arg: &OsStr) -> bool {
     let leaf = Path::new(arg).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let stem = if cfg!(windows) { leaf.strip_suffix(".exe").unwrap_or(&leaf) } else { leaf.as_str() };
+    let stem = leaf.strip_suffix(".exe").unwrap_or(&leaf);
     stem == "rustc" || stem == "clippy-driver"
+}
+
+/// True when the argument's file name is `rustdoc` (case-insensitive, with optional `.exe`).
+pub fn names_rustdoc(arg: &OsStr) -> bool {
+    let leaf = Path::new(arg).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let stem = leaf.strip_suffix(".exe").unwrap_or(&leaf);
+    stem == "rustdoc"
 }
 
 #[cfg(test)]
@@ -322,6 +369,73 @@ mod tests {
         assert_eq!(classify_role(&argv(&["w", "rustc"]), &empty), Role::UserCommand);
         assert_eq!(classify_role(&argv(&["w"]), &empty), Role::UserCommand);
         assert_eq!(classify_role(&[], &empty), Role::UserCommand);
+    }
+
+    #[test]
+    fn routing_matches_windows_exe_variants_for_rustc_and_rustdoc() {
+        let none = with_env(&[]);
+        let cargo = with_env(&[("CARGO", r"C:\tc\bin\cargo.exe")]);
+        let session = with_env(&[("CARGO", r"C:\tc\bin\cargo.exe"), ("__WHIZZLER_SESSION", "s")]);
+        let doc_marker = with_env(&[("__WHIZZLER_RUSTDOC", "1")]);
+
+        // Bare `rustc.exe` / `RUSTC.EXE` / `clippy-driver.exe` as `RUSTC_WRAPPER`.
+        for exe in ["rustc.exe", "RUSTC.EXE", "Rustc.Exe", "clippy-driver.exe"] {
+            assert_eq!(classify_role(&argv(&["w", exe, "-vV"]), &none), Role::RustcWrapper, "{exe} -vV");
+            assert_eq!(
+                classify_role(&argv(&["w", exe, "-", "--crate-name", "___", "--print=cfg"]), &none),
+                Role::RustcWrapper,
+                "{exe} target-info probe"
+            );
+            assert_eq!(
+                classify_role(&argv(&["w", exe, "--crate-name", "app", "src/lib.rs"]), &cargo),
+                Role::RustcWrapper,
+                "{exe} compile inside Cargo"
+            );
+            assert_eq!(
+                classify_role(&argv(&["w", exe, "-vV"]), &session),
+                Role::UserCommand,
+                "{exe} stays UserCommand inside a session"
+            );
+        }
+        assert_eq!(classify_role(&argv(&["w", "rustc.exe", "--lib"]), &cargo), Role::UserCommand);
+        assert_eq!(classify_role(&argv(&["w", "/no/such/rustc.exe", "-vV"]), &none), Role::UserCommand);
+
+        // `rustdoc.exe` / `RUSTDOC.EXE` wrapper invocations and `@rsp` with `ROLE_RUSTDOC`.
+        assert_eq!(classify_role(&argv(&["w", "@doc-args.rsp"]), &doc_marker), Role::RustdocWrapper);
+        for exe in ["rustdoc", "rustdoc.exe", "RUSTDOC.EXE"] {
+            assert_eq!(classify_role(&argv(&["w", exe, "-vV"]), &none), Role::RustdocWrapper, "{exe} -vV");
+            assert_eq!(
+                classify_role(&argv(&["w", exe, "--test", "src/lib.rs"]), &cargo),
+                Role::RustdocWrapper,
+                "{exe} doctest inside Cargo"
+            );
+            assert_eq!(
+                classify_role(&argv(&["w", exe, "--test", "src/lib.rs"]), &doc_marker),
+                Role::RustdocWrapper,
+                "{exe} doctest with marker"
+            );
+            assert_eq!(
+                classify_role(&argv(&["w", exe, "--lib"]), &cargo),
+                Role::UserCommand,
+                "`whizzler {exe} --lib` stays UserCommand"
+            );
+            assert_eq!(
+                classify_role(&argv(&["w", exe, "--lib"]), &doc_marker),
+                Role::UserCommand,
+                "`whizzler {exe} --lib` with leaked marker stays UserCommand"
+            );
+        }
+
+        // Existing path to `rustdoc.exe` routes to `Role::RustdocWrapper`.
+        let tc = crate::chores::burrow::scratch_den("routing-rustdoc-exe");
+        let real_doc = tc.join("rustdoc.exe");
+        std::fs::write(&real_doc, b"").unwrap();
+        assert_eq!(
+            classify_role(&[OsString::from("w"), real_doc.into_os_string(), OsString::from("-vV")], &none),
+            Role::RustdocWrapper
+        );
+        assert_eq!(classify_role(&argv(&["w", "/no/such/rustdoc.exe", "-vV"]), &none), Role::UserCommand);
+        let _ = std::fs::remove_dir_all(&tc);
     }
 
     #[cfg(unix)]
