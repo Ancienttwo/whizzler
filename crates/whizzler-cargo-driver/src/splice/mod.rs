@@ -30,8 +30,11 @@ pub fn splices_on(host: &str) -> bool {
         host,
         "aarch64-apple-darwin"
             | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
             | "x86_64-unknown-linux-gnu"
             | "x86_64-unknown-linux-musl"
+            | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl"
     )
 }
 
@@ -115,7 +118,7 @@ fn locate_real_linker(host: &str, env: &crate::envplan::child::ConductorEnv, sel
     if host.contains("-apple-") || host.contains("-linux-") {
         return crate::nativecc::alias::seek_real_tool("cc", env, self_exe);
     }
-    locate_windows_msvc_linker(env, self_exe)
+    locate_windows_msvc_linker_for(env, self_exe, host.starts_with("aarch64-"))
 }
 
 /// Preferred `(host_dir, target_dir)` subdirectories under `<VCTools>/bin` for MSVC `link.exe`.
@@ -144,6 +147,7 @@ fn find_msvc_link_in_tools_dir(tools_dir: &Path, arm64_host: bool) -> Option<Pat
 /// 2. `PATH` entry sitting beside MSVC tools (`lib.exe`, `cl.exe`, or `mspdbcore.dll`),
 /// 3. Visual Studio installation (`vswhere.exe`, then `Program Files*/Microsoft Visual Studio`),
 /// 4. non-POSIX `link.exe` on `PATH` (skipping Git/MSYS/Cygwin `usr/bin/link.exe`).
+#[cfg(test)]
 fn locate_windows_msvc_linker(env: &crate::envplan::child::ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
     locate_windows_msvc_linker_for(env, self_exe, cfg!(target_arch = "aarch64"))
 }

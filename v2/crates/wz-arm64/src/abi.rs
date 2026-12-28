@@ -190,9 +190,17 @@ pub fn plan_args_for_os(
             }
             [Part::Fp(s)] => {
                 if !is_efiapi && os == Os::Windows && (sig.variadic || i >= fixed) {
-                    return Err(CodegenError::unsupported(
-                        "Windows ARM64 variadic FP/vector argument",
-                    ));
+                    // Microsoft ARM64 ABI: in variadic calls, all floating-point arguments are
+                    // passed in GPRs `x0..=x7` (or 8-byte stack slots), never `v0..=v7`.
+                    if ngrn < 8 {
+                        args.push(vec![ArgLoc::Reg(ARG_GPRS[ngrn])]);
+                        ngrn += 1;
+                    } else {
+                        off = off.next_multiple_of(8);
+                        args.push(vec![ArgLoc::Stack { off, size: 8 }]);
+                        off += 8;
+                    }
+                    continue;
                 }
                 if nsrn < 8 {
                     args.push(vec![ArgLoc::Reg(ARG_FPRS[nsrn])]);
@@ -216,9 +224,22 @@ pub fn plan_args_for_os(
             }
             ps if !ps.is_empty() && ps.iter().all(|p| *p == Part::Vec) => {
                 if !is_efiapi && os == Os::Windows && (sig.variadic || i >= fixed) {
-                    return Err(CodegenError::unsupported(
-                        "Windows ARM64 variadic FP/vector argument",
-                    ));
+                    // Microsoft ARM64 ABI: variadic 128-bit vector arguments are marshaled into
+                    // consecutive 8-byte integer slots (`x0..=x7` and/or 8-byte stack slots).
+                    let slots = ps.len() * 2;
+                    let mut locs = Vec::with_capacity(slots);
+                    for _ in 0..slots {
+                        if ngrn < 8 {
+                            locs.push(ArgLoc::Reg(ARG_GPRS[ngrn]));
+                            ngrn += 1;
+                        } else {
+                            off = off.next_multiple_of(8);
+                            locs.push(ArgLoc::Stack { off, size: 8 });
+                            off += 8;
+                        }
+                    }
+                    args.push(locs);
+                    continue;
                 }
                 let chunks = ps.len();
                 if nsrn + chunks <= 8 {

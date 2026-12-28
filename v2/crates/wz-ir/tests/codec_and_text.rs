@@ -46,6 +46,7 @@ fn build_kitchen_sink_module(target: TargetSpec) -> Module {
             crc: true,
             sha2: false,
             rcpc: true,
+            lse2: true,
         }),
         Arch::X86_64 => CpuFeatures::X86_64(X86_64Features::x86_64_v4()),
         Arch::Wasm32 => CpuFeatures::Wasm32(wz_ir::WasmFeatures::baseline()),

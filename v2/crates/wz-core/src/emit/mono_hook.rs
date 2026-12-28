@@ -29,10 +29,11 @@ use wz_obj::{
 };
 #[allow(unused_imports)]
 use wz_opt::passes::mono_cache::{
-    self, CachedCfiOp, CachedFunclet, CachedItaniumAction, CachedItaniumCallSite,
-    CachedItaniumLsda, CachedMachineBody, CachedMsvcHandlerType, CachedMsvcIpToStateEntry,
-    CachedMsvcSehFuncInfo, CachedMsvcTryBlockMapEntry, CachedMsvcUnwindMapEntry, CachedUnwind,
-    CachedWin64UnwindCode, CachedWin64UnwindOp, ConcreteSymbolKind, DebugInfoMode,
+    self, CachedCfiOp, CachedCoffGccUnwindBase, CachedFunclet, CachedItaniumAction,
+    CachedItaniumCallSite, CachedItaniumLsda, CachedMachineBody, CachedMsvcHandlerType,
+    CachedMsvcIpToStateEntry, CachedMsvcSehFuncInfo, CachedMsvcTryBlockMapEntry,
+    CachedMsvcUnwindMapEntry, CachedUnwind, CachedWin64UnwindCode, CachedWin64UnwindOp,
+    CachedWinArm64EpilogScope, CachedWinArm64UnwindData, ConcreteSymbolKind, DebugInfoMode,
     MonoCacheContext, RelocTarget, RelocTemplate, WFC6_NS_MONO_BODY, WireRelocKind,
 };
 #[allow(unused_imports)]
@@ -340,65 +341,7 @@ impl<'a> WzMonoBodyHook<'a> {
                 seh_func_info,
                 chained_parent,
             } => {
-                let c_codes = codes
-                    .iter()
-                    .map(|c| {
-                        let (prolog_offset, op) = match *c {
-                            wz_obj::Win64UnwindCode::PushNonVol { prolog_offset, reg } => {
-                                (prolog_offset, CachedWin64UnwindOp::PushNonVol(reg))
-                            }
-                            wz_obj::Win64UnwindCode::AllocLarge { prolog_offset, size } => {
-                                (prolog_offset, CachedWin64UnwindOp::AllocLarge(size))
-                            }
-                            wz_obj::Win64UnwindCode::AllocSmall { prolog_offset, size } => {
-                                (prolog_offset, CachedWin64UnwindOp::AllocSmall(size))
-                            }
-                            wz_obj::Win64UnwindCode::SetFpReg { prolog_offset } => {
-                                (prolog_offset, CachedWin64UnwindOp::SetFpReg)
-                            }
-                            wz_obj::Win64UnwindCode::SaveNonVol {
-                                prolog_offset,
-                                reg,
-                                stack_offset,
-                            } => (
-                                prolog_offset,
-                                CachedWin64UnwindOp::SaveNonVol { reg, stack_offset },
-                            ),
-                            wz_obj::Win64UnwindCode::SaveNonVolFar {
-                                prolog_offset,
-                                reg,
-                                stack_offset,
-                            } => (
-                                prolog_offset,
-                                CachedWin64UnwindOp::SaveNonVolFar { reg, stack_offset },
-                            ),
-                            wz_obj::Win64UnwindCode::SaveXmm128 {
-                                prolog_offset,
-                                reg,
-                                stack_offset,
-                            } => (
-                                prolog_offset,
-                                CachedWin64UnwindOp::SaveXmm128 { reg, stack_offset },
-                            ),
-                            wz_obj::Win64UnwindCode::SaveXmm128Far {
-                                prolog_offset,
-                                reg,
-                                stack_offset,
-                            } => (
-                                prolog_offset,
-                                CachedWin64UnwindOp::SaveXmm128Far { reg, stack_offset },
-                            ),
-                            wz_obj::Win64UnwindCode::PushMachFrame {
-                                prolog_offset,
-                                error_code,
-                            } => (
-                                prolog_offset,
-                                CachedWin64UnwindOp::PushMachFrame(error_code),
-                            ),
-                        };
-                        CachedWin64UnwindCode { prolog_offset, op }
-                    })
-                    .collect();
+                let c_codes = Self::extract_win64_codes(codes);
                 let c_handler = match handler {
                     None => None,
                     Some(sym) => Some(classify(*sym)?),
@@ -409,60 +352,7 @@ impl<'a> WzMonoBodyHook<'a> {
                 };
                 let c_seh = match seh_func_info {
                     None => None,
-                    Some(info) => {
-                        let mut unwind_map = Vec::with_capacity(info.unwind_map.len());
-                        for u in &info.unwind_map {
-                            let action = match u.action {
-                                None => None,
-                                Some(sym) => Some(classify(sym)?),
-                            };
-                            unwind_map.push(CachedMsvcUnwindMapEntry {
-                                to_state: u.to_state,
-                                action,
-                            });
-                        }
-                        let mut try_blocks = Vec::with_capacity(info.try_blocks.len());
-                        for tb in &info.try_blocks {
-                            let mut handlers = Vec::with_capacity(tb.handlers.len());
-                            for h in &tb.handlers {
-                                let type_desc = match h.type_desc {
-                                    None => None,
-                                    Some(sym) => Some(classify(sym)?),
-                                };
-                                let catch_handler = classify(h.catch_handler)?;
-                                handlers.push(CachedMsvcHandlerType {
-                                    adjectives: h.adjectives,
-                                    type_desc,
-                                    catch_obj_disp: h.catch_obj_disp,
-                                    catch_handler,
-                                    disp_frame: h.disp_frame,
-                                });
-                            }
-                            try_blocks.push(CachedMsvcTryBlockMapEntry {
-                                try_low: tb.try_low,
-                                try_high: tb.try_high,
-                                catch_high: tb.catch_high,
-                                handlers,
-                            });
-                        }
-                        let ip_to_state = info
-                            .ip_to_state
-                            .iter()
-                            .map(|ip| CachedMsvcIpToStateEntry {
-                                ip_offset: ip.ip_offset,
-                                state: ip.state,
-                            })
-                            .collect();
-                        Some(CachedMsvcSehFuncInfo {
-                            magic_number: info.magic_number,
-                            max_state: info.max_state,
-                            unwind_map,
-                            try_blocks,
-                            ip_to_state,
-                            disp_unwind_help: info.disp_unwind_help,
-                            eh_flags: info.eh_flags,
-                        })
-                    }
+                    Some(info) => Some(Self::extract_msvc_seh(info, classify)?),
                 };
                 Some(CachedUnwind::Win64 {
                     prolog_size: *prolog_size,
@@ -508,7 +398,325 @@ impl<'a> WzMonoBodyHook<'a> {
                     Some(sym) => Some(classify(*sym)?),
                 },
             }),
-            wz_obj::UnwindRecord::WinArm64Unwind { .. } => None,
+            wz_obj::UnwindRecord::WinArm64Unwind {
+                packed_or_xdata,
+                handler,
+                seh_func_info,
+            } => Some(CachedUnwind::WinArm64 {
+                packed_or_xdata: Self::extract_win_arm64_data(packed_or_xdata),
+                handler: match handler {
+                    None => None,
+                    Some(sym) => Some(classify(*sym)?),
+                },
+                seh_func_info: match seh_func_info {
+                    None => None,
+                    Some(info) => Some(Self::extract_msvc_seh(info, classify)?),
+                },
+            }),
+            wz_obj::UnwindRecord::CoffGccSeh {
+                base,
+                handler,
+                lsda,
+            } => Some(CachedUnwind::CoffGccSeh {
+                base: match base {
+                    wz_obj::CoffGccUnwindBase::Win64 {
+                        prolog_size,
+                        frame_reg,
+                        frame_offset,
+                        codes,
+                    } => CachedCoffGccUnwindBase::Win64 {
+                        prolog_size: *prolog_size,
+                        frame_reg: *frame_reg,
+                        frame_offset: *frame_offset,
+                        codes: Self::extract_win64_codes(codes),
+                    },
+                    wz_obj::CoffGccUnwindBase::WinArm64(data) => {
+                        CachedCoffGccUnwindBase::WinArm64(Self::extract_win_arm64_data(data))
+                    }
+                },
+                handler: match handler {
+                    None => None,
+                    Some(sym) => Some(classify(*sym)?),
+                },
+                lsda: match lsda {
+                    None => None,
+                    Some(l) => Some(Self::extract_itanium_lsda(l, classify)?),
+                },
+            }),
+        }
+    }
+
+    fn extract_win64_codes(codes: &[wz_obj::Win64UnwindCode]) -> Vec<CachedWin64UnwindCode> {
+        codes
+            .iter()
+            .map(|c| {
+                let (prolog_offset, op) = match *c {
+                    wz_obj::Win64UnwindCode::PushNonVol { prolog_offset, reg } => {
+                        (prolog_offset, CachedWin64UnwindOp::PushNonVol(reg))
+                    }
+                    wz_obj::Win64UnwindCode::AllocLarge { prolog_offset, size } => {
+                        (prolog_offset, CachedWin64UnwindOp::AllocLarge(size))
+                    }
+                    wz_obj::Win64UnwindCode::AllocSmall { prolog_offset, size } => {
+                        (prolog_offset, CachedWin64UnwindOp::AllocSmall(size))
+                    }
+                    wz_obj::Win64UnwindCode::SetFpReg { prolog_offset } => {
+                        (prolog_offset, CachedWin64UnwindOp::SetFpReg)
+                    }
+                    wz_obj::Win64UnwindCode::SaveNonVol {
+                        prolog_offset,
+                        reg,
+                        stack_offset,
+                    } => (
+                        prolog_offset,
+                        CachedWin64UnwindOp::SaveNonVol { reg, stack_offset },
+                    ),
+                    wz_obj::Win64UnwindCode::SaveNonVolFar {
+                        prolog_offset,
+                        reg,
+                        stack_offset,
+                    } => (
+                        prolog_offset,
+                        CachedWin64UnwindOp::SaveNonVolFar { reg, stack_offset },
+                    ),
+                    wz_obj::Win64UnwindCode::SaveXmm128 {
+                        prolog_offset,
+                        reg,
+                        stack_offset,
+                    } => (
+                        prolog_offset,
+                        CachedWin64UnwindOp::SaveXmm128 { reg, stack_offset },
+                    ),
+                    wz_obj::Win64UnwindCode::SaveXmm128Far {
+                        prolog_offset,
+                        reg,
+                        stack_offset,
+                    } => (
+                        prolog_offset,
+                        CachedWin64UnwindOp::SaveXmm128Far { reg, stack_offset },
+                    ),
+                    wz_obj::Win64UnwindCode::PushMachFrame {
+                        prolog_offset,
+                        error_code,
+                    } => (prolog_offset, CachedWin64UnwindOp::PushMachFrame(error_code)),
+                };
+                CachedWin64UnwindCode { prolog_offset, op }
+            })
+            .collect()
+    }
+
+    fn rebuild_win64_codes(codes: &[CachedWin64UnwindCode]) -> Vec<wz_obj::Win64UnwindCode> {
+        codes
+            .iter()
+            .map(|c| {
+                let prolog_offset = c.prolog_offset;
+                match c.op {
+                    CachedWin64UnwindOp::PushNonVol(reg) => {
+                        wz_obj::Win64UnwindCode::PushNonVol { prolog_offset, reg }
+                    }
+                    CachedWin64UnwindOp::AllocLarge(size) => {
+                        wz_obj::Win64UnwindCode::AllocLarge { prolog_offset, size }
+                    }
+                    CachedWin64UnwindOp::AllocSmall(size) => {
+                        wz_obj::Win64UnwindCode::AllocSmall { prolog_offset, size }
+                    }
+                    CachedWin64UnwindOp::SetFpReg => {
+                        wz_obj::Win64UnwindCode::SetFpReg { prolog_offset }
+                    }
+                    CachedWin64UnwindOp::SaveNonVol { reg, stack_offset } => {
+                        wz_obj::Win64UnwindCode::SaveNonVol {
+                            prolog_offset,
+                            reg,
+                            stack_offset,
+                        }
+                    }
+                    CachedWin64UnwindOp::SaveNonVolFar { reg, stack_offset } => {
+                        wz_obj::Win64UnwindCode::SaveNonVolFar {
+                            prolog_offset,
+                            reg,
+                            stack_offset,
+                        }
+                    }
+                    CachedWin64UnwindOp::SaveXmm128 { reg, stack_offset } => {
+                        wz_obj::Win64UnwindCode::SaveXmm128 {
+                            prolog_offset,
+                            reg,
+                            stack_offset,
+                        }
+                    }
+                    CachedWin64UnwindOp::SaveXmm128Far { reg, stack_offset } => {
+                        wz_obj::Win64UnwindCode::SaveXmm128Far {
+                            prolog_offset,
+                            reg,
+                            stack_offset,
+                        }
+                    }
+                    CachedWin64UnwindOp::PushMachFrame(error_code) => {
+                        wz_obj::Win64UnwindCode::PushMachFrame {
+                            prolog_offset,
+                            error_code,
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn extract_msvc_seh(
+        info: &wz_obj::MsvcSehFuncInfo,
+        classify: &impl Fn(ObjSymbolId) -> Option<RelocTarget>,
+    ) -> Option<CachedMsvcSehFuncInfo> {
+        let mut unwind_map = Vec::with_capacity(info.unwind_map.len());
+        for u in &info.unwind_map {
+            let action = match u.action {
+                None => None,
+                Some(sym) => Some(classify(sym)?),
+            };
+            unwind_map.push(CachedMsvcUnwindMapEntry {
+                to_state: u.to_state,
+                action,
+            });
+        }
+        let mut try_blocks = Vec::with_capacity(info.try_blocks.len());
+        for tb in &info.try_blocks {
+            let mut handlers = Vec::with_capacity(tb.handlers.len());
+            for h in &tb.handlers {
+                let type_desc = match h.type_desc {
+                    None => None,
+                    Some(sym) => Some(classify(sym)?),
+                };
+                let catch_handler = classify(h.catch_handler)?;
+                handlers.push(CachedMsvcHandlerType {
+                    adjectives: h.adjectives,
+                    type_desc,
+                    catch_obj_disp: h.catch_obj_disp,
+                    catch_handler,
+                    disp_frame: h.disp_frame,
+                });
+            }
+            try_blocks.push(CachedMsvcTryBlockMapEntry {
+                try_low: tb.try_low,
+                try_high: tb.try_high,
+                catch_high: tb.catch_high,
+                handlers,
+            });
+        }
+        let ip_to_state = info
+            .ip_to_state
+            .iter()
+            .map(|ip| CachedMsvcIpToStateEntry {
+                ip_offset: ip.ip_offset,
+                state: ip.state,
+            })
+            .collect();
+        Some(CachedMsvcSehFuncInfo {
+            magic_number: info.magic_number,
+            max_state: info.max_state,
+            unwind_map,
+            try_blocks,
+            ip_to_state,
+            disp_unwind_help: info.disp_unwind_help,
+            eh_flags: info.eh_flags,
+        })
+    }
+
+    fn rebuild_msvc_seh(
+        info: &CachedMsvcSehFuncInfo,
+        resolve: &impl Fn(&RelocTarget) -> Option<ObjSymbolId>,
+    ) -> Option<wz_obj::MsvcSehFuncInfo> {
+        let mut unwind_map = Vec::with_capacity(info.unwind_map.len());
+        for u in &info.unwind_map {
+            let action = match &u.action {
+                None => None,
+                Some(t) => Some(resolve(t)?),
+            };
+            unwind_map.push(wz_obj::MsvcUnwindMapEntry {
+                to_state: u.to_state,
+                action,
+            });
+        }
+        let mut try_blocks = Vec::with_capacity(info.try_blocks.len());
+        for tb in &info.try_blocks {
+            let mut handlers = Vec::with_capacity(tb.handlers.len());
+            for h in &tb.handlers {
+                let type_desc = match &h.type_desc {
+                    None => None,
+                    Some(t) => Some(resolve(t)?),
+                };
+                let catch_handler = resolve(&h.catch_handler)?;
+                handlers.push(wz_obj::MsvcHandlerType {
+                    adjectives: h.adjectives,
+                    type_desc,
+                    catch_obj_disp: h.catch_obj_disp,
+                    catch_handler,
+                    disp_frame: h.disp_frame,
+                });
+            }
+            try_blocks.push(wz_obj::MsvcTryBlockMapEntry {
+                try_low: tb.try_low,
+                try_high: tb.try_high,
+                catch_high: tb.catch_high,
+                handlers,
+            });
+        }
+        let ip_to_state = info
+            .ip_to_state
+            .iter()
+            .map(|ip| wz_obj::MsvcIpToStateEntry {
+                ip_offset: ip.ip_offset,
+                state: ip.state,
+            })
+            .collect();
+        Some(wz_obj::MsvcSehFuncInfo {
+            magic_number: info.magic_number,
+            max_state: info.max_state,
+            unwind_map,
+            try_blocks,
+            ip_to_state,
+            disp_unwind_help: info.disp_unwind_help,
+            eh_flags: info.eh_flags,
+        })
+    }
+
+    fn extract_win_arm64_data(data: &wz_obj::WinArm64UnwindData) -> CachedWinArm64UnwindData {
+        match data {
+            wz_obj::WinArm64UnwindData::Packed(w) => CachedWinArm64UnwindData::Packed(*w),
+            wz_obj::WinArm64UnwindData::Extended {
+                epilog_in_header,
+                epilog_scopes,
+                unwind_codes,
+            } => CachedWinArm64UnwindData::Extended {
+                epilog_in_header: *epilog_in_header,
+                epilog_scopes: epilog_scopes
+                    .iter()
+                    .map(|s| CachedWinArm64EpilogScope {
+                        start_offset: s.start_offset,
+                        start_index: s.start_index,
+                    })
+                    .collect(),
+                unwind_codes: unwind_codes.clone(),
+            },
+        }
+    }
+
+    fn rebuild_win_arm64_data(data: &CachedWinArm64UnwindData) -> wz_obj::WinArm64UnwindData {
+        match data {
+            CachedWinArm64UnwindData::Packed(w) => wz_obj::WinArm64UnwindData::Packed(*w),
+            CachedWinArm64UnwindData::Extended {
+                epilog_in_header,
+                epilog_scopes,
+                unwind_codes,
+            } => wz_obj::WinArm64UnwindData::Extended {
+                epilog_in_header: *epilog_in_header,
+                epilog_scopes: epilog_scopes
+                    .iter()
+                    .map(|s| wz_obj::WinArm64EpilogScope {
+                        start_offset: s.start_offset,
+                        start_index: s.start_index,
+                    })
+                    .collect(),
+                unwind_codes: unwind_codes.clone(),
+            },
         }
     }
 
@@ -640,60 +848,7 @@ impl<'a> WzMonoBodyHook<'a> {
                 seh_func_info,
                 chained_parent,
             } => {
-                let r_codes = codes
-                    .iter()
-                    .map(|c| {
-                        let prolog_offset = c.prolog_offset;
-                        match c.op {
-                            CachedWin64UnwindOp::PushNonVol(reg) => {
-                                wz_obj::Win64UnwindCode::PushNonVol { prolog_offset, reg }
-                            }
-                            CachedWin64UnwindOp::AllocLarge(size) => {
-                                wz_obj::Win64UnwindCode::AllocLarge { prolog_offset, size }
-                            }
-                            CachedWin64UnwindOp::AllocSmall(size) => {
-                                wz_obj::Win64UnwindCode::AllocSmall { prolog_offset, size }
-                            }
-                            CachedWin64UnwindOp::SetFpReg => {
-                                wz_obj::Win64UnwindCode::SetFpReg { prolog_offset }
-                            }
-                            CachedWin64UnwindOp::SaveNonVol { reg, stack_offset } => {
-                                wz_obj::Win64UnwindCode::SaveNonVol {
-                                    prolog_offset,
-                                    reg,
-                                    stack_offset,
-                                }
-                            }
-                            CachedWin64UnwindOp::SaveNonVolFar { reg, stack_offset } => {
-                                wz_obj::Win64UnwindCode::SaveNonVolFar {
-                                    prolog_offset,
-                                    reg,
-                                    stack_offset,
-                                }
-                            }
-                            CachedWin64UnwindOp::SaveXmm128 { reg, stack_offset } => {
-                                wz_obj::Win64UnwindCode::SaveXmm128 {
-                                    prolog_offset,
-                                    reg,
-                                    stack_offset,
-                                }
-                            }
-                            CachedWin64UnwindOp::SaveXmm128Far { reg, stack_offset } => {
-                                wz_obj::Win64UnwindCode::SaveXmm128Far {
-                                    prolog_offset,
-                                    reg,
-                                    stack_offset,
-                                }
-                            }
-                            CachedWin64UnwindOp::PushMachFrame(error_code) => {
-                                wz_obj::Win64UnwindCode::PushMachFrame {
-                                    prolog_offset,
-                                    error_code,
-                                }
-                            }
-                        }
-                    })
-                    .collect();
+                let r_codes = Self::rebuild_win64_codes(codes);
                 let r_handler = match handler {
                     None => None,
                     Some(t) => Some(resolve(t)?),
@@ -704,60 +859,7 @@ impl<'a> WzMonoBodyHook<'a> {
                 };
                 let r_seh = match seh_func_info {
                     None => None,
-                    Some(info) => {
-                        let mut unwind_map = Vec::with_capacity(info.unwind_map.len());
-                        for u in &info.unwind_map {
-                            let action = match &u.action {
-                                None => None,
-                                Some(t) => Some(resolve(t)?),
-                            };
-                            unwind_map.push(wz_obj::MsvcUnwindMapEntry {
-                                to_state: u.to_state,
-                                action,
-                            });
-                        }
-                        let mut try_blocks = Vec::with_capacity(info.try_blocks.len());
-                        for tb in &info.try_blocks {
-                            let mut handlers = Vec::with_capacity(tb.handlers.len());
-                            for h in &tb.handlers {
-                                let type_desc = match &h.type_desc {
-                                    None => None,
-                                    Some(t) => Some(resolve(t)?),
-                                };
-                                let catch_handler = resolve(&h.catch_handler)?;
-                                handlers.push(wz_obj::MsvcHandlerType {
-                                    adjectives: h.adjectives,
-                                    type_desc,
-                                    catch_obj_disp: h.catch_obj_disp,
-                                    catch_handler,
-                                    disp_frame: h.disp_frame,
-                                });
-                            }
-                            try_blocks.push(wz_obj::MsvcTryBlockMapEntry {
-                                try_low: tb.try_low,
-                                try_high: tb.try_high,
-                                catch_high: tb.catch_high,
-                                handlers,
-                            });
-                        }
-                        let ip_to_state = info
-                            .ip_to_state
-                            .iter()
-                            .map(|ip| wz_obj::MsvcIpToStateEntry {
-                                ip_offset: ip.ip_offset,
-                                state: ip.state,
-                            })
-                            .collect();
-                        Some(wz_obj::MsvcSehFuncInfo {
-                            magic_number: info.magic_number,
-                            max_state: info.max_state,
-                            unwind_map,
-                            try_blocks,
-                            ip_to_state,
-                            disp_unwind_help: info.disp_unwind_help,
-                            eh_flags: info.eh_flags,
-                        })
-                    }
+                    Some(info) => Some(Self::rebuild_msvc_seh(info, resolve)?),
                 };
                 Some(wz_obj::UnwindRecord::Win64Unwind {
                     prolog_size: *prolog_size,
@@ -801,6 +903,51 @@ impl<'a> WzMonoBodyHook<'a> {
                 personality: match personality {
                     None => None,
                     Some(t) => Some(resolve(t)?),
+                },
+            }),
+            CachedUnwind::WinArm64 {
+                packed_or_xdata,
+                handler,
+                seh_func_info,
+            } => Some(wz_obj::UnwindRecord::WinArm64Unwind {
+                packed_or_xdata: Self::rebuild_win_arm64_data(packed_or_xdata),
+                handler: match handler {
+                    None => None,
+                    Some(t) => Some(resolve(t)?),
+                },
+                seh_func_info: match seh_func_info {
+                    None => None,
+                    Some(info) => Some(Self::rebuild_msvc_seh(info, resolve)?),
+                },
+            }),
+            CachedUnwind::CoffGccSeh {
+                base,
+                handler,
+                lsda,
+            } => Some(wz_obj::UnwindRecord::CoffGccSeh {
+                base: match base {
+                    CachedCoffGccUnwindBase::Win64 {
+                        prolog_size,
+                        frame_reg,
+                        frame_offset,
+                        codes,
+                    } => wz_obj::CoffGccUnwindBase::Win64 {
+                        prolog_size: *prolog_size,
+                        frame_reg: *frame_reg,
+                        frame_offset: *frame_offset,
+                        codes: Self::rebuild_win64_codes(codes),
+                    },
+                    CachedCoffGccUnwindBase::WinArm64(data) => {
+                        wz_obj::CoffGccUnwindBase::WinArm64(Self::rebuild_win_arm64_data(data))
+                    }
+                },
+                handler: match handler {
+                    None => None,
+                    Some(t) => Some(resolve(t)?),
+                },
+                lsda: match lsda {
+                    None => None,
+                    Some(l) => Some(Self::rebuild_itanium_lsda(l, resolve)?),
                 },
             }),
             CachedUnwind::None | CachedUnwind::RawBytes(_) => None,
@@ -1107,6 +1254,124 @@ impl WzMonoBodyHook<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod win_arm64_mono_tests {
+    use super::*;
+
+    #[test]
+    fn extract_and_rebuild_win_arm64_and_coff_gcc_seh() {
+        let classify = |sym: ObjSymbolId| match sym.0 {
+            10 => Some(RelocTarget::RuntimeHelper("__CxxFrameHandler3".to_owned())),
+            11 => Some(RelocTarget::Funclet(0)),
+            12 => Some(RelocTarget::Funclet(1)),
+            20 => Some(RelocTarget::ExtRef(0)),
+            21 => Some(RelocTarget::ExtRef(1)),
+            _ => None,
+        };
+        let resolve = |t: &RelocTarget| match t {
+            RelocTarget::RuntimeHelper(name) if name == "__CxxFrameHandler3" => {
+                Some(ObjSymbolId(10))
+            }
+            RelocTarget::Funclet(0) => Some(ObjSymbolId(11)),
+            RelocTarget::Funclet(1) => Some(ObjSymbolId(12)),
+            RelocTarget::ExtRef(0) => Some(ObjSymbolId(20)),
+            RelocTarget::ExtRef(1) => Some(ObjSymbolId(21)),
+            _ => None,
+        };
+
+        let packed = wz_obj::UnwindRecord::WinArm64Unwind {
+            packed_or_xdata: wz_obj::WinArm64UnwindData::Packed(0x0040_0001),
+            handler: None,
+            seh_func_info: None,
+        };
+        let c_packed = WzMonoBodyHook::extract_unwind(&packed, &classify).unwrap();
+        assert_eq!(
+            WzMonoBodyHook::rebuild_unwind(&c_packed, &resolve).unwrap(),
+            packed
+        );
+
+        let extended = wz_obj::UnwindRecord::WinArm64Unwind {
+            packed_or_xdata: wz_obj::WinArm64UnwindData::Extended {
+                epilog_in_header: false,
+                epilog_scopes: vec![wz_obj::WinArm64EpilogScope {
+                    start_offset: 20,
+                    start_index: 3,
+                }],
+                unwind_codes: vec![0xE1, 0x81, 0xE4, 0xE1, 0x81, 0xE4],
+            },
+            handler: Some(ObjSymbolId(10)),
+            seh_func_info: Some(wz_obj::MsvcSehFuncInfo {
+                magic_number: 0x1993_0522,
+                max_state: 2,
+                unwind_map: vec![
+                    wz_obj::MsvcUnwindMapEntry {
+                        to_state: -1,
+                        action: Some(ObjSymbolId(11)),
+                    },
+                    wz_obj::MsvcUnwindMapEntry {
+                        to_state: 0,
+                        action: None,
+                    },
+                ],
+                try_blocks: vec![wz_obj::MsvcTryBlockMapEntry {
+                    try_low: 0,
+                    try_high: 0,
+                    catch_high: 1,
+                    handlers: vec![wz_obj::MsvcHandlerType {
+                        adjectives: 0x40,
+                        type_desc: None,
+                        catch_obj_disp: 0,
+                        catch_handler: ObjSymbolId(12),
+                        disp_frame: 16,
+                    }],
+                }],
+                ip_to_state: vec![wz_obj::MsvcIpToStateEntry {
+                    ip_offset: 8,
+                    state: 0,
+                }],
+                disp_unwind_help: -8,
+                eh_flags: 1,
+            }),
+        };
+        let c_ext = WzMonoBodyHook::extract_unwind(&extended, &classify).unwrap();
+        assert_eq!(
+            WzMonoBodyHook::rebuild_unwind(&c_ext, &resolve).unwrap(),
+            extended
+        );
+
+        let gcc_seh = wz_obj::UnwindRecord::CoffGccSeh {
+            base: wz_obj::CoffGccUnwindBase::WinArm64(wz_obj::WinArm64UnwindData::Extended {
+                epilog_in_header: false,
+                epilog_scopes: vec![wz_obj::WinArm64EpilogScope {
+                    start_offset: 12,
+                    start_index: 2,
+                }],
+                unwind_codes: vec![0x81, 0xE4, 0x81, 0xE4],
+            }),
+            handler: Some(ObjSymbolId(20)),
+            lsda: Some(wz_obj::ItaniumLsda {
+                call_sites: vec![wz_obj::ItaniumCallSite {
+                    start: 4,
+                    length: 4,
+                    landing_pad: 8,
+                    action: 1,
+                }],
+                actions: vec![wz_obj::ItaniumAction {
+                    type_filter: 1,
+                    next_disp: 0,
+                }],
+                type_table: vec![Some(ObjSymbolId(21))],
+                filter_table: Vec::new(),
+            }),
+        };
+        let c_gcc = WzMonoBodyHook::extract_unwind(&gcc_seh, &classify).unwrap();
+        assert_eq!(
+            WzMonoBodyHook::rebuild_unwind(&c_gcc, &resolve).unwrap(),
+            gcc_seh
+        );
     }
 }
 

@@ -531,6 +531,91 @@ fn arm64_ldst_shift_from_insn(insn: u32) -> u32 {
     }
 }
 
+/// Validates a Windows ARM64 function length and [`WinArm64UnwindData`] descriptor
+/// (shared between [`crate::model::UnwindRecord::WinArm64Unwind`] and
+/// [`crate::model::UnwindRecord::CoffGccSeh`]).
+pub(crate) fn validate_win_arm64_unwind_data(
+    owner: ObjSymbolId,
+    code_len: u64,
+    packed_or_xdata: &WinArm64UnwindData,
+) -> Result<(), ObjectError> {
+    if !code_len.is_multiple_of(4) {
+        return Err(ObjectError::InvalidUnwindRecord {
+            symbol: owner,
+            reason: format!("WinArm64 function length {code_len} must be a multiple of 4 bytes"),
+        });
+    }
+    if matches!(packed_or_xdata, WinArm64UnwindData::Packed(_))
+        && code_len > WIN_ARM64_MAX_FRAG_BYTES as u64
+    {
+        return Err(ObjectError::InvalidUnwindRecord {
+            symbol: owner,
+            reason: format!(
+                "WinArm64 Packed function length {code_len} exceeds 18-bit word maximum ({WIN_ARM64_MAX_FRAG_BYTES} bytes)"
+            ),
+        });
+    }
+    match packed_or_xdata {
+        WinArm64UnwindData::Packed(w) => {
+            if (w & 0x3) == 0 {
+                return Err(ObjectError::InvalidUnwindRecord {
+                    symbol: owner,
+                    reason: format!(
+                        "WinArm64 Packed unwind word 0x{w:08x} must have non-zero Flag bits [1:0]"
+                    ),
+                });
+            }
+        }
+        WinArm64UnwindData::Extended {
+            epilog_scopes,
+            unwind_codes,
+            ..
+        } => {
+            if unwind_codes.len() > 1020 {
+                return Err(ObjectError::InvalidUnwindRecord {
+                    symbol: owner,
+                    reason: format!(
+                        "WinArm64 unwind_codes length {} exceeds 1020-byte maximum (255 code words)",
+                        unwind_codes.len()
+                    ),
+                });
+            }
+            if epilog_scopes.len() > usize::from(u16::MAX) {
+                return Err(ObjectError::InvalidUnwindRecord {
+                    symbol: owner,
+                    reason: format!(
+                        "WinArm64 epilog_scopes count {} exceeds 65535 maximum",
+                        epilog_scopes.len()
+                    ),
+                });
+            }
+            for scope in epilog_scopes {
+                if scope.start_index > 1023 {
+                    return Err(ObjectError::InvalidUnwindRecord {
+                        symbol: owner,
+                        reason: format!(
+                            "WinArm64 epilog start_index {} exceeds 10-bit maximum 1023",
+                            scope.start_index
+                        ),
+                    });
+                }
+                if !scope.start_offset.is_multiple_of(4)
+                    || u64::from(scope.start_offset) > code_len
+                {
+                    return Err(ObjectError::InvalidUnwindRecord {
+                        symbol: owner,
+                        reason: format!(
+                            "WinArm64 epilog start_offset {} must be 4-byte aligned and within function length {code_len}",
+                            scope.start_offset
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates addend bounds for COFF ARM64 instruction-immediate relocations.
 pub(crate) fn validate_coff_arm64_reloc_addend(
     owner: ObjSymbolId,

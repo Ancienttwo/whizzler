@@ -1087,7 +1087,7 @@ fn shared_landing_pad_preserves_phi_order_without_a_frame_slot() {
             TypeId::pair(TypeId::PTR, TypeId::I32).unwrap(),
             pers,
             true,
-            vec![EhClause::CatchAll],
+            vec![wz_ir::EhClause::CatchAll],
         );
         let exn = fb.extract_result(lp, 0);
         let sel = fb.extract_result(lp, 1);

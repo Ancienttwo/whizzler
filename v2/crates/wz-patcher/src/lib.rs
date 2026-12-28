@@ -3,6 +3,16 @@
 //! Whizzler v2.
 //!
 //! Supported platforms:
+//! - [`aarch64_elf`]: Linux (`aarch64-unknown-linux-{gnu,musl}`) ELF64 slack
+//!   `PT_LOAD` (`.wz.patch`, `.wz.data`, `.wz.symidx`) hot-patching across 4 KiB,
+//!   16 KiB, and 64 KiB page sizes with 4-byte `B imm26` / 12-byte pure-`.text`
+//!   wide PIE trampolines, full AArch64 relocations & Variant I TLS, and live
+//!   `PT_GNU_EH_FRAME` / `.eh_frame_hdr` rebuilds.
+//! - [`aarch64_pe`]: Windows (`aarch64-pc-windows-msvc`) PE32+ (`0xAA64`)
+//!   hot-patching with `.wztxt` / `.wzdat` / `.wzrel` / `.wzpda` slack sections,
+//!   4-byte `B imm26` / wide ASLR DIR64 trampolines, full `IMAGE_REL_ARM64_*`
+//!   COFF & BigObj relocations, and sorted 8-byte ARM64 `.pdata`/`.xdata` unwind
+//!   registration.
 //! - [`arm64_macho`]: Apple Silicon (`aarch64-apple-darwin`) Mach-O 64 hot-patching
 //!   with `__WHIZZLER_P` / `__WHIZZLER_D` slack segments and `Sha256Hasher`-backed
 //!   incremental `LC_CODE_SIGNATURE` page-hash updates.
@@ -25,6 +35,10 @@
 //! - [`symbols`]: Multi-format [`BaseBinarySymbols`], [`SymbolVerifyReport`],
 //!   [`verify_patchable_symbols`], and [`verify_patchable_bundle`].
 
+pub mod aarch64_elf;
+pub(crate) mod aarch64_elf_reloc;
+pub mod aarch64_pe;
+pub(crate) mod aarch64_pe_ext;
 pub mod arm64_macho;
 #[cfg(unix)]
 pub(crate) mod code_signature;

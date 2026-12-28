@@ -598,7 +598,27 @@ pub(crate) fn fde_unwind_matches_base(
     func_name: &str,
     base_vaddr: u64,
 ) -> bool {
-    let delta_fde = pobj.eh_frame.as_ref().and_then(|eh| {
+    fde_unwind_matches_base_eh(
+        binary,
+        exe,
+        base_eh_hdr,
+        pobj.eh_frame.as_ref(),
+        func_name,
+        base_vaddr,
+    )
+}
+
+/// Architecture-neutral variant of [`fde_unwind_matches_base`] operating directly on
+/// an optional parsed `.eh_frame` section (shared by x86-64 and AArch64 ELF patchers).
+pub(crate) fn fde_unwind_matches_base_eh(
+    binary: &[u8],
+    exe: &Elf64Info,
+    base_eh_hdr: Option<&BaseEhFrameHdr>,
+    eh_frame: Option<&ElfObjEhFrame>,
+    func_name: &str,
+    base_vaddr: u64,
+) -> bool {
+    let delta_fde = eh_frame.and_then(|eh| {
         eh.parsed.fdes.iter().find_map(|fde| {
             let pc_reloc = eh.relocs.iter().find(|r| r.offset == fde.pc_begin_off)?;
             let target_name = match &pc_reloc.target {
@@ -679,10 +699,12 @@ fn apply_extra_elf_eh_reloc(
                     ".eh_frame relocation references ambiguous duplicate base symbol `{name}`"
                 ));
             }
-            if matches!(
-                reloc.r_type,
-                elf::R_X86_64_GOTPCREL | elf::R_X86_64_GOTPCRELX | elf::R_X86_64_REX_GOTPCRELX
-            ) {
+            let is_x86_got = exe.e_machine == elf::EM_X86_64
+                && matches!(
+                    reloc.r_type,
+                    elf::R_X86_64_GOTPCREL | elf::R_X86_64_GOTPCRELX | elf::R_X86_64_REX_GOTPCRELX
+                );
+            if is_x86_got {
                 exe.got_addrs
                     .get(name)
                     .copied()
@@ -694,6 +716,7 @@ fn apply_extra_elf_eh_reloc(
                     .or_else(|| placed_data_addrs.get(name).copied())
                     .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
                     .or_else(|| exe.plt_addrs.get(name).copied())
+                    .or_else(|| exe.got_addrs.get(name).copied())
                     .ok_or_else(|| format!(".eh_frame unresolved symbol `{name}`"))?
             }
         }
@@ -704,13 +727,17 @@ fn apply_extra_elf_eh_reloc(
     let p = record_vaddr
         .checked_add(rel_off as u64)
         .ok_or_else(|| ".eh_frame relocation vaddr overflow".to_string())?;
-    match reloc.r_type {
-        elf::R_X86_64_NONE => Ok(()),
-        elf::R_X86_64_PC32
-        | elf::R_X86_64_PLT32
-        | elf::R_X86_64_GOTPCREL
-        | elf::R_X86_64_GOTPCRELX
-        | elf::R_X86_64_REX_GOTPCRELX => {
+    match (exe.e_machine, reloc.r_type) {
+        (elf::EM_X86_64, elf::R_X86_64_NONE) | (elf::EM_AARCH64, elf::R_AARCH64_NONE) => Ok(()),
+        (
+            elf::EM_X86_64,
+            elf::R_X86_64_PC32
+            | elf::R_X86_64_PLT32
+            | elf::R_X86_64_GOTPCREL
+            | elf::R_X86_64_GOTPCRELX
+            | elf::R_X86_64_REX_GOTPCRELX,
+        )
+        | (elf::EM_AARCH64, elf::R_AARCH64_PREL32) => {
             if rel_off.checked_add(4).is_none_or(|end| end > record.len()) {
                 return Err(".eh_frame PC32 relocation out of record bounds".into());
             }
@@ -720,7 +747,7 @@ fn apply_extra_elf_eh_reloc(
             record[rel_off..rel_off + 4].copy_from_slice(&disp32.to_le_bytes());
             Ok(())
         }
-        elf::R_X86_64_PC64 => {
+        (elf::EM_X86_64, elf::R_X86_64_PC64) | (elf::EM_AARCH64, elf::R_AARCH64_PREL64) => {
             if rel_off.checked_add(8).is_none_or(|end| end > record.len()) {
                 return Err(".eh_frame PC64 relocation out of record bounds".into());
             }
@@ -730,23 +757,36 @@ fn apply_extra_elf_eh_reloc(
             record[rel_off..rel_off + 8].copy_from_slice(&disp64.to_le_bytes());
             Ok(())
         }
-        elf::R_X86_64_64 => {
+        (elf::EM_X86_64, elf::R_X86_64_64) | (elf::EM_AARCH64, elf::R_AARCH64_ABS64) => {
             if rel_off.checked_add(8).is_none_or(|end| end > record.len()) {
-                return Err(".eh_frame R_X86_64_64 relocation out of record bounds".into());
+                return Err(".eh_frame ABS64 relocation out of record bounds".into());
             }
             let val = (target_vaddr as i128) + (reloc.addend as i128);
             let val64 = u64::try_from(val)
-                .map_err(|_| format!(".eh_frame R_X86_64_64 overflow: {val}"))?;
+                .map_err(|_| format!(".eh_frame ABS64 overflow: {val}"))?;
             if is_pie {
                 let Some(rel_out) = pie_relatives else {
-                    return Err(".eh_frame R_X86_64_64 relocation unsupported in PIE".into());
+                    return Err(".eh_frame ABS64 relocation unsupported in PIE".into());
                 };
                 rel_out.push((p, val64));
             }
             record[rel_off..rel_off + 8].copy_from_slice(&val64.to_le_bytes());
             Ok(())
         }
-        other => Err(format!(
+        (elf::EM_AARCH64, elf::R_AARCH64_ABS32) => {
+            if is_pie {
+                return Err(".eh_frame R_AARCH64_ABS32 relocation unsupported in PIE".into());
+            }
+            if rel_off.checked_add(4).is_none_or(|end| end > record.len()) {
+                return Err(".eh_frame R_AARCH64_ABS32 relocation out of record bounds".into());
+            }
+            let val = (target_vaddr as i128) + (reloc.addend as i128);
+            let val32 = u32::try_from(val)
+                .map_err(|_| format!(".eh_frame R_AARCH64_ABS32 overflow: {val}"))?;
+            record[rel_off..rel_off + 4].copy_from_slice(&val32.to_le_bytes());
+            Ok(())
+        }
+        (_, other) => Err(format!(
             "unsupported ELF64 .eh_frame relocation type {other}"
         )),
     }
@@ -764,6 +804,33 @@ pub(crate) fn build_relocated_elf_eh_frame(
     patched_func_vaddrs: &FxHashMap<String, u64>,
     placed_data_addrs: &FxHashMap<String, u64>,
     is_pie: bool,
+    pie_relatives: Option<&mut Vec<(u64, u64)>>,
+) -> Result<Option<RelocatedEhFrame>, String> {
+    let eh_frames: Vec<Option<&ElfObjEhFrame>> =
+        parsed_objs.iter().map(|o| o.eh_frame.as_ref()).collect();
+    build_relocated_elf_eh_frame_slices(
+        &eh_frames,
+        eh_base_vaddr,
+        exe,
+        local_sec_addrs,
+        patched_func_vaddrs,
+        placed_data_addrs,
+        is_pie,
+        pie_relatives,
+    )
+}
+
+/// Architecture-neutral variant of [`build_relocated_elf_eh_frame`] shared by
+/// x86-64 and AArch64 ELF64 patchers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_relocated_elf_eh_frame_slices(
+    eh_frames: &[Option<&ElfObjEhFrame>],
+    eh_base_vaddr: u64,
+    exe: &Elf64Info,
+    local_sec_addrs: &[FxHashMap<SectionIndex, u64>],
+    patched_func_vaddrs: &FxHashMap<String, u64>,
+    placed_data_addrs: &FxHashMap<String, u64>,
+    is_pie: bool,
     mut pie_relatives: Option<&mut Vec<(u64, u64)>>,
 ) -> Result<Option<RelocatedEhFrame>, String> {
     let mut eh_out: Vec<u8> = Vec::new();
@@ -771,8 +838,8 @@ pub(crate) fn build_relocated_elf_eh_frame(
     let mut fde_count = 0u32;
     let mut fde_entries: Vec<(u64, u64)> = Vec::new();
 
-    for (obj_idx, pobj) in parsed_objs.iter().enumerate() {
-        let Some(ref eh) = pobj.eh_frame else {
+    for (obj_idx, eh_opt) in eh_frames.iter().enumerate() {
+        let Some(eh) = *eh_opt else {
             continue;
         };
         let mut emitted_cie_off: FxHashMap<usize, usize> = FxHashMap::default();
@@ -837,10 +904,20 @@ pub(crate) fn build_relocated_elf_eh_frame(
             )?;
 
             let app = fde.fde_encoding & 0x70;
-            match (pc_reloc.r_type, app) {
-                (elf::R_X86_64_PC32 | elf::R_X86_64_PC64, DW_EH_PE_PCREL)
-                | (elf::R_X86_64_64 | elf::R_X86_64_32 | elf::R_X86_64_32S, DW_EH_PE_ABSPTR) => {}
-                (rt, _) => {
+            match (exe.e_machine, pc_reloc.r_type, app) {
+                (elf::EM_X86_64, elf::R_X86_64_PC32 | elf::R_X86_64_PC64, DW_EH_PE_PCREL)
+                | (
+                    elf::EM_X86_64,
+                    elf::R_X86_64_64 | elf::R_X86_64_32 | elf::R_X86_64_32S,
+                    DW_EH_PE_ABSPTR,
+                )
+                | (elf::EM_AARCH64, elf::R_AARCH64_PREL32 | elf::R_AARCH64_PREL64, DW_EH_PE_PCREL)
+                | (
+                    elf::EM_AARCH64,
+                    elf::R_AARCH64_ABS64 | elf::R_AARCH64_ABS32,
+                    DW_EH_PE_ABSPTR,
+                ) => {}
+                (_, rt, _) => {
                     return Err(format!(
                         ".eh_frame FDE pc_begin relocation type {rt} incompatible with CIE encoding {:#x}",
                         fde.fde_encoding

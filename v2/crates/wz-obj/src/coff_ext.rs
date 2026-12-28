@@ -15,11 +15,12 @@ use super::{
 };
 use crate::codeview::{CvRelocKind, build_codeview};
 use crate::dwarf::{DwarfRelocTarget, DwarfSectionKind, build_dwarf};
+use crate::eh_frame::{EhRelocTarget, build_itanium_lsda};
 use crate::fold::PreparedModule;
 use crate::leb128::write_uleb128;
 use crate::model::{
-    DataObject, DebugFormat, DebugInfo, DefinedFunction, ObjSymbolId, ObjectError, ObjectOptions,
-    RelocKind, UnwindRecord,
+    DataObject, DebugFormat, DebugInfo, DefinedFunction, ItaniumLsda, MsvcSehFuncInfo, ObjSymbolId,
+    ObjectError, ObjectOptions, RelocKind, UnwindRecord,
 };
 
 /// Resolves `(use_codeview, use_dwarf)` for a PE/COFF module.
@@ -207,6 +208,16 @@ pub(super) fn collect_referenced_local_funcs(
                     }
                     if let Some(seh) = seh_func_info {
                         collect_seh_refs(seh, &mut keep);
+                    }
+                }
+                UnwindRecord::CoffGccSeh { handler, lsda, .. } => {
+                    if let Some(h) = handler {
+                        keep.insert(*h);
+                    }
+                    if let Some(l) = lsda {
+                        for sym in l.type_table.iter().flatten() {
+                            keep.insert(*sym);
+                        }
                     }
                 }
                 _ => {}
@@ -537,6 +548,175 @@ pub(super) fn emit_coff_dwarf<B: CoffBackend>(
         }
     }
 
+    Ok(())
+}
+
+/// Emits an MSVC `__CxxFrameHandler3` `FuncInfo` table and its sub-tables
+/// (`UnwindMapEntry`, `TryBlockMapEntry`, `HandlerType`, `IPtoStateMapEntry`)
+/// into `.xdata`, returning the `.xdata` offset of the 40-byte `FuncInfo` header.
+pub(super) fn emit_msvc_seh_func_info<B: CoffBackend>(
+    obj: &mut B,
+    xdata_sec: B::SecId,
+    xdata_sym: B::SymId,
+    func_sym: B::SymId,
+    addr32nb: u16,
+    seh: &MsvcSehFuncInfo,
+    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
+) -> Result<u64, ObjectError> {
+    // 1. Emit UnwindMapEntry array (8 bytes each).
+    let unwind_map_off = if !seh.unwind_map.is_empty() {
+        let mut first_off = None;
+        for entry in &seh.unwind_map {
+            let mut raw = [0u8; 8];
+            raw[0..4].copy_from_slice(&entry.to_state.to_le_bytes());
+            let off = obj.append_section_data(xdata_sec, &raw, 4);
+            if first_off.is_none() {
+                first_off = Some(off);
+            }
+            if let Some(action_id) = entry.action {
+                let action_sym = resolve_sym(sym_map, action_id)?;
+                obj.add_relocation(xdata_sec, off + 4, action_sym, addr32nb, 0)?;
+            }
+        }
+        first_off
+    } else {
+        None
+    };
+
+    // 2. Emit HandlerType arrays for each TryBlock (20 bytes each).
+    let mut handler_array_offs: Vec<Option<u64>> = Vec::with_capacity(seh.try_blocks.len());
+    for tb in &seh.try_blocks {
+        if tb.handlers.is_empty() {
+            handler_array_offs.push(None);
+            continue;
+        }
+        let mut first_off = None;
+        for h in &tb.handlers {
+            let mut raw = [0u8; 20];
+            raw[0..4].copy_from_slice(&h.adjectives.to_le_bytes());
+            // 4..8: dispType (reloc if type_desc is Some)
+            raw[8..12].copy_from_slice(&h.catch_obj_disp.to_le_bytes());
+            // 12..16: dispOfHandler (reloc to catch_handler)
+            raw[16..20].copy_from_slice(&h.disp_frame.to_le_bytes());
+            let off = obj.append_section_data(xdata_sec, &raw, 4);
+            if first_off.is_none() {
+                first_off = Some(off);
+            }
+            if let Some(td_id) = h.type_desc {
+                let td_sym = resolve_sym(sym_map, td_id)?;
+                obj.add_relocation(xdata_sec, off + 4, td_sym, addr32nb, 0)?;
+            }
+            let handler_sym = resolve_sym(sym_map, h.catch_handler)?;
+            obj.add_relocation(xdata_sec, off + 12, handler_sym, addr32nb, 0)?;
+        }
+        handler_array_offs.push(first_off);
+    }
+
+    // 3. Emit TryBlockMapEntry array (20 bytes each).
+    let try_block_map_off = if !seh.try_blocks.is_empty() {
+        let mut first_off = None;
+        for (tb, &h_off) in seh.try_blocks.iter().zip(handler_array_offs.iter()) {
+            let mut raw = [0u8; 20];
+            raw[0..4].copy_from_slice(&tb.try_low.to_le_bytes());
+            raw[4..8].copy_from_slice(&tb.try_high.to_le_bytes());
+            raw[8..12].copy_from_slice(&tb.catch_high.to_le_bytes());
+            raw[12..16].copy_from_slice(&(tb.handlers.len() as i32).to_le_bytes());
+            let off = obj.append_section_data(xdata_sec, &raw, 4);
+            if first_off.is_none() {
+                first_off = Some(off);
+            }
+            if let Some(array_off) = h_off {
+                obj.add_relocation(xdata_sec, off + 16, xdata_sym, addr32nb, array_off as i64)?;
+            }
+        }
+        first_off
+    } else {
+        None
+    };
+
+    // 4. Emit IPtoStateMapEntry array (8 bytes each).
+    let ip_to_state_off = if !seh.ip_to_state.is_empty() {
+        let mut first_off = None;
+        for entry in &seh.ip_to_state {
+            let mut raw = [0u8; 8];
+            raw[4..8].copy_from_slice(&entry.state.to_le_bytes());
+            let off = obj.append_section_data(xdata_sec, &raw, 4);
+            if first_off.is_none() {
+                first_off = Some(off);
+            }
+            obj.add_relocation(xdata_sec, off, func_sym, addr32nb, i64::from(entry.ip_offset))?;
+        }
+        first_off
+    } else {
+        None
+    };
+
+    // 5. Emit 40-byte FuncInfo header.
+    let mut fi = [0u8; 40];
+    fi[0..4].copy_from_slice(&seh.magic_number.to_le_bytes());
+    fi[4..8].copy_from_slice(&seh.max_state.to_le_bytes());
+    // 8..12: dispUnwindMap
+    fi[12..16].copy_from_slice(&(seh.try_blocks.len() as u32).to_le_bytes());
+    // 16..20: dispTryBlockMap
+    fi[20..24].copy_from_slice(&(seh.ip_to_state.len() as u32).to_le_bytes());
+    // 24..28: dispIPtoStateMap
+    fi[28..32].copy_from_slice(&seh.disp_unwind_help.to_le_bytes());
+    // 32..36: dispESTypeList = 0
+    fi[36..40].copy_from_slice(&seh.eh_flags.to_le_bytes());
+
+    let fi_off = obj.append_section_data(xdata_sec, &fi, 4);
+    if let Some(um_off) = unwind_map_off {
+        obj.add_relocation(xdata_sec, fi_off + 8, xdata_sym, addr32nb, um_off as i64)?;
+    }
+    if let Some(tb_off) = try_block_map_off {
+        obj.add_relocation(xdata_sec, fi_off + 16, xdata_sym, addr32nb, tb_off as i64)?;
+    }
+    if let Some(ip_off) = ip_to_state_off {
+        obj.add_relocation(xdata_sec, fi_off + 24, xdata_sym, addr32nb, ip_off as i64)?;
+    }
+
+    Ok(fi_off)
+}
+
+/// Serializes an Itanium DWARF LSDA inline into COFF `.xdata` immediately after
+/// the 4-byte `ExceptionHandler` RVA for Windows GNU / `gnullvm` GCC SEH
+/// (`__gcc_personality_seh0`), emitting `IMAGE_REL_AMD64_REL32` /
+/// `IMAGE_REL_ARM64_REL32` relocations with implicit `+4` addend for non-null
+/// `type_table` entries (`DW_EH_PE_pcrel | DW_EH_PE_sdata4`).
+pub(super) fn emit_coff_gcc_seh_lsda<B: CoffBackend>(
+    arch: Arch,
+    obj: &mut B,
+    xdata_sec: B::SecId,
+    lsda: &ItaniumLsda,
+    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
+) -> Result<(), ObjectError> {
+    let rel32_typ = match arch {
+        Arch::X86_64 => coff::IMAGE_REL_AMD64_REL32,
+        Arch::AArch64 => coff::IMAGE_REL_ARM64_REL32,
+        Arch::Wasm32 => {
+            return Err(ObjectError::EmitError(
+                "COFF GCC SEH LSDA is unsupported for wasm32".into(),
+            ));
+        }
+    };
+    let built = build_itanium_lsda(lsda, ObjectFormat::Coff);
+    // `ExceptionHandler` is 4-byte aligned and 4 bytes long, so aligning to 4 places
+    // the LSDA immediately adjacent with zero gap and preserves 4-byte TType alignment.
+    let lsda_base = obj.append_section_data(xdata_sec, &built.bytes, 4);
+    for r in built.relocs {
+        let EhRelocTarget::Symbol(sym_id) = r.target else {
+            return Err(ObjectError::EmitError(
+                "unexpected non-symbol relocation target in COFF GCC SEH LSDA".into(),
+            ));
+        };
+        let target_sym = resolve_sym(sym_map, sym_id)?;
+        let rel_off = lsda_base.checked_add(u64::from(r.offset)).ok_or_else(|| {
+            ObjectError::EmitError("COFF GCC SEH LSDA relocation offset overflow".into())
+        })?;
+        // Both `StdCoffBackend` and `BigObjWriter` add the COFF `+4` REL32 bias when
+        // `addend == 0`, writing `+4` into the 4-byte slot so `S + 4 - (P + 4) = S - P`.
+        obj.add_relocation(xdata_sec, rel_off, target_sym, rel32_typ, r.addend)?;
+    }
     Ok(())
 }
 

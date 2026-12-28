@@ -40,7 +40,7 @@ type Color = Option<ValueId>;
 
 /// Returns `true` if `func` should be compiled through the Win64 MSVC SEH outlining pipeline.
 pub(crate) fn uses_msvc_seh(mi: &ModuleInfo<'_>, func: &Function) -> bool {
-    if mi.module.target.object_format() != ObjectFormat::Coff {
+    if !mi.module.target.uses_msvc_seh() {
         return false;
     }
     for bb_idx in 0..func.blocks.len() {
@@ -464,7 +464,7 @@ fn analyze_seh(mi: &mut ModuleInfo<'_>, func: &Function) -> Result<SehAnalysis, 
             match inst.op {
                 Opcode::LandingPad | Opcode::Resume => {
                     return Err(CodegenError::unsupported(
-                        "Itanium LandingPad/Resume on Win64 COFF",
+                        "Itanium LandingPad/Resume on Win64 MSVC SEH",
                     ));
                 }
                 Opcode::CatchSwitch => {

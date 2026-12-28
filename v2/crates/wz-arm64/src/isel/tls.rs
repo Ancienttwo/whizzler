@@ -70,7 +70,14 @@ impl Lower<'_> {
                 }
                 Ok(r)
             }
-            ObjectFormat::Coff => Err(CodegenError::unsupported("Windows ARM64 TLS")),
+            ObjectFormat::Coff => {
+                let r = self.new_g();
+                let mut o = OpList::default();
+                o.dg(r);
+                let tls_index = self.mi.helper(super::HelperId::TlsIndex);
+                self.emit(MKind::TlsWinArm64 { sym, tls_index }, o);
+                Ok(r)
+            }
             ObjectFormat::Wasm => Err(CodegenError::unsupported("Wasm TLS in wz-arm64")),
         }
     }

@@ -238,10 +238,50 @@ impl ExportReader for SliceExportReader<'_> {
     }
 }
 
+/// Architecture-neutral PE section span metadata shared by x86-64 and ARM64 PE32+.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeSectionSpan {
+    pub(crate) name: [u8; 8],
+    pub(crate) virtual_size: u32,
+    pub(crate) virtual_address: u32,
+    pub(crate) size_of_raw_data: u32,
+    pub(crate) pointer_to_raw_data: u32,
+}
+
+impl PeSectionSpan {
+    pub(crate) fn name_str(&self) -> &str {
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
+        std::str::from_utf8(&self.name[..end]).unwrap_or("")
+    }
+
+    pub(crate) fn rva_to_file_off(&self, rva: u32) -> Option<usize> {
+        let span = self.virtual_size.max(self.size_of_raw_data);
+        if rva >= self.virtual_address && rva < self.virtual_address.saturating_add(span) {
+            let delta = rva - self.virtual_address;
+            if delta < self.size_of_raw_data {
+                return Some((self.pointer_to_raw_data + delta) as usize);
+            }
+        }
+        None
+    }
+}
+
+impl From<&PeSection> for PeSectionSpan {
+    fn from(s: &PeSection) -> Self {
+        Self {
+            name: s.name,
+            virtual_size: s.virtual_size,
+            virtual_address: s.virtual_address,
+            size_of_raw_data: s.size_of_raw_data,
+            pointer_to_raw_data: s.pointer_to_raw_data,
+        }
+    }
+}
+
 struct FileExportReader<'a> {
     file: &'a mut fs::File,
     file_len: usize,
-    sections: &'a [PeSection],
+    sections: &'a [PeSectionSpan],
     cache: FxHashMap<usize, Vec<u8>>,
 }
 
@@ -287,12 +327,18 @@ impl ExportReader for FileExportReader<'_> {
     }
 }
 
-fn parse_pe_exports_with_reader(pe: &PeInfo, reader: &mut impl ExportReader) -> PeExportTable {
+fn parse_pe_exports_raw_with_reader(
+    export_rva: u32,
+    export_size: u32,
+    sections: &[PeSectionSpan],
+    reader: &mut impl ExportReader,
+) -> PeExportTable {
+    let rva_to_off = |rva: u32| sections.iter().find_map(|s| s.rva_to_file_off(rva));
     let mut table = PeExportTable::default();
-    if pe.export_rva == 0 || pe.export_size < 40 {
+    if export_rva == 0 || export_size < 40 {
         return table;
     }
-    let Some(dir_off) = pe.rva_to_file_off(pe.export_rva) else {
+    let Some(dir_off) = rva_to_off(export_rva) else {
         return table;
     };
     let Some(dir_bytes) = reader.read_bytes(dir_off, 40) else {
@@ -318,13 +364,13 @@ fn parse_pe_exports_with_reader(pe: &PeInfo, reader: &mut impl ExportReader) -> 
     if count == 0 || num_functions == 0 {
         return table;
     }
-    let Some(names_off) = pe.rva_to_file_off(addr_of_names) else {
+    let Some(names_off) = rva_to_off(addr_of_names) else {
         return table;
     };
-    let Some(ords_off) = pe.rva_to_file_off(addr_of_ords) else {
+    let Some(ords_off) = rva_to_off(addr_of_ords) else {
         return table;
     };
-    let Some(funcs_off) = pe.rva_to_file_off(addr_of_funcs) else {
+    let Some(funcs_off) = rva_to_off(addr_of_funcs) else {
         return table;
     };
     let Some(names_tbl) = reader.read_bytes(names_off, count * 4) else {
@@ -338,7 +384,7 @@ fn parse_pe_exports_with_reader(pe: &PeInfo, reader: &mut impl ExportReader) -> 
         return table;
     };
 
-    let export_end = pe.export_rva.saturating_add(pe.export_size);
+    let export_end = export_rva.saturating_add(export_size);
     let mut raw_pairs: Vec<(String, u32)> = Vec::with_capacity(count);
     for i in 0..count {
         let Ok(name_rva) = read_le_u32(&names_tbl, i * 4) else {
@@ -354,10 +400,10 @@ fn parse_pe_exports_with_reader(pe: &PeInfo, reader: &mut impl ExportReader) -> 
             continue;
         };
         // Skip empty slots and forwarder RVAs pointing inside the export directory itself.
-        if func_rva == 0 || (func_rva >= pe.export_rva && func_rva < export_end) {
+        if func_rva == 0 || (func_rva >= export_rva && func_rva < export_end) {
             continue;
         }
-        let Some(name_off) = pe.rva_to_file_off(name_rva) else {
+        let Some(name_off) = rva_to_off(name_rva) else {
             continue;
         };
         let Some(name) = reader.read_cstr(name_off, 1024) else {
@@ -368,13 +414,19 @@ fn parse_pe_exports_with_reader(pe: &PeInfo, reader: &mut impl ExportReader) -> 
         }
     }
 
-    let text_bounds = pe.text_section().map(|t| {
-        (
-            t.virtual_address,
-            t.virtual_address
-                .saturating_add(t.virtual_size.max(t.size_of_raw_data)),
-        )
-    });
+    let text_bounds = sections
+        .iter()
+        .find(|s| {
+            let end = s.name.iter().position(|&b| b == 0).unwrap_or(8);
+            &s.name[..end] == b".text"
+        })
+        .map(|t| {
+            (
+                t.virtual_address,
+                t.virtual_address
+                    .saturating_add(t.virtual_size.max(t.size_of_raw_data)),
+            )
+        });
     let mut text_rva_counts: FxHashMap<u32, u32> = FxHashMap::default();
     let mut text_rvas: Vec<u32> = Vec::new();
     let mut seen_pair: FxHashSet<(&str, u32)> = FxHashSet::default();
@@ -419,8 +471,19 @@ fn parse_pe_exports_with_reader(pe: &PeInfo, reader: &mut impl ExportReader) -> 
 
 /// Parse `IMAGE_DIRECTORY_ENTRY_EXPORT` directly from an in-memory PE32+ image.
 pub(crate) fn parse_pe_exports_from_bytes(pe: &PeInfo, buf: &[u8]) -> PeExportTable {
+    let spans: Vec<PeSectionSpan> = pe.sections.iter().map(PeSectionSpan::from).collect();
+    parse_pe_exports_from_bytes_spans(pe.export_rva, pe.export_size, &spans, buf)
+}
+
+/// Architecture-neutral export table parser for in-memory PE32+ images.
+pub(crate) fn parse_pe_exports_from_bytes_spans(
+    export_rva: u32,
+    export_size: u32,
+    sections: &[PeSectionSpan],
+    buf: &[u8],
+) -> PeExportTable {
     let mut reader = SliceExportReader { buf };
-    parse_pe_exports_with_reader(pe, &mut reader)
+    parse_pe_exports_raw_with_reader(export_rva, export_size, sections, &mut reader)
 }
 
 /// Parse `IMAGE_DIRECTORY_ENTRY_EXPORT` lazily from an open PE32+ file.
@@ -429,13 +492,25 @@ pub(crate) fn parse_pe_exports_from_file(
     file: &mut fs::File,
     file_len: usize,
 ) -> PeExportTable {
+    let spans: Vec<PeSectionSpan> = pe.sections.iter().map(PeSectionSpan::from).collect();
+    parse_pe_exports_from_file_spans(pe.export_rva, pe.export_size, &spans, file, file_len)
+}
+
+/// Architecture-neutral lazy export table parser for open PE32+ files.
+pub(crate) fn parse_pe_exports_from_file_spans(
+    export_rva: u32,
+    export_size: u32,
+    sections: &[PeSectionSpan],
+    file: &mut fs::File,
+    file_len: usize,
+) -> PeExportTable {
     let mut reader = FileExportReader {
         file,
         file_len,
-        sections: &pe.sections,
+        sections,
         cache: FxHashMap::default(),
     };
-    parse_pe_exports_with_reader(pe, &mut reader)
+    parse_pe_exports_raw_with_reader(export_rva, export_size, sections, &mut reader)
 }
 
 /// Resolve a base PE symbol from `WZPESYM1` (with `/MAP` object provenance
@@ -645,6 +720,17 @@ pub(crate) fn write_pe_symbol_index(
         .ok_or_else(|| "PE binary has no .text section".to_string())?;
     let text_start = text.virtual_address;
     let text_end = text_start.saturating_add(text.virtual_size.max(text.size_of_raw_data));
+    write_pe_symbol_index_parts(pe.image_base, text_start, text_end, symbols, symidx_path)
+}
+
+/// Architecture-neutral `WZPESYM1` symbol index writer shared by x86-64 and ARM64 PE32+.
+pub(crate) fn write_pe_symbol_index_parts(
+    image_base: u64,
+    text_start: u32,
+    text_end: u32,
+    symbols: &[MapSymbol],
+    symidx_path: &Path,
+) -> Result<(), String> {
 
     enum NameRva {
         Unique(u32),
@@ -767,7 +853,7 @@ pub(crate) fn write_pe_symbol_index(
     out.extend_from_slice(PE_SYMIDX_MAGIC);
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&pe.image_base.to_le_bytes());
+    out.extend_from_slice(&image_base.to_le_bytes());
     out.extend_from_slice(&strtab_off.to_le_bytes());
     for e in &entries {
         out.extend_from_slice(&e.hash.to_le_bytes());

@@ -245,6 +245,9 @@ pub(crate) fn parse_elf_got_and_plt(
                 && (r_type == elf::R_AARCH64_GLOB_DAT || r_type == elf::R_AARCH64_JUMP_SLOT)
             {
                 got_addrs.entry(name.to_string()).or_insert(r_offset);
+                if r_type == elf::R_AARCH64_JUMP_SLOT {
+                    jump_slots.push((name.to_string(), r_offset));
+                }
             }
         }
     }
@@ -309,6 +312,14 @@ pub(crate) fn parse_elf_got_and_plt(
                 }
             }
         }
+    } else if e_machine == elf::EM_AARCH64 && (!jump_slots.is_empty() || !got_addrs.is_empty()) {
+        crate::aarch64_elf_reloc::parse_aarch64_plt_stubs(
+            buf,
+            shdrs,
+            &jump_slots,
+            &got_addrs,
+            &mut plt_addrs,
+        )?;
     }
 
     Ok((got_addrs, plt_addrs))
@@ -631,6 +642,10 @@ pub(crate) fn parse_elf64_with_symidx(
         }
         return Ok((info, Some(symidx)));
     }
+    if info.e_machine == elf::EM_AARCH64 {
+        let full = crate::aarch64_elf_reloc::parse_aarch64_elf_info(buf)?;
+        return Ok((full, None));
+    }
     let full = Elf64Info::parse(buf, require_x86_64)?;
     Ok((full, None))
 }
@@ -789,6 +804,11 @@ pub(crate) fn build_pie_rela_patch(
             || wz_data_range.is_some_and(|(s, e)| (s..e).contains(&vaddr))
     };
 
+    let rel_type = if exe.e_machine == elf::EM_AARCH64 {
+        elf::R_AARCH64_RELATIVE
+    } else {
+        R_X86_64_RELATIVE
+    };
     let mut base_relatives: Vec<[u8; ELF64_RELA_SIZE]> = Vec::new();
     let mut base_others: Vec<[u8; ELF64_RELA_SIZE]> = Vec::new();
 
@@ -810,7 +830,7 @@ pub(crate) fn build_pie_rela_patch(
             let r_offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
             let r_info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
             let r_type = (r_info & 0xFFFF_FFFF) as u32;
-            if r_type == R_X86_64_RELATIVE {
+            if r_type == rel_type {
                 if in_wz_slack(r_offset) {
                     continue; // Strip stale delta RELATIVE entry from any prior patch.
                 }
@@ -830,7 +850,7 @@ pub(crate) fn build_pie_rela_patch(
     for &(r_offset, r_addend) in new_relatives {
         let mut rec = [0u8; ELF64_RELA_SIZE];
         write_le_u64(&mut rec, 0, r_offset);
-        write_le_u64(&mut rec, 8, R_X86_64_RELATIVE as u64);
+        write_le_u64(&mut rec, 8, rel_type as u64);
         write_le_u64(&mut rec, 16, r_addend);
         rela_bytes.extend_from_slice(&rec);
     }

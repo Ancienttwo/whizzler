@@ -4,7 +4,10 @@
 //!
 //! Spec reference: `07-wz-x86_64.md` §4.1–§4.3.
 
-use wz_obj::{CfiOp, ItaniumLsda, MsvcSehFuncInfo, ObjSymbolId, UnwindRecord, Win64UnwindCode};
+use wz_obj::{
+    CfiOp, CoffGccUnwindBase, ItaniumLsda, MsvcSehFuncInfo, ObjSymbolId, UnwindRecord,
+    Win64UnwindCode,
+};
 
 use crate::enc::regs::Gpr;
 use crate::frame::FrameLayout;
@@ -304,18 +307,43 @@ pub fn build_dwarf_cfi_shrink_wrapped(
 }
 
 /// Attaches a finalized Itanium EH personality symbol and LSDA table to a
-/// SysV64 [`UnwindRecord::DwarfCfi`] record.
+/// SysV64 [`UnwindRecord::DwarfCfi`] record or converts a Windows GNU
+/// [`UnwindRecord::Win64Unwind`] record into [`UnwindRecord::CoffGccSeh`].
 pub fn attach_itanium_eh(
     record: &mut UnwindRecord,
     personality_sym: ObjSymbolId,
     itanium_lsda: ItaniumLsda,
 ) {
-    if let UnwindRecord::DwarfCfi {
-        lsda, personality, ..
-    } = record
-    {
-        *personality = Some(personality_sym);
-        *lsda = Some(itanium_lsda);
+    match record {
+        UnwindRecord::DwarfCfi {
+            lsda, personality, ..
+        } => {
+            *personality = Some(personality_sym);
+            *lsda = Some(itanium_lsda);
+        }
+        UnwindRecord::Win64Unwind {
+            prolog_size,
+            frame_reg,
+            frame_offset,
+            codes,
+            ..
+        } => {
+            *record = UnwindRecord::CoffGccSeh {
+                base: CoffGccUnwindBase::Win64 {
+                    prolog_size: *prolog_size,
+                    frame_reg: *frame_reg,
+                    frame_offset: *frame_offset,
+                    codes: std::mem::take(codes),
+                },
+                handler: Some(personality_sym),
+                lsda: Some(itanium_lsda),
+            };
+        }
+        UnwindRecord::CoffGccSeh { handler, lsda, .. } => {
+            *handler = Some(personality_sym);
+            *lsda = Some(itanium_lsda);
+        }
+        _ => {}
     }
 }
 

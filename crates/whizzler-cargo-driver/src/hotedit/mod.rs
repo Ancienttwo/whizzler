@@ -105,7 +105,7 @@ fn display_ticket_target(target: Option<&str>) -> &str {
 /// How fast edit patches on a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchRoute {
-    /// The patch-linker hosts: Apple Silicon, Windows x86-64, and Linux x86-64.
+    /// The patch-linker hosts: Apple Silicon, Windows (x86-64 & ARM64), and Linux (x86-64 & AArch64).
     Splice,
     /// x86-64 macOS: one executable, leaf functions only.
     Leaf,
@@ -113,7 +113,7 @@ pub enum PatchRoute {
 
 pub fn patch_route(triple: &str) -> Option<PatchRoute> {
     match triple {
-        "aarch64-apple-darwin" | "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => Some(PatchRoute::Splice),
+        "aarch64-apple-darwin" | "x86_64-pc-windows-msvc" | "aarch64-pc-windows-msvc" | "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => Some(PatchRoute::Splice),
         "x86_64-apple-darwin" => Some(PatchRoute::Leaf),
         _ => None,
     }

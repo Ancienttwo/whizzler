@@ -278,7 +278,15 @@ fn hotedit_skips_say_why() {
     plan.targets = vec![plan.host.clone()];
     let splice_off = tree.ctx(Knobs { splice_off: true, ..Knobs::default() });
     assert_eq!(holdback(tree.verdict(&splice_off, &plan)), skip("turned off"), "x86-64 leaf needs the patch-linker knob too");
-    for splice_host in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"] {
+    for splice_host in [
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+    ] {
         assert_eq!(patch_route(splice_host), Some(PatchRoute::Splice), "{splice_host}");
         plan.host = splice_host.into();
         plan.targets = vec![plan.host.clone()];

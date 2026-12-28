@@ -414,7 +414,7 @@ fn cc_supports_fuse_ld_in(
 /// - macOS: `"ld64"` (`auto`/`ld64`), `"lld"` (if `ld64.lld` found), or `"system"`
 /// - Linux: `wild` -> `mold` -> `lld` (`ld.lld` / `lld`), each verified via `cc -fuse-ld=<ld>`, -> `"system"`
 /// - Windows MSVC (`*-windows-msvc`): `"auto:lld-link"` (`auto`) / `"lld-link"` (explicit `lld`) -> `"system"` (`link.exe`)
-/// - Windows GNU (`*-windows-gnu`, MinGW): `"system"` (never forces MSVC `lld-link`)
+/// - Windows GNU / `gnullvm` (`*-windows-gnu`, `*-windows-gnullvm`): `"system"` (`auto`) or `"lld"` (explicit `lld` when `ld.lld`/`rust-lld` found; never forces MSVC `lld-link`)
 pub fn resolve_fast_linker(
     choice: crate::seams::LinkerChoice,
     host: &str,
@@ -457,6 +457,12 @@ where
                 find_on_path("lld-link", path_var, pathext).map(|_| "lld-link")
             } else if effective_target.contains("-apple-darwin") {
                 find_on_path("ld64.lld", path_var, pathext).map(|_| "lld")
+            } else if effective_target.ends_with("-windows-gnu")
+                || effective_target.ends_with("-windows-gnullvm")
+            {
+                find_on_path("ld.lld", path_var, pathext)
+                    .or_else(|| find_on_path("rust-lld", path_var, pathext))
+                    .map(|_| "lld")
             } else if !effective_target.contains("-windows-") {
                 find_on_path("ld.lld", path_var, pathext)
                     .or_else(|| find_on_path("lld", path_var, pathext))
@@ -887,10 +893,12 @@ mod tests {
             "x86_64-unknown-linux-musl",
             "aarch64-pc-windows-msvc",
             "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
         ] {
             assert!(host_macros_by_default(host), "expected host_macros_by_default({host})");
         }
-        assert!(!host_macros_by_default("x86_64-pc-windows-gnu"));
         assert!(!host_macros_by_default("riscv64gc-unknown-linux-gnu"));
         assert!(!host_macros_by_default("wasm32-unknown-unknown"));
     }
@@ -957,15 +965,45 @@ mod tests {
             Some("lld-link")
         );
         assert_eq!(LinkerChoice::parse("lld-link"), Some(LinkerChoice::Lld));
-        // MinGW (`windows-gnu`) NEVER selects MSVC `lld-link`, even when `lld-link` is on PATH.
-        assert_eq!(
-            resolve_fast_linker(LinkerChoice::Auto, "x86_64-pc-windows-gnu", &[], Some(&path_var), Some(pathext)),
-            Some("system")
-        );
-        assert_eq!(
-            resolve_fast_linker(LinkerChoice::Lld, "x86_64-pc-windows-gnu", &[], Some(&path_var), Some(pathext)),
-            None
-        );
+        // MinGW (`windows-gnu`) and `windows-gnullvm` NEVER select MSVC `lld-link`, even when `lld-link` is on PATH.
+        for gnu_host in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Auto, gnu_host, &[], Some(&path_var), Some(pathext)),
+                Some("system"),
+                "{gnu_host}"
+            );
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Lld, gnu_host, &[], Some(&path_var), Some(pathext)),
+                None,
+                "{gnu_host} must not pick lld-link"
+            );
+        }
+        // Explicit `--linker lld` on Windows GNU / gnullvm selects GNU `"lld"` when `ld.lld` is on PATH.
+        let gnu_lld_dir = dir.join("gnu-lld");
+        let ld_lld_leaf = if cfg!(windows) { "ld.lld.exe" } else { "ld.lld" };
+        crate::chores::burrow::plant_files(&gnu_lld_dir, &[(ld_lld_leaf, b"stub")]);
+        #[cfg(unix)]
+        crate::chores::burrow::chmod(&gnu_lld_dir.join(ld_lld_leaf), 0o755);
+        for gnu_host in [
+            "x86_64-pc-windows-gnu",
+            "x86_64-pc-windows-gnullvm",
+            "aarch64-pc-windows-gnullvm",
+        ] {
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Lld, gnu_host, &[], Some(gnu_lld_dir.as_os_str()), Some(pathext)),
+                Some("lld"),
+                "{gnu_host}"
+            );
+            assert_eq!(
+                resolve_fast_linker(LinkerChoice::Auto, gnu_host, &[], Some(gnu_lld_dir.as_os_str()), Some(pathext)),
+                Some("system"),
+                "{gnu_host} auto keeps default linker"
+            );
+        }
         // Cross-compiling from MSVC to MinGW stays untouched (`None`).
         assert_eq!(
             resolve_fast_linker(

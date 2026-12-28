@@ -132,6 +132,7 @@ enum FuncStmt {
     TestBit { rt: Gpr, bit: u8, nonzero: bool, target: BranchTarget },
     Literal(u32, BranchTarget),
     Page(Gpr, String),
+    RelocInst { inst: A64Inst, kind: RelocKind, sym: String },
     Step(AsmStep),
     Align(u32),
 }
@@ -194,6 +195,7 @@ enum DataItem {
     Align { align: u32, fill: u8, max_skip: Option<u32> },
     Reloc32 { sym: String, addend: i64 },
     Reloc64 { sym: String, addend: i64 },
+    RelocRva { sym: String, addend: i64 },
 }
 
 #[derive(Clone, Debug)]
@@ -748,7 +750,10 @@ fn parse_section_spec(arg: &str, obj_fmt: ObjectFormat) -> Result<SectionState, 
         });
     }
 
-    // ELF / COFF section specification: `name[,"flags"[,%type|@type[,unique,N]]]`
+    if obj_fmt == ObjectFormat::Coff {
+        return coff::parse_coff_section_spec(first, &raw_parts, arg);
+    }
+    // ELF section specification: `name[,"flags"[,%type|@type[,unique,N]]]`
     if first.starts_with(".note.") {
         return Err(CodegenError::unsupported(&format!(
             "global_asm section `{arg}`"
@@ -874,6 +879,8 @@ fn linker_name_for_ir(name: &str, obj_fmt: ObjectFormat) -> String {
     }
 }
 
+#[path = "global_asm_coff.rs"]
+mod coff;
 mod instruction;
 use instruction::parse_inst_stmt;
 
@@ -1616,13 +1623,14 @@ pub fn assemble_global_asm_full(
 
                 // Consume one or more leading labels on the same statement (`foo: ret`).
                 while let Some(colon) = stmt.find(':') {
-                    let head = stmt[..colon].trim();
-                    if head.is_empty()
-                        || head.contains(char::is_whitespace)
-                        || head.starts_with('"')
+                    let raw_head = &stmt[..colon];
+                    if raw_head.is_empty()
+                        || raw_head.contains(char::is_whitespace)
+                        || raw_head.starts_with('"')
                     {
                         break;
                     }
+                    let head = raw_head;
                     // Numeric local label (`1:`)
                     if head.bytes().all(|b| b.is_ascii_digit()) {
                         let num: u32 = head.parse().map_err(|_| {
@@ -2023,16 +2031,20 @@ pub fn assemble_global_asm_full(
                                 )));
                             }
                             for op in ops {
-                                match parse_data_expr(op)? {
-                                    DataExpr::Int(v) => {
-                                        cur.items.push(DataItem::Bytes(
-                                            (v as u32).to_le_bytes().to_vec(),
-                                        ));
-                                    }
-                                    DataExpr::Symbol { name, addend } => {
-                                        cur.items.push(DataItem::Reloc32 { sym: name, addend });
-                                    }
-                                }
+                                cur.items.push(coff::parse_u32_data_operand(op)?);
+                            }
+                        }
+                        ".rva" => {
+                            let cur = ensure_current_data(&mut current_data, &current_section, &mut pending_align, &mut section_had_items)?;
+                            if cur.section.is_bss() {
+                                return Err(CodegenError::unsupported("global_asm `.rva` inside BSS/zerofill section"));
+                            }
+                            let ops = split_csv_respecting_quotes(arg);
+                            if ops.iter().all(|o| o.trim().is_empty()) {
+                                return Err(CodegenError::unsupported("global_asm `.rva` missing operand"));
+                            }
+                            for op in ops {
+                                cur.items.push(coff::parse_rva_operand(op)?);
                             }
                         }
                         ".8byte" | ".quad" | ".xword" => {
@@ -2137,43 +2149,13 @@ pub fn assemble_global_asm_full(
                             }
                             cur.items.push(DataItem::Bytes(out));
                         }
-                        ".type"
-                        | ".size"
-                        | ".subsections_via_symbols"
-                        | ".ident"
-                        | ".file"
-                        | ".loc"
-                        | ".arch"
-                        | ".cpu"
-                        | ".fpu"
-                        | ".cfi_startproc"
-                        | ".cfi_endproc"
-                        | ".cfi_def_cfa"
-                        | ".cfi_def_cfa_offset"
-                        | ".cfi_def_cfa_register"
-                        | ".cfi_offset"
-                        | ".cfi_restore"
-                        | ".cfi_rel_offset"
-                        | ".cfi_adjust_cfa_offset"
-                        | ".cfi_remember_state"
-                        | ".cfi_restore_state"
-                        | ".cfi_undefined"
-                        | ".cfi_same_value"
-                        | ".seh_proc"
-                        | ".seh_endproc"
-                        | ".seh_endprologue"
-                        | ".seh_save_reg"
-                        | ".seh_save_reg_x"
-                        | ".seh_save_regp"
-                        | ".seh_save_regp_x"
-                        | ".seh_save_freg"
-                        | ".seh_save_fregp"
-                        | ".seh_save_fplr"
-                        | ".seh_save_fplr_x"
-                        | ".seh_set_fp"
-                        | ".seh_stackalloc"
-                        | ".seh_add_fp"
-                        | ".seh_nop" => {}
+                        ".type" | ".size" | ".subsections_via_symbols" | ".ident" | ".file"
+                        | ".loc" | ".arch" | ".cpu" | ".fpu" | ".cfi_startproc"
+                        | ".cfi_endproc" | ".cfi_def_cfa" | ".cfi_def_cfa_offset"
+                        | ".cfi_def_cfa_register" | ".cfi_offset" | ".cfi_restore"
+                        | ".cfi_rel_offset" | ".cfi_adjust_cfa_offset" | ".cfi_remember_state"
+                        | ".cfi_restore_state" | ".cfi_undefined" | ".cfi_same_value" => {}
+                        _ if coff::is_ignored_coff_or_seh_directive(&dir) => {}
                         _ => {
                             return Err(CodegenError::unsupported(&format!(
                                 "global_asm directive `{dir}`"
@@ -2469,6 +2451,10 @@ pub fn assemble_global_asm_full(
                     let sym = resolve_symbol(name, &mut all_syms, next_sym, &mut extra_externs);
                     a.adrp_sym(*rd, sym, 0);
                 }
+                FuncStmt::RelocInst { inst, kind, sym: name } => {
+                    let sym = resolve_symbol(name, &mut all_syms, next_sym, &mut extra_externs);
+                    a.emit_reloc(*inst, *kind, sym, 0);
+                }
                 FuncStmt::Adr { target, .. }
                 | FuncStmt::Literal(_, target)
                 | FuncStmt::TestBit { target, .. } => {
@@ -2618,6 +2604,20 @@ pub fn assemble_global_asm_full(
                         offset,
                         symbol: ObjSymbolId(target_sym.0),
                         kind: ObjRelocKind::Abs64,
+                        addend,
+                    });
+                }
+                DataItem::RelocRva { sym: target_name, addend } => {
+                    let offset = u32::try_from(bytes.len()).map_err(|_| {
+                        CodegenError::unsupported("global_asm data relocation offset overflow")
+                    })?;
+                    let target_sym =
+                        resolve_symbol(&target_name, &mut all_syms, next_sym, &mut extra_externs);
+                    bytes.extend_from_slice(&0u32.to_le_bytes());
+                    relocs.push(Relocation {
+                        offset,
+                        symbol: ObjSymbolId(target_sym.0),
+                        kind: ObjRelocKind::CoffAddr32Nb,
                         addend,
                     });
                 }

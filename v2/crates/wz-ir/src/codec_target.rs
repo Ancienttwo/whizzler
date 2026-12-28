@@ -168,6 +168,9 @@ pub(super) fn encode_cpu_features(w: &mut Writer, f: CpuFeatures) {
             if a.rcpc {
                 bits |= 1 << 6;
             }
+            if a.lse2 {
+                bits |= 1 << 7;
+            }
             w.u32_le(bits);
         }
         CpuFeatures::X86_64(x) => {
@@ -290,7 +293,7 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
     let bits = r.u32_le()?;
     match tag {
         1 => {
-            if (bits & !0x7F) != 0 {
+            if (bits & !0xFF) != 0 {
                 return Err(CodecError::InvalidTag {
                     what: "Arm64Features",
                     raw: bits,
@@ -304,6 +307,7 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
                 crc: (bits & (1 << 4)) != 0,
                 sha2: (bits & (1 << 5)) != 0,
                 rcpc: (bits & (1 << 6)) != 0,
+                lse2: (bits & (1 << 7)) != 0,
             }))
         }
         2 => {

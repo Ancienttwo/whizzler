@@ -1248,6 +1248,25 @@ pub enum UnwindRecord {
         handler: Option<ObjSymbolId>,
         seh_func_info: Option<MsvcSehFuncInfo>,
     },
+    /// Windows GNU / `gnullvm` `.pdata` + `.xdata` unwind descriptor with GCC SEH
+    /// (`__gcc_personality_seh0`) and an Itanium DWARF LSDA stored inline in `.xdata`.
+    CoffGccSeh {
+        base: CoffGccUnwindBase,
+        handler: Option<ObjSymbolId>,
+        lsda: Option<ItaniumLsda>,
+    },
+}
+
+/// Base Windows `.pdata`/`.xdata` frame unwind descriptor for [`UnwindRecord::CoffGccSeh`].
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum CoffGccUnwindBase {
+    Win64 {
+        prolog_size: u8,
+        frame_reg: u8,
+        frame_offset: u8,
+        codes: Vec<Win64UnwindCode>,
+    },
+    WinArm64(WinArm64UnwindData),
 }
 
 /// DWARF format version selection.

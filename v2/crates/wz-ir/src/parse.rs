@@ -769,7 +769,7 @@ impl Parser {
                         "fp16" => f.fp16 = true,
                         "crc" => f.crc = true,
                         "sha2" => f.sha2 = true,
-                        "rcpc" => f.rcpc = true,
+                        "rcpc" => f.rcpc = true, "lse2" => f.lse2 = true,
                         _ => {
                             return Err(self.err_at(
                                 line,

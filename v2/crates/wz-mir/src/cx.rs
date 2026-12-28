@@ -1968,7 +1968,7 @@ impl<'tcx> MiscCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
             let instance = Instance::mono(self.tcx, def_id);
             self.get_fn(instance)
         } else {
-            let name = if self.tcx.sess.target.is_like_msvc {
+            let name = if self.target.uses_msvc_seh() {
                 "__CxxFrameHandler3"
             } else {
                 "rust_eh_personality"

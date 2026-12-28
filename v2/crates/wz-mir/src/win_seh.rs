@@ -15,6 +15,23 @@ use crate::builder::WzBuilder;
 use crate::cx::{HoistedConstKey, ModuleState};
 use crate::repr::WzDebugLoc;
 
+/// Returns the active enclosing MSVC SEH funclet token for a direct/indirect IR
+/// call emitted in `target_bb` (e.g. intrinsic libcalls like `sin`/`pow`/`memcmp`
+/// inside a `Drop::drop` `CleanupPad` or `CatchPad`). Returns `None` on non-MSVC
+/// targets (including Windows GNU / `gnullvm`) in O(1) without scanning blocks.
+#[inline]
+pub(crate) fn active_call_funclet(
+    uses_msvc_seh: bool,
+    func: &Function,
+    target_bb: BlockId,
+) -> Option<ValueId> {
+    if uses_msvc_seh {
+        resolve_active_funclet(func, target_bb)
+    } else {
+        None
+    }
+}
+
 /// Resolves the active enclosing Win64 SEH funclet pad token (`CleanupPad` or
 /// `CatchPad`) for `target_bb` inside a (potentially partially constructed)
 /// `wz_ir::Function`.
@@ -23,23 +40,6 @@ use crate::repr::WzDebugLoc;
 /// executes inside an enclosing `CleanupPad` (e.g. a `Drop::drop` cleanup path)
 /// or an enclosing `CatchPad` (e.g. a nested `catch_unwind`), propagating across
 /// intermediate control-flow blocks and sequential `CatchRet` continuations.
-/// Returns the active enclosing MSVC SEH funclet token for a direct/indirect IR
-/// call emitted in `target_bb` (e.g. intrinsic libcalls like `sin`/`pow`/`memcmp`
-/// inside a `Drop::drop` `CleanupPad` or `CatchPad`). Returns `None` on non-MSVC
-/// targets in O(1) without scanning blocks.
-#[inline]
-pub(crate) fn active_call_funclet(
-    is_like_msvc: bool,
-    func: &Function,
-    target_bb: BlockId,
-) -> Option<ValueId> {
-    if is_like_msvc {
-        resolve_active_funclet(func, target_bb)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn resolve_active_funclet(func: &Function, target_bb: BlockId) -> Option<ValueId> {
     let num_blocks = func.blocks.len();
     if target_bb.is_invalid() || target_bb.index() >= num_blocks {
@@ -1014,7 +1014,23 @@ mod tests {
         let (direct_aux, indirect_aux) = {
             let f = st.module.defined_func_mut(fid).unwrap();
             assert_eq!(active_call_funclet(false, f, cleanup_body_bb), None);
-            let tok = active_call_funclet(true, f, cleanup_body_bb);
+            for gnu_triple in [
+                "x86_64-pc-windows-gnu",
+                "x86_64-pc-windows-gnullvm",
+                "aarch64-pc-windows-gnullvm",
+            ] {
+                let gnu_target = wz_target::TargetSpec::parse(gnu_triple).unwrap();
+                assert!(!gnu_target.uses_msvc_seh(), "{gnu_triple}");
+                assert!(gnu_target.uses_gcc_seh(), "{gnu_triple}");
+                assert_eq!(
+                    active_call_funclet(gnu_target.uses_msvc_seh(), f, cleanup_body_bb),
+                    None,
+                    "{gnu_triple} must not attach MSVC SEH funclet tokens"
+                );
+            }
+            let msvc_target = wz_target::TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+            assert!(msvc_target.uses_msvc_seh());
+            let tok = active_call_funclet(msvc_target.uses_msvc_seh(), f, cleanup_body_bb);
             assert_eq!(tok, Some(cleanup_tok));
             let d_aux = f.aux_calls.len() as u16;
             f.aux_calls.push(CallData {

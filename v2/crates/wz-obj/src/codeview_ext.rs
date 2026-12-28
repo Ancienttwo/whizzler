@@ -13,8 +13,8 @@ use super::{
     finish_subsection, push_cv_addr_range,
 };
 use crate::model::{
-    DebugLocation, DebugType, DebugTypeId, DefinedFunction, ObjectError, UnwindRecord,
-    Win64UnwindCode, WinArm64UnwindData,
+    CoffGccUnwindBase, DebugLocation, DebugType, DebugTypeId, DefinedFunction, ObjectError,
+    UnwindRecord, Win64UnwindCode, WinArm64UnwindData,
 };
 
 /// CodeView symbol record kind `S_FRAMEPROC` (`0x1012`).
@@ -132,20 +132,7 @@ pub(super) fn emit_frameproc(
             seh_func_info,
             ..
         }) => {
-            let mut frame_bytes = 0u32;
-            let mut save_bytes = 0u32;
-            for code in codes {
-                match *code {
-                    Win64UnwindCode::AllocSmall { size, .. }
-                    | Win64UnwindCode::AllocLarge { size, .. } => {
-                        frame_bytes = frame_bytes.saturating_add(size);
-                    }
-                    Win64UnwindCode::PushNonVol { .. } => {
-                        save_bytes = save_bytes.saturating_add(8);
-                    }
-                    _ => {}
-                }
-            }
+            let (frame_bytes, save_bytes) = summarize_win64_codes(codes);
             (
                 frame_bytes,
                 save_bytes,
@@ -159,30 +146,41 @@ pub(super) fn emit_frameproc(
             handler,
             seh_func_info,
         }) => {
-            let (frame_bytes, save_bytes, unwind_fp) = match packed_or_xdata {
-                WinArm64UnwindData::Packed(word) => {
-                    let frame_size = ((word >> 23) & 0x1ff) * 16;
-                    let reg_f = (word >> 13) & 0x7;
-                    let reg_i = (word >> 16) & 0xf;
-                    let cr = (word >> 21) & 0x3;
-                    let fp_count = if reg_f == 0 { 0 } else { reg_f + 1 };
-                    let cr_bytes = match cr {
-                        1 => 8,
-                        2 | 3 => 16,
-                        _ => 0,
-                    };
-                    (frame_size, reg_i * 8 + fp_count * 8 + cr_bytes, cr >= 2)
-                }
-                WinArm64UnwindData::Extended { unwind_codes, .. } => {
-                    summarize_arm64_prolog_codes(unwind_codes)
-                }
-            };
+            let (frame_bytes, save_bytes, unwind_fp) = summarize_arm64_unwind_data(packed_or_xdata);
             (
                 frame_bytes,
                 save_bytes,
                 unwind_fp || uses_frame_offset,
                 seh_func_info.is_some(),
                 handler.is_some() || seh_func_info.is_some(),
+            )
+        }
+        Some(UnwindRecord::CoffGccSeh {
+            base: CoffGccUnwindBase::Win64 { frame_reg, codes, .. },
+            handler,
+            lsda,
+        }) => {
+            let (frame_bytes, save_bytes) = summarize_win64_codes(codes);
+            (
+                frame_bytes,
+                save_bytes,
+                *frame_reg != 0 || uses_frame_offset,
+                lsda.is_some(),
+                handler.is_some() || lsda.is_some(),
+            )
+        }
+        Some(UnwindRecord::CoffGccSeh {
+            base: CoffGccUnwindBase::WinArm64(packed_or_xdata),
+            handler,
+            lsda,
+        }) => {
+            let (frame_bytes, save_bytes, unwind_fp) = summarize_arm64_unwind_data(packed_or_xdata);
+            (
+                frame_bytes,
+                save_bytes,
+                unwind_fp || uses_frame_offset,
+                lsda.is_some(),
+                handler.is_some() || lsda.is_some(),
             )
         }
         _ => (0, 0, uses_frame_offset, false, false),
@@ -211,6 +209,44 @@ pub(super) fn emit_frameproc(
         buf.extend_from_slice(&0u16.to_le_bytes()); // sectExHdlr
         buf.extend_from_slice(&flags.to_le_bytes());
     })
+}
+
+fn summarize_win64_codes(codes: &[Win64UnwindCode]) -> (u32, u32) {
+    let mut frame_bytes = 0u32;
+    let mut save_bytes = 0u32;
+    for code in codes {
+        match *code {
+            Win64UnwindCode::AllocSmall { size, .. } | Win64UnwindCode::AllocLarge { size, .. } => {
+                frame_bytes = frame_bytes.saturating_add(size);
+            }
+            Win64UnwindCode::PushNonVol { .. } => {
+                save_bytes = save_bytes.saturating_add(8);
+            }
+            _ => {}
+        }
+    }
+    (frame_bytes, save_bytes)
+}
+
+fn summarize_arm64_unwind_data(packed_or_xdata: &WinArm64UnwindData) -> (u32, u32, bool) {
+    match packed_or_xdata {
+        WinArm64UnwindData::Packed(word) => {
+            let frame_size = ((word >> 23) & 0x1ff) * 16;
+            let reg_f = (word >> 13) & 0x7;
+            let reg_i = (word >> 16) & 0xf;
+            let cr = (word >> 21) & 0x3;
+            let fp_count = if reg_f == 0 { 0 } else { reg_f + 1 };
+            let cr_bytes = match cr {
+                1 => 8,
+                2 | 3 => 16,
+                _ => 0,
+            };
+            (frame_size, reg_i * 8 + fp_count * 8 + cr_bytes, cr >= 2)
+        }
+        WinArm64UnwindData::Extended { unwind_codes, .. } => {
+            summarize_arm64_prolog_codes(unwind_codes)
+        }
+    }
 }
 
 fn summarize_arm64_prolog_codes(codes: &[u8]) -> (u32, u32, bool) {

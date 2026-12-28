@@ -423,6 +423,8 @@ pub struct Arm64Features {
     pub sha2: bool,
     /// Release-Consistent Processor-Consistent load-acquire instructions (`LDAPR`, FEAT_LRCPC).
     pub rcpc: bool,
+    /// Large System Extensions 2 single-copy atomic 16-byte loads/stores (`LDP`/`STP`, FEAT_LSE2).
+    pub lse2: bool,
 }
 
 impl Arm64Features {
@@ -436,6 +438,7 @@ impl Arm64Features {
             crc: false,
             sha2: false,
             rcpc: false,
+            lse2: false,
         }
     }
 
@@ -449,6 +452,7 @@ impl Arm64Features {
             crc: true,
             sha2: true,
             rcpc: true,
+            lse2: true,
         }
     }
 
@@ -462,6 +466,7 @@ impl Arm64Features {
             crc,
             sha2,
             rcpc,
+            lse2,
         } = *self;
         (!neon || superset.neon)
             && (!dotprod || superset.dotprod)
@@ -470,6 +475,7 @@ impl Arm64Features {
             && (!crc || superset.crc)
             && (!sha2 || superset.sha2)
             && (!rcpc || superset.rcpc)
+            && (!lse2 || superset.lse2)
     }
 
     /// Returns a feature set containing every feature enabled in either `self` or `other`.
@@ -482,6 +488,7 @@ impl Arm64Features {
             crc,
             sha2,
             rcpc,
+            lse2,
         } = *self;
         Self {
             neon: neon || other.neon,
@@ -491,10 +498,11 @@ impl Arm64Features {
             crc: crc || other.crc,
             sha2: sha2 || other.sha2,
             rcpc: rcpc || other.rcpc,
+            lse2: lse2 || other.lse2,
         }
     }
 
-    /// Returns a feature set containing only features enabled in both `self` and `other`.
+    /// Returns a feature set containing only features enabled in both `self` or `other`.
     pub const fn intersection(&self, other: &Self) -> Self {
         let Self {
             neon,
@@ -504,6 +512,7 @@ impl Arm64Features {
             crc,
             sha2,
             rcpc,
+            lse2,
         } = *self;
         Self {
             neon: neon && other.neon,
@@ -513,6 +522,7 @@ impl Arm64Features {
             crc: crc && other.crc,
             sha2: sha2 && other.sha2,
             rcpc: rcpc && other.rcpc,
+            lse2: lse2 && other.lse2,
         }
     }
 
@@ -539,6 +549,7 @@ impl Arm64Features {
                 crc: std::arch::is_aarch64_feature_detected!("crc"),
                 sha2: std::arch::is_aarch64_feature_detected!("sha2"),
                 rcpc: std::arch::is_aarch64_feature_detected!("rcpc"),
+                lse2: std::arch::is_aarch64_feature_detected!("lse2"),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -1354,7 +1365,7 @@ impl TargetSpec {
                 });
             }
             (Os::Windows, Some("msvc")) => Abi::Msvc,
-            (Os::Windows, Some("gnu")) => Abi::Gnu,
+            (Os::Windows, Some("gnu" | "gnullvm")) => Abi::Gnu,
             (Os::Windows, Some(other)) => {
                 return Err(TargetParseError::InvalidAbi {
                     abi: other.to_owned(),
@@ -1471,6 +1482,16 @@ impl TargetSpec {
     /// Returns `true` if the target uses Windows SEH (`.pdata` / `.xdata`) unwind tables.
     pub const fn uses_seh(&self) -> bool {
         matches!(self.os, Os::Windows)
+    }
+
+    /// Returns `true` if the target uses MSVC C++ SEH (`__CxxFrameHandler3` funclets + `FuncInfo`).
+    pub const fn uses_msvc_seh(&self) -> bool {
+        matches!((self.os, self.abi), (Os::Windows, Abi::Msvc))
+    }
+
+    /// Returns `true` if the target uses MinGW/GCC SEH (`__gcc_personality_seh0` + Itanium LSDA in `.xdata`).
+    pub const fn uses_gcc_seh(&self) -> bool {
+        matches!((self.os, self.abi), (Os::Windows, Abi::Gnu))
     }
 
     /// Returns `true` if the target uses Apple Mach-O `__compact_unwind` tables.

@@ -146,6 +146,7 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             crc,
             sha2,
             rcpc,
+            lse2,
         }) => {
             push("neon", neon);
             push("dotprod", dotprod);
@@ -154,6 +155,7 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             push("crc", crc);
             push("sha2", sha2);
             push("rcpc", rcpc);
+            push("lse2", lse2);
         }
         CpuFeatures::X86_64(X86_64Features {
             sse3,

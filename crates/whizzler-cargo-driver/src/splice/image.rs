@@ -483,10 +483,97 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
 }
 
+#[cfg(any(
+    all(windows, target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+))]
+fn stage_with_lock(prev: &Path, prepared: &Path, prepare: impl FnOnce()) {
+    let lock_path = prepared.with_extension("prepared.lock");
+    let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) else {
+        return;
+    };
+    if lock.lock().is_err() {
+        return;
+    }
+    if wz_patcher::prepared_base_matches_source(prev, prepared) {
+        return;
+    }
+    prepare();
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
+    use wz_patcher::aarch64_pe::{PePatchOptions, patch_pe_arm64_with_options, prepare_patchable_pe_arm64_base};
+    use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
+    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+        crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
+        if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+            stage_with_lock(&dir.snap, &dir.prepared, || {
+                let _ = prepare_patchable_pe_arm64_base(&dir.snap, &dir.map, &dir.prepared);
+            });
+            if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+                return GraftVerdict::Refused("the patchable base is not ready".to_string());
+            }
+        }
+    }
+    if let Err(e) = whizzler_depot::duplicate_into(&dir.prepared, twin) {
+        return GraftVerdict::Refused(format!("cannot copy the base ({e})"));
+    }
+    let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let opts = PePatchOptions { allow_dead_stripped_roots: true, require_unwind, ..PePatchOptions::default() };
+    match patch_pe_arm64_with_options(twin, &objs, &root_refs, &dir.symidx(), opts) {
+        Ok(PatchOutcome::Patched(rep)) => {
+            let patched = rep.functions_trampolined + rep.functions_patched_in_place;
+            if patched == 0 {
+                let _ = whizzler_depot::refresh_mtime(twin);
+            }
+            GraftVerdict::Patched { image: twin.to_path_buf(), roots: patched }
+        }
+        Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
+        Err(e) => GraftVerdict::Refused(e.to_string()),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], _require_unwind: bool) -> GraftVerdict {
+    use wz_patcher::aarch64_elf::{ElfPatchOptions, patch_elf_aarch64_with_options, prepare_patchable_elf_aarch64_base};
+    use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
+    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+        crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
+        if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+            stage_with_lock(&dir.snap, &dir.prepared, || {
+                let _ = prepare_patchable_elf_aarch64_base(&dir.snap, &dir.prepared);
+            });
+            if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+                return GraftVerdict::Refused("the patchable base is not ready".to_string());
+            }
+        }
+    }
+    if let Err(e) = whizzler_depot::duplicate_into(&dir.prepared, twin) {
+        return GraftVerdict::Refused(format!("cannot copy the base ({e})"));
+    }
+    let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    match patch_elf_aarch64_with_options(twin, &objs, &root_refs, ElfPatchOptions::default()) {
+        Ok(PatchOutcome::Patched(rep)) => {
+            let patched = rep.functions_trampolined + rep.functions_patched_in_place;
+            if patched == 0 {
+                let _ = whizzler_depot::refresh_mtime(twin);
+            }
+            GraftVerdict::Patched { image: twin.to_path_buf(), roots: patched }
+        }
+        Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
+        Err(e) => GraftVerdict::Refused(e.to_string()),
+    }
+}
+
 #[cfg(not(any(
     target_os = "macos",
     all(windows, target_arch = "x86_64"),
+    all(windows, target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
 )))]
 fn graft_objects(_dir: &ImageDir, _twin: &Path, _objects: &[PathBuf], _roots: &[String], _require_unwind: bool) -> GraftVerdict {
     GraftVerdict::Refused("no patcher for this host".to_string())

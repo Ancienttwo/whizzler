@@ -28,16 +28,16 @@ use coff_dll::append_coff_directive_arg;
 use coff_dll::emit_coff_directives;
 use coff_ext::{
     coff_custom_section_for_data, collect_non_bss_custom_sections, collect_referenced_local_funcs,
-    emit_coff_addrsig, emit_coff_codeview, emit_coff_dwarf, emit_coff_feat00, map_coff_reloc,
-    resolve_coff_debug_modes,
+    emit_coff_addrsig, emit_coff_codeview, emit_coff_dwarf, emit_coff_feat00,
+    emit_coff_gcc_seh_lsda, emit_msvc_seh_func_info, map_coff_reloc, resolve_coff_debug_modes,
 };
 
 use crate::fold::PreparedModule;
 #[cfg(test)]
 use crate::model::{SymbolDecl, SymbolKind};
 use crate::model::{
-    DefinedFunction, Linkage, MsvcSehFuncInfo, ObjSymbolId, ObjectError, ObjectOptions,
-    SectionKind, UnwindRecord, Win64UnwindCode, WinArm64UnwindData,
+    CoffGccUnwindBase, DefinedFunction, Linkage, MsvcSehFuncInfo, ObjSymbolId, ObjectError,
+    ObjectOptions, SectionKind, UnwindRecord, Win64UnwindCode, WinArm64UnwindData,
 };
 use crate::validate::MAX_COFF_TLS_BSS_BYTES;
 
@@ -100,6 +100,15 @@ fn is_frameless_win64_leaf(unwind: Option<&UnwindRecord>) -> bool {
             unwind_handler: false,
             seh_func_info: None,
             chained_parent: None,
+        }) | Some(UnwindRecord::CoffGccSeh {
+            base: CoffGccUnwindBase::Win64 {
+                prolog_size: 0,
+                frame_reg: 0,
+                frame_offset: 0,
+                codes,
+            },
+            handler: None,
+            lsda: None,
         }) if codes.is_empty()
     )
 }
@@ -110,10 +119,26 @@ fn func_needs_pdata(
     is_chained_parent: bool,
 ) -> bool {
     match (arch, unwind) {
-        (Arch::X86_64, Some(UnwindRecord::Win64Unwind { .. })) => {
-            is_chained_parent || !is_frameless_win64_leaf(unwind)
-        }
-        (Arch::AArch64, Some(UnwindRecord::WinArm64Unwind { .. })) => true,
+        (
+            Arch::X86_64,
+            Some(
+                UnwindRecord::Win64Unwind { .. }
+                | UnwindRecord::CoffGccSeh {
+                    base: CoffGccUnwindBase::Win64 { .. },
+                    ..
+                },
+            ),
+        ) => is_chained_parent || !is_frameless_win64_leaf(unwind),
+        (
+            Arch::AArch64,
+            Some(
+                UnwindRecord::WinArm64Unwind { .. }
+                | UnwindRecord::CoffGccSeh {
+                    base: CoffGccUnwindBase::WinArm64(_),
+                    ..
+                },
+            ),
+        ) => true,
         _ => false,
     }
 }
@@ -153,6 +178,25 @@ fn func_needs_per_comdat_xdata(
                 *handler
             };
             eff.is_some() || seh_func_info.is_some()
+        }
+        (
+            Arch::X86_64,
+            Some(UnwindRecord::CoffGccSeh {
+                base: CoffGccUnwindBase::Win64 { .. },
+                handler,
+                lsda,
+            }),
+        )
+        | (
+            Arch::AArch64,
+            Some(UnwindRecord::CoffGccSeh {
+                base: CoffGccUnwindBase::WinArm64(_),
+                handler,
+                lsda,
+            }),
+        ) => {
+            let eff = if lsda.is_some() { (*handler).or(module_personality) } else { *handler };
+            is_chained_parent || eff.is_some() || lsda.is_some()
         }
         _ => false,
     }
@@ -1202,9 +1246,11 @@ fn emit_win64_unwind<B: CoffBackend>(
     section_ids: &mut FxHashSet<B::SecId>,
 ) -> Result<(), ObjectError> {
     let has_any = module.functions.iter().any(|f| {
-        matches!(f.unwind, Some(UnwindRecord::Win64Unwind { .. }))
-            && (chained_parent_targets.contains(&f.symbol.id)
-                || !is_frameless_win64_leaf(f.unwind.as_ref()))
+        func_needs_pdata(
+            Arch::X86_64,
+            f.unwind.as_ref(),
+            chained_parent_targets.contains(&f.symbol.id),
+        )
     });
     if !has_any {
         return Ok(());
@@ -1258,30 +1304,56 @@ fn emit_win64_unwind<B: CoffBackend>(
     // are deduplicated into a single shared `.xdata` section.
     for &idx in func_emit_order {
         let func = &module.functions[idx];
-        let Some(UnwindRecord::Win64Unwind {
-            prolog_size,
-            frame_reg,
-            frame_offset,
-            codes,
-            handler,
-            eh_handler,
-            unwind_handler,
-            seh_func_info,
-            chained_parent: None,
-        }) = func.unwind.as_ref()
-        else {
-            continue;
-        };
+        let (prolog_size, frame_reg, frame_offset, codes, handler, eh_handler, unwind_handler, seh_func_info, gcc_lsda) =
+            match func.unwind.as_ref() {
+                Some(UnwindRecord::Win64Unwind {
+                    prolog_size,
+                    frame_reg,
+                    frame_offset,
+                    codes,
+                    handler,
+                    eh_handler,
+                    unwind_handler,
+                    seh_func_info,
+                    chained_parent: None,
+                }) => (
+                    *prolog_size,
+                    *frame_reg,
+                    *frame_offset,
+                    codes.as_slice(),
+                    *handler,
+                    *eh_handler,
+                    *unwind_handler,
+                    seh_func_info.as_ref(),
+                    None,
+                ),
+                Some(UnwindRecord::CoffGccSeh {
+                    base: CoffGccUnwindBase::Win64 { prolog_size, frame_reg, frame_offset, codes },
+                    handler,
+                    lsda,
+                }) => (
+                    *prolog_size,
+                    *frame_reg,
+                    *frame_offset,
+                    codes.as_slice(),
+                    *handler,
+                    true,
+                    true,
+                    None,
+                    lsda.as_ref(),
+                ),
+                _ => continue,
+            };
 
         let is_cp = chained_parent_targets.contains(&func.symbol.id);
         if !is_cp && is_frameless_win64_leaf(func.unwind.as_ref()) {
             continue;
         }
 
-        let effective_handler = if seh_func_info.is_some() {
-            (*handler).or(module.personality)
+        let effective_handler = if seh_func_info.is_some() || gcc_lsda.is_some() {
+            handler.or(module.personality)
         } else {
-            *handler
+            handler
         };
 
         let flags = if let Some(seh) = seh_func_info {
@@ -1291,9 +1363,9 @@ fn emit_win64_unwind<B: CoffBackend>(
                     func.symbol.name
                 )));
             }
-            if *eh_handler || *unwind_handler {
-                (if *eh_handler { UNW_FLAG_EHANDLER } else { 0 })
-                    | (if *unwind_handler { UNW_FLAG_UHANDLER } else { 0 })
+            if eh_handler || unwind_handler {
+                (if eh_handler { UNW_FLAG_EHANDLER } else { 0 })
+                    | (if unwind_handler { UNW_FLAG_UHANDLER } else { 0 })
             } else {
                 let mut derived = 0u8;
                 if !seh.try_blocks.is_empty() {
@@ -1308,9 +1380,17 @@ fn emit_win64_unwind<B: CoffBackend>(
                     derived
                 }
             }
+        } else if gcc_lsda.is_some() {
+            if effective_handler.is_none() {
+                return Err(ObjectError::EmitError(format!(
+                    "Win64 GCC SEH LSDA in {:?} has no handler or module.personality",
+                    func.symbol.name
+                )));
+            }
+            UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER
         } else if effective_handler.is_some() {
-            let derived = (if *eh_handler { UNW_FLAG_EHANDLER } else { 0 })
-                | (if *unwind_handler { UNW_FLAG_UHANDLER } else { 0 });
+            let derived = (if eh_handler { UNW_FLAG_EHANDLER } else { 0 })
+                | (if unwind_handler { UNW_FLAG_UHANDLER } else { 0 });
             if derived == 0 {
                 return Err(ObjectError::EmitError(format!(
                     "Win64 handler in {:?} requires eh_handler and/or unwind_handler flag",
@@ -1322,9 +1402,9 @@ fn emit_win64_unwind<B: CoffBackend>(
             0
         };
 
-        let bytes = encode_win64_unwind_header(*prolog_size, *frame_reg, *frame_offset, flags, codes);
+        let bytes = encode_win64_unwind_header(prolog_size, frame_reg, frame_offset, flags, codes);
 
-        if effective_handler.is_none() && seh_func_info.is_none() && !is_cp {
+        if effective_handler.is_none() && seh_func_info.is_none() && gcc_lsda.is_none() && !is_cp {
             let (xdata_sec, xdata_sym) = get_xdata_sec(obj, None, comdat_groups, section_ids);
             let xdata_off = if let Some(&existing_off) = shared_xdata_dedup.get(&bytes) {
                 existing_off
@@ -1365,6 +1445,8 @@ fn emit_win64_unwind<B: CoffBackend>(
             if let Some(fi_off) = func_info_off {
                 let fi_ref_off = obj.append_section_data(xdata_sec, &0u32.to_le_bytes(), 4);
                 obj.add_relocation(xdata_sec, fi_ref_off, xdata_sym, addr32nb, fi_off as i64)?;
+            } else if let Some(lsda) = gcc_lsda {
+                emit_coff_gcc_seh_lsda(Arch::X86_64, obj, xdata_sec, lsda, sym_map)?;
             }
         }
     }
@@ -1428,9 +1510,6 @@ fn emit_win64_unwind<B: CoffBackend>(
     // in the same leader-first emission order as `.text`.
     for &idx in func_emit_order {
         let func = &module.functions[idx];
-        if !matches!(func.unwind, Some(UnwindRecord::Win64Unwind { .. })) {
-            continue;
-        }
         let Some(&(xdata_sym, xdata_off)) = xdata_locs.get(&func.symbol.id) else {
             continue;
         };
@@ -1580,7 +1659,7 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
     let has_any = module
         .functions
         .iter()
-        .any(|f| matches!(f.unwind, Some(UnwindRecord::WinArm64Unwind { .. })));
+        .any(|f| func_needs_pdata(Arch::AArch64, f.unwind.as_ref(), false));
     if !has_any {
         return Ok(());
     }
@@ -1593,13 +1672,16 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
 
     for &idx in func_emit_order {
         let func = &module.functions[idx];
-        let Some(UnwindRecord::WinArm64Unwind {
-            packed_or_xdata,
-            handler,
-            seh_func_info,
-        }) = func.unwind.as_ref()
-        else {
-            continue;
+        let (packed_or_xdata, handler, seh_func_info, gcc_lsda) = match func.unwind.as_ref() {
+            Some(UnwindRecord::WinArm64Unwind { packed_or_xdata, handler, seh_func_info }) => {
+                (packed_or_xdata, *handler, seh_func_info.as_ref(), None)
+            }
+            Some(UnwindRecord::CoffGccSeh {
+                base: CoffGccUnwindBase::WinArm64(packed_or_xdata),
+                handler,
+                lsda,
+            }) => (packed_or_xdata, *handler, None, lsda.as_ref()),
+            _ => continue,
         };
 
         let comdat_key = func_comdat_keys.get(&func.symbol.id);
@@ -1620,15 +1702,22 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
             get_or_create_pdata_section(obj, &mut pdata_secs, section_ids, text_name)
         };
 
-        let effective_handler = if seh_func_info.is_some() {
-            (*handler).or(module.personality)
+        let has_eh_data = seh_func_info.is_some() || gcc_lsda.is_some();
+        let effective_handler = if has_eh_data {
+            handler.or(module.personality)
         } else {
-            *handler
+            handler
         };
+        if has_eh_data && effective_handler.is_none() {
+            return Err(ObjectError::EmitError(format!(
+                "WinArm64 EH data in {:?} has no handler or module.personality",
+                func.symbol.name
+            )));
+        }
         let func_sym = resolve_sym(sym_map, func.symbol.id)?;
 
         match packed_or_xdata {
-            WinArm64UnwindData::Packed(word) if effective_handler.is_none() && seh_func_info.is_none() => {
+            WinArm64UnwindData::Packed(word) if effective_handler.is_none() && !has_eh_data => {
                 // 8-byte packed ARM64 `.pdata` record: [BeginAddress RVA, packed_word].
                 let mut entry = [0u8; 8];
                 entry[4..8].copy_from_slice(&word.to_le_bytes());
@@ -1636,7 +1725,7 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
                 obj.add_relocation(pdata_sec, entry_off, func_sym, addr32nb, 0)?;
             }
             _ => {
-                let is_plain = effective_handler.is_none() && seh_func_info.is_none();
+                let is_plain = effective_handler.is_none() && !has_eh_data;
                 let (xdata_sec, xdata_sym) = if !is_plain {
                     if let Some(group) = comdat_key {
                         if let Some(&pair) = comdat_xdata.get(group) {
@@ -1717,6 +1806,8 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
                                 addr32nb,
                                 fi_off as i64,
                             )?;
+                        } else if let Some(lsda) = gcc_lsda {
+                            emit_coff_gcc_seh_lsda(Arch::AArch64, obj, xdata_sec, lsda, sym_map)?;
                         }
                     }
 
@@ -1742,133 +1833,6 @@ fn emit_win_arm64_unwind<B: CoffBackend>(
     }
 
     Ok(())
-}
-
-/// Emits an MSVC `__CxxFrameHandler3` `FuncInfo` table and its sub-tables
-/// (`UnwindMapEntry`, `TryBlockMapEntry`, `HandlerType`, `IPtoStateMapEntry`)
-/// into `.xdata`, returning the `.xdata` offset of the 40-byte `FuncInfo` header.
-fn emit_msvc_seh_func_info<B: CoffBackend>(
-    obj: &mut B,
-    xdata_sec: B::SecId,
-    xdata_sym: B::SymId,
-    func_sym: B::SymId,
-    addr32nb: u16,
-    seh: &MsvcSehFuncInfo,
-    sym_map: &FxHashMap<ObjSymbolId, B::SymId>,
-) -> Result<u64, ObjectError> {
-    // 1. Emit UnwindMapEntry array (8 bytes each).
-    let unwind_map_off = if !seh.unwind_map.is_empty() {
-        let mut first_off = None;
-        for entry in &seh.unwind_map {
-            let mut raw = [0u8; 8];
-            raw[0..4].copy_from_slice(&entry.to_state.to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            if let Some(action_id) = entry.action {
-                let action_sym = resolve_sym(sym_map, action_id)?;
-                obj.add_relocation(xdata_sec, off + 4, action_sym, addr32nb, 0)?;
-            }
-        }
-        first_off
-    } else {
-        None
-    };
-
-    // 2. Emit HandlerType arrays for each TryBlock (20 bytes each).
-    let mut handler_array_offs: Vec<Option<u64>> = Vec::with_capacity(seh.try_blocks.len());
-    for tb in &seh.try_blocks {
-        if tb.handlers.is_empty() {
-            handler_array_offs.push(None);
-            continue;
-        }
-        let mut first_off = None;
-        for h in &tb.handlers {
-            let mut raw = [0u8; 20];
-            raw[0..4].copy_from_slice(&h.adjectives.to_le_bytes());
-            // 4..8: dispType (reloc if type_desc is Some)
-            raw[8..12].copy_from_slice(&h.catch_obj_disp.to_le_bytes());
-            // 12..16: dispOfHandler (reloc to catch_handler)
-            raw[16..20].copy_from_slice(&h.disp_frame.to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            if let Some(td_id) = h.type_desc {
-                let td_sym = resolve_sym(sym_map, td_id)?;
-                obj.add_relocation(xdata_sec, off + 4, td_sym, addr32nb, 0)?;
-            }
-            let handler_sym = resolve_sym(sym_map, h.catch_handler)?;
-            obj.add_relocation(xdata_sec, off + 12, handler_sym, addr32nb, 0)?;
-        }
-        handler_array_offs.push(first_off);
-    }
-
-    // 3. Emit TryBlockMapEntry array (20 bytes each).
-    let try_block_map_off = if !seh.try_blocks.is_empty() {
-        let mut first_off = None;
-        for (tb, &h_off) in seh.try_blocks.iter().zip(handler_array_offs.iter()) {
-            let mut raw = [0u8; 20];
-            raw[0..4].copy_from_slice(&tb.try_low.to_le_bytes());
-            raw[4..8].copy_from_slice(&tb.try_high.to_le_bytes());
-            raw[8..12].copy_from_slice(&tb.catch_high.to_le_bytes());
-            raw[12..16].copy_from_slice(&(tb.handlers.len() as i32).to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            if let Some(array_off) = h_off {
-                obj.add_relocation(xdata_sec, off + 16, xdata_sym, addr32nb, array_off as i64)?;
-            }
-        }
-        first_off
-    } else {
-        None
-    };
-
-    // 4. Emit IPtoStateMapEntry array (8 bytes each).
-    let ip_to_state_off = if !seh.ip_to_state.is_empty() {
-        let mut first_off = None;
-        for entry in &seh.ip_to_state {
-            let mut raw = [0u8; 8];
-            raw[4..8].copy_from_slice(&entry.state.to_le_bytes());
-            let off = obj.append_section_data(xdata_sec, &raw, 4);
-            if first_off.is_none() {
-                first_off = Some(off);
-            }
-            obj.add_relocation(xdata_sec, off, func_sym, addr32nb, i64::from(entry.ip_offset))?;
-        }
-        first_off
-    } else {
-        None
-    };
-
-    // 5. Emit 40-byte FuncInfo header.
-    let mut fi = [0u8; 40];
-    fi[0..4].copy_from_slice(&seh.magic_number.to_le_bytes());
-    fi[4..8].copy_from_slice(&seh.max_state.to_le_bytes());
-    // 8..12: dispUnwindMap
-    fi[12..16].copy_from_slice(&(seh.try_blocks.len() as u32).to_le_bytes());
-    // 16..20: dispTryBlockMap
-    fi[20..24].copy_from_slice(&(seh.ip_to_state.len() as u32).to_le_bytes());
-    // 24..28: dispIPtoStateMap
-    fi[28..32].copy_from_slice(&seh.disp_unwind_help.to_le_bytes());
-    // 32..36: dispESTypeList = 0
-    fi[36..40].copy_from_slice(&seh.eh_flags.to_le_bytes());
-
-    let fi_off = obj.append_section_data(xdata_sec, &fi, 4);
-    if let Some(um_off) = unwind_map_off {
-        obj.add_relocation(xdata_sec, fi_off + 8, xdata_sym, addr32nb, um_off as i64)?;
-    }
-    if let Some(tb_off) = try_block_map_off {
-        obj.add_relocation(xdata_sec, fi_off + 16, xdata_sym, addr32nb, tb_off as i64)?;
-    }
-    if let Some(ip_off) = ip_to_state_off {
-        obj.add_relocation(xdata_sec, fi_off + 24, xdata_sym, addr32nb, ip_off as i64)?;
-    }
-
-    Ok(fi_off)
 }
 
 fn get_or_create_coff_section<B: CoffBackend>(

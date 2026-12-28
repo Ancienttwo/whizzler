@@ -37,6 +37,9 @@ pub(super) fn parse_inst_stmt(stmt: &str) -> Result<FuncStmt, CodegenError> {
             "invalid adrp destination or symbol",
         ));
     }
+    if let Some(reloc_stmt) = coff::try_parse_reloc_inst(m, &ops)? {
+        return Ok(reloc_stmt);
+    }
     if matches!(m, "ldr" | "ldrsw" | "prfm")
         && ops.len() == 2
         && !ops[1].starts_with('[')

@@ -91,14 +91,28 @@ fn ready_stage_copy(prev: &Path, prepared: &Path) {
     let _ = wz_patcher::x86_64_pe::prepare_patchable_pe_base(prev, Path::new(&map), prepared);
 }
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn ready_stage_copy(prev: &Path, prepared: &Path) {
+    let mut map = prev.as_os_str().to_owned();
+    map.push(".map");
+    let _ = wz_patcher::aarch64_pe::prepare_patchable_pe_arm64_base(prev, Path::new(&map), prepared);
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn ready_stage_copy(prev: &Path, prepared: &Path) {
     let _ = wz_patcher::x86_64_elf::prepare_patchable_elf_base(prev, prepared);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn ready_stage_copy(prev: &Path, prepared: &Path) {
+    let _ = wz_patcher::aarch64_elf::prepare_patchable_elf_aarch64_base(prev, prepared);
+}
+
 #[cfg(not(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(windows, target_arch = "x86_64"),
+    all(windows, target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
 )))]
 fn ready_stage_copy(_prev: &Path, _prepared: &Path) {}

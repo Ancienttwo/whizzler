@@ -142,20 +142,22 @@ fn splice_redirect_covers_only_plain_dev_executables_on_splice_hosts() {
     assert!(refused(UnitShape { stripped: true, ..base() }));
     assert!(refused(UnitShape { target: "x86_64-apple-darwin", ..base() }));
     assert!(refused(UnitShape { target: "x86_64-apple-darwin", host: "x86_64-apple-darwin", ..base() }));
-    assert!(refused(UnitShape { target: "aarch64-unknown-linux-gnu", host: "aarch64-unknown-linux-gnu", ..base() }));
+    assert!(refused(UnitShape { target: "x86_64-pc-windows-gnu", host: "x86_64-pc-windows-gnu", ..base() }));
     for host in [
         "aarch64-apple-darwin",
         "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
     ] {
         assert!(splices_on(host), "expected splices_on({host})");
     }
     for host in [
         "x86_64-pc-windows-gnu",
         "x86_64-apple-darwin",
-        "aarch64-unknown-linux-gnu",
-        "aarch64-unknown-linux-musl",
+        "riscv64gc-unknown-linux-gnu",
     ] {
         assert!(!splices_on(host), "expected !splices_on({host})");
     }
@@ -177,7 +179,12 @@ fn linux_x86_64_splice_redirect_uses_cc_without_msvc_or_apple_flags() {
         (OsString::from(names::PATHEXT), OsString::from(".EXE")),
         (OsString::from(names::SPLICE_OFF), OsString::from("0")),
     ]);
-    for host in ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"] {
+    for host in [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+    ] {
         let shape = UnitShape {
             target: host,
             host,
@@ -186,13 +193,47 @@ fn linux_x86_64_splice_redirect_uses_cc_without_msvc_or_apple_flags() {
             opt: false,
             stripped: false,
         };
-        let redirect = redirect_for_with_ld64(&shape, &env, None).expect("linux x86_64 splice redirect");
+        let redirect = redirect_for_with_ld64(&shape, &env, None).expect("linux splice redirect");
         assert!(redirect.rustc_args.iter().any(|a| a.starts_with("-Clinker=")));
         assert!(!redirect.rustc_args.iter().any(|a| a.contains("msvc")), "{:?}", redirect.rustc_args);
         assert!(!redirect.rustc_args.iter().any(|a| a.contains("headerpad")), "{:?}", redirect.rustc_args);
         assert!(redirect.env.contains(&(OsString::from(names::ROLE_LINK), OsString::from("1"))));
         assert!(redirect.env.contains(&(OsString::from(names::REAL_LINKER), fake_cc.clone().into_os_string())));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_arm64_splice_redirect_uses_msvc_flavor_and_hostarm64_linker() {
+    use crate::envplan::child::ConductorEnv;
+
+    let dir = crate::chores::burrow::scratch_den("splice-win-arm64");
+    let arm_link = dir.join("bin").join("Hostarm64").join("arm64").join("link.exe");
+    let x64_link = dir.join("bin").join("Hostx64").join("x64").join("link.exe");
+    for p in [&arm_link, &x64_link] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"stub").unwrap();
+    }
+
+    let shape = UnitShape {
+        target: "aarch64-pc-windows-msvc",
+        host: "aarch64-pc-windows-msvc",
+        dev_exe: true,
+        user_linker: false,
+        opt: false,
+        stripped: false,
+    };
+    let env = ConductorEnv::seeded_with([
+        (OsString::from("VCToolsInstallDir"), dir.clone().into_os_string()),
+        (OsString::from(names::SPLICE_OFF), OsString::from("0")),
+    ]);
+    let redirect = redirect_for_with_ld64(&shape, &env, None).expect("windows arm64 splice redirect");
+    assert!(redirect.rustc_args.iter().any(|a| a.starts_with("-Clinker=")));
+    assert!(redirect.rustc_args.contains(&"-Clinker-flavor=msvc".to_string()));
+    assert!(!redirect.rustc_args.iter().any(|a| a.contains("headerpad")), "{:?}", redirect.rustc_args);
+    assert!(redirect.env.contains(&(OsString::from(names::ROLE_LINK), OsString::from("1"))));
+    assert!(redirect.env.contains(&(OsString::from(names::REAL_LINKER), arm_link.into_os_string())));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

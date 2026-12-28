@@ -336,9 +336,10 @@ impl ByteEncoder {
                 crc,
                 sha2,
                 rcpc,
+                lse2,
             }) => {
                 self.u8(0);
-                for b in [neon, dotprod, lse, fp16, crc, sha2, rcpc] {
+                for b in [neon, dotprod, lse, fp16, crc, sha2, rcpc, lse2] {
                     self.bool(b);
                 }
             }

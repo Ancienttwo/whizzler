@@ -307,6 +307,7 @@ fn arm64_features_rcpc_and_set_algebra() {
         Arm64Features { crc: true, ..empty },
         Arm64Features { sha2: true, ..empty },
         Arm64Features { rcpc: true, ..empty },
+        Arm64Features { lse2: true, ..empty },
     ];
     let mut combined = empty;
     for flag in single_flags {

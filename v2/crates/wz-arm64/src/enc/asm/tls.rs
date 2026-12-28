@@ -4,8 +4,8 @@
 use crate::enc::SysReg;
 
 use super::{
-    A64Inst, AddSubOp, AddrMode, Assembler, Gpr, Item, Label, LdStOp, RelocKind, Size, SymRef,
-    encode,
+    A64Inst, AddSubOp, AddrMode, Assembler, Gpr, Item, Label, LdStOp, RegExtend, RelocKind, Size,
+    SymRef, encode,
 };
 
 impl Assembler {
@@ -172,5 +172,72 @@ impl Assembler {
         }
         self.check_pool_hard();
         call_lbl
+    }
+
+    /// Windows ARM64 implicit TLS access via `x18` TEB (`ThreadLocalStoragePointer` at `TEB + 0x58`):
+    ///
+    /// ```text
+    /// adrp tmp, _tls_index
+    /// ldr  wTmp, [tmp, #:lo12:_tls_index]
+    /// ldr  rd, [x18, #0x58]
+    /// ldr  rd, [rd, tmp, lsl #3]
+    /// add  rd, rd, #:secrel_hi12:sym, lsl #12
+    /// add  rd, rd, #:secrel_lo12:sym
+    /// ```
+    ///
+    /// `tmp` must differ from `rd` and `x18` (e.g., `X17`).
+    pub fn tls_win_arm64(&mut self, rd: Gpr, tmp: Gpr, tls_index: SymRef, sym: SymRef) {
+        self.emit_reloc(
+            A64Inst::Adrp { rd: tmp, pages: 0 },
+            RelocKind::Page21,
+            tls_index,
+            0,
+        );
+        self.emit_reloc(
+            A64Inst::LoadStore {
+                op: LdStOp::LdrW,
+                rt: tmp,
+                rn: tmp,
+                mode: AddrMode::Scaled(0),
+            },
+            RelocKind::PageOff12LdSt4,
+            tls_index,
+            0,
+        );
+        self.emit(A64Inst::LoadStore {
+            op: LdStOp::LdrX,
+            rt: rd,
+            rn: Gpr::new(18),
+            mode: AddrMode::Scaled(0x58),
+        });
+        self.emit(A64Inst::LoadStore {
+            op: LdStOp::LdrX,
+            rt: rd,
+            rn: rd,
+            mode: AddrMode::Reg {
+                rm: tmp,
+                extend: RegExtend::Lsl,
+                shifted: true,
+            },
+        });
+        self.emit_reloc(
+            A64Inst::AddSubImm {
+                op: AddSubOp::Add,
+                size: Size::X,
+                rd,
+                rn: rd,
+                imm12: 0,
+                lsl12: true,
+            },
+            RelocKind::CoffSecRelHigh12A,
+            sym,
+            0,
+        );
+        self.emit_reloc(
+            A64Inst::add_imm(AddSubOp::Add, Size::X, rd, rd, 0),
+            RelocKind::CoffSecRelLow12A,
+            sym,
+            0,
+        );
     }
 }

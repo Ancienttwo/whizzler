@@ -20,7 +20,7 @@ use wz_ir::{
     VecWidth as IrVecWidth,
 };
 use wz_regalloc::{Constraint, Inst as VInst, Operand, PReg, RegClass, RematKind, VReg};
-use wz_target::{CpuFeatures, ObjectFormat, X86_64Features};
+use wz_target::{CpuFeatures, X86_64Features};
 
 use crate::CodegenError;
 use crate::abi::{AbiKind, ArgLoc, FuncAbiLayout, RetLoc, plan_call_abi, plan_func_abi};
@@ -817,10 +817,7 @@ impl<'a> LowerCtx<'a> {
     /// never clobber the unwinder's exception pointer or selector.
     fn plan_split_landing_pads(&mut self) -> Result<(), CodegenError> {
         if self.seh.is_some()
-            || !matches!(
-                self.mi.module.target.object_format(),
-                ObjectFormat::Elf | ObjectFormat::MachO
-            )
+            || (!self.mi.module.target.uses_eh_frame() && !self.mi.module.target.uses_gcc_seh())
         {
             return Ok(());
         }
@@ -2597,11 +2594,8 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
-        // SysV64 Itanium EH (Linux ELF64 & Intel macOS Mach-O).
-        if !matches!(
-            self.mi.module.target.object_format(),
-            ObjectFormat::Elf | ObjectFormat::MachO
-        ) {
+        // Itanium EH (Linux ELF64, Intel macOS Mach-O, and Windows GNU / gnullvm GCC SEH).
+        if !self.mi.module.target.uses_eh_frame() && !self.mi.module.target.uses_gcc_seh() {
             return Err(CodegenError::unsupported("invoke"));
         }
         let unwind_m = self.edge_target(unwind_ir)?;

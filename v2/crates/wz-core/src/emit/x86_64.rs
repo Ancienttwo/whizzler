@@ -53,11 +53,11 @@ use super::*;
 pub struct X86_64Emitter;
 
 impl X86_64Emitter {
-    /// Whether `target` is supported (`x86_64` Windows MSVC, Linux ELF64, or Intel macOS Mach-O).
+    /// Whether `target` is supported (`x86_64` Windows MSVC/GNU/`gnullvm`, Linux ELF64, or Intel macOS Mach-O).
     pub fn supports(target: &TargetSpec) -> bool {
         target.arch == Arch::X86_64
             && (matches!(target.os, Os::Linux | Os::MacOs)
-                || (target.os == Os::Windows && target.abi == Abi::Msvc))
+                || (target.os == Os::Windows && matches!(target.abi, Abi::Msvc | Abi::Gnu)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -79,7 +79,7 @@ impl X86_64Emitter {
         if !Self::supports(target) {
             return Err(format!(
                 "wz-x86_64: unsupported target `{target}` (planned); supported: \
-                 x86_64-pc-windows-msvc, x86_64-unknown-linux-gnu/musl, x86_64-apple-darwin"
+                 x86_64-pc-windows-msvc/gnu/gnullvm, x86_64-unknown-linux-gnu/musl, x86_64-apple-darwin"
             ));
         }
         if (cfg!(debug_assertions) || std::env::var_os("WHIZZLER_VERIFY_IR").is_some())

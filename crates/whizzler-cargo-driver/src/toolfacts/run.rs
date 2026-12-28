@@ -242,12 +242,18 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 fn program_file_names(name: &str, pathext: Option<&OsStr>) -> Vec<OsString> {
-    if !cfg!(windows) || Path::new(name).extension().is_some() {
+    if !cfg!(windows) {
         return vec![OsString::from(name)];
     }
     let exts = pathext.and_then(OsStr::to_str).unwrap_or(".EXE;.CMD;.BAT;.COM");
+    let ext_list: Vec<&str> = exts.split(';').filter(|e| !e.is_empty()).collect();
+    if let Some(dot_ext) = Path::new(name).extension().and_then(OsStr::to_str)
+        && ext_list.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(dot_ext))
+    {
+        return vec![OsString::from(name)];
+    }
     let mut names: Vec<OsString> =
-        exts.split(';').filter(|e| !e.is_empty()).map(|ext| OsString::from(format!("{name}{}", ext.to_ascii_lowercase()))).collect();
+        ext_list.into_iter().map(|ext| OsString::from(format!("{name}{}", ext.to_ascii_lowercase()))).collect();
     names.push(OsString::from(name));
     names
 }

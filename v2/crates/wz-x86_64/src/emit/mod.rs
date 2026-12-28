@@ -909,8 +909,10 @@ pub(crate) fn emit_function_detailed(
         }
     };
 
-    if matches!(cfg.format, ObjectFormat::Elf | ObjectFormat::MachO)
-        && !pending_itanium_sites.is_empty()
+    if matches!(
+        cfg.format,
+        ObjectFormat::Elf | ObjectFormat::MachO | ObjectFormat::Coff
+    ) && !pending_itanium_sites.is_empty()
         && let Some(pers_sym) = vcode.itanium_personality
     {
         let lsda = build_itanium_lsda_from_sites(

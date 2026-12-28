@@ -514,7 +514,7 @@ impl Arm64Emitter {
     pub fn supports(target: &TargetSpec) -> bool {
         target.arch == Arch::AArch64
             && (matches!(target.os, Os::MacOs | Os::Linux)
-                || (target.os == Os::Windows && target.abi == Abi::Msvc))
+                || (target.os == Os::Windows && matches!(target.abi, Abi::Msvc | Abi::Gnu)))
     }
 }
 
@@ -559,7 +559,7 @@ impl X86_64Emitter {
     pub fn supports(target: &TargetSpec) -> bool {
         target.arch == Arch::X86_64
             && (matches!(target.os, Os::Linux | Os::MacOs)
-                || (target.os == Os::Windows && target.abi == Abi::Msvc))
+                || (target.os == Os::Windows && matches!(target.abi, Abi::Msvc | Abi::Gnu)))
     }
 }
 

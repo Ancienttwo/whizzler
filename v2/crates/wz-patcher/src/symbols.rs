@@ -3,8 +3,8 @@
 //! `verify_patchable_symbols`, `verify_patchable_bundle`).
 //!
 //! Supports Mach-O 64 (ARM64 & x86-64), ELF64 (x86-64 & AArch64), and PE32+
-//! (x86-64 with `WZPESYM1` symbol index) executables without copying large
-//! executables on Unix.
+//! (x86-64 & ARM64 with `WZPESYM1` symbol index) executables without copying
+//! large executables on Unix.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wz_target::{Arch, ObjectFormat};
 
 use crate::PatchError;
+use crate::aarch64_pe::parse_pe_any_for_symbols;
 #[cfg(unix)]
 use crate::arm64_macho::{
     MmapRo, SYMIDX_ENTRY_LEN, SYMIDX_FLAG_ALIASED_TEXT, SYMIDX_FLAG_IN_TEXT, SYMIDX_HEADER_LEN,
@@ -79,6 +80,7 @@ struct ElfIndex {
 }
 
 struct PeIndex {
+    arch: Arch,
     image_base: u64,
     is_dll: bool,
     has_slack_segment: bool,
@@ -676,12 +678,37 @@ impl ElfIndex {
 
 impl PeIndex {
     fn open(binary_bytes: &[u8], binary_path: Option<&Path>, symidx_path: Option<&Path>) -> Result<Self, PatchError> {
-        let pe = PeInfo::parse(binary_bytes).map_err(PatchError::format)?;
-        let wztxt = pe.find_section(&WZTXT_NAME);
-        let has_slack_segment = wztxt.is_some();
-        let slack_capacity = wztxt.map_or(0, |s| s.size_of_raw_data as usize);
-        let exports = parse_pe_exports_from_bytes(&pe, binary_bytes);
-        let iat_imports = parse_pe_iat_from_bytes(&pe, binary_bytes);
+        let (arch, image_base, is_dll, has_slack_segment, slack_capacity, exports, iat_imports) =
+            match PeInfo::parse(binary_bytes) {
+                Ok(pe) => {
+                    let wztxt = pe.find_section(&WZTXT_NAME);
+                    let has_slack = wztxt.is_some();
+                    let slack_cap = wztxt.map_or(0, |s| s.size_of_raw_data as usize);
+                    let exports = parse_pe_exports_from_bytes(&pe, binary_bytes);
+                    let iat_imports = parse_pe_iat_from_bytes(&pe, binary_bytes);
+                    (
+                        Arch::X86_64,
+                        pe.image_base,
+                        pe.is_dll(),
+                        has_slack,
+                        slack_cap,
+                        exports,
+                        iat_imports,
+                    )
+                }
+                Err(_) => {
+                    let parsed = parse_pe_any_for_symbols(binary_bytes)?;
+                    (
+                        parsed.arch,
+                        parsed.image_base,
+                        parsed.is_dll,
+                        parsed.has_slack_segment,
+                        parsed.slack_capacity,
+                        parsed.exports,
+                        parsed.iat_imports,
+                    )
+                }
+            };
 
         let symidx = symidx_path
             .and_then(PeBaseBinarySymbols::open)
@@ -695,8 +722,9 @@ impl PeIndex {
             });
 
         Ok(Self {
-            image_base: pe.image_base,
-            is_dll: pe.is_dll(),
+            arch,
+            image_base,
+            is_dll,
             has_slack_segment,
             slack_capacity,
             symidx,
@@ -866,7 +894,7 @@ impl BaseBinarySymbols {
         match &self.inner {
             BaseInner::MachO(m) => m.arch,
             BaseInner::Elf(e) => e.arch,
-            BaseInner::Pe(_) => Arch::X86_64,
+            BaseInner::Pe(p) => p.arch,
         }
     }
 

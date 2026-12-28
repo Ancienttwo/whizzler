@@ -1113,7 +1113,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let pers_fn = self.cx().eh_personality();
                 self.set_personality_fn(pers_fn);
 
-                if self.tcx().sess.target.is_like_msvc {
+                if self.cx().target.uses_msvc_seh() {
                     crate::win_seh::codegen_msvc_catch_unwind(self, try_fn, data, catch_fn)
                 } else {
                     let try_sig = Signature::new(vec![TypeId::PTR], Vec::new(), CallingConv::Rust);

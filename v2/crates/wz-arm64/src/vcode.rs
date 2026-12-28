@@ -59,6 +59,8 @@ impl MemOp {
 pub enum CallTgt {
     /// `bl sym`.
     Sym(SymRef),
+    /// Windows ARM64 `dllimport` IAT call: `adrp x16, __imp_sym; ldr x16, [x16, #:lo12:__imp_sym]; blr/br x16`.
+    CoffIat(SymRef),
     /// `blr` through the register of operand 0.
     Reg,
 }
@@ -239,6 +241,8 @@ pub enum MKind {
     /// `ops[0]` (def, GPR) = address of Linux ELF64 General-Dynamic (`TLSDESC`) TLS `sym`
     /// (clobbers only `tlsdesc_clobbers()`, plus `x30`/`lr` and `NZCV`).
     TlsElfGd { sym: SymRef },
+    /// `ops[0]` (def, GPR) = address of Windows ARM64 TEB (`x18 + 0x58`) TLS `sym`.
+    TlsWinArm64 { sym: SymRef, tls_index: SymRef },
     /// Load (`ops[0]` def) or store (`ops[0]` use); `ops[1]` is the base register for
     /// [`MBase::Reg`]. When `volatile` is true, emitted as `Item::PinnedWord` so neither
     /// `compute_ldp_stp_pairing` nor `peephole_pair_ldst` merges it into `ldp`/`stp`.
@@ -451,6 +455,12 @@ pub struct VCode {
     pub remat_tables: RematTables,
     /// Side table of 128-bit vector constants referenced by [`MKind::VConst`].
     pub vconsts: Vec<[u8; 16]>,
+    /// `(vinst_index, seh_state)` entries for MSVC Windows ARM64 SEH `Invoke` calls.
+    pub seh_invoke_states: Vec<(u32, i32)>,
+    /// Machine blocks whose labels must never be forwarded/elided (e.g. SEH `CatchRet` targets).
+    pub pinned_mblocks: Vec<MBlock>,
+    /// When `true`, `emit` populates per-machine-block byte offsets for SEH `CatchRet`.
+    pub record_block_offsets: bool,
 }
 
 impl VCode {
@@ -820,6 +830,12 @@ impl VCode {
     }
 
     fn compact_dead_insts(&mut self, dead: &[bool]) {
+        let track_seh = !self.seh_invoke_states.is_empty();
+        let mut old_to_new = if track_seh {
+            vec![u32::MAX; self.insts.len()]
+        } else {
+            Vec::new()
+        };
         let mut new_insts = Vec::with_capacity(self.insts.len());
         let mut new_ops = Vec::with_capacity(self.ops.len());
         for blk in &mut self.blocks {
@@ -829,6 +845,9 @@ impl VCode {
             for (i, &is_dead) in dead.iter().enumerate().take(old_end).skip(old_start) {
                 if is_dead {
                     continue;
+                }
+                if track_seh {
+                    old_to_new[i] = new_insts.len() as u32;
                 }
                 let mut vi = self.insts[i].clone();
                 let os = vi.ops_start as usize;
@@ -843,6 +862,12 @@ impl VCode {
                 blk.start < blk.end,
                 "VCode DCE must never leave a block empty"
             );
+        }
+        if track_seh {
+            for (idx, _) in &mut self.seh_invoke_states {
+                *idx = old_to_new[*idx as usize];
+            }
+            self.seh_invoke_states.retain(|&(idx, _)| idx != u32::MAX);
         }
         self.insts = new_insts;
         self.ops = new_ops;

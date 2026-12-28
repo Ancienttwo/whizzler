@@ -1587,13 +1587,15 @@ fn windows_arm64_variadic_fp_and_vec_fail_closed() {
             patchable_min_prefix: 0,
             outline_size_opt: false,
         };
-        let err = compile_module(&m, &ctx)
-            .expect_err(&format!("Windows ARM64 variadic {extra_ty} must fail closed"));
+        let compiled = compile_module(&m, &ctx)
+            .unwrap_or_else(|e| panic!("Windows ARM64 variadic {extra_ty} must compile: {e}"));
         assert!(
-            err.message.contains("Windows ARM64 variadic FP/vector"),
-            "unexpected error for {extra_ty}: {}",
-            err.message
+            !compiled.functions[0].bytes.is_empty(),
+            "expected non-empty machine code for Windows ARM64 variadic {extra_ty}"
         );
+        let (_, obj_bytes) = compile_and_link_obj(&m, &[], true, false);
+        object::File::parse(&*obj_bytes)
+            .unwrap_or_else(|e| panic!("valid COFF for Windows ARM64 variadic {extra_ty}: {e}"));
     }
 
     // Variadic call with integer-only arguments must still compile cleanly on Windows ARM64.
