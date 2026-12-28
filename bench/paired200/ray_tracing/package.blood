@@ -1,0 +1,4 @@
+Package {
+    name: "ray_tracing",
+    entry: "bench.main",
+}

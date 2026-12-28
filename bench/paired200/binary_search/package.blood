@@ -1,0 +1,4 @@
+Package {
+    name: "binary_search",
+    entry: "bench.main",
+}

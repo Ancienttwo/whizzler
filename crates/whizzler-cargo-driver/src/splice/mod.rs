@@ -52,8 +52,12 @@ pub(crate) fn redirect_for_with_ld64(
     if splice_off {
         return None;
     }
+    // Explicit fast-linker overrides (`--linker lld|wild|mold`) disable the patch-linker,
+    // while `auto:lld-link` on Windows MSVC keeps PE64 splice enabled for dev executables.
     if env.text(names::FAST_LINKER).is_some_and(|v| matches!(v, "lld" | "lld-link" | "wild" | "mold"))
-        || env.text(names::LINKER).is_some_and(|v| v.trim().eq_ignore_ascii_case("lld"))
+        || env
+            .text(names::LINKER)
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "lld" | "lld-link"))
     {
         return None;
     }
@@ -76,7 +80,11 @@ pub(crate) fn redirect_for_with_ld64(
         });
     }
     let inherited;
-    let search_env = if env.get(names::PATH).is_some() {
+    let search_env = if env.get(names::PATH).is_some()
+        || env.present_value("VCToolsInstallDir").is_some()
+        || env.present_value("ProgramFiles").is_some()
+        || env.present_value("ProgramFiles(x86)").is_some()
+    {
         env
     } else {
         inherited = crate::envplan::child::ConductorEnv::inherit();

@@ -59,12 +59,13 @@ fn private(f: &Function, base: ValueId, i: Inst) -> bool {
                 })
         }
         Phi | ConstZero | ConstInt | Branch | Jump | ICmp | Load | PtrOffset | Add | Sub | Mul
-        | And | Or | Xor | LShr | AShr | Shl | SRem | URem | Select | Bitcast => true,
+        | And | Or | Xor | LShr | AShr | Shl | SRem | URem | Select | Bitcast | VecSplat
+        | VecExtractLane | VecShuffle | Ctz => true,
         _ => false,
     }
 }
 
-pub(super) fn available(
+pub(in crate::pipeline::fp_loops) fn available(
     f: &Function,
     g: &CfgInfo,
     module: &Module,

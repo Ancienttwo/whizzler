@@ -40,7 +40,7 @@ pub(super) fn branch(
 }
 
 #[path = "sparse_store/initialized.rs"]
-mod initialized;
+pub(super) mod initialized;
 
 pub(super) fn run(
     f: &mut Function,

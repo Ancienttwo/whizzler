@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Pre-push benchmark regression gate for Whizzler.
+"""Benchmark regression and docs freshness check for Whizzler.
 
 Compares the locally deployed Whizzler binaries against `bench/baselines.json`
 and fails non-zero if any runtime, SIMD kernel, or compile-time metric regresses
 past the allowed threshold (or if any correctness/parity check fails).
 
 Usage:
-  python3 scripts/bench_gate.py                  # auto-detect pushed/changed scope
-  python3 scripts/bench_gate.py --files <paths>  # explicit changed paths (used by pre-push)
+  python3 scripts/bench_gate.py                  # auto-detect changed scope
+  python3 scripts/bench_gate.py --files <paths>  # explicit changed paths
   python3 scripts/bench_gate.py --range A..B     # explicit git diff range
   python3 scripts/bench_gate.py --helix          # include helix cold_release check
   python3 scripts/bench_gate.py --update-baseline # ratify improved numbers into bench/baselines.json
@@ -475,7 +475,7 @@ def changed_git_files(range_spec: str | None = None, explicit_files: list[str] |
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Whizzler pre-push benchmark regression gate")
+    parser = argparse.ArgumentParser(description="Whizzler benchmark regression and docs freshness check")
     parser.add_argument("--helix", action="store_true", help="Always include helix cold_release check")
     parser.add_argument("--force", action="store_true", help="Ignore cached stamp for current binary fingerprint")
     parser.add_argument(
@@ -486,7 +486,7 @@ def main() -> int:
     parser.add_argument(
         "--files",
         nargs="*",
-        help="Explicit list of changed repository-relative paths (passed by .githooks/pre-push)",
+        help="Explicit list of changed repository-relative paths",
     )
     parser.add_argument(
         "--update-baseline",
@@ -496,7 +496,7 @@ def main() -> int:
     parser.add_argument(
         "--check-docs",
         action="store_true",
-        help="Verify docs/benchmarks.md matches bench/baselines.json (fast pre-push doc check)",
+        help="Verify docs/benchmarks.md matches bench/baselines.json",
     )
     parser.add_argument(
         "--sync-docs",

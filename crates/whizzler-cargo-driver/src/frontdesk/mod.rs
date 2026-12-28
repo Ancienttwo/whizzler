@@ -1713,12 +1713,11 @@ impl BuildErrand<'_> {
         let hot_units_log = rundir.as_ref().map(|d| crate::hotedit::hot_units_log(&d.layout));
         let hot_units_failed = rundir.as_ref().map(|d| crate::hotedit::hot_units_failed_marker(&d.layout));
         let delta_dropped = rundir.as_ref().map(|d| d.layout.delta_dropped.clone());
-        let mut shelf_worker = if plan.depot.is_some() && shelf_worker::async_shelve_enabled(&plan.env) {
-            rundir
-                .as_ref()
-                .and_then(|dir| shelf_worker::ShelfWorker::start(&dir.layout.dir))
-        } else {
-            None
+        let mut shelf_worker = match (plan.depot.as_ref(), rundir.as_ref()) {
+            (Some(depot), Some(dir)) if shelf_worker::async_shelve_enabled(&plan.env) => {
+                shelf_worker::ShelfWorker::start_for_depot(&dir.layout.dir, depot.root())
+            }
+            _ => None,
         };
         if let Some(worker) = &shelf_worker {
             plan.env.set(shelf_worker::SHELF_SOCK_ENV, worker.sock_path());
@@ -1754,8 +1753,23 @@ impl BuildErrand<'_> {
             };
             note_retry(&mut ledger, &cause);
             let attempt = ledger.attempts;
+            if matches!(cause, RetryCause::Eager(_) | RetryCause::Fallback { eager: true, .. }) {
+                plan.env.set(names::LAZY_LIBS, "0");
+                if auto_dev_lazy {
+                    plan.env.remove(names::DEV_LAZY);
+                }
+                if let (Some(note), Some(top)) = (&wholelib_note, &tree_top)
+                    && whizzler_depot::mint_owner_dirs(note.parent().unwrap_or(Path::new("."))).is_ok()
+                {
+                    let _ = whizzler_depot::swap_in_owner_file(note, wholelib_note_text(top).as_bytes());
+                }
+                refresh_setup(&mut plan, &policy);
+                if let Some(c) = cast.as_mut() {
+                    c.suppress();
+                }
+            }
             match &cause {
-                RetryCause::Fallback(crates) => {
+                RetryCause::Fallback { crates, .. } => {
                     for (krate, reason) in failed_crates(&records) {
                         if crates.contains(&krate) && voice.once(&format!("crashed:{krate}")) {
                             voice.say_warn(&lines::fallback_crashed(&krate, &reason));
@@ -1765,19 +1779,6 @@ impl BuildErrand<'_> {
                     voice.say_note(&lines::retry_fallback(attempt, RETRY_LIMIT_COUNT, crates.len()));
                 }
                 RetryCause::Eager(krate) => {
-                    plan.env.set(names::LAZY_LIBS, "0");
-                    if auto_dev_lazy {
-                        plan.env.remove(names::DEV_LAZY);
-                    }
-                    if let (Some(note), Some(top)) = (&wholelib_note, &tree_top)
-                        && whizzler_depot::mint_owner_dirs(note.parent().unwrap_or(Path::new("."))).is_ok()
-                    {
-                        let _ = whizzler_depot::swap_in_owner_file(note, wholelib_note_text(top).as_bytes());
-                    }
-                    refresh_setup(&mut plan, &policy);
-                    if let Some(c) = cast.as_mut() {
-                        c.suppress();
-                    }
                     voice.say_note(&lines::retry_eager(attempt, RETRY_LIMIT_COUNT, krate));
                 }
                 RetryCause::Delta => {

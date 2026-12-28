@@ -27,8 +27,10 @@ mod simd_bsl;
 mod hoist;
 mod mem_small;
 mod simd_lane;
+mod tls;
 
 pub(crate) use simd::match_vec_movi_bytes;
+pub use tls::ElfTlsModel;
 
 use wz_ir::{
     AsmOperandKind, AtomicOrder, BlockId, DataSection, EhAux, EhClause, FuncEntry, Function,
@@ -159,6 +161,7 @@ pub struct ModuleInfo<'a> {
     pub data_syms: &'a [SymRef],
     pub extern_data: &'a [bool],
     pub pic: bool,
+    pub tls_model: ElfTlsModel,
     pub helpers: Vec<Helper>,
     /// Module-local frameless `__wz_copy_dyn_32` helper symbol when not in JIT/patchable mode.
     pub copy_dyn_32_sym: Option<SymRef>,
@@ -174,7 +177,8 @@ impl<'a> ModuleInfo<'a> {
         let mut next = ctx.first_free_sym;
         let chkstk_name = match m.target.os {
             Os::MacOs => "__chkstk_darwin",
-            Os::Windows | Os::Linux | Os::Wasi | Os::Unknown => "__chkstk",
+            Os::Windows | Os::Wasi | Os::Unknown => "__chkstk",
+            Os::Linux => "",
         };
         let mut found: [Option<wz_ir::FuncId>; HELPER_NAMES.len()] = [None; HELPER_NAMES.len()];
         let mut match_helper = |name: &str, fid: wz_ir::FuncId| {
@@ -185,7 +189,7 @@ impl<'a> ModuleInfo<'a> {
                     } else {
                         default_name
                     };
-                    if name == wanted {
+                    if !wanted.is_empty() && name == wanted {
                         found[idx] = Some(fid);
                         break;
                     }
@@ -260,11 +264,17 @@ impl<'a> ModuleInfo<'a> {
             data_syms: ctx.data_syms,
             extern_data: ctx.extern_data,
             pic: ctx.pic,
+            tls_model: ElfTlsModel::Auto,
             helpers,
             copy_dyn_32_sym,
             data_sym_aligns,
             next_free_sym: next,
         }
+    }
+
+    pub fn with_tls_model(mut self, tls_model: ElfTlsModel) -> Self {
+        self.tls_model = tls_model;
+        self
     }
 
     pub fn helper(&self, h: HelperId) -> SymRef {
@@ -899,9 +909,7 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        if let Some((sqrt_v, _, _)) = self.match_fast_fdiv_sqrt(bb, inst) {
-                            self.fused[sqrt_v.index()] = true;
-                        }
+                        self.fuse_div_source(bb, inst);
                     }
                     Opcode::Neg => {
                         if res.is_valid() && self.uses[res.index()] == 0 {
@@ -2204,6 +2212,7 @@ impl<'a> Lower<'a> {
             MKind::Call { .. }
                 | MKind::Invoke { .. }
                 | MKind::Tlv { .. }
+                | MKind::TlsElfGd { .. }
                 | MKind::InlineCopyDyn { .. }
         );
         if is_call {
@@ -3792,32 +3801,7 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| CodegenError::new("wz-arm64: bad data id".into()))?;
             let sym = self.mi.data_syms[idx];
             if d.section == DataSection::Tls {
-                return match fmt {
-                    ObjectFormat::MachO => {
-                        let x0 = self.new_g();
-                        let mut o = OpList::default();
-                        o.raw(def_fixed(x0, crate::regs::px(0)));
-                        o.clobbers = Some(crate::regs::tlv_clobbers());
-                        self.emit(MKind::Tlv { sym }, o);
-                        let r = self.new_g();
-                        self.mov(r, x0);
-                        Ok(r)
-                    }
-                    ObjectFormat::Elf => {
-                        let r = self.new_g();
-                        let mut o = OpList::default();
-                        o.dg(r);
-                        let is_extern = self.mi.data_is_extern(idx);
-                        if !self.mi.pic && !is_extern {
-                            self.emit(MKind::TlsElfLe { sym }, o);
-                        } else {
-                            self.emit(MKind::TlsElfIe { sym }, o);
-                        }
-                        Ok(r)
-                    }
-                    ObjectFormat::Coff => Err(CodegenError::unsupported("Windows ARM64 TLS")),
-                    ObjectFormat::Wasm => Err(CodegenError::unsupported("Wasm TLS in wz-arm64")),
-                };
+                return self.lower_tls_addr(idx, sym);
             }
             (sym, self.mi.data_is_extern(idx) && fmt != ObjectFormat::Coff)
         };

@@ -1,0 +1,4 @@
+Package {
+    name: "dancing_links",
+    entry: "bench.main",
+}

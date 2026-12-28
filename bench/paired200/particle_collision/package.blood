@@ -1,0 +1,4 @@
+Package {
+    name: "particle_collision",
+    entry: "bench.main",
+}

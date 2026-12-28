@@ -1,0 +1,4 @@
+Package {
+    name: "utf8_decode",
+    entry: "bench.main",
+}

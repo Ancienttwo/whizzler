@@ -1,0 +1,4 @@
+Package {
+    name: "closest_pair",
+    entry: "bench.main",
+}

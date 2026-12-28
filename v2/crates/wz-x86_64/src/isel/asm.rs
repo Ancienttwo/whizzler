@@ -1,23 +1,15 @@
-//! Clean-room x86-64 inline assembly (`Opcode::InlineAsm`) lowering and
-//! Intel / AT&T template parser (`07-wz-x86_64.md`).
-//!
-//! Zero `unsafe` code. Maps `AsmOperandKind` constraints (`reg`, `reg_byte`,
-//! `reg_abcd`, `xmm_reg`, `ymm_reg`, `zmm_reg`, explicit GPR/XMM/YMM/ZMM
-//! registers, `Const`, `Sym`) and clobbers (explicit registers and
-//! `clobber_abi("C" | "system" | "sysv64" | "win64")`) onto `wz-regalloc`
-//! operands, parses Intel (default) and AT&T (`options.att_syntax`) templates,
-//! and fails closed with [`CodegenError::unsupported`] on any unparsed or
-//! unsupported mnemonic/operand form.
+//! Clean-room x86-64 inline assembly (`Opcode::InlineAsm`) lowering and Intel/AT&T parser.
+//! Zero `unsafe` code; fails closed with [`CodegenError::unsupported`] on unsupported forms.
 
 use wz_ir::{AsmData, AsmOperandKind, GlobalRef, Inst, TypeId};
 use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
 use wz_target::CallingConv;
 
 use crate::CodegenError;
-use crate::enc::regs::{Gpr, GprSize, VecReg, VecWidth};
+use crate::enc::regs::{Gpr, GprSize, KReg, VecReg, VecWidth};
 use crate::regs::{
-    SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_xmm, preg_ymm,
-    preg_zmm, vec_reg_of,
+    SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_k, preg_xmm,
+    preg_ymm, preg_zmm, vec_reg_of,
 };
 use crate::vcode::{
     AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp, AsmVecBinOp,
@@ -97,17 +89,17 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         }
         match norm.as_str() {
             "cc" | "memory" | "dirflag" | "fpsr" | "flags" => {}
-            "c" | "system" => {
+            "c" | "c-unwind" | "system" | "system-unwind" => {
                 clobber_set = clobber_set.union(call_clobbers_for_target(
                     &ctx.mi.module.target,
                     CallingConv::C,
                     ctx.features,
                 ));
             }
-            "sysv64" => {
+            "sysv64" | "sysv64-unwind" => {
                 clobber_set = clobber_set.union(call_clobbers(CallingConv::SysV64, ctx.features));
             }
-            "win64" => {
+            "win64" | "win64-unwind" | "efiapi" => {
                 clobber_set = clobber_set.union(call_clobbers(CallingConv::Win64, ctx.features));
             }
             other => {
@@ -129,7 +121,7 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     // Pre-collect explicitly fixed GPRs and vector banks so `reg_abcd` and literal-register
     // guards pick non-conflicting registers.
     let mut fixed_gprs_used = PRegSet::empty();
-    let mut fixed_vec_banks: u16 = 0;
+    let mut fixed_vec_banks: u32 = 0;
     for op in &asm.operands {
         let cstr = match op {
             AsmOperandKind::In { constraint, .. }
@@ -146,9 +138,9 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                 }
                 Ok(ParsedConstraint::FixedVec(p, _)) => {
                     if let Some((vr, _)) = vec_reg_of(p)
-                        && vr.enc() < 16
+                        && vr.enc() < 32
                     {
-                        fixed_vec_banks |= 1u16 << vr.enc();
+                        fixed_vec_banks |= 1u32 << vr.enc();
                     }
                 }
                 _ => {}
@@ -160,14 +152,13 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     let mut arg_slots: Vec<ArgSlot> = Vec::with_capacity(asm.operands.len());
     let mut out_cursor = 0usize;
 
-    let mut take_out_vreg = |class: RegClass, ctx: &mut LowerCtx<'_>| -> VReg {
-        if let Some(&v) = result_vregs.get(out_cursor) {
-            out_cursor += 1;
-            v
-        } else {
-            out_cursor += 1;
-            ctx.vcode.new_vreg(class)
+    let mut take_out_vreg = |class: RegClass, ty: TypeId, ctx: &mut LowerCtx<'_>| -> VReg {
+        if ty == TypeId::VOID {
+            return ctx.vcode.new_vreg(class);
         }
+        let idx = out_cursor;
+        out_cursor += 1;
+        result_vregs.get(idx).copied().unwrap_or_else(|| ctx.vcode.new_vreg(class))
     };
 
     let template_has_cmpxchg = template_mentions_cmpxchg(&asm.template);
@@ -271,8 +262,8 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                         (cls, Constraint::Fixed(p), GprSize::B64)
                     }
                 };
-                let out_v = take_out_vreg(class, ctx);
-                if is_token_multi_out {
+                let out_v = take_out_vreg(class, *ty, ctx);
+                if is_token_multi_out && *ty != TypeId::VOID {
                     token_out_vregs.push((out_v, *ty));
                 }
                 let idx = m_ops.len() as u16;
@@ -306,16 +297,17 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                 let is_in_late_out = matches!(op, AsmOperandKind::InLateOut { .. });
                 let parsed = parse_constraint(constraint, ctx)?;
                 let in_v = ctx.val_reg(*in_value)?;
+                let slot_ty = if *out_ty == TypeId::VOID { ctx.val_ty(*in_value) } else { *out_ty };
                 let (class, use_c, default_size) = match parsed {
                     ParsedConstraint::AnyReg(cls) => {
-                        (cls, Constraint::AnyReg, type_default_gpr_size(*out_ty))
+                        (cls, Constraint::AnyReg, type_default_gpr_size(slot_ty))
                     }
                     ParsedConstraint::RegAbcd => {
                         let g = pick_abcd(&mut fixed_gprs_used, explicit_clobber_gprs)?;
                         (
                             RegClass::Gpr64,
                             Constraint::Fixed(preg_gpr(g)),
-                            type_default_gpr_size(*out_ty),
+                            type_default_gpr_size(slot_ty),
                         )
                     }
                     ParsedConstraint::FixedGpr(g, sz) => {
@@ -335,8 +327,8 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                         .push_inst(MKind::Copy, &[use_any(in_v), def_any(copy_v)]);
                     copy_v
                 };
-                let out_v = take_out_vreg(class, ctx);
-                if is_token_multi_out {
+                let out_v = take_out_vreg(class, *out_ty, ctx);
+                if is_token_multi_out && *out_ty != TypeId::VOID {
                     token_out_vregs.push((out_v, *out_ty));
                 }
                 let use_idx = m_ops.len();
@@ -376,14 +368,12 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         }
     }
 
-    let insts = parse_template(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops)?;
+    let allow_evex = ctx.features.supports_avx512();
+    let insts = parse_template_evex(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops, allow_evex, allow_evex && ctx.features.avx512vl)?;
 
-    // Reserve any physical GPRs or vector banks referenced literally in the template
-    // (e.g. `rbx` in `mov {0:r}, rbx; cpuid; xchg {0:r}, rbx` or `xmm0` in `pcmpeqb`)
-    // that are NOT bound to explicit fixed operands so regalloc never allocates an `AnyReg`
-    // operand to them.
+    // Reserve literal physical GPRs/vector banks/opmasks referenced in the template.
     let mut reserved_literal_gprs = PRegSet::empty();
-    let mut reserved_literal_vec_banks: u16 = 0;
+    let mut reserved_literal_vec_banks: u32 = 0;
     let mut template_uses_wide_avx = false;
     for ai in &insts {
         collect_literal_fixed_regs(
@@ -420,26 +410,24 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
             m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
         }
     }
-    for n in 0..16u8 {
+    for n in 0..(if allow_evex { 32u8 } else { 16u8 }) {
         if n == SCRATCH_VEC_IDX {
             continue;
         }
-        if (reserved_literal_vec_banks & (1u16 << n)) != 0
-            && (fixed_vec_banks & (1u16 << n)) == 0
+        if (reserved_literal_vec_banks & (1u32 << n)) != 0
+            && (fixed_vec_banks & (1u32 << n)) == 0
         {
-            let guard = ctx.vcode.new_vreg(RegClass::Vec128);
-            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(preg_xmm(n))));
-        }
-    }
-    if ctx.features.supports_avx512()
-        && ctx.features.avx512vl
-        && insts.iter().any(super::asm_x86_ext::inst_requires_low16_vec)
-    {
-        for n in 16..32u8 {
-            m_ops.push(Operand::EarlyClobber(ctx.vcode.new_vreg(RegClass::Vec128), Constraint::Fixed(preg_xmm(n))));
+            let (cls, p) = if n < 16 { (RegClass::Vec128, preg_xmm(n)) } else { (RegClass::Vec512, preg_zmm(n)) };
+            let guard = ctx.vcode.new_vreg(cls);
+            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
         }
     }
 
+    if ctx.features.supports_avx512() {
+        for k in KReg::ALL.into_iter().skip(1) {
+            if reserved_literal_gprs.contains(preg_k(k)) { clobber_set.insert(preg_k(k)); }
+        }
+    }
     if !clobber_set.is_empty() {
         m_ops.push(Operand::CallClobberSet(clobber_set));
     }
@@ -465,18 +453,18 @@ fn record_literal_gpr(r: AsmRegRef, out_gprs: &mut PRegSet) {
     }
 }
 
-fn record_literal_vec(r: AsmVecRegRef, out_vec_banks: &mut u16) {
+fn record_literal_vec(r: AsmVecRegRef, out_vec_banks: &mut u32) {
     if let AsmVecRegRef::Fixed(v) = r
-        && v.enc() < 16
+        && v.enc() < 32
     {
-        *out_vec_banks |= 1u16 << v.enc();
+        *out_vec_banks |= 1u32 << v.enc();
     }
 }
 
 fn record_literal_operand(
     op: &AsmOperand,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match *op {
@@ -495,7 +483,7 @@ fn record_literal_operand(
 fn collect_literal_fixed_regs(
     ai: &AsmInst,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match ai {
@@ -535,7 +523,7 @@ fn collect_literal_fixed_regs(
             }
             if *op == AsmVecBinOp::Sha256rnds2 {
                 // `sha256rnds2` implicitly reads `xmm0`.
-                *out_vec_banks |= 1u16 << 0;
+                *out_vec_banks |= 1u32 << 0;
             }
             record_literal_operand(dst, out_gprs, out_vec_banks, uses_wide_avx);
             record_literal_operand(src, out_gprs, out_vec_banks, uses_wide_avx);
@@ -642,6 +630,11 @@ fn parse_constraint(raw: &str, ctx: &LowerCtx<'_>) -> Result<ParsedConstraint, C
             if let Some((g, sz)) = parse_gpr_name(other) {
                 Ok(ParsedConstraint::FixedGpr(g, sz))
             } else if let Some((p, cls)) = parse_vec_name(other, ctx)? {
+                if matches!(cls, RegClass::Vec128 | RegClass::Vec256)
+                    && vec_reg_of(p).is_some_and(|(v, _)| v.bit4())
+                {
+                    return Err(CodegenError::unsupported(&format!("inline asm explicit `{raw}` operand constraint")));
+                }
                 Ok(ParsedConstraint::FixedVec(p, cls))
             } else {
                 Err(CodegenError::unsupported(&format!(
@@ -916,12 +909,12 @@ fn validate_binary_prefixes(
     Ok(())
 }
 
-fn parse_template(
-    template: &str,
-    att_syntax: bool,
-    slots: &[ArgSlot],
-    m_ops: &[Operand],
-) -> Result<Vec<AsmInst>, CodegenError> {
+#[cfg(test)]
+fn parse_template(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand]) -> Result<Vec<AsmInst>, CodegenError> {
+    parse_template_evex(template, att_syntax, slots, m_ops, false, false)
+}
+
+fn parse_template_evex(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand], allow_evex: bool, allow_evex_vl: bool) -> Result<Vec<AsmInst>, CodegenError> {
     let cleaned = strip_asm_comments(template)?;
     let mut insts = Vec::new();
     let mut pending_prefixes = AsmPrefixes::default();
@@ -941,7 +934,7 @@ fn parse_template(
                 continue;
             }
             let prefixes = std::mem::take(&mut pending_prefixes);
-            insts.push(parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops)?);
+            insts.push(parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops, allow_evex, allow_evex_vl)?);
         }
     }
     if !pending_prefixes.is_empty() {
@@ -952,13 +945,8 @@ fn parse_template(
     Ok(insts)
 }
 
-fn parse_statement(
-    stmt: &str,
-    prefixes: AsmPrefixes,
-    att_syntax: bool,
-    slots: &[ArgSlot],
-    m_ops: &[Operand],
-) -> Result<AsmInst, CodegenError> {
+#[allow(clippy::too_many_arguments)]
+fn parse_statement(stmt: &str, prefixes: AsmPrefixes, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand], allow_evex: bool, allow_evex_vl: bool) -> Result<AsmInst, CodegenError> {
     let mut split_at = stmt.len();
     for (idx, ch) in stmt.char_indices() {
         if ch.is_whitespace() {
@@ -977,7 +965,7 @@ fn parse_statement(
                 "inline asm prefix on 0-operand instruction `{stmt}`"
             )));
         }
-        if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(&lower_mnem, None, &[], prefixes, att_syntax, slots)? {
+        if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(&lower_mnem, None, &[], prefixes, att_syntax, slots, allow_evex, allow_evex_vl)? {
             return Ok(AsmInst::Ext(ext));
         }
         let zero = match lower_mnem.as_str() {
@@ -1011,7 +999,7 @@ fn parse_statement(
     };
 
     let raw_operands = split_operands(rest);
-    if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(mnem, att_size, &raw_operands, prefixes, att_syntax, slots)? {
+    if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(mnem, att_size, &raw_operands, prefixes, att_syntax, slots, allow_evex, allow_evex_vl)? {
         return Ok(AsmInst::Ext(ext));
     }
     if raw_operands.len() == 1 {
@@ -2167,19 +2155,19 @@ fn parse_vec_reg_token(raw: &str, att_syntax: bool) -> Option<(AsmVecRegRef, Vec
     let lower = name.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("xmm")
         && let Ok(n) = rest.parse::<u8>()
-        && n < 16
+        && n < 32
     {
         return Some((AsmVecRegRef::Fixed(VecReg::new(n)), VecWidth::V128));
     }
     if let Some(rest) = lower.strip_prefix("ymm")
         && let Ok(n) = rest.parse::<u8>()
-        && n < 16
+        && n < 32
     {
         return Some((AsmVecRegRef::Fixed(VecReg::new(n)), VecWidth::V256));
     }
     if let Some(rest) = lower.strip_prefix("zmm")
         && let Ok(n) = rest.parse::<u8>()
-        && n < 16
+        && n < 32
     {
         return Some((AsmVecRegRef::Fixed(VecReg::new(n)), VecWidth::V512));
     }
@@ -2505,7 +2493,7 @@ mod tests {
 
         // Verify implicit `rax`/`rdx` reservation for 1-op div/mul (only `rax` for B8).
         let mut gprs_64 = PRegSet::empty();
-        let mut vecs = 0u16;
+        let mut vecs = 0u32;
         let mut wide = false;
         collect_literal_fixed_regs(&intel[0], &mut gprs_64, &mut vecs, &mut wide);
         assert!(gprs_64.contains(preg_gpr(Gpr::Rax)));
@@ -2543,7 +2531,7 @@ mod tests {
 
         // Verify `sha256rnds2` reserves implicit `xmm0` bank.
         let mut gprs = PRegSet::empty();
-        let mut vecs = 0u16;
+        let mut vecs = 0u32;
         let mut wide = false;
         collect_literal_fixed_regs(&insts[3], &mut gprs, &mut vecs, &mut wide);
         assert_ne!(vecs & 1, 0, "sha256rnds2 must mark xmm0 bank as used");
@@ -2592,7 +2580,7 @@ mod tests {
             }
         ));
         let mut gprs = PRegSet::empty();
-        let mut vecs = 0u16;
+        let mut vecs = 0u32;
         let mut wide = false;
         collect_literal_fixed_regs(&cx[0], &mut gprs, &mut vecs, &mut wide);
         assert!(gprs.contains(preg_gpr(Gpr::Rax)), "cmpxchg must reserve implicit rax");

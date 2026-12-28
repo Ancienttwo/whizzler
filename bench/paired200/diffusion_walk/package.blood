@@ -1,0 +1,4 @@
+Package {
+    name: "diffusion_walk",
+    entry: "bench.main",
+}

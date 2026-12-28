@@ -1,0 +1,4 @@
+Package {
+    name: "sieve",
+    entry: "bench.main",
+}

@@ -158,3 +158,13 @@ pub fn call_clobbers_for_os(os: Os) -> PRegSet {
 pub fn tlv_clobbers() -> PRegSet {
     PRegSet::from_slice(&[px(0), px(8)])
 }
+
+/// Registers clobbered by Linux ELF64 AArch64 `TLSDESC` dynamic TLS access.
+///
+/// Per the AArch64 TLSDESC ABI, the resolver call (`blr x1`) clobbers only
+/// `x0`, `x30` (`lr`), and `NZCV`; the emitted sequence also uses `x1` for
+/// the resolver pointer and `mrs x1, tpidr_el0`. All other GPRs (`x2..=x29`)
+/// and all SIMD/FP registers (`v0..=v31`) are preserved.
+pub fn tlsdesc_clobbers() -> PRegSet {
+    PRegSet::from_slice(&[px(0), px(1)])
+}

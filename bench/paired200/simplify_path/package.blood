@@ -1,0 +1,4 @@
+Package {
+    name: "simplify_path",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "merge_sort",
+    entry: "bench.main",
+}

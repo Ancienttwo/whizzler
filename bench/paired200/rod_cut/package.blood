@@ -1,0 +1,4 @@
+Package {
+    name: "rod_cut",
+    entry: "bench.main",
+}

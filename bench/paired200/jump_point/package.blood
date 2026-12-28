@@ -1,0 +1,4 @@
+Package {
+    name: "jump_point",
+    entry: "bench.main",
+}

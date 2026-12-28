@@ -1,0 +1,4 @@
+Package {
+    name: "optimal_bst",
+    entry: "bench.main",
+}

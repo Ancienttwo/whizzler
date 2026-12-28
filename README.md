@@ -1,6 +1,12 @@
 > [!NOTE]
 > **[We’re still in Beta]**
-> **New in `v1.0.5` — Top 3,000 crates faster than Cargo, zero LLVM fallbacks, 100% completed `stdarch` intrinsics:** Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 `stdarch` intrinsics** and passes **5,798 / 5,798 (100.0%) host-compatible Top-3,000 crates.io builds across Debug & Release with `0` LLVM fallbacks** — **1.41× faster Cold Debug than Cargo** (`31.5 min` saved across `2,897` crates) and **2.21× faster Release** on flagship heavy crates ([Top 3,000 Crates Report](docs/benchmarks-top3000.md)). Remaining niche platform intrinsics (SVE, AVX-512, AMX) continue to be ported toward v1.1, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for the v1.2 release.
+> **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
+>
+> - **3,606 ARM64 assembly gaps closed.** The [newly supported cases](CHANGELOG.md#arm64-assembly) span **425 mnemonics**, including NEON vector operations, atomics, FP16, and selected SVE and SME instructions.
+> - **Faster binaries.** Compared with Cargo/LLVM builds on Apple M4 Pro, the BFS maze solver ran **1.83×** as fast and Levenshtein ran **2.83×** as fast with identical outputs.
+> - **Hot reload & in-place fast edits.** The counter demo picked up edits in **37 ms** with `whizzler live --hot` (vs **575 ms** restarting), and small edits can [update your app or test binary in place](docs/usage-and-store.md#fast-edits) without a full relink.
+>
+> **Still in progress / missing coverage:** Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 `stdarch` intrinsics** and passes **5,798 / 5,798 (100.0%)** host-compatible Top-3,000 crates.io builds with `0` LLVM fallbacks ([Top 3,000 Crates Report](docs/benchmarks-top3000.md)). Remaining niche platform intrinsics (**SVE, AVX-512, AMX**) continue to be ported toward **v1.1**, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for **v1.2**.
 
 <p align="center">
   <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
@@ -17,6 +23,7 @@
 <p align="center">
   <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
   &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5">Downloads (v1.0.5)</a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks-top3000.md">Top 3,000 Crates</a>
   &nbsp;·&nbsp; <a href="#dont-trust-our-benchmarks-run-them-yourself">Run Them Yourself</a>
@@ -30,14 +37,16 @@
 
 ---
 
-## Top 3,000 Crates Faster Than Cargo · Zero LLVM Fallbacks · 100% `stdarch` Intrinsics
+## v1.0.5 · Top 3,000 crates and `stdarch` support
 
-| Milestone (`v1.0.5`) | Result | Details |
+| Milestone | Result | Details |
 |---|---:|---|
 | **Top 3,000 crates.io (Debug & Release)** | **5,798 / 5,798 (100.0%)** | Every host-compatible build passes under `WHIZZLER_STRICT=1` across **261,549** verified artifacts ([Full Top 3,000 Report](docs/benchmarks-top3000.md)) |
 | **Faster than Cargo across crates.io** | **1.41× / 2.21×** | **1.41×** aggregate Cold Debug across 2,897 crates (`4,625.69 s` vs `6,513.54 s`, **31.5 min saved**, **99.8%** `>= 1.00×`) · **2.21×** Release on flagship heavy crates |
 | **LLVM Fallbacks** | **0** | Zero LLVM fallbacks and **0** unresolved `llvm.*` symbols across every compiled `.rlib`, `.o`, `.dylib`, and binary |
 | **Completed `std::arch` Intrinsics** | **100%** | Full native lowering for all non-SVE ARM64 (NEON, Crypto, FP16, FCMA, DOTPROD) and SSE–AVX2 x86-64 intrinsics |
+
+**Roadmap.** Full `stdarch` support for SVE, AVX-512 and AMX remains a v1.1 goal. Complete instruction and directive coverage for `asm!` and `global_asm!` on ARM64 and x86-64 remains a v1.2 goal.
 
 ---
 
@@ -300,6 +309,7 @@ whizzler pool shutdown
 
 # Restart on edits or update a running development build (Unix)
 whizzler live [--debounce DURATION] [--no-restart | --hot] [RUN-ARGS...] [-- APP-ARGS...]
+whizzler live --native [-p PACKAGE] [--bin NAME] [-- APP-ARGS...]
 whizzler live --hot-file FILE [--hot-fn NAME] [RUN-ARGS...] [-- APP-ARGS...]
 whizzler live --hot-crate DIR [--hot-fn NAME] [RUN-ARGS...] [-- APP-ARGS...]
 
@@ -308,7 +318,9 @@ whizzler help [COMMAND]       # or: whizzler COMMAND --help; `whizzler help env`
 whizzler --version            # also -V; -vV adds commit, channel, toolchains and host
 ~~~
 
-[In-process hot reload](docs/usage-and-store.md#in-process-hot-reload) keeps the app running across compatible edits. In the [plain Rust example](bench/workloads/live-shortcuts), `whizzler live --hot-file src/keys.rs` generates a temporary dev build without adding a dependency to the app. Use `--hot-crate .` to reload changes across the library's Rust modules.
+In the v1.0.6 preview, [`whizzler live --native`](docs/usage-and-store.md#native-development-with-whizzler-live---native) updates compatible functions in a running macOS or Linux app. The next call uses the new code. A failed build leaves the last working version running.
+
+For [file or crate hot reload](docs/usage-and-store.md#in-process-hot-reload), try `whizzler live --hot-file src/keys.rs` in the [plain Rust example](bench/workloads/live-shortcuts). Whizzler generates a temporary dev build without adding a dependency to the app. Use `--hot-crate .` to reload changes across the library's Rust modules.
 
 Help prints to stdout and exits `0`. Usage errors print a `[wz error] …` line and a `[wz hint] …` line to stderr and exit `2`. Other exit codes: `1` when a whizzler command fails (including a `checkup` failure, a corrupt entry found by `depot audit`, or an LLVM fallback refused under `WHIZZLER_STRICT`), `127` when a required tool is not found, and Cargo's or `rustc`'s own code (such as `101`) passed through unchanged.
 </details>

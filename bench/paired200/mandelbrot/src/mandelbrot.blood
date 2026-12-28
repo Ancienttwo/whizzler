@@ -1,0 +1,87 @@
+namespace bench
+
+fn real(v: i64) -> f64 { v.to_f64() }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn absf(a: f64) -> f64 {
+    if a < 0.0 {
+        -a
+    } else {
+        a
+    }
+}
+
+fn escape(seed: i64, kind: i64) -> i64 {
+    let h: i64 = 0
+    for row in 0i64..96 {
+        for col in 0i64..128 {
+            let cx = real(col) / 40.0 - 2.1 + real(seed % 17) * 0.0001
+            let cy = real(row) / 40.0 - 1.2
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let a = cx
+            let b = cy
+            if kind == 1 {
+                x = cx
+                y = cy
+                a = -0.8
+                b = 0.156
+            }
+            let k: i64 = 0
+            while k < 96 && x * x + y * y <= 4.0 {
+                if kind == 2 {
+                    x = absf(x)
+                    y = absf(y)
+                }
+                let t = x * x - y * y + a
+                y = 2.0 * x * y + b
+                x = t
+                k += 1
+            }
+            h = mix(h, k)
+        }
+    }
+    h
+}
+
+fn case_mandelbrot(seed: i64) -> i64 {
+    escape(seed, 0)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_mandelbrot(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

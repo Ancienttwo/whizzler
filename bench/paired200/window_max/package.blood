@@ -1,0 +1,4 @@
+Package {
+    name: "window_max",
+    entry: "bench.main",
+}

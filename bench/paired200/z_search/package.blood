@@ -1,0 +1,4 @@
+Package {
+    name: "z_search",
+    entry: "bench.main",
+}

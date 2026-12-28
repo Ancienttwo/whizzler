@@ -210,6 +210,60 @@ fn self_image_path() -> Option<PathBuf> {
     None
 }
 
+fn candidate_core_paths_with(
+    self_path: Option<&Path>,
+    current_exe: Option<&Path>,
+    cargo_target_dir: Option<&Path>,
+    whizzler_home: Option<&Path>,
+    home: Option<&Path>,
+    userprofile: Option<&Path>,
+    leaf: &str,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_if_new = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    if let Some(dir) = self_path.and_then(Path::parent) {
+        push_if_new(dir.join(leaf));
+        if let Some(parent) = dir.parent() {
+            push_if_new(parent.join(leaf));
+            push_if_new(parent.join("backend").join(leaf));
+            push_if_new(parent.join("release").join(leaf));
+            push_if_new(parent.join("debug").join(leaf));
+            if let Some(gp) = parent.parent() {
+                push_if_new(gp.join("release").join(leaf));
+                push_if_new(gp.join("debug").join(leaf));
+            }
+        }
+    }
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        push_if_new(dir.join(leaf));
+        if let Some(parent) = dir.parent() {
+            push_if_new(parent.join(leaf));
+            push_if_new(parent.join("backend").join(leaf));
+            push_if_new(parent.join("release").join(leaf));
+            push_if_new(parent.join("debug").join(leaf));
+        }
+    }
+    if let Some(td) = cargo_target_dir.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(td.join("release").join(leaf));
+        push_if_new(td.join("debug").join(leaf));
+    }
+    if let Some(wh) = whizzler_home.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(wh.join("backend").join(leaf));
+    }
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(h.join(".whizzler").join("backend").join(leaf));
+    }
+    if let Some(up) = userprofile.filter(|p| !p.as_os_str().is_empty()) {
+        push_if_new(up.join(".whizzler").join("backend").join(leaf));
+    }
+    out
+}
+
 fn candidate_core_paths() -> Result<Vec<PathBuf>, String> {
     if let Some(explicit) = std::env::var_os(CORE_LIB_ENV) {
         let p = PathBuf::from(&explicit);
@@ -225,52 +279,21 @@ fn candidate_core_paths() -> Result<Vec<PathBuf>, String> {
         return Ok(vec![p]);
     }
 
-    let leaf = core_lib_filename();
-    let mut out = Vec::new();
-    let mut push_if_new = |p: PathBuf| {
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    };
-
-    if let Some(self_path) = self_image_path()
-        && let Some(dir) = self_path.parent()
-    {
-        push_if_new(dir.join(leaf));
-        if let Some(parent) = dir.parent() {
-            push_if_new(parent.join(leaf));
-            push_if_new(parent.join("backend").join(leaf));
-            push_if_new(parent.join("release").join(leaf));
-            push_if_new(parent.join("debug").join(leaf));
-            if let Some(gp) = parent.parent() {
-                push_if_new(gp.join("release").join(leaf));
-                push_if_new(gp.join("debug").join(leaf));
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        push_if_new(dir.join(leaf));
-        if let Some(parent) = dir.parent() {
-            push_if_new(parent.join(leaf));
-            push_if_new(parent.join("backend").join(leaf));
-            push_if_new(parent.join("release").join(leaf));
-            push_if_new(parent.join("debug").join(leaf));
-        }
-    }
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
-        let td = PathBuf::from(target_dir);
-        push_if_new(td.join("release").join(leaf));
-        push_if_new(td.join("debug").join(leaf));
-    }
-    if let Some(home) = std::env::var_os("WHIZZLER_HOME") {
-        push_if_new(PathBuf::from(home).join("backend").join(leaf));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        push_if_new(PathBuf::from(home).join(".whizzler").join("backend").join(leaf));
-    }
-    Ok(out)
+    let self_path = self_image_path();
+    let current_exe = std::env::current_exe().ok();
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let whizzler_home = std::env::var_os("WHIZZLER_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    Ok(candidate_core_paths_with(
+        self_path.as_deref(),
+        current_exe.as_deref(),
+        cargo_target_dir.as_deref(),
+        whizzler_home.as_deref(),
+        home.as_deref(),
+        userprofile.as_deref(),
+        core_lib_filename(),
+    ))
 }
 
 #[cfg(unix)]
@@ -1274,4 +1297,47 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
         });
     }
     Ok(dbg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate_core_paths_with;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn candidate_core_paths_discovers_userprofile_and_deduplicates() {
+        let leaf = "whizzler_core.dll";
+        let up = Path::new("C:\\Users\\alice");
+
+        // Windows cmd/PowerShell/MSBuild: `HOME` unset, `USERPROFILE` set.
+        let paths = candidate_core_paths_with(None, None, None, None, None, Some(up), leaf);
+        assert_eq!(
+            paths,
+            vec![up.join(".whizzler").join("backend").join(leaf)]
+        );
+
+        // Both `HOME` and `USERPROFILE` set to distinct directories: probe both in order.
+        let home = Path::new("/home/alice");
+        let both = candidate_core_paths_with(None, None, None, None, Some(home), Some(up), leaf);
+        assert_eq!(
+            both,
+            vec![
+                home.join(".whizzler").join("backend").join(leaf),
+                up.join(".whizzler").join("backend").join(leaf),
+            ]
+        );
+
+        // Identical `HOME` and `USERPROFILE`: deduplicated.
+        let dedup = candidate_core_paths_with(None, None, None, None, Some(up), Some(up), leaf);
+        assert_eq!(dedup, vec![up.join(".whizzler").join("backend").join(leaf)]);
+
+        // Empty `HOME` is ignored rather than probing a relative `.whizzler/backend/...` path.
+        let empty_home = PathBuf::new();
+        let skip_empty =
+            candidate_core_paths_with(None, None, None, None, Some(&empty_home), Some(up), leaf);
+        assert_eq!(
+            skip_empty,
+            vec![up.join(".whizzler").join("backend").join(leaf)]
+        );
+    }
 }

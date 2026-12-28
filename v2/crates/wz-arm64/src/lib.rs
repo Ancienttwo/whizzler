@@ -22,6 +22,7 @@ pub mod cfg;
 mod emit;
 mod emit_copy;
 mod emit_copy_small;
+mod emit_probe;
 pub mod enc;
 pub mod frame;
 pub mod global_asm;
@@ -295,6 +296,7 @@ pub struct CompiledModule {
     pub global_asm_weak_externs: Vec<SymRef>,
 }
 
+pub use isel::ElfTlsModel;
 pub use isel::Helper as HelperEntry;
 
 /// Read-only symbol and compilation metadata passed to [`MonoBodyHook`] per function.
@@ -400,6 +402,25 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     )
 }
 
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level`
+/// using the specified Linux ELF64 TLS access model (`tls_model`).
+pub fn compile_module_with_tls_model(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    tls_model: ElfTlsModel,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
+        module,
+        ctx,
+        opt_level,
+        None,
+        1,
+        None,
+        tls_model,
+    )
+}
+
 /// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
 /// optional per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads, and
 /// an optional cross-partition set of provably-nounwind external symbol names.
@@ -410,6 +431,31 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     mono_cache: Option<&dyn MonoBodyHook>,
     threads: usize,
     extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
+        module,
+        ctx,
+        opt_level,
+        mono_cache,
+        threads,
+        extern_nounwind,
+        ElfTlsModel::Auto,
+    )
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
+/// optional per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads,
+/// an optional cross-partition set of provably-nounwind external symbol names, and an explicit
+/// Linux ELF64 [`ElfTlsModel`].
+#[allow(clippy::too_many_arguments)]
+pub fn compile_module_with_opt_mono_cache_threads_nounwind_and_tls(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    mono_cache: Option<&dyn MonoBodyHook>,
+    threads: usize,
+    extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+    tls_model: ElfTlsModel,
 ) -> Result<CompiledModule, CodegenError> {
     if module.target.arch != Arch::AArch64
         || !matches!(module.target.os, Os::MacOs | Os::Linux | Os::Windows)
@@ -422,7 +468,7 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     if ctx.func_syms.len() < module.func_index.len() || ctx.data_syms.len() < module.data_objects.len() {
         return Err(CodegenError::new("wz-arm64: symbol tables shorter than the module".into()));
     }
-    let mi = isel::ModuleInfo::new(module, ctx);
+    let mi = isel::ModuleInfo::new(module, ctx).with_tls_model(tls_model);
     let skip_nounwind = matches!(opt_level, OptLevel::None | OptLevel::Less);
     let nounwind_syms = if skip_nounwind {
         None
@@ -493,7 +539,11 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     // receives full per-function `OutlineFuncMeta`. At `-O2`/`-O3`, keep mono_cache active:
     // cache hits carry `code_end = 0` so cold-tail outlining safely skips them while still
     // outlining freshly compiled functions after `mono_cache.store`.
-    let active_hook = if ctx.outline_size_opt { None } else { mono_cache };
+    let active_hook = if ctx.outline_size_opt || tls_model != ElfTlsModel::Auto {
+        None
+    } else {
+        mono_cache
+    };
     let sym_ctx = MonoSymContext {
         module,
         func_syms: mi.func_syms,
@@ -793,7 +843,7 @@ pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
     }
     let mut helper_externs = Vec::new();
     for h in mi.helpers.iter() {
-        if h.declared_by_module {
+        if h.declared_by_module || h.name.is_empty() {
             continue;
         }
         let bit = h.sym.0.checked_sub(helper_base).map(|d| d as usize);
@@ -1411,11 +1461,24 @@ fn compile_one(
         }
     };
     let relocs = emitted.asm.obj_relocs_for(format);
+    // Keep large speed-optimized functions on a four-instruction boundary.
+    // At most three instructions of padding amortize over 128 or more.
+    // Leave explicit entry sequences and size-sensitive code alone.
+    let align = if opt_level == OptLevel::Aggressive
+        && !f.meta.cold
+        && !lowered.is_naked
+        && ctx.patchable_min_prefix == 0
+        && emitted.code_end >= 512
+    {
+        16
+    } else {
+        4
+    };
     let cf = CompiledFunction {
         func: f.id,
         bytes: emitted.asm.code,
         relocs,
-        align: emitted.asm.align.max(4),
+        align: emitted.asm.align.max(align),
         unwind,
         inst_offsets: emitted.inst_offsets,
     };

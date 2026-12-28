@@ -1,0 +1,4 @@
+Package {
+    name: "power_iteration",
+    entry: "bench.main",
+}

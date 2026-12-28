@@ -508,7 +508,8 @@ fn fp_scalar() -> Vec<Case> {
         rd,
         rn,
     };
-    let itf = |signed, int_size, size, rd, rn| A64Inst::IntToFp {
+    let itf = |signed, int_size, size, rd, rn, fbits| A64Inst::IntToFp {
+        fbits,
         signed,
         int_size,
         size,
@@ -584,11 +585,14 @@ fn fp_scalar() -> Vec<Case> {
         (fi(FpToIntOp::Fcvtmu, D, X, r(0), v(1)), "fcvtmu x0, d1"),
         (fi(FpToIntOp::Fcvtas, D, X, r(0), v(1)), "fcvtas x0, d1"),
         (fi(FpToIntOp::Fcvtau, S, W, r(0), v(1)), "fcvtau w0, s1"),
-        (itf(true, X, D, v(0), r(1)), "scvtf d0, x1"),
-        (itf(true, W, S, v(0), r(1)), "scvtf s0, w1"),
-        (itf(false, X, S, v(0), r(1)), "ucvtf s0, x1"),
-        (itf(false, W, D, v(0), r(1)), "ucvtf d0, w1"),
-        (itf(true, W, H, v(0), r(1)), "scvtf h0, w1"),
+        (itf(true, X, D, v(0), r(1), 0), "scvtf d0, x1"),
+        (itf(true, W, S, v(0), r(1), 0), "scvtf s0, w1"),
+        (itf(false, X, S, v(0), r(1), 0), "ucvtf s0, x1"),
+        (itf(false, W, D, v(0), r(1), 0), "ucvtf d0, w1"),
+        (itf(true, W, H, v(0), r(1), 0), "scvtf h0, w1"),
+        (itf(true, X, D, v(5), r(8), 3), "scvtf d5, x8, #0x3"),
+        (itf(false, W, S, v(4), r(1), 32), "ucvtf s4, w1, #0x20"),
+        (itf(true, X, S, v(2), r(6), 64), "scvtf s2, x6, #0x40"),
         (A64Inst::LoadStoreFp { load: true, size: FpMemSize::S, rt: v(3), rn: r(0), mode: AddrMode::Scaled(4) }, "ldr s3, [x0, #0x4]"),
         (A64Inst::LoadStoreFp { load: false, size: FpMemSize::D, rt: v(3), rn: r(0), mode: AddrMode::Scaled(8) }, "str d3, [x0, #0x8]"),
     ]

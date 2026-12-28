@@ -1,0 +1,4 @@
+Package {
+    name: "bezier_length",
+    entry: "bench.main",
+}

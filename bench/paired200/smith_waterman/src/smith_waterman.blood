@@ -1,0 +1,139 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn lo(a: i64, b: i64) -> i64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn hi(a: i64, b: i64) -> i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn mag(a: i64) -> i64 {
+    if a < 0 {
+        -a
+    } else {
+        a
+    }
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+// Rolling rows for edit distance, LCS, local and global alignment, and DTW.
+fn align(seed: i64, mode: i64) -> i64 {
+    let x = samples(seed, 512, 4)
+    let y = samples(seed + 314159, 511, 4)
+    let row = ints(512, 0)
+    let best: i64 = 0
+    for j in 1i64..512 {
+        if mode == 0 {
+            row[idx(j)] = j
+        } else if mode == 3 {
+            row[idx(j)] = -2 * j
+        } else if mode == 4 {
+            row[idx(j)] = 100000
+        }
+    }
+    for i in 1i64..513 {
+        let diagonal = row[idx(0)]
+        if mode == 0 {
+            row[idx(0)] = i
+        } else if mode == 3 {
+            row[idx(0)] = -2 * i
+        } else if mode == 4 {
+            row[idx(0)] = 100000
+        }
+        for j in 1i64..512 {
+            let old = row[idx(j)]
+            let left = row[idx(j - 1)]
+            let delta = mag(x[idx(i - 1)] - y[idx(j - 1)])
+            if mode == 0 {
+                row[idx(j)] = lo(diagonal + lo(delta, 1), lo(old, left) + 1)
+            } else if mode == 1 {
+                row[idx(j)] = if delta == 0 {
+                    diagonal + 1
+                } else {
+                    hi(old, left)
+                }
+            } else if mode == 4 {
+                row[idx(j)] = delta + lo(diagonal, lo(old, left))
+            } else {
+                let score = if delta == 0 { 2 } else { -1 }
+                let v = hi(diagonal + score, hi(old, left) - 2)
+                row[idx(j)] = if mode == 2 { hi(0, v) } else { v }
+                best = hi(best, row[idx(j)])
+            }
+            diagonal = old
+        }
+    }
+    if mode == 2 {
+        best
+    } else {
+        row[idx(511)]
+    }
+}
+
+fn case_smith_waterman(seed: i64) -> i64 {
+    align(seed, 2)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_smith_waterman(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

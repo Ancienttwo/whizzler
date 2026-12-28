@@ -1,0 +1,4 @@
+Package {
+    name: "floyd_warshall",
+    entry: "bench.main",
+}

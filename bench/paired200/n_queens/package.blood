@@ -1,0 +1,4 @@
+Package {
+    name: "n_queens",
+    entry: "bench.main",
+}

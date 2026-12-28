@@ -1,0 +1,4 @@
+Package {
+    name: "monte_carlo_pi",
+    entry: "bench.main",
+}

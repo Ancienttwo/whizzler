@@ -9,7 +9,7 @@ use crate::passes::util::{const_int_of, replace_terminator_target};
 use wz_ir::FunctionBuilder;
 
 const I: TypeId = TypeId::I64;
-const WIDTH: u128 = 4;
+const WIDTH: usize = 12;
 
 #[path = "probe/filter.rs"]
 pub(super) mod filter;
@@ -53,12 +53,13 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     {
         return None;
     }
-    // Every header load in this group would execute, independently of
-    // the accepted path. No intervening writes, fences or side exits.
+    // Stop at the first potential hit and replay it in the original loop.
+    // No subsequent probe executes until the threshold is up to date.
     for &bb in &lp.blocks {
         for id in f.block_insts(bb) {
             let inst = f.insts[id.index()];
             if inst.flags != InstFlags::NONE
+                || (inst.op == Load && inst.aux != 0)
                 || !matches!(
                     inst.op,
                     Phi | Load | Shl | PtrOffset | Add | Sub | Mul | ICmp | Select | Jump | Branch
@@ -136,7 +137,8 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     }
     let scale_bits = const_int_of(f, stride)?.0;
     let check = f.create_block();
-    let probe = f.create_block();
+    let probes: [_; WIDTH] = std::array::from_fn(|_| f.create_block());
+    let resume: [_; WIDTH] = std::array::from_fn(|_| f.create_block());
     replace_terminator_target(f, pre, h, check);
     replace_terminator_target(f, back, h, check);
     let mut b = FunctionBuilder::new(f);
@@ -148,10 +150,9 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     let i = rolling[driver].1;
     let key = rolling[threshold].1;
     // Leave at least one original trip to define every live-out.
-    let bound = b.const_int(I, n - WIDTH);
+    let bound = b.const_int(I, n - WIDTH as u128);
     let enough = b.icmp(ICmpPred::Slt, i, bound);
-    b.branch(enough, probe, h);
-    b.switch_to_block(probe);
+
     let bits = b.const_int(I, 3);
     let scale = b.const_int(I, scale_bits);
     // Factor the common byte address so the other probes can use
@@ -159,26 +160,39 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     let index = b.binop(Shl, InstFlags::NONE, i, scale);
     let offset = b.binop(Shl, InstFlags::NONE, index, bits);
     let start = b.ptr_offset(base, offset);
-    let tests = [0, 1, 2, 3].map(|j| {
-        let off = b.const_int(I, j << (scale_bits + 3));
-        let addr = b.ptr_offset(start, off);
-        let x = b.load(addr, I, 8);
-        let d = b.sub(x, origin);
-        let dist = b.mul(d, d);
-        b.icmp(ICmpPred::Slt, dist, key)
-    });
-    let lo = b.binop(Or, InstFlags::NONE, tests[0], tests[1]);
-    let hi = b.binop(Or, InstFlags::NONE, tests[2], tests[3]);
-    let any = b.binop(Or, InstFlags::NONE, lo, hi);
-    let span = b.const_int(I, WIDTH);
-    let advanced = b.add(i, span);
-    b.branch(any, h, check);
-    for (k, &(phi, current)) in rolling.iter().enumerate() {
-        b.add_phi_incoming(phi, probe, if k == driver { advanced } else { current });
+    let size = b.const_int(I, WIDTH as u128);
+    let step = b.add(i, size);
+    b.branch(enough, probes[0], h);
+    let mut indices = Vec::with_capacity(WIDTH);
+    for (k, bb) in probes.into_iter().enumerate() {
+        b.switch_to_block(bb);
+        let offset = b.const_int(I, (k as u128) << (scale_bits + 3));
+        let p = b.ptr_offset(start, offset);
+        let cell = b.load(p, I, 8);
+        let d = b.sub(cell, origin);
+        let distance = b.mul(d, d);
+        let take = b.icmp(ICmpPred::Slt, distance, key);
+        b.branch(take, resume[k], probes.get(k + 1).copied().unwrap_or(check));
+        b.set_branch_weight(bb, 1, 16);
+        b.switch_to_block(resume[k]);
+        let k_value = b.const_int(I, k as u128);
+        indices.push(b.add(i, k_value));
+        b.jump(h);
     }
-    for ((id, ..), (_, value)) in carry.into_iter().zip(rolling) {
-        let args = f.push_operands(&[check.raw(), value.raw(), probe.raw(), value.raw()]);
-        (f.insts[id.index()].ops_start, f.insts[id.index()].ops_len) = args;
+    for (k, &(id, value)) in rolling.iter().enumerate() {
+        b.add_phi_incoming(
+            id,
+            probes[WIDTH - 1],
+            if k == driver { step } else { value },
+        );
+    }
+    for (k, ((id, ..), (_, value))) in carry.into_iter().zip(rolling).enumerate() {
+        let mut words = vec![check.raw(), value.raw()];
+        for (bb, &idx) in resume.iter().zip(&indices) {
+            words.extend([bb.raw(), if k == driver { idx.raw() } else { value.raw() }]);
+        }
+        let ops = f.push_operands(&words);
+        (f.insts[id.index()].ops_start, f.insts[id.index()].ops_len) = ops;
     }
     f.branch_weights.retain(|&(bb, _, _)| bb != back);
     Some(())
@@ -188,7 +202,12 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
 // may write the next cell or take an exception. Give each probe a real
 // control edge, so even a faulting or uninitialized later element is
 // never read early. Replay the first hit and the final trip in full.
-pub(super) fn skip_range(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
+pub(super) fn skip_range(
+    f: &mut Function,
+    g: &CfgInfo,
+    lp: &LoopInfo,
+    initialized: Option<&Module>,
+) -> Option<()> {
     use Opcode::*;
     const GROUP: usize = 12;
     let h = lp.header;
@@ -309,6 +328,137 @@ pub(super) fn skip_range(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option
         }
     }
     let driver = carry.iter().position(|&(_, v, _, _)| v == iv)?;
+    if let Some(module) = initialized {
+        use super::sparse_store::initialized::available;
+        // Pack one bit for each matching lane. Consume matches in order.
+        // This is legal only when a hit cannot turn a later miss into a hit.
+        if !n.is_multiple_of(8) || f.aux_shuffles.len() > u16::MAX as usize - 3 {
+            return None;
+        }
+        available(f, g, module, h, base, n)?;
+        for &bb in &lp.blocks {
+            for id in f.block_insts(bb) {
+                let op = f.insts[id.index()];
+                if op.op != Store {
+                    continue;
+                }
+                let &[p, x, 8] = f.inst_raw_operands(&op) else {
+                    return None;
+                };
+                if p == ptr {
+                    continue;
+                }
+                // A write to another whole cell is harmless when guarded by
+                // a comparison against an out-of-range value and the new
+                // value is out of range too. Any cached hits are rechecked.
+                let &[pred] = g.preds(bb) else { return None };
+                let (old, expected, t, _) = branch(f, pred, ICmpPred::Eq)?;
+                let outside = |v| {
+                    const_int_of(f, v).is_some_and(|(x, bits)| {
+                        bits == 64 && (x as u64).wrapping_sub(first as u64) >= len as u64
+                    })
+                };
+                let cmp = def(f, old)?;
+                if array_index_8(f, ValueId::new(p))?.0 != base
+                    || t != bb
+                    || cmp.op != Load
+                    || f.inst_raw_operands(&cmp) != [p, 8]
+                    || !outside(expected)
+                    || !outside(ValueId::new(x))
+                    || f.inst_links[f.value_meta(old)?.def as usize].block != pred
+                    || f.block_insts(pred).any(|i| f.insts[i.index()].op == Store)
+                    || f.blocks[bb.index()].first_inst != id
+                {
+                    return None;
+                }
+            }
+        }
+        let [entry, scan, pending, apply] = std::array::from_fn(|_| f.create_block());
+        replace_terminator_target(f, pre, h, entry);
+        replace_terminator_target(f, back, h, pending);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(entry);
+        let zero = carry[driver].2;
+        let first = b.const_int(I, first);
+        let width = b.const_int(I, len);
+        let lo = b.vec_splat(first, TypeId::V128_I64);
+        let limit = b.vec_splat(width, TypeId::V128_I64);
+        let scale = b.const_int(I, 3);
+        let chunk = b.const_int(I, 8);
+        let bound = b.const_int(I, n);
+        let mask = b.const_int(I, 0x0101_0101_0101_0101);
+        let sentinel = b.const_int(I, 1 << 56);
+        b.jump(scan);
+        b.switch_to_block(scan);
+        let states: Vec<_> = carry
+            .iter()
+            .map(|&(_, _, v, _)| b.phi(I, &[(entry, v)]))
+            .collect();
+        let pos = states[driver].1;
+        let off = b.binop(Shl, InstFlags::NONE, pos, scale);
+        let start = b.ptr_offset(base, off);
+        let mut masks: [_; 4] = std::array::from_fn(|k| {
+            let offset = b.const_int(I, k as u128 * 16);
+            let ptr = b.ptr_offset(start, offset);
+            let data = b.load(ptr, TypeId::V128_I64, 8);
+            let d = b.sub(data, lo);
+            b.icmp(ICmpPred::Ult, d, limit)
+        });
+        for (ty, lanes) in [(TypeId::V128_I32, 4), (TypeId::V128_I16, 8)] {
+            for k in 0..8 / lanes {
+                let [a, c] = [masks[k * 2], masks[k * 2 + 1]].map(|v| b.cast(Bitcast, v, ty));
+                masks[k] = b.vec_shuffle(a, c, &[0, 2, 4, 6, 8, 10, 12, 14][..lanes]);
+            }
+        }
+        let v = b.cast(Bitcast, masks[0], TypeId::V128_I8);
+        let bytes = b.vec_shuffle(
+            v,
+            v,
+            &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+        );
+        let lanes = b.cast(Bitcast, bytes, TypeId::V128_I64);
+        let word = b.vec_extract_lane(lanes, 0);
+        let bits = b.binop(And, InstFlags::NONE, word, mask);
+        let step = b.add(pos, chunk);
+        let last = b.icmp(ICmpPred::Eq, step, bound);
+        // Always run the original last iteration to define every live-out.
+        let marker = b.select(last, sentinel, zero);
+        let active = b.binop(Or, InstFlags::NONE, bits, marker);
+        b.jump(pending);
+        b.switch_to_block(pending);
+        let (rem, word) = b.phi(I, &[(scan, active)]);
+        let data: Vec<_> = carry
+            .iter()
+            .enumerate()
+            .map(|(k, &(_, _, _, u))| {
+                if k == driver {
+                    return step;
+                }
+                b.phi(I, &[(scan, states[k].1), (back, u)]).1
+            })
+            .collect();
+        for (k, &(id, _)) in states.iter().enumerate() {
+            b.add_phi_incoming(id, pending, data[k]);
+        }
+        let more = b.icmp(ICmpPred::Ne, word, zero);
+        b.branch(more, apply, scan);
+        b.switch_to_block(apply);
+        let unit = b.const_int(I, 1);
+        let dec = b.sub(word, unit);
+        let rest = b.binop(And, InstFlags::NONE, word, dec);
+        b.add_phi_incoming(rem, back, rest);
+        let bit = b.unop(Ctz, InstFlags::NONE, word);
+        let index = b.binop(LShr, InstFlags::NONE, bit, scale);
+        let j = b.add(pos, index);
+        b.jump(h);
+        for (k, (id, _, _, _)) in carry.into_iter().enumerate() {
+            let v = if k == driver { j } else { data[k] };
+            let ops = f.push_operands(&[apply.raw(), v.raw()]);
+            (f.insts[id.index()].ops_start, f.insts[id.index()].ops_len) = ops;
+        }
+        f.branch_weights.retain(|&(bb, _, _)| bb != back);
+        return Some(());
+    }
     let check = f.create_block();
     let probes: [_; GROUP] = std::array::from_fn(|_| f.create_block());
     let resume: [_; GROUP] = std::array::from_fn(|_| f.create_block());

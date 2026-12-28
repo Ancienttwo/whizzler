@@ -1,0 +1,114 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn digest(a: Vec<i64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, a[idx(i)])
+    }
+    h
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+// Density-based clustering. Each point enters a flood queue at most once.
+fn case_dbscan(seed: i64) -> i64 {
+    let n: i64 = 448
+    let p = samples(seed, n * 2, 1000)
+    let labels = ints(n, 0)
+    let queue = ints(n, 0)
+    let neighbors = ints(n, 0)
+    let cluster: i64 = 0
+    for i in 0i64..n {
+        if labels[idx(i)] == 0 {
+            let front: i64 = 0
+            let size: i64 = 1
+            queue[idx(0)] = i
+            while front < size {
+                let u = queue[idx(front)]
+                front += 1
+                let count: i64 = 0
+                for j in 0i64..n {
+                    let dx = p[idx(2 * u)] - p[idx(2 * j)]
+                    let dy = p[idx(2 * u + 1)] - p[idx(2 * j + 1)]
+                    if dx * dx + dy * dy <= 3600 {
+                        neighbors[idx(count)] = j
+                        count += 1
+                    }
+                }
+                if count >= 6 {
+                    if u == i {
+                        cluster += 1
+                        labels[idx(i)] = cluster
+                    }
+                    for k in 0i64..count {
+                        let v = neighbors[idx(k)]
+                        if labels[idx(v)] == 0 {
+                            queue[idx(size)] = v
+                            size += 1
+                        }
+                        if labels[idx(v)] <= 0 {
+                            labels[idx(v)] = cluster
+                        }
+                    }
+                } else if u == i {
+                    labels[idx(i)] = -1
+                }
+            }
+        }
+    }
+    mix(cluster, digest(labels, n))
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_dbscan(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

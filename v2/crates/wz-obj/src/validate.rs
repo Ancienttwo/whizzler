@@ -1126,7 +1126,7 @@ fn validate_reloc_addend(
             | RelocKind::GotPcRelX32
             | RelocKind::GotLoadPcRel32
             | RelocKind::TlsGdX86
-            | RelocKind::TlsIeX86,
+            | RelocKind::TlsLdX86 | RelocKind::TlsIeX86,
         ) => check_sub_bias(4, "ELF")?,
 
         // Mach-O ARM64 addend bounds.

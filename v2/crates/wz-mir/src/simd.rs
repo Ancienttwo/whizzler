@@ -349,17 +349,14 @@ fn finish_simd_result<'a, 'tcx>(
     }
     if matches!(
         result_layout.backend_repr,
-        BackendRepr::Scalar(_) | BackendRepr::SimdVector { .. }
+        BackendRepr::Scalar(_) | BackendRepr::SimdVector { .. } | BackendRepr::SimdScalableVector { .. }
     ) {
         return IntrinsicResult::Operand(OperandValue::Immediate(val));
     }
     let al = crate::rustc_compat::layout_align(result_layout.align);
     let place = bx.alloca(result_layout.size, al);
     bx.store(val, place, al);
-    IntrinsicResult::Operand(OperandValue::Ref(PlaceValue::new_sized(
-        place,
-        al,
-    )))
+    IntrinsicResult::Operand(bx.load_operand(PlaceValue::new_sized(place, al).with_type(result_layout)).val)
 }
 
 /// Emit an `E0511` (`InvalidMonomorphization`) diagnostic and return a dummy
@@ -370,12 +367,7 @@ fn simd_err<'a, 'tcx>(
     result_layout: TyAndLayout<'tcx>,
 ) -> Option<IntrinsicResult<'tcx, WzValue>> {
     bx.tcx().dcx().emit_err(diag);
-    if result_layout.is_zst() {
-        return Some(IntrinsicResult::Operand(OperandValue::ZeroSized));
-    }
-    let ty = bx.cx().immediate_backend_type(result_layout);
-    let dummy = bx.cx().const_null(ty);
-    Some(finish_simd_result(bx, dummy, result_layout))
+    Some(IntrinsicResult::Operand(crate::intrinsics::dummy_operand_for_layout(bx, result_layout)))
 }
 
 /// Returns `true` if `ty` is a signed or unsigned primitive integer.
@@ -2953,10 +2945,8 @@ fn lower_simd_bitmask<'a, 'tcx>(
     if wrote_into_place {
         IntrinsicResult::WroteIntoPlace
     } else {
-        IntrinsicResult::Operand(OperandValue::Ref(PlaceValue::new_sized(
-            dst_val,
-            crate::rustc_compat::layout_align(result_layout.align),
-        )))
+        let pv = PlaceValue::new_sized(dst_val, crate::rustc_compat::layout_align(result_layout.align));
+        IntrinsicResult::Operand(bx.load_operand(pv.with_type(result_layout)).val)
     }
 }
 

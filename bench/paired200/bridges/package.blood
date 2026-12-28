@@ -1,0 +1,4 @@
+Package {
+    name: "bridges",
+    entry: "bench.main",
+}

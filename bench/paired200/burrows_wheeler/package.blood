@@ -1,0 +1,4 @@
+Package {
+    name: "burrows_wheeler",
+    entry: "bench.main",
+}

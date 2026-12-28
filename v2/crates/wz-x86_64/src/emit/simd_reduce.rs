@@ -452,13 +452,14 @@ mod vec_maddwd_tests {
             lowered.force_fp,
             true,
         );
-        let chkstk_sym = if frame.needs_chkstk {
+        let format = module.target.object_format();
+        let chkstk_sym = if format == wz_target::ObjectFormat::Coff && frame.needs_chkstk {
             Some(mi.chkstk_sym())
         } else {
             None
         };
         let emit_cfg = EmitConfig {
-            format: module.target.object_format(),
+            format,
             pic: true,
             features: lowered.features,
             patchable_min_prefix: 0,

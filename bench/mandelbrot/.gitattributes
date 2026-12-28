@@ -1,0 +1,5 @@
+# Keep the inputs and measurements byte-identical across checkouts.
+*.rs text eol=lf
+*.blood text eol=lf
+recorded/views.csv text eol=lf
+recorded/trials.csv -text whitespace=cr-at-eol

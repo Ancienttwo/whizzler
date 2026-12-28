@@ -1172,58 +1172,7 @@ impl Emitter<'_> {
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
         if self.layout.needs_probe() {
-            if self.layout.os == Os::Windows {
-                // Windows ARM64 probe protocol (spec 05 §7.1):
-                // `mov x15, #(total / 16); bl __chkstk; sub sp, sp, x15, lsl #4`.
-                let units = total / 16;
-                let seq = materialize_imm64(Gpr::new(15), units, Size::X);
-                for i in seq.iter() {
-                    a.emit(*i);
-                }
-                a.bl_sym(chkstk, 0);
-                setup_nops = seq.len() + 1;
-                a.emit(A64Inst::AddSubExtended {
-                    op: AddSubOp::Sub,
-                    size: Size::X,
-                    rd: Gpr::SP,
-                    rn: Gpr::SP,
-                    rm: Gpr::new(15),
-                    extend: Extend::Uxtx,
-                    amount: 4,
-                });
-            } else {
-                // Darwin probe protocol: size in bytes in x9; ___chkstk_darwin touches
-                // every page below sp. Do not reuse x9 after the call: statically linked
-                // `___chkstk_darwin_probe` implementations decrement x9 in place during
-                // their 4 KiB page loop, leaving x9 <= 0x1000 on return.
-                for i in materialize_imm64(Gpr::new(9), total, Size::X).iter() {
-                    a.emit(*i);
-                }
-                a.bl_sym(chkstk, 0);
-                if total & 0xfff == 0 && (total >> 12) < 4096 {
-                    a.emit(A64Inst::AddSubImm {
-                        op: AddSubOp::Sub,
-                        size: Size::X,
-                        rd: Gpr::SP,
-                        rn: Gpr::SP,
-                        imm12: (total >> 12) as u16,
-                        lsl12: true,
-                    });
-                } else {
-                    for i in materialize_imm64(X17, total, Size::X).iter() {
-                        a.emit(*i);
-                    }
-                    a.emit(A64Inst::AddSubExtended {
-                        op: AddSubOp::Sub,
-                        size: Size::X,
-                        rd: Gpr::SP,
-                        rn: Gpr::SP,
-                        rm: X17,
-                        extend: Extend::Uxtx,
-                        amount: 0,
-                    });
-                }
-            }
+            setup_nops = crate::emit_probe::emit_stack_probe(a, self.layout.os, chkstk, total);
         } else if total > 0 {
             if total < 4096 {
                 a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, total as u16));
@@ -2724,6 +2673,12 @@ impl Emitter<'_> {
                 self.x17_base = None;
                 let d = gpr(self.op_reg(i, 0));
                 self.a.tls_elf_ie(d, X17, *sym);
+            }
+            MKind::TlsElfGd { sym } => {
+                self.x17_base = None;
+                let d = gpr(self.op_reg(i, 0));
+                let call_lbl = self.a.tls_elf_gd(d, *sym);
+                self.non_invoke_call_labels.push(call_lbl);
             }
             MKind::Mem {
                 load,
@@ -5188,6 +5143,7 @@ fn is_post_index_barrier(kind: &MKind) -> bool {
             | MKind::InlineFill { .. }
             | MKind::InlineFillDyn { .. }
             | MKind::Tlv { .. }
+            | MKind::TlsElfGd { .. }
             | MKind::AtomicRmwLlsc { .. }
             | MKind::AtomicCasLlsc { .. }
             | MKind::AtomicCas128Lse { .. }

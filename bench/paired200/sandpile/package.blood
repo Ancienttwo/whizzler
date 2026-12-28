@@ -1,0 +1,4 @@
+Package {
+    name: "sandpile",
+    entry: "bench.main",
+}

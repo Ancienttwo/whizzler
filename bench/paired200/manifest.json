@@ -1,0 +1,1002 @@
+[
+  {
+    "id": 1,
+    "name": "mandelbrot",
+    "category": "Fractals"
+  },
+  {
+    "id": 2,
+    "name": "julia",
+    "category": "Fractals"
+  },
+  {
+    "id": 3,
+    "name": "burning_ship",
+    "category": "Fractals"
+  },
+  {
+    "id": 4,
+    "name": "newton",
+    "category": "Fractals"
+  },
+  {
+    "id": 5,
+    "name": "mandelbulb",
+    "category": "Fractals"
+  },
+  {
+    "id": 6,
+    "name": "sierpinski",
+    "category": "Fractals"
+  },
+  {
+    "id": 7,
+    "name": "koch_snowflake",
+    "category": "Fractals"
+  },
+  {
+    "id": 8,
+    "name": "dragon",
+    "category": "Fractals"
+  },
+  {
+    "id": 9,
+    "name": "barnsley_fern",
+    "category": "Fractals"
+  },
+  {
+    "id": 10,
+    "name": "fractal_tree",
+    "category": "Fractals"
+  },
+  {
+    "id": 11,
+    "name": "boids",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 12,
+    "name": "murmuration",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 13,
+    "name": "ant_colony",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 14,
+    "name": "particle_swarm",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 15,
+    "name": "predator_prey",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 16,
+    "name": "bee_colony",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 17,
+    "name": "firefly",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 18,
+    "name": "physarum",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 19,
+    "name": "vicsek",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 20,
+    "name": "game_of_life",
+    "category": "Swarms & Cellular Automata"
+  },
+  {
+    "id": 21,
+    "name": "bfs",
+    "category": "Graphs"
+  },
+  {
+    "id": 22,
+    "name": "dfs",
+    "category": "Graphs"
+  },
+  {
+    "id": 23,
+    "name": "dijkstra",
+    "category": "Graphs"
+  },
+  {
+    "id": 24,
+    "name": "astar",
+    "category": "Graphs"
+  },
+  {
+    "id": 25,
+    "name": "bidirectional_bfs",
+    "category": "Graphs"
+  },
+  {
+    "id": 26,
+    "name": "bellman_ford",
+    "category": "Graphs"
+  },
+  {
+    "id": 27,
+    "name": "floyd_warshall",
+    "category": "Graphs"
+  },
+  {
+    "id": 28,
+    "name": "jump_point",
+    "category": "Graphs"
+  },
+  {
+    "id": 29,
+    "name": "prim",
+    "category": "Graphs"
+  },
+  {
+    "id": 30,
+    "name": "kruskal",
+    "category": "Graphs"
+  },
+  {
+    "id": 31,
+    "name": "n_queens",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 32,
+    "name": "sudoku",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 33,
+    "name": "hanoi",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 34,
+    "name": "knights_tour",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 35,
+    "name": "fibonacci",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 36,
+    "name": "ackermann",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 37,
+    "name": "alpha_beta",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 38,
+    "name": "dancing_links",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 39,
+    "name": "recursive_maze",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 40,
+    "name": "traveling_salesman",
+    "category": "Recursion & Search"
+  },
+  {
+    "id": 41,
+    "name": "n_body",
+    "category": "Physics"
+  },
+  {
+    "id": 42,
+    "name": "barnes_hut",
+    "category": "Physics"
+  },
+  {
+    "id": 43,
+    "name": "sph",
+    "category": "Physics"
+  },
+  {
+    "id": 44,
+    "name": "verlet_cloth",
+    "category": "Physics"
+  },
+  {
+    "id": 45,
+    "name": "lattice_boltzmann",
+    "category": "Physics"
+  },
+  {
+    "id": 46,
+    "name": "molecular_dynamics",
+    "category": "Physics"
+  },
+  {
+    "id": 47,
+    "name": "falling_sand",
+    "category": "Physics"
+  },
+  {
+    "id": 48,
+    "name": "spring_mass",
+    "category": "Physics"
+  },
+  {
+    "id": 49,
+    "name": "double_pendulum",
+    "category": "Physics"
+  },
+  {
+    "id": 50,
+    "name": "particle_collision",
+    "category": "Physics"
+  },
+  {
+    "id": 51,
+    "name": "ray_tracing",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 52,
+    "name": "path_tracing",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 53,
+    "name": "ray_marching",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 54,
+    "name": "rasterization",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 55,
+    "name": "marching_cubes",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 56,
+    "name": "perlin",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 57,
+    "name": "simplex",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 58,
+    "name": "voronoi",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 59,
+    "name": "delaunay",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 60,
+    "name": "bvh",
+    "category": "Graphics & Geometry"
+  },
+  {
+    "id": 61,
+    "name": "quicksort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 62,
+    "name": "merge_sort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 63,
+    "name": "heap_sort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 64,
+    "name": "radix_sort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 65,
+    "name": "timsort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 66,
+    "name": "bitonic_sort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 67,
+    "name": "shell_sort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 68,
+    "name": "counting_sort",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 69,
+    "name": "quickselect",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 70,
+    "name": "binary_search",
+    "category": "Sorting & Selection"
+  },
+  {
+    "id": 71,
+    "name": "levenshtein",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 72,
+    "name": "lcs",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 73,
+    "name": "smith_waterman",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 74,
+    "name": "needleman_wunsch",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 75,
+    "name": "dynamic_time_warping",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 76,
+    "name": "knapsack",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 77,
+    "name": "matrix_chain",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 78,
+    "name": "kmp",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 79,
+    "name": "aho_corasick",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 80,
+    "name": "boyer_moore",
+    "category": "Sequences & Dynamic Programming"
+  },
+  {
+    "id": 81,
+    "name": "gemm",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 82,
+    "name": "fft",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 83,
+    "name": "dct",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 84,
+    "name": "gaussian_elimination",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 85,
+    "name": "lu",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 86,
+    "name": "cholesky",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 87,
+    "name": "jacobi",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 88,
+    "name": "gauss_seidel",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 89,
+    "name": "monte_carlo_pi",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 90,
+    "name": "sieve",
+    "category": "Numerics & Linear Algebra"
+  },
+  {
+    "id": 91,
+    "name": "gaussian_blur",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 92,
+    "name": "sobel",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 93,
+    "name": "canny",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 94,
+    "name": "median",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 95,
+    "name": "flood_fill",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 96,
+    "name": "seam_carving",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 97,
+    "name": "gray_scott",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 98,
+    "name": "wave_function_collapse",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 99,
+    "name": "hydraulic_erosion",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 100,
+    "name": "diamond_square",
+    "category": "Image Processing & Terrain"
+  },
+  {
+    "id": 101,
+    "name": "fenwick",
+    "category": "Data Structures"
+  },
+  {
+    "id": 102,
+    "name": "segment_min",
+    "category": "Data Structures"
+  },
+  {
+    "id": 103,
+    "name": "prefix_trie",
+    "category": "Data Structures"
+  },
+  {
+    "id": 104,
+    "name": "disjoint_sets",
+    "category": "Data Structures"
+  },
+  {
+    "id": 105,
+    "name": "window_max",
+    "category": "Data Structures"
+  },
+  {
+    "id": 106,
+    "name": "open_counter",
+    "category": "Data Structures"
+  },
+  {
+    "id": 107,
+    "name": "lru_cache",
+    "category": "Data Structures"
+  },
+  {
+    "id": 108,
+    "name": "rank_tree",
+    "category": "Data Structures"
+  },
+  {
+    "id": 109,
+    "name": "event_heap",
+    "category": "Data Structures"
+  },
+  {
+    "id": 110,
+    "name": "sparse_table",
+    "category": "Data Structures"
+  },
+  {
+    "id": 111,
+    "name": "z_search",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 112,
+    "name": "manacher",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 113,
+    "name": "glob_match",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 114,
+    "name": "burrows_wheeler",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 115,
+    "name": "lzss",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 116,
+    "name": "move_to_front",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 117,
+    "name": "packbits",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 118,
+    "name": "csv_scan",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 119,
+    "name": "utf8_decode",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 120,
+    "name": "parenthesis_span",
+    "category": "Text & Compression"
+  },
+  {
+    "id": 121,
+    "name": "critical_path",
+    "category": "Networks"
+  },
+  {
+    "id": 122,
+    "name": "strong_components",
+    "category": "Networks"
+  },
+  {
+    "id": 123,
+    "name": "bridges",
+    "category": "Networks"
+  },
+  {
+    "id": 124,
+    "name": "bipartite_matching",
+    "category": "Networks"
+  },
+  {
+    "id": 125,
+    "name": "max_flow",
+    "category": "Networks"
+  },
+  {
+    "id": 126,
+    "name": "pagerank",
+    "category": "Networks"
+  },
+  {
+    "id": 127,
+    "name": "greedy_coloring",
+    "category": "Networks"
+  },
+  {
+    "id": 128,
+    "name": "triangle_count",
+    "category": "Networks"
+  },
+  {
+    "id": 129,
+    "name": "reachability",
+    "category": "Networks"
+  },
+  {
+    "id": 130,
+    "name": "euler_circuit",
+    "category": "Networks"
+  },
+  {
+    "id": 131,
+    "name": "stable_matching",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 132,
+    "name": "hungarian",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 133,
+    "name": "interval_profit",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 134,
+    "name": "first_fit",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 135,
+    "name": "coin_change",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 136,
+    "name": "rod_cut",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 137,
+    "name": "optimal_bst",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 138,
+    "name": "set_cover",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 139,
+    "name": "job_deadlines",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 140,
+    "name": "flow_shop",
+    "category": "Planning & Scheduling"
+  },
+  {
+    "id": 141,
+    "name": "bollinger",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 142,
+    "name": "rsi",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 143,
+    "name": "macd",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 144,
+    "name": "volume_bars",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 145,
+    "name": "drawdown",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 146,
+    "name": "trailing_stop",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 147,
+    "name": "fifo_pnl",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 148,
+    "name": "order_book",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 149,
+    "name": "rolling_beta",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 150,
+    "name": "grid_strategies",
+    "category": "Markets & Backtesting"
+  },
+  {
+    "id": 151,
+    "name": "fir",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 152,
+    "name": "biquad",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 153,
+    "name": "resample",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 154,
+    "name": "pitch_lag",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 155,
+    "name": "haar",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 156,
+    "name": "goertzel",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 157,
+    "name": "adpcm",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 158,
+    "name": "echo_cancel",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 159,
+    "name": "compressor",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 160,
+    "name": "reverb",
+    "category": "Signal Processing"
+  },
+  {
+    "id": 161,
+    "name": "traffic_ring",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 162,
+    "name": "sandpile",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 163,
+    "name": "forest_fire",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 164,
+    "name": "epidemic",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 165,
+    "name": "diffusion_walk",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 166,
+    "name": "ising",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 167,
+    "name": "coupled_phases",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 168,
+    "name": "queue_servers",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 169,
+    "name": "pid_plant",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 170,
+    "name": "string_wave",
+    "category": "Simulation & Control"
+  },
+  {
+    "id": 171,
+    "name": "kmeans",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 172,
+    "name": "k_neighbors",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 173,
+    "name": "perceptron",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 174,
+    "name": "ridge_regression",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 175,
+    "name": "som",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 176,
+    "name": "decision_stump",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 177,
+    "name": "dbscan",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 178,
+    "name": "viterbi",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 179,
+    "name": "naive_bayes",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 180,
+    "name": "matrix_factor",
+    "category": "Machine Learning"
+  },
+  {
+    "id": 181,
+    "name": "sparse_matvec",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 182,
+    "name": "conjugate_gradient",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 183,
+    "name": "thomas",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 184,
+    "name": "householder_qr",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 185,
+    "name": "natural_spline",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 186,
+    "name": "simpson",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 187,
+    "name": "lorenz_rk4",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 188,
+    "name": "bisect_roots",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 189,
+    "name": "barycentric",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 190,
+    "name": "power_iteration",
+    "category": "Numerical Methods"
+  },
+  {
+    "id": 191,
+    "name": "point_in_polygon",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 192,
+    "name": "hull",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 193,
+    "name": "segment_intersections",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 194,
+    "name": "line_clip",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 195,
+    "name": "bezier_length",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 196,
+    "name": "closest_pair",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 197,
+    "name": "bresenham",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 198,
+    "name": "simplify_path",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 199,
+    "name": "rotated_boxes",
+    "category": "Computational Geometry"
+  },
+  {
+    "id": 200,
+    "name": "hough_lines",
+    "category": "Computational Geometry"
+  }
+]

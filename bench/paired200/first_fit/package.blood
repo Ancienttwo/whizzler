@@ -1,0 +1,4 @@
+Package {
+    name: "first_fit",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "csv_scan",
+    entry: "bench.main",
+}

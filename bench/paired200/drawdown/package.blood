@@ -1,0 +1,4 @@
+Package {
+    name: "drawdown",
+    entry: "bench.main",
+}

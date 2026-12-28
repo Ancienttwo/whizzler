@@ -857,6 +857,9 @@ mod tests {
             panic!("expected int len");
         };
         let n = bits as usize;
+        if n == 0 {
+            return Ok(ExternAction::Return(vec![InterpValue::i32(0)]));
+        }
         let b1 = mem.read_alloc_bytes(p1.alloc.unwrap()).unwrap();
         let b2 = mem.read_alloc_bytes(p2.alloc.unwrap()).unwrap();
         let o1 = p1.offset as usize;
@@ -891,6 +894,9 @@ mod tests {
             let mut fb = mb.build_function(fid);
             let bb = fb.create_block();
             fb.switch_to_block(bb);
+            // Seed a non-zero constant at aux_consts[0] so ConstInt must index
+            // aux_consts via ops_start (not aux=0 -> aux_consts[0]).
+            let _seed = fb.const_int(TypeId::I64, 16);
             let (a, b, n) = (fb.param(0), fb.param(1), fb.param(2));
             // Pre-populate aux_consts[0] = 1 so any ConstInt with wrong ops_start=0 fails immediately.
             let c1_pre = fb.const_int(TypeId::I64, 1);
@@ -940,15 +946,33 @@ mod tests {
                 cases.push((b_ext, a_ext));
             }
             for (buf1, buf2) in cases {
-                let run_one = |m: &Module, allow_extern: bool| -> i32 {
+                let run_one = |m: &Module, is_opt: bool| -> i32 {
                     let mut interp = Interpreter::new(m, InterpConfig::default());
-                    if allow_extern {
+                    if is_opt {
+                        interp.register_extern("memcmp", |mem, args| {
+                            if let InterpValue::Int { bits, .. } = args[2] {
+                                assert!(
+                                    bits > 16,
+                                    "inline memcmp path must handle len={bits} without extern call"
+                                );
+                            }
+                            memcmp_host(mem, args)
+                        });
+                    } else {
                         interp.register_extern("memcmp", memcmp_host);
                     }
-                    let pad1 = if buf1.is_empty() { vec![0u8] } else { buf1.clone() };
-                    let pad2 = if buf2.is_empty() { vec![0u8] } else { buf2.clone() };
-                    let p1 = interp.memory_mut().alloc_external(&pad1, 1, false);
-                    let p2 = interp.memory_mut().alloc_external(&pad2, 1, false);
+                    let (p1, p2) = if buf1.is_empty() {
+                        // Dangling non-null address (0x1): len == 0 must not dereference.
+                        (
+                            wz_ir::Pointer { alloc: None, offset: 1 },
+                            wz_ir::Pointer { alloc: None, offset: 1 },
+                        )
+                    } else {
+                        (
+                            interp.memory_mut().alloc_external(&buf1, 1, false),
+                            interp.memory_mut().alloc_external(&buf2, 1, false),
+                        )
+                    };
                     let out = interp
                         .run(
                             fid,
@@ -967,10 +991,8 @@ mod tests {
                         other => panic!("unexpected status: {other:?}"),
                     }
                 };
-                let r_orig = run_one(&orig, true);
-                // For len <= 16, do NOT register extern `memcmp` on `opt`: proves the inline
-                // fast path handles all 0..=16 lengths with zero fallback calls.
-                let r_opt = run_one(&opt, len > 16);
+                let r_orig = run_one(&orig, false);
+                let r_opt = run_one(&opt, true);
                 assert_eq!(
                     sign(r_orig),
                     sign(r_opt),

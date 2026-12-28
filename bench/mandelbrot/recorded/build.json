@@ -1,0 +1,36 @@
+{
+  "cpu": "Apple M4 Pro",
+  "blood": "blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)",
+  "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "compiler_sha256": {
+    "librustc_codegen_whizzler_v2.dylib": "d56370618b73e0cca9f4ce0b3e12134ee090e9ee3ab480852c315fbba132b845",
+    "whizzlerd-v2": "23bad2db0e575043b50144c215c608f8874c2082bd0935aba38832f8d3df1d0f",
+    "blood": "afa1d66753c45e036ff0764befcddab2395ea34f7819cd72b9e70ff7fcab03e3",
+    "rustc": "2b13745f58e8ddb1d66977cc948a38b265e5148db54bffc612b1a887abd59970",
+    "libwhizzler_core.dylib": "b856abbce608eb771dac96894c1a301edd52abc26f391099d39f313868909ec9"
+  },
+  "file_sha256": {
+    "main.rs": "fc129fa0b5ccea6f84bea34625ae8255a2d30599418bdd1ec98a3dab799a4a34",
+    "src/dive.blood": "9250a2a309acf52dbe333eb34d79f5c6c08b457594887b699b09653829fb4678",
+    "package.blood": "cde4f384b9a02a59cb29b691fad1d80ed47317781fff31773d98b7d740869e4a",
+    "recorded/views.csv": "953d42a2cb191bc1ab22be95ca7ab39511a39902ecff04ca9fa7a25bf6a7faa4",
+    "recorded/trials.csv": "7d69e6f62e28e8c47b740c30baa21780989c2cfddc3e54f24b327b7a7a59a85a"
+  },
+  "lanes": {
+    "W": "Rust + Whizzler",
+    "B": "Blood",
+    "R": "Rust + LLVM 23.1.8"
+  },
+  "flags": [
+    "--edition=2024 -Copt-level=3",
+    "Whizzler strict, fallback forbidden",
+    "blood build --release --opt 3"
+  ],
+  "whizzler_snapshot": "8c60c6313698325651e4f5f7e530b84aecf1d179+local-c20d4efb8054",
+  "host": "aarch64-apple-darwin",
+  "executable_sha256": {
+    "W": "59589e7b9179718f97858ece91b90a910cdaaa37fab4d13c00111dbd88417bd6",
+    "B": "cf7b24e7027e2bc2639bef0339c359eaee2687800975baf8295a2df46e4d20a9",
+    "R": "b0b3aea6a7f69555ed3c78957cdd1798ca2b8862579b69dadc02f0c943b10c4d"
+  }
+}

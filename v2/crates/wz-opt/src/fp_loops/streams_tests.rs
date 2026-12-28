@@ -228,3 +228,95 @@ fn dependent_rows_forward_only_the_immediate_predecessor() {
         }
     }
 }
+
+#[test]
+fn grouped_updates_preserve_order_aliases_and_scalar_remainder() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    for len in [515, 522] {
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("grouped", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let distance = b.param(0);
+        let entry = b.create_block();
+        let head = b.create_block();
+        let exit = b.create_block();
+        let mem = b.create_slot(1100 * 8, 8);
+        b.switch_to_block(entry);
+        let z = b.const_int(I, 0);
+        let one = b.const_int(I, 1);
+        let shift = b.const_int(I, 3);
+        let end = b.const_int(I, len);
+        let factor = b.const_f64(1.0000000000000002);
+        let base = b.addr_of_slot(mem);
+        let mut addresses = Vec::new();
+        for j in 0..1100 {
+            let bytes = b.const_int(I, 8 * j);
+            let p = b.ptr_offset(base, bytes);
+            let sample = b.const_f64((j as f64 - 128.5) / 9.0);
+            b.store(p, sample, 8);
+            addresses.push(p);
+        }
+        b.jump(head);
+        b.switch_to_block(head);
+        let (iv, k) = b.phi(I, &[(entry, z)]);
+        let (acc, sum) = b.phi(F, &[(entry, factor)]);
+        let next = b.add(k, one);
+        let j = b.add(k, distance);
+        let [src, dst] = [k, j].map(|v| {
+            let bytes = b.binop(Opcode::Shl, InstFlags::NONE, v, shift);
+            b.ptr_offset(base, bytes)
+        });
+        let a = b.load(src, F, 8);
+        let old = b.load(dst, F, 8);
+        let scaled = b.binop(Opcode::FMul, InstFlags::NONE, a, factor);
+        let updated = b.binop(Opcode::FSub, InstFlags::NONE, scaled, old);
+        b.store(dst, updated, 8);
+        let val = b.binop(Opcode::FAdd, InstFlags::NONE, sum, updated);
+        b.add_phi_incoming(acc, head, val);
+        b.add_phi_incoming(iv, head, next);
+        let more = b.icmp(ICmpPred::Slt, next, end);
+        b.branch(more, head, exit);
+        b.switch_to_block(exit);
+        let mut bits = b.cast(Opcode::Bitcast, val, I);
+        let c = b.const_int(I, 37);
+        for addr in addresses {
+            let v = b.load(addr, F, 8);
+            let x = b.cast(Opcode::Bitcast, v, I);
+            let h = b.mul(bits, c);
+            bits = b.add(h, x);
+        }
+        b.ret(&[bits]);
+        b.finish();
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &m,
+            &FpLoops,
+            fid,
+            &[InterpValue::i64(540)],
+            cfg,
+            InterpConfig::default(),
+        )
+        .unwrap();
+        verify_module(&after).unwrap();
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(
+            f.insts
+                .iter()
+                .filter(|op| op.op == Opcode::FMul && f.value_type(op.result) == Some(V))
+                .count(),
+            4
+        );
+        for distance in [0, 1, 3, 8, 510, 522] {
+            diff_check_module(
+                &m,
+                &after,
+                fid,
+                &[InterpValue::i64(distance)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+        }
+    }
+}

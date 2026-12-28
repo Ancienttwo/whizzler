@@ -1,0 +1,118 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn floats(n: i64, v: f64) -> Vec<f64> { Vec.filled<f64>(n.to_u64(), v) }
+fn real(v: i64) -> f64 { v.to_f64() }
+fn bits(v: f64) -> i64 { v.to_bits().to_i64() }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn unit(s: i64) -> f64 {
+    real(s) / 2147483647.0
+}
+
+fn fingerprint(a: Vec<f64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, bits(a[idx(i)]))
+    }
+    h
+}
+
+fn noise(seed: i64, n: i64) -> Vec<f64> {
+    let a = floats(n, 0.0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = unit(s)
+    }
+    a
+}
+
+fn step4(i: i64, d: i64, n: i64) -> i64 {
+    if d == 0 && i % n < n - 1 {
+        return i + 1
+    }
+    if d == 1 && i < n * n - n {
+        return i + n
+    }
+    if d == 2 && i % n > 0 {
+        return i - 1
+    }
+    if d == 3 && i >= n {
+        return i - n
+    }
+    -1
+}
+
+fn case_hydraulic_erosion(seed: i64) -> i64 {
+    let a = noise(seed, 4096)
+    let s = seed
+    for _t in 0i64..20000 {
+        s = next(s)
+        let i = s % 4096
+        let water: f64 = 1.0
+        let sediment: f64 = 0.0
+        for _step in 0i64..32 {
+            let k = i
+            for d in 0i64..4 {
+                let j = step4(i, d, 64)
+                if j >= 0 && a[idx(j)] < a[idx(k)] {
+                    k = j
+                }
+            }
+            if k == i {
+                break
+            }
+            let capacity = (a[idx(i)] - a[idx(k)]) * water
+            let delta = 0.25 * (capacity - sediment)
+            a[idx(i)] -= delta
+            sediment += delta
+            water *= 0.93
+            i = k
+        }
+        a[idx(i)] += sediment
+    }
+    fingerprint(a, 4096)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_hydraulic_erosion(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

@@ -1,0 +1,128 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+fn floats(n: i64, v: f64) -> Vec<f64> { Vec.filled<f64>(n.to_u64(), v) }
+fn real(v: i64) -> f64 { v.to_f64() }
+fn bits(v: f64) -> i64 { v.to_bits().to_i64() }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn unit(s: i64) -> f64 {
+    real(s) / 2147483647.0
+}
+
+fn lo(a: i64, b: i64) -> i64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn fingerprint(a: Vec<f64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, bits(a[idx(i)]))
+    }
+    h
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+fn case_ant_colony(seed: i64) -> i64 {
+    let cost = samples(seed, 400, 100)
+    let trail = floats(400, 1.0)
+    let s = seed
+    let best: i64 = 9999
+    for _step in 0i64..32 {
+        for i in 0i64..400 {
+            trail[idx(i)] *= 0.95
+        }
+        for ant in 0i64..20 {
+            let seen = ints(20, 0)
+            let tour = ints(21, ant)
+            let total: i64 = 0
+            seen[idx(ant)] = 1
+            for k in 1i64..20 {
+                let u = tour[idx(k - 1)] * 20
+                let sum: f64 = 0.0
+                for j in 0i64..20 {
+                    if seen[idx(j)] == 0 {
+                        sum += trail[idx(u + j)] / real(1 + cost[idx(u + j)])
+                    }
+                }
+                s = next(s)
+                let pick = sum * unit(s)
+                for j in 0i64..20 {
+                    if seen[idx(j)] == 0 {
+                        pick -= trail[idx(u + j)] / real(1 + cost[idx(u + j)])
+                        if pick <= 0.0 {
+                            tour[idx(k)] = j
+                            seen[idx(j)] = 1
+                            break
+                        }
+                    }
+                }
+            }
+            for k in 0i64..20 {
+                total += 1 + cost[idx(20 * tour[idx(k)] + tour[idx(k + 1)])]
+            }
+            best = lo(best, total)
+            for k in 0i64..20 {
+                let e = 20 * tour[idx(k)] + tour[idx(k + 1)]
+                trail[idx(e)] += 100.0 / real(total)
+            }
+        }
+    }
+    mix(best, fingerprint(trail, 400))
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_ant_colony(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

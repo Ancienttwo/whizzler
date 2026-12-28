@@ -1,0 +1,4 @@
+Package {
+    name: "julia",
+    entry: "bench.main",
+}

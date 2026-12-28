@@ -1,0 +1,4 @@
+Package {
+    name: "dynamic_time_warping",
+    entry: "bench.main",
+}

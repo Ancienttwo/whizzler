@@ -235,6 +235,9 @@ pub enum MKind {
     TlsElfLe { sym: SymRef },
     /// `ops[0]` (def, GPR) = address of Linux ELF64 Initial-Exec TLS `sym`.
     TlsElfIe { sym: SymRef },
+    /// `ops[0]` (def, GPR) = address of Linux ELF64 General-Dynamic (`TLSDESC`) TLS `sym`
+    /// (clobbers only `tlsdesc_clobbers()`, plus `x30`/`lr` and `NZCV`).
+    TlsElfGd { sym: SymRef },
     /// Load (`ops[0]` def) or store (`ops[0]` use); `ops[1]` is the base register for
     /// [`MBase::Reg`]. When `volatile` is true, emitted as `Item::PinnedWord` so neither
     /// `compute_ldp_stp_pairing` nor `peephole_pair_ldst` merges it into `ldp`/`stp`.

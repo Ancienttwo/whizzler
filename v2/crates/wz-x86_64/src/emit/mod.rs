@@ -11,9 +11,11 @@
 //! - Dispatching SIMD instructions to [`simd`] and scalar/control-flow
 //!   instructions to [`scalar`]
 
+mod probe;
 mod remat;
 mod scalar;
 mod simd;
+mod tls;
 
 use remat::{
     LeaRematTracker, emit_edits, emit_k_move, emit_vec_load_unaligned, emit_vec_store_unaligned,
@@ -26,6 +28,7 @@ use wz_regalloc::{AllocOutput, Inst, InstPoint, PReg, RegClass};
 use wz_target::{ObjectFormat, X86_64Features};
 
 use crate::CodegenError;
+use crate::abi::AbiKind;
 use crate::enc::asm::{ConstantPoolEntry, ExternalConstPoolFixup};
 use crate::enc::encode::{AluOp as EncAluOp, EvexConfig};
 use crate::enc::regs::{Gpr, GprRm, GprSize, KReg, LabelId, Mem, SymRef, SymReloc, VecReg, VecRm, VecWidth};
@@ -1136,7 +1139,7 @@ fn emit_prologue(
                     GprRm::Reg(Gpr::Rsp),
                     -(frame.stack_realign as i32),
                 )?;
-                if frame.needs_chkstk {
+                if cfg.format == ObjectFormat::Coff && frame.needs_chkstk {
                     let chkstk = cfg.chkstk_sym.ok_or_else(|| {
                         CodegenError::new(
                             "wz-x86_64: Win64 frame >= 4096 bytes requires EmitConfig::chkstk_sym"
@@ -1146,9 +1149,30 @@ fn emit_prologue(
                     asm.mov_ri32(GprSize::B32, Gpr::Rax, frame.stack_alloc as i32);
                     asm.call_sym(chkstk);
                     asm.alu_rr(EncAluOp::Sub, GprSize::B64, Gpr::Rsp, Gpr::Rax)?;
+                } else if frame.needs_inline_stack_probe
+                    || (cfg.format != ObjectFormat::Coff && frame.needs_chkstk)
+                {
+                    probe::emit_inline_stack_probe(asm, frame.stack_alloc, cfg, None)?;
                 } else if frame.stack_alloc > 0 {
                     emit_rsp_adjust(asm, EncAluOp::Sub, frame.stack_alloc)?;
                 }
+            } else if frame.uses_fp
+                && (frame.abi == AbiKind::Win64 || cfg.format == ObjectFormat::Coff)
+            {
+                // Win64 `.xdata` EstablisherFrame order (`RtlVirtualUnwind` with
+                // `FrameRegister = RBP, FrameOffset = 0`): emit `mov rbp, rsp` (`SetFpReg`)
+                // strictly AFTER `saved_gprs`, `stack_alloc`, and `SaveXmm128` so every
+                // `UWOP_SAVE_XMM128` offset matches `[rbp + off]` == `[rsp + off]`.
+                asm.push(Gpr::Rbp);
+                events.push(PrologEvent::PushGpr {
+                    end_offset: asm.offset(),
+                    reg: Gpr::Rbp,
+                });
+                emit_prologue_saves_and_alloc(asm, frame, cfg, &mut events)?;
+                asm.mov_rr(GprSize::B64, Gpr::Rbp, Gpr::Rsp)?;
+                events.push(PrologEvent::SetFpReg {
+                    end_offset: asm.offset(),
+                });
             } else {
                 if frame.uses_fp {
                     asm.push(Gpr::Rbp);
@@ -1222,7 +1246,7 @@ fn emit_prologue_saves_and_alloc(
         });
     }
 
-    if frame.needs_chkstk {
+    if cfg.format == ObjectFormat::Coff && frame.needs_chkstk {
         let chkstk = cfg.chkstk_sym.ok_or_else(|| {
             CodegenError::new(
                 "wz-x86_64: Win64 frame >= 4096 bytes requires EmitConfig::chkstk_sym".to_owned(),
@@ -1237,6 +1261,10 @@ fn emit_prologue_saves_and_alloc(
             end_offset: asm.offset(),
             size: frame.stack_alloc,
         });
+    } else if frame.needs_inline_stack_probe
+        || (cfg.format != ObjectFormat::Coff && frame.needs_chkstk)
+    {
+        probe::emit_inline_stack_probe(asm, frame.stack_alloc, cfg, Some(events))?;
     } else if frame.stack_alloc > 0 {
         emit_rsp_adjust(asm, EncAluOp::Sub, frame.stack_alloc)?;
         events.push(PrologEvent::AllocStack {
@@ -1321,7 +1349,11 @@ pub(super) fn emit_epilogue(
 }
 
 /// Adjusts `rsp` by `amount` bytes using `add` or `sub` (`EncAluOp::Add` / `EncAluOp::Sub`).
-fn emit_rsp_adjust(asm: &mut Assembler, op: EncAluOp, amount: u32) -> Result<(), CodegenError> {
+pub(super) fn emit_rsp_adjust(
+    asm: &mut Assembler,
+    op: EncAluOp,
+    amount: u32,
+) -> Result<(), CodegenError> {
     if let Ok(imm32) = i32::try_from(amount) {
         asm.alu_ri(op, GprSize::B64, GprRm::Reg(Gpr::Rsp), imm32)?;
     } else {

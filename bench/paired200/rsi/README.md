@@ -1,0 +1,40 @@
+# RSI
+
+Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with stock LLVM and Whizzler) against the equivalent Blood program in [src/rsi.blood](src/rsi.blood).
+
+Wilder smoothing of gains and losses with a 14-tick warmup.
+
+| Name | Rust time | Blood time | Whizzler time |
+| --- | ---: | ---: | ---: |
+| `rsi` | 66.6 µs | 66.3 µs | **51.4 µs** |
+
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Markets & Backtesting**.
+
+## Run with the suite runner
+
+```sh
+python3 bench/paired200 --case rsi --trials 6
+python3 bench/paired200 --case rsi --seed 1 17 42 --repeat 8 --trials 6
+```
+
+## Build and run standalone
+
+Both programs accept `[seed] [repeat]` (`17 1` by default) and print `<checksum> <elapsed_ns>`:
+
+```sh
+# Rust + Whizzler (strict, no LLVM fallback)
+RUSTC_BOOTSTRAP=1 WHIZZLER_STRICT=1 WHIZZLER_FALLBACK=forbid \
+  rustc --edition=2024 -Copt-level=3 \
+  -Zcodegen-backend="$HOME/.whizzler/backend/librustc_codegen_whizzler_v2.dylib" \
+  bench/paired200/rsi/main.rs -o /tmp/rsi_whizzler
+
+# Rust + LLVM
+rustc --edition=2024 -Copt-level=3 bench/paired200/rsi/main.rs -o /tmp/rsi_llvm
+
+# Blood
+(cd bench/paired200/rsi && blood build --release --opt 3 -o /tmp/rsi_blood)
+
+/tmp/rsi_whizzler 17 1
+/tmp/rsi_llvm 17 1
+/tmp/rsi_blood 17 1
+```

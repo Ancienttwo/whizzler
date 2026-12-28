@@ -1,0 +1,4 @@
+Package {
+    name: "physarum",
+    entry: "bench.main",
+}

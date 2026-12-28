@@ -1,0 +1,4 @@
+Package {
+    name: "quickselect",
+    entry: "bench.main",
+}

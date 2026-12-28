@@ -35,6 +35,7 @@ libc = "0.2"
 libmimalloc-sys = { version = "0.1.49", features = ["override", "extended"] }
 
 [dev-dependencies]
+wz-core = { path = "../wz-core" }
 wz-obj = { path = "../wz-obj" }
 wz-opt = { path = "../wz-opt" }
 wz-patcher = { path = "../wz-patcher" }

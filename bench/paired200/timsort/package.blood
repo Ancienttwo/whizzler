@@ -1,0 +1,4 @@
+Package {
+    name: "timsort",
+    entry: "bench.main",
+}

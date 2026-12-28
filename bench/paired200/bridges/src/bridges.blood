@@ -1,0 +1,108 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn lo(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn hi(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn digest(a: Vec<i64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, a[idx(i)])
+    }
+    h
+}
+
+fn samples(seed: i64, n: i64, limit: i64) -> Vec<i64> {
+    let a = ints(n, 0)
+    let s = seed
+    for i in 0i64..n {
+        s = next(s)
+        a[idx(i)] = s % limit
+    }
+    a
+}
+
+// Undirected lowlinks. Use the smaller endpoint's matrix row for both directions.
+fn lowlink(v: i64, p: i64, g: Vec<i64>, mut stamp: Vec<i64>, mut low: Vec<i64>) -> i64 {
+    stamp[idx(256)] += 1
+    stamp[idx(v)] = stamp[idx(256)]
+    low[idx(v)] = stamp[idx(v)]
+    let total: i64 = 0
+    for u in 0i64..256 {
+        if u != p && g[idx(lo(u, v) * 256 + hi(u, v))] < 2 {
+            if stamp[idx(u)] == 0 {
+                total += lowlink(u, v, g, mut stamp, mut low)
+                if low[idx(u)] > stamp[idx(v)] {
+                    total += 1
+                }
+                low[idx(v)] = lo(low[idx(v)], low[idx(u)])
+            } else {
+                low[idx(v)] = lo(low[idx(v)], stamp[idx(u)])
+            }
+        }
+    }
+    total
+}
+
+fn case_bridges(seed: i64) -> i64 {
+    let g = samples(seed, 65536, 192)
+    let stamp = ints(257, 0)
+    let low = ints(256, 0)
+    let total: i64 = 0
+    for v in 0i64..256 {
+        if stamp[idx(v)] == 0 {
+            total += lowlink(v, -1, g, mut stamp, mut low)
+        }
+    }
+    mix(total, digest(low, 256))
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_bridges(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

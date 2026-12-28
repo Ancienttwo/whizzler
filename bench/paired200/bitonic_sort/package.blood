@@ -1,0 +1,4 @@
+Package {
+    name: "bitonic_sort",
+    entry: "bench.main",
+}

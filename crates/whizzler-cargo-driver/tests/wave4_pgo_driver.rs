@@ -23,7 +23,9 @@ use whizzler_conductor::rustcwrap::invocation::{RustcLine, read_rustc_line};
 use whizzler_conductor::rustcwrap::remap::UnitRelocation;
 use whizzler_conductor::rustcwrap::route::{Handoff, read_handoff};
 use whizzler_depot::{Depot, claim_root_dir};
-use wz_runtime::pgo::{WzPgoInstrRecord, WzPgoKind, WzPgoProfile};
+#[cfg(unix)]
+use wz_runtime::pgo::WzPgoKind;
+use wz_runtime::pgo::{WzPgoInstrRecord, WzPgoProfile};
 
 const BIN: &str = env!("CARGO_BIN_EXE_whizzler");
 

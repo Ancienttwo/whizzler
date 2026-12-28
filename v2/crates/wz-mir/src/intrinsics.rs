@@ -201,7 +201,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             result_place,
             span,
         ) {
-            return res;
+            return normalize_intrinsic_result(self, res, result_layout);
         }
 
         let op_val = match name.as_str() {
@@ -221,9 +221,13 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             // `va_arg(&mut VaList) -> T`: ABI-aware walk of the received `va_list`
             // (`BuilderMethods::va_arg` takes a pointer to the `va_list` storage).
             "va_arg" => {
-                let ty = self.cx().immediate_backend_type(result_layout);
+                let ty = self.cx().backend_type(result_layout);
                 let v = self.va_arg(args[0].immediate(), ty);
-                OperandValue::Immediate(v)
+                if let BackendRepr::Scalar(scalar) = result_layout.backend_repr {
+                    OperandValue::Immediate(self.to_immediate_scalar(v, scalar))
+                } else {
+                    OperandValue::Immediate(v)
+                }
             }
             "likely" | "unlikely" => {
                 let cond = args[0].immediate();
@@ -331,7 +335,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                             }
                             // Operate zero-copy in-place on `pv` without duplicating a stack slot.
                             emit_barrier(self, pv.llval);
-                            OperandValue::Ref(pv)
+                            self.load_operand(pv.with_type(result_layout)).val
                         }
                         OperandValue::ZeroSized => OperandValue::ZeroSized,
                     }
@@ -356,7 +360,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         name,
                         ty,
                     });
-                    return IntrinsicResult::Operand(OperandValue::Immediate(self.const_u32(0)));
+                    return IntrinsicResult::Operand(dummy_operand_for_layout(self, result_layout));
                 }
                 let WzType::Ir(ir_ty) = self.cx().backend_type(self.layout_of(ty)) else {
                     return fallback_or_fail(self, instance, span);
@@ -374,7 +378,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         name,
                         ty,
                     });
-                    return IntrinsicResult::Operand(OperandValue::Immediate(self.const_u32(0)));
+                    return IntrinsicResult::Operand(dummy_operand_for_layout(self, result_layout));
                 }
                 let WzType::Ir(ir_ty) = self.cx().backend_type(self.layout_of(ty)) else {
                     return fallback_or_fail(self, instance, span);
@@ -392,7 +396,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         name,
                         ty,
                     });
-                    return IntrinsicResult::Operand(OperandValue::Immediate(self.const_u32(0)));
+                    return IntrinsicResult::Operand(dummy_operand_for_layout(self, result_layout));
                 }
                 let r = self.ctpop_value(args[0].immediate());
                 OperandValue::Immediate(r)
@@ -405,7 +409,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         name,
                         ty,
                     });
-                    return IntrinsicResult::Operand(args[0].val);
+                    return IntrinsicResult::Operand(dummy_operand_for_layout(self, result_layout));
                 }
                 let WzType::Ir(ir_ty) = self.cx().backend_type(self.layout_of(ty)) else {
                     return fallback_or_fail(self, instance, span);
@@ -422,7 +426,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         name,
                         ty,
                     });
-                    return IntrinsicResult::Operand(args[0].val);
+                    return IntrinsicResult::Operand(dummy_operand_for_layout(self, result_layout));
                 }
                 let WzType::Ir(ir_ty) = self.cx().backend_type(self.layout_of(ty)) else {
                     return fallback_or_fail(self, instance, span);
@@ -443,7 +447,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         name,
                         ty,
                     });
-                    return IntrinsicResult::Operand(args[0].val);
+                    return IntrinsicResult::Operand(dummy_operand_for_layout(self, result_layout));
                 }
                 let WzType::Ir(ir_ty) = self.cx().backend_type(self.layout_of(ty)) else {
                     return fallback_or_fail(self, instance, span);
@@ -560,7 +564,9 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     OperandValue::ZeroSized
                 } else if matches!(
                     result_layout.backend_repr,
-                    BackendRepr::Scalar(_) | BackendRepr::SimdVector { .. }
+                    BackendRepr::Scalar(_)
+                        | BackendRepr::SimdVector { .. }
+                        | BackendRepr::SimdScalableVector { .. }
                 ) {
                     let a = args[1].immediate();
                     let b = args[2].immediate();
@@ -575,36 +581,35 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     let res_al = crate::rustc_compat::layout_align(result_layout.align);
                     let dst = result_place
                         .unwrap_or_else(|| PlaceValue::alloca(self, result_layout.size, res_al));
-                    let a_ptr = match args[1].val {
-                        OperandValue::Ref(pv) => pv.llval,
+                    let (a_ptr, a_al) = match args[1].val {
+                        OperandValue::Ref(pv) => (pv.llval, pv.align),
                         _ => {
                             let s = PlaceValue::alloca(self, result_layout.size, res_al);
                             args[1].val.store(self, s.with_type(result_layout));
-                            s.llval
+                            (s.llval, s.align)
                         }
                     };
-                    let b_ptr = match args[2].val {
-                        OperandValue::Ref(pv) => pv.llval,
+                    let (b_ptr, b_al) = match args[2].val {
+                        OperandValue::Ref(pv) => (pv.llval, pv.align),
                         _ => {
                             let s = PlaceValue::alloca(self, result_layout.size, res_al);
                             args[2].val.store(self, s.with_type(result_layout));
-                            s.llval
+                            (s.llval, s.align)
                         }
                     };
                     let chosen = self.select(cond, a_ptr, b_ptr);
-                    self.memcpy(
+                    self.memmove(
                         dst.llval,
                         dst.align,
                         chosen,
-                        res_al,
+                        a_al.min(b_al),
                         self.const_usize(result_layout.size.bytes()),
                         rustc_codegen_ssa::MemFlags::empty(),
-                        None,
                     );
                     if result_place.is_some() {
                         return IntrinsicResult::WroteIntoPlace;
                     }
-                    OperandValue::Ref(dst)
+                    self.load_operand(dst.with_type(result_layout)).val
                 }
             }
 
@@ -616,42 +621,62 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 }
                 if result_layout.is_zst() {
                     OperandValue::ZeroSized
-                } else if matches!(
-                    result_layout.backend_repr,
-                    BackendRepr::Scalar(_) | BackendRepr::SimdVector { .. }
-                ) {
-                    let ty = self.cx().immediate_backend_type(result_layout);
-                    let v = self.volatile_load(ty, src.val.llval, src.val.align);
-                    OperandValue::Immediate(v)
-                } else if let Some(dst) = result_place {
-                    let sz = self.const_usize(result_layout.size.bytes());
-                    self.memcpy(
-                        dst.llval,
-                        dst.align,
-                        src.val.llval,
-                        src.val.align,
-                        sz,
-                        rustc_codegen_ssa::MemFlags::VOLATILE,
-                        None,
-                    );
-                    return IntrinsicResult::WroteIntoPlace;
                 } else {
-                    let tmp = PlaceValue::alloca(
-                        self,
-                        result_layout.size,
-                        crate::rustc_compat::layout_align(result_layout.align),
-                    );
-                    let sz = self.const_usize(result_layout.size.bytes());
-                    self.memcpy(
-                        tmp.llval,
-                        tmp.align,
-                        src.val.llval,
-                        src.val.align,
-                        sz,
-                        rustc_codegen_ssa::MemFlags::VOLATILE,
-                        None,
-                    );
-                    OperandValue::Ref(tmp)
+                    match result_layout.backend_repr {
+                        BackendRepr::Scalar(scalar) => {
+                            let ty = self.cx().backend_type(result_layout);
+                            let v = self.volatile_load(ty, src.val.llval, src.val.align);
+                            OperandValue::Immediate(self.to_immediate_scalar(v, scalar))
+                        }
+                        BackendRepr::SimdVector { .. }
+                        | BackendRepr::SimdScalableVector { .. } => {
+                            let ty = self.cx().backend_type(result_layout);
+                            let v = self.volatile_load(ty, src.val.llval, src.val.align);
+                            OperandValue::Immediate(v)
+                        }
+                        BackendRepr::ScalarPair { a, b, b_offset } => {
+                            let a_ty = self
+                                .cx()
+                                .scalar_pair_element_backend_type(result_layout, 0, false);
+                            let b_ty = self
+                                .cx()
+                                .scalar_pair_element_backend_type(result_layout, 1, false);
+                            let a_raw = self.volatile_load(a_ty, src.val.llval, src.val.align);
+                            let a_imm = self.to_immediate_scalar(a_raw, a);
+
+                            let b_ptr = self.inbounds_ptradd(
+                                src.val.llval,
+                                self.const_usize(b_offset.bytes()),
+                            );
+                            let b_align = src.val.align.restrict_for_offset(b_offset);
+                            let b_raw = self.volatile_load(b_ty, b_ptr, b_align);
+                            let b_imm = self.to_immediate_scalar(b_raw, b);
+                            OperandValue::Pair(a_imm, b_imm)
+                        }
+                        BackendRepr::Memory { .. } => {
+                            let dst = result_place.unwrap_or_else(|| {
+                                PlaceValue::alloca(
+                                    self,
+                                    result_layout.size,
+                                    crate::rustc_compat::layout_align(result_layout.align),
+                                )
+                            });
+                            let sz = self.const_usize(result_layout.size.bytes());
+                            self.memcpy(
+                                dst.llval,
+                                dst.align,
+                                src.val.llval,
+                                src.val.align,
+                                sz,
+                                rustc_codegen_ssa::MemFlags::VOLATILE,
+                                None,
+                            );
+                            if result_place.is_some() {
+                                return IntrinsicResult::WroteIntoPlace;
+                            }
+                            self.load_operand(dst.with_type(result_layout)).val
+                        }
+                    }
                 }
             }
             "copy_nonoverlapping" => {
@@ -1230,7 +1255,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             }
         };
 
-        IntrinsicResult::Operand(op_val)
+        normalize_intrinsic_result(self, IntrinsicResult::Operand(op_val), result_layout)
     }
 
     fn codegen_llvm_intrinsic_call(
@@ -1539,6 +1564,114 @@ pub(crate) fn emit_ieee_min_max<'a, 'tcx>(
         0,
         InstFlags::NONE,
     )
+}
+
+/// Returns a well-typed dummy `OperandValue` matching `result_layout`'s
+/// `BackendRepr` so error-recovery paths never violate `rustc_codegen_ssa`'s
+/// operand invariant.
+pub(crate) fn dummy_operand_for_layout<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    result_layout: TyAndLayout<'tcx>,
+) -> OperandValue<WzValue> {
+    if result_layout.is_zst() {
+        return OperandValue::ZeroSized;
+    }
+    match result_layout.backend_repr {
+        BackendRepr::Scalar(_)
+        | BackendRepr::SimdVector { .. }
+        | BackendRepr::SimdScalableVector { .. } => {
+            let ty = bx.cx().immediate_backend_type(result_layout);
+            OperandValue::Immediate(bx.cx().const_undef(ty))
+        }
+        BackendRepr::ScalarPair { .. } => {
+            let a_ty = bx
+                .cx()
+                .scalar_pair_element_backend_type(result_layout, 0, true);
+            let b_ty = bx
+                .cx()
+                .scalar_pair_element_backend_type(result_layout, 1, true);
+            OperandValue::Pair(bx.cx().const_undef(a_ty), bx.cx().const_undef(b_ty))
+        }
+        BackendRepr::Memory { .. } => {
+            let al = crate::rustc_compat::layout_align(result_layout.align);
+            OperandValue::Ref(PlaceValue::alloca(bx, result_layout.size, al))
+        }
+    }
+}
+
+/// Guarantees every `IntrinsicResult::Operand` returned to `rustc_codegen_ssa`
+/// strictly satisfies `OperandValue::is_expected_variant_for_type(result_layout)`.
+fn normalize_intrinsic_result<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    res: IntrinsicResult<'tcx, WzValue>,
+    result_layout: TyAndLayout<'tcx>,
+) -> IntrinsicResult<'tcx, WzValue> {
+    let IntrinsicResult::Operand(val) = res else {
+        return res;
+    };
+    let normalized = match (val, result_layout.backend_repr) {
+        (OperandValue::ZeroSized, BackendRepr::Memory { .. }) if result_layout.is_zst() => val,
+        (OperandValue::Ref(_), BackendRepr::Memory { .. }) if !result_layout.is_zst() => val,
+        (
+            OperandValue::Immediate(_),
+            BackendRepr::Scalar(..)
+            | BackendRepr::SimdVector { .. }
+            | BackendRepr::SimdScalableVector { .. },
+        ) => val,
+        (OperandValue::Pair(_, _), BackendRepr::ScalarPair { .. }) => val,
+        (_, _) if result_layout.is_zst() => OperandValue::ZeroSized,
+        (OperandValue::Ref(pv), _) => {
+            debug_assert!(
+                false,
+                "wz-mir: intrinsic returned OperandValue::Ref for non-Memory layout {:?}",
+                result_layout
+            );
+            bx.load_operand(pv.with_type(result_layout)).val
+        }
+        (OperandValue::Immediate(v), _) => {
+            debug_assert!(
+                false,
+                "wz-mir: intrinsic returned OperandValue::Immediate for layout {:?}",
+                result_layout
+            );
+            let al = crate::rustc_compat::layout_align(result_layout.align);
+            let slot = PlaceValue::alloca(bx, result_layout.size, al);
+            let mem_v = bx.from_immediate(v);
+            bx.store(mem_v, slot.llval, al);
+            bx.load_operand(slot.with_type(result_layout)).val
+        }
+        (OperandValue::Pair(a, b), _) => {
+            debug_assert!(
+                false,
+                "wz-mir: intrinsic returned OperandValue::Pair for layout {:?}",
+                result_layout
+            );
+            let al = crate::rustc_compat::layout_align(result_layout.align);
+            let slot = PlaceValue::alloca(bx, result_layout.size, al);
+            let a_mem = bx.from_immediate(a);
+            let b_mem = bx.from_immediate(b);
+            let (a_sz, _) = bx.cx().state.borrow().type_size_align(bx.cx().val_ty(a_mem));
+            let (_, b_al) = bx.cx().state.borrow().type_size_align(bx.cx().val_ty(b_mem));
+            let b_al_u64 = u64::from(b_al).max(1);
+            let b_off = a_sz.div_ceil(b_al_u64) * b_al_u64;
+            bx.store(a_mem, slot.llval, al);
+            if b_off < result_layout.size.bytes() {
+                let b_ptr = bx.inbounds_ptradd(slot.llval, bx.const_usize(b_off));
+                let b_align = al.restrict_for_offset(Size::from_bytes(b_off));
+                bx.store(b_mem, b_ptr, b_align);
+            }
+            bx.load_operand(slot.with_type(result_layout)).val
+        }
+        (OperandValue::ZeroSized, _) => {
+            debug_assert!(
+                false,
+                "wz-mir: intrinsic returned OperandValue::ZeroSized for non-ZST layout {:?}",
+                result_layout
+            );
+            dummy_operand_for_layout(bx, result_layout)
+        }
+    };
+    IntrinsicResult::Operand(normalized)
 }
 
 /// Uses the intrinsic's MIR fallback body when Rust provides one; otherwise fails

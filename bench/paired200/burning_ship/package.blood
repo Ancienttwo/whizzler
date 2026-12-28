@@ -1,0 +1,4 @@
+Package {
+    name: "burning_ship",
+    entry: "bench.main",
+}

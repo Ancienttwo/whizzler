@@ -1,0 +1,159 @@
+namespace bench
+
+fn real(v: i64) -> f64 { v.to_f64() }
+fn trunc(v: f64) -> i64 { v.to_i64() }
+fn bits(v: f64) -> i64 { v.to_bits().to_i64() }
+fn root(v: f64) -> f64 { v.sqrt() }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn unit(s: i64) -> f64 {
+    real(s) / 2147483647.0
+}
+
+// Shared range reduction and Taylor series keep libm out of the comparison.
+fn sinus(x: f64) -> f64 {
+    let pi: f64 = 3.141592653589793
+    let a = x - real(trunc(x / (2.0 * pi))) * 2.0 * pi
+    if a > pi {
+        a -= 2.0 * pi
+    }
+    if a < -pi {
+        a += 2.0 * pi
+    }
+    if a > pi * 0.5 {
+        a = pi - a
+    }
+    if a < -pi * 0.5 {
+        a = -pi - a
+    }
+    let term = a
+    let sum = a
+    for i in 1i64..11 {
+        term *= -a * a / real(2 * i * (2 * i + 1))
+        sum += term
+    }
+    sum
+}
+
+fn cosine(x: f64) -> f64 {
+    sinus(x + 1.5707963267948966)
+}
+
+// Unit sphere above a ground plane, diffuse or mirror reflection, and a vertical sky gradient.
+fn trace(x: f64, y: f64, z: f64, u: f64, v: f64, w: f64, s: i64, depth: i64, diffuse: bool) -> f64 {
+    let b = x * u + y * v + z * w
+    let disc = b * b - x * x - y * y - z * z + 1.0
+    let t: f64 = 1000000.0
+    if disc > 0.0 && -b - root(disc) > 0.0001 {
+        t = -b - root(disc)
+    }
+    let ground = false
+    if v < -0.0001 {
+        let plane = (-1.1 - y) / v
+        if plane > 0.0001 && plane < t {
+            t = plane
+            ground = true
+        }
+    }
+    if t == 1000000.0 {
+        return 0.6 + 0.4 * v
+    }
+    if depth == 0 {
+        return 0.0
+    }
+    let px = x + t * u
+    let py = y + t * v
+    let pz = z + t * w
+    let a = if ground { 0.0 } else { px }
+    let c = if ground { 1.0 } else { py }
+    let e = if ground { 0.0 } else { pz }
+    let k = 2.0 * (a * u + c * v + e * w)
+    let du = u - k * a
+    let dv = v - k * c
+    let dw = w - k * e
+    if diffuse {
+        let r = 2.0 * unit(s) - 1.0
+        let phi = 6.283185307179586 * unit(next(s))
+        let q = root(1.0 - r * r)
+        du = a + q * cosine(phi)
+        dv = c + r
+        dw = e + q * sinus(phi)
+    }
+    let len = root(du * du + dv * dv + 0.0000000001)
+    0.8 * trace(
+        px,
+        py,
+        pz,
+        du / len,
+        dv / len,
+        dw / len,
+        next(next(s)),
+        depth - 1,
+        diffuse,
+    )
+}
+
+fn render(seed: i64, diffuse: bool) -> i64 {
+    let h: i64 = 0
+    let s = seed
+    for i in 0i64..4096 {
+        let sum: f64 = 0.0
+        for _j in 0i64..8 {
+            s = next(s)
+            let x = (real(i % 64) + unit(s) - 32.0) / 64.0
+            s = next(s)
+            let y = (real(i / 64) + unit(s) - 32.0) / 64.0
+            let n = root(1.0 + x * x + y * y)
+            s = next(s)
+            sum += trace(0.0, 0.0, -3.0, x / n, y / n, 1.0 / n, s, 3, diffuse)
+        }
+        h = mix(h, bits(sum))
+    }
+    h
+}
+
+fn case_ray_tracing(seed: i64) -> i64 {
+    render(seed, false)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_ray_tracing(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

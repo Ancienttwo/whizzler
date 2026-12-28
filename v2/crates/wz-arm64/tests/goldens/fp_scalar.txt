@@ -71,5 +71,8 @@
 00118 9e230020 ucvtf s0, x1
 0011c 1e630020 ucvtf d0, w1
 00120 1ee20020 scvtf h0, w1
-00124 bd400403 ldr s3, [x0, #0x4]
-00128 fd000403 str d3, [x0, #0x8]
+00124 9e42f505 scvtf d5, x8, #0x3
+00128 1e038024 ucvtf s4, w1, #0x20
+0012c 9e0200c2 scvtf s2, x6, #0x40
+00130 bd400403 ldr s3, [x0, #0x4]
+00134 fd000403 str d3, [x0, #0x8]

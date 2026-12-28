@@ -390,6 +390,7 @@ pub enum SymReloc {
     /// Direct function call / tail-jump target.
     Call,
     /// TLS General-Dynamic / Initial-Exec / Local-Exec / Darwin TLV.
+    TlsGd,
     TlsIe,
     TlsLe,
     TlsTlv,

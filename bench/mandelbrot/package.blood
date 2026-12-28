@@ -1,0 +1,4 @@
+Package {
+    name: "dive",
+    entry: "dive.main",
+}

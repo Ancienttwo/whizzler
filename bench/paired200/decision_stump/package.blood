@@ -1,0 +1,4 @@
+Package {
+    name: "decision_stump",
+    entry: "bench.main",
+}

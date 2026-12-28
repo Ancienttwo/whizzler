@@ -1,0 +1,4 @@
+Package {
+    name: "barnes_hut",
+    entry: "bench.main",
+}

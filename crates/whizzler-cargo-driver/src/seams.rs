@@ -69,7 +69,7 @@ impl LinkerChoice {
             "ld64" => Some(Self::Ld64),
             "wild" => Some(Self::Wild),
             "mold" => Some(Self::Mold),
-            "lld" => Some(Self::Lld),
+            "lld" | "lld-link" => Some(Self::Lld),
             "system" => Some(Self::System),
             _ => None,
         }

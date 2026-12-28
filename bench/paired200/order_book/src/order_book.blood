@@ -1,0 +1,109 @@
+namespace bench
+
+fn idx(v: i64) -> u64 { v.to_u64() }
+fn ints(n: i64, v: i64) -> Vec<i64> { Vec.filled<i64>(n.to_u64(), v) }
+
+// Split the bit pattern first so all intermediate products fit in i64.
+fn mix(h: i64, v: i64) -> i64 {
+    ((h * 1000003) ^ (v & 4294967295) ^ (((v >> 32) & 4294967295) * 65537)) & 4294967295
+}
+
+fn next(s: i64) -> i64 {
+    (s * 48271) % 2147483647
+}
+
+fn lo(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn hi(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn digest(a: Vec<i64>, n: i64) -> i64 {
+    let h: i64 = 0
+    for i in 0i64..n {
+        h = mix(h, a[idx(i)])
+    }
+    h
+}
+
+// Price-level book. Cross incoming limit orders at the best resting price.
+fn case_order_book(seed: i64) -> i64 {
+    let bid = ints(128, 0)
+    let ask = ints(128, 0)
+    let high: i64 = -1
+    let low: i64 = 128
+    let s = seed
+    let h: i64 = 0
+    for _j in 0i64..16384 {
+        s = next(s)
+        let price = s % 128
+        s = next(s)
+        let size = 1 + s % 50
+        if s % 2 == 0 {
+            while size > 0 && low <= price {
+                let fill = lo(ask[idx(low)], size)
+                size -= fill
+                ask[idx(low)] -= fill
+                h = mix(h, low * 100 + fill)
+                while low < 128 && ask[idx(low)] == 0 {
+                    low += 1
+                }
+            }
+            if size > 0 {
+                bid[idx(price)] += size
+                high = hi(high, price)
+            }
+        } else {
+            while size > 0 && high >= price {
+                let fill = lo(bid[idx(high)], size)
+                size -= fill
+                bid[idx(high)] -= fill
+                h = mix(h, high * 100 + fill)
+                while high >= 0 && bid[idx(high)] == 0 {
+                    high -= 1
+                }
+            }
+            if size > 0 {
+                ask[idx(price)] += size
+                low = lo(low, price)
+            }
+        }
+    }
+    mix(mix(h, digest(bid, 128)), digest(ask, 128))
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = Vec.new<i64>()
+        for arg in argv {
+            args.push(std.num.parse_i64(arg) ?? 0)
+        }
+        let seed: i64 = 17
+        let repeat: i64 = 1
+        if args.len() > 0u64 {
+            seed = args[0u64]
+        }
+        if args.len() > 1u64 {
+            repeat = args[1u64]
+        }
+        let timer = std.time.Timer.start()
+        let result: i64 = 0
+        for k in 0i64..repeat {
+            result = mix(result, case_order_book(seed + k))
+        }
+        let elapsed = timer.elapsed_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_i64(result)
+        out.push_byte(32u8)
+        out.push_u64(elapsed)
+        out.push_byte(10u8)
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

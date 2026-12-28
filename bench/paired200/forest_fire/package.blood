@@ -1,0 +1,4 @@
+Package {
+    name: "forest_fire",
+    entry: "bench.main",
+}

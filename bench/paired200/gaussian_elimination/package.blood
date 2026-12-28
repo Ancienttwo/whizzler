@@ -1,0 +1,4 @@
+Package {
+    name: "gaussian_elimination",
+    entry: "bench.main",
+}

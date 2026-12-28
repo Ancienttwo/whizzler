@@ -1,0 +1,4 @@
+Package {
+    name: "flood_fill",
+    entry: "bench.main",
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "interval_profit",
+    entry: "bench.main",
+}

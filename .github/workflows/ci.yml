@@ -3,7 +3,25 @@ name: Cross-Platform CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'bench/paired200/**'
+      - 'bench/mandelbrot/**'
+      - 'bench/report/**'
+      - 'demos/**'
+      - '.gitignore'
+      - '.github/workflows/docs-and-bench.yml'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'bench/paired200/**'
+      - 'bench/mandelbrot/**'
+      - 'bench/report/**'
+      - 'demos/**'
+      - '.gitignore'
+      - '.github/workflows/docs-and-bench.yml'
   workflow_dispatch:
 
 concurrency:
@@ -110,7 +128,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.101.0"
-          components: rustc-dev, llvm-tools-preview, rust-src
+          components: rustc-dev, llvm-tools-preview, rust-src, clippy
 
       - name: Cache Cargo artifacts
         if: runner.environment != 'self-hosted'

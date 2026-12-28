@@ -3,19 +3,19 @@
 //! (`07-wz-x86_64.md` §3).
 
 use wz_ir::{
-    AtomicOrder, AtomicRmwOp, BlockId, ConstData, DataId, DataSection, EhAux, EhClause, FCmpPred,
-    GlobalRef, ICmpPred, Inst, InstFlags, LaneType, Opcode, TrapCode, TypeId, ValueId,
+    AtomicOrder, AtomicRmwOp, BlockId, ConstData, EhAux, EhClause, FCmpPred, GlobalRef, ICmpPred,
+    Inst, InstFlags, LaneType, Opcode, TrapCode, TypeId, ValueId,
 };
 use wz_regalloc::{Constraint, Operand, PRegSet, RegClass, RematKind, VReg};
-use wz_target::{CallingConv, ObjectFormat};
+use wz_target::CallingConv;
 
 use crate::CodegenError;
 use crate::abi::RetLoc;
 use crate::enc::regs::{Cc, Gpr, GprSize, Scale, VecWidth};
 use crate::regs::{call_clobbers, preg_gpr};
 use crate::vcode::{
-    AluOp, Bmi1Op, Bmi2Op, ItaniumLpDesc, MKind, ScalarCvtKind, ScalarFpOp, TlsModel, UnaryOp,
-    VAddr, def_any, def_fixed, def_tied, early_clobber_any, use_any, use_fixed,
+    AluOp, Bmi1Op, Bmi2Op, ItaniumLpDesc, MKind, ScalarCvtKind, ScalarFpOp, UnaryOp, VAddr,
+    def_any, def_fixed, def_tied, early_clobber_any, use_any, use_fixed,
 };
 
 use super::{LowerCtx, PendingCarry, SehLowerMode, ValRep};
@@ -87,7 +87,7 @@ pub(super) fn lower_scalar_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<()
 
         // --- Memory, Globals & Atomics ---
         Opcode::AddrOfSlot => lower_addr_of_slot(ctx, inst),
-        Opcode::AddrOfGlobal => lower_addr_of_global(ctx, inst),
+        Opcode::AddrOfGlobal => super::tls::lower_addr_of_global(ctx, inst),
         Opcode::PtrOffset => lower_ptr_offset(ctx, inst),
         Opcode::Load => lower_load(ctx, inst),
         Opcode::Store => lower_store(ctx, inst),
@@ -4818,92 +4818,6 @@ fn lower_addr_of_slot(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
         ctx.vcode
             .set_remat(dst, RematKind::StackSlotAddr(remat_idx));
     }
-    Ok(())
-}
-
-fn lower_addr_of_global(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
-    let raw_id = ctx.func.inst_raw_operands(&inst)[0];
-    let is_func = inst.flags.contains(InstFlags::GLOBAL_IS_FUNC);
-    if !is_func {
-        let did = DataId::new(raw_id);
-        if let Some(dobj) = ctx.mi.module.data_objects.get(did.index())
-            && dobj.section == DataSection::Tls
-        {
-            let (sym, is_ext) = ctx.mi.data_sym(did)?;
-            let dst = ctx.val_reg(inst.result)?;
-            match ctx.mi.module.target.object_format() {
-                ObjectFormat::Elf => {
-                    if !ctx.mi.pic && !is_ext {
-                        ctx.vcode.push_inst(
-                            MKind::TlsAddr {
-                                sym,
-                                model: TlsModel::ElfLe,
-                            },
-                            &[def_any(dst)],
-                        );
-                    } else {
-                        ctx.flush_carry_before_clobber();
-                        ctx.vcode.push_inst(
-                            MKind::TlsAddr {
-                                sym,
-                                model: TlsModel::ElfIe,
-                            },
-                            &[def_any(dst)],
-                        );
-                    }
-                    return Ok(());
-                }
-                ObjectFormat::MachO => {
-                    ctx.flush_carry_before_clobber();
-                    ctx.has_calls = true;
-                    if ctx.vcode.uses_wide_avx {
-                        ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
-                    }
-                    let clobbers = call_clobbers(CallingConv::SysV64, ctx.features);
-                    ctx.vcode.push_inst(
-                        MKind::TlsAddr {
-                            sym,
-                            model: TlsModel::MachoTlv,
-                        },
-                        &[
-                            def_fixed(dst, preg_gpr(Gpr::Rax)),
-                            Operand::CallClobberSet(clobbers),
-                        ],
-                    );
-                    return Ok(());
-                }
-                ObjectFormat::Coff => {
-                    let tls_index = ctx.mi.tls_index_sym();
-                    ctx.vcode.push_inst(
-                        MKind::TlsAddr {
-                            sym,
-                            model: TlsModel::CoffWin64 { tls_index },
-                        },
-                        &[def_any(dst)],
-                    );
-                    return Ok(());
-                }
-                ObjectFormat::Wasm => {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: unsupported Wasm object format for TLS".to_owned(),
-                    ));
-                }
-            }
-        }
-    }
-    let (sym, reloc) = ctx.global_sym_and_reloc(raw_id, is_func)?;
-    let dst = ctx.val_reg(inst.result)?;
-    ctx.vcode.push_inst(
-        MKind::LeaSym {
-            sym,
-            reloc,
-            addend: 0,
-        },
-        &[def_any(dst)],
-    );
-    let remat_idx = ctx.vcode.remat_tables.syms.len() as u32;
-    ctx.vcode.remat_tables.syms.push((sym, reloc, 0));
-    ctx.vcode.set_remat(dst, RematKind::GlobalAddr(remat_idx));
     Ok(())
 }
 

@@ -662,7 +662,7 @@ fn linux_elf64_tls_le_and_ie_exact_relocations() {
         );
     }
 
-    // Case B: Initial-Exec (pic || is_extern)
+    // Case B: Initial-Exec (!pic && is_extern)
     {
         let mut m = Module::new(target);
         let tls_ext = m.add_data_object("extern_tls_var", 8, DataSection::Tls, vec![0; 8]);
@@ -676,7 +676,7 @@ fn linux_elf64_tls_le_and_ie_exact_relocations() {
         let val = b.load(ptr, TypeId::I64, 8);
         b.ret(&[val]);
 
-        let (compiled, obj_bytes) = compile_and_link_obj(&m, &[true], true, false);
+        let (compiled, obj_bytes) = compile_and_link_obj(&m, &[true], false, false);
         let relocs = &compiled.functions[0].relocs;
         assert!(
             relocs

@@ -1,0 +1,4 @@
+Package {
+    name: "ridge_regression",
+    entry: "bench.main",
+}

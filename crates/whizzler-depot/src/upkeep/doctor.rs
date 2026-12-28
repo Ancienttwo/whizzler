@@ -85,7 +85,7 @@ pub(crate) fn wholelib_note_checkout(path: &Path) -> Option<PathBuf> {
 }
 
 /// Queries total and available filesystem bytes for `path` (Unix `statvfs`).
-fn probe_disk_budget(path: &Path, depot_on_disk_bytes: u64) -> DiskBudget {
+fn probe_disk_budget(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path, depot_on_disk_bytes: u64) -> DiskBudget {
     #[cfg(unix)]
     {
         use std::ffi::CString;

@@ -1,0 +1,4 @@
+Package {
+    name: "prim",
+    entry: "bench.main",
+}
