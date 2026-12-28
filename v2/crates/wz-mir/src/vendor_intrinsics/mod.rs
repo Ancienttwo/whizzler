@@ -25,5 +25,5 @@ pub(crate) fn try_lower_table_vendor_intrinsic<'a, 'tcx>(
     if llvm_name.starts_with("llvm.x86.") {
         return x86::try_lower(bx, llvm_name, args, ret_ty);
     }
-    None
+    aarch64::try_lower_f16_round(bx, llvm_name, args, ret_ty)
 }

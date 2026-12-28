@@ -610,6 +610,12 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         return Some(CommonLlvmResult::Value(bx.ssa(v, t)));
     }
 
+    if let Some(res) =
+        crate::llvm_intrinsics_ext::try_lower_pre_typed(bx, sym_name, ir_args, ret_ty)
+    {
+        return Some(res);
+    }
+
     let t = ret_ty?;
 
     // ---- Bit manipulation (scalar >= 8-bit integer or integer vector) ----
@@ -924,7 +930,7 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         }
     }
 
-    None
+    crate::llvm_intrinsics_ext::try_lower_typed(bx, sym_name, ir_args, t)
 }
 
 fn is_llvm_target_arch_mismatch(target_arch: &str, sym_name: &str) -> bool {

@@ -1,4 +1,6 @@
 use super::*;
+use crate::cx::align_up;
+use wz_target::Arch;
 
 impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
     #[allow(clippy::too_many_arguments)]

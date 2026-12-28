@@ -3,6 +3,8 @@
 
 #[path = "shuffle.rs"]
 mod shuffle;
+#[path = "simd_ext.rs"]
+mod simd_ext;
 
 use wz_ir::{FCmpPred, ICmpPred, LaneType};
 use wz_regalloc::{AllocOutput, Inst};
@@ -145,11 +147,11 @@ pub(super) fn emit_simd_inst(
             let (lhs, _) = vec_op(alloc, inst_id, 0)?;
             let (rhs, _) = vec_op(alloc, inst_id, 1)?;
             let (dst, _) = vec_op(alloc, inst_id, 2)?;
-            emit_vec_cmp(asm, *width, *lane, *pred, dst, lhs, rhs, f)?;
+            emit_vec_cmp(asm, inst_id, alloc, *width, *lane, *pred, dst, lhs, rhs, f)?;
             Ok(true)
         }
         MKind::VecPopcnt { width, lane } => {
-            emit_vec_popcnt(asm, inst_id, alloc, *width, *lane, f)?;
+            simd_ext::emit_vec_popcnt(asm, inst_id, alloc, *width, *lane, f)?;
             Ok(true)
         }
         MKind::VecSadZero { width, accumulate } => {
@@ -173,7 +175,7 @@ pub(super) fn emit_simd_inst(
             Ok(true)
         }
         MKind::VecLzcnt { width, lane } => {
-            emit_vec_lzcnt(asm, inst_id, alloc, *width, *lane, f)?;
+            simd_ext::emit_vec_lzcnt(asm, inst_id, alloc, *width, *lane, f)?;
             Ok(true)
         }
         MKind::VecCompressStore { width, lane } => {
@@ -812,10 +814,8 @@ fn emit_vec_movemask(
         (LaneType::I64 | LaneType::F64, VecWidth::V256) if f.supports_avx() => {
             asm.vmovmskpd(VecWidth::V256, dst, src)?;
         }
-        (LaneType::I16, VecWidth::V512) if f.supports_avx512() && f.avx512bw => {
-            let evex = EvexConfig::new(VecWidth::V512);
-            asm.evex_vpmovw2m(evex, SCRATCH_KREG, src)?;
-            asm.kmovq_rk(dst, SCRATCH_KREG);
+        (LaneType::I16, _) => {
+            simd_ext::emit_vec_movemask_i16(asm, width, dst, src, f)?;
         }
         (
             LaneType::I8 | LaneType::I32 | LaneType::F32 | LaneType::I64 | LaneType::F64,
@@ -880,48 +880,49 @@ fn emit_vec_select(
             ));
         };
         if width == VecWidth::V512 {
-            return Err(CodegenError::unsupported("V512 MSB_SELECT VecSelect"));
-        }
-        let use_vex = f.supports_avx2() || (width == VecWidth::V128 && f.supports_avx());
-        // Broadcast each lane's MSB to all bits of that lane into `mreg` (`0 > signed_lane` -> all-1s iff MSB==1).
-        match lane {
-            LaneType::I8 => {
-                emit_vec_zero(asm, width, mreg, f)?;
-                if use_vex {
-                    asm.vpcmpgtb(width, mreg, mreg, VecRm::Reg(mask))?;
-                } else {
-                    asm.pcmpgtb(mreg, VecRm::Reg(mask))?;
-                }
-            }
-            LaneType::I16 => {
-                emit_vec_zero(asm, width, mreg, f)?;
-                if use_vex {
-                    asm.vpcmpgtw(width, mreg, mreg, VecRm::Reg(mask))?;
-                } else {
-                    asm.pcmpgtw(mreg, VecRm::Reg(mask))?;
-                }
-            }
-            LaneType::I32 | LaneType::F32 => {
-                emit_vec_zero(asm, width, mreg, f)?;
-                if use_vex {
-                    asm.vpcmpgtd(width, mreg, mreg, VecRm::Reg(mask))?;
-                } else {
-                    asm.pcmpgtd(mreg, VecRm::Reg(mask))?;
-                }
-            }
-            LaneType::I64 | LaneType::F64 => {
-                if use_vex && width == VecWidth::V256 {
+            simd_ext::emit_vec_select_v512_msb(asm, lane, mreg, mask, f)?;
+        } else {
+            let use_vex = f.supports_avx2() || (width == VecWidth::V128 && f.supports_avx());
+            // Broadcast each lane's MSB to all bits of that lane into `mreg` (`0 > signed_lane` -> all-1s iff MSB==1).
+            match lane {
+                LaneType::I8 => {
                     emit_vec_zero(asm, width, mreg, f)?;
-                    asm.vpcmpgtq(width, mreg, mreg, VecRm::Reg(mask))?;
-                } else if use_vex {
-                    asm.vpshufd(width, mreg, VecRm::Reg(mask), 0xF5)?;
-                    asm.psrad_imm(mreg, 31)?;
-                } else {
-                    asm.pshufd(mreg, VecRm::Reg(mask), 0xF5)?;
-                    asm.psrad_imm(mreg, 31)?;
+                    if use_vex {
+                        asm.vpcmpgtb(width, mreg, mreg, VecRm::Reg(mask))?;
+                    } else {
+                        asm.pcmpgtb(mreg, VecRm::Reg(mask))?;
+                    }
                 }
+                LaneType::I16 => {
+                    emit_vec_zero(asm, width, mreg, f)?;
+                    if use_vex {
+                        asm.vpcmpgtw(width, mreg, mreg, VecRm::Reg(mask))?;
+                    } else {
+                        asm.pcmpgtw(mreg, VecRm::Reg(mask))?;
+                    }
+                }
+                LaneType::I32 | LaneType::F32 => {
+                    emit_vec_zero(asm, width, mreg, f)?;
+                    if use_vex {
+                        asm.vpcmpgtd(width, mreg, mreg, VecRm::Reg(mask))?;
+                    } else {
+                        asm.pcmpgtd(mreg, VecRm::Reg(mask))?;
+                    }
+                }
+                LaneType::I64 | LaneType::F64 => {
+                    if use_vex && width == VecWidth::V256 {
+                        emit_vec_zero(asm, width, mreg, f)?;
+                        asm.vpcmpgtq(width, mreg, mreg, VecRm::Reg(mask))?;
+                    } else if use_vex {
+                        asm.vpshufd(width, mreg, VecRm::Reg(mask), 0xF5)?;
+                        asm.psrad_imm(mreg, 31)?;
+                    } else {
+                        asm.pshufd(mreg, VecRm::Reg(mask), 0xF5)?;
+                        asm.psrad_imm(mreg, 31)?;
+                    }
+                }
+                LaneType::F16 => return Err(CodegenError::unsupported("f16 MSB_SELECT VecSelect")),
             }
-            LaneType::F16 => return Err(CodegenError::unsupported("f16 MSB_SELECT VecSelect")),
         }
         mreg
     } else {
@@ -986,6 +987,18 @@ fn emit_vec_arith(
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
     match op {
+        VecArithOp::Swizzle => {
+            return simd_ext::emit_vec_swizzle(asm, inst_id, alloc, width, lane, f);
+        }
+        VecArithOp::SwizzleInLane16 => {
+            return simd_ext::emit_vec_swizzle_in_lane16(asm, inst_id, alloc, width, f);
+        }
+        VecArithOp::Floor | VecArithOp::Ceil | VecArithOp::Trunc | VecArithOp::Round => {
+            return simd_ext::emit_vec_round(asm, inst_id, alloc, op, width, lane, f);
+        }
+        VecArithOp::ConcatHalves => {
+            return simd_ext::emit_vec_concat_halves(asm, inst_id, alloc, width, f);
+        }
         VecArithOp::Neg | VecArithOp::Not | VecArithOp::Abs | VecArithOp::Sqrt => {
             let (src, _) = vec_op(alloc, inst_id, 0)?;
             let (dst, _) = vec_op(alloc, inst_id, 1)?;
@@ -1108,19 +1121,24 @@ fn emit_vec_arith(
             let (b, _) = vec_op(alloc, inst_id, 1)?;
             let (c, _) = vec_op(alloc, inst_id, 2)?;
             let (dst, _) = vec_op(alloc, inst_id, 3)?;
+            let use_evex = width == VecWidth::V512
+                || ((dst.enc() >= 16 || b.enc() >= 16 || c.enc() >= 16 || !f.fma)
+                    && f.supports_avx512()
+                    && f.avx512vl);
+            if !use_evex && !(f.fma && f.supports_avx()) {
+                return Err(CodegenError::unsupported(
+                    "vector FMA requires FMA3 or AVX-512",
+                ));
+            }
             emit_vec_mov(asm, width, dst, a, f)?;
-            match (lane, width) {
-                (LaneType::F32, VecWidth::V128 | VecWidth::V256) => {
-                    asm.vfmadd213ps(width, dst, b, VecRm::Reg(c))?;
+            match (lane, use_evex) {
+                (LaneType::F32, false) => asm.vfmadd213ps(width, dst, b, VecRm::Reg(c))?,
+                (LaneType::F64, false) => asm.vfmadd213pd(width, dst, b, VecRm::Reg(c))?,
+                (LaneType::F32, true) => {
+                    asm.evex_vfmadd213ps(EvexConfig::new(width), dst, b, VecRm::Reg(c))?;
                 }
-                (LaneType::F64, VecWidth::V128 | VecWidth::V256) => {
-                    asm.vfmadd213pd(width, dst, b, VecRm::Reg(c))?;
-                }
-                (LaneType::F32, VecWidth::V512) => {
-                    asm.evex_vfmadd213ps(EvexConfig::new(VecWidth::V512), dst, b, VecRm::Reg(c))?;
-                }
-                (LaneType::F64, VecWidth::V512) => {
-                    asm.evex_vfmadd213pd(EvexConfig::new(VecWidth::V512), dst, b, VecRm::Reg(c))?;
+                (LaneType::F64, true) => {
+                    asm.evex_vfmadd213pd(EvexConfig::new(width), dst, b, VecRm::Reg(c))?;
                 }
                 _ => return Err(CodegenError::unsupported("vector FMA width/lane")),
             }
@@ -2079,6 +2097,8 @@ fn emit_vec_fcmp(
 #[allow(clippy::too_many_arguments)]
 fn emit_vec_cmp(
     asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
     width: VecWidth,
     lane: LaneType,
     pred: VecCmpPred,
@@ -2119,6 +2139,7 @@ fn emit_vec_cmp(
                 LaneType::I16 => asm.pcmpeqw(d, VecRm::Reg(r))?,
                 LaneType::I32 => asm.pcmpeqd(d, VecRm::Reg(r))?,
                 LaneType::I64 if f.sse41 => asm.pcmpeqq(d, VecRm::Reg(r))?,
+                LaneType::I64 => simd_ext::emit_sse2_i64_eq(asm, d, r)?,
                 _ => return Err(CodegenError::unsupported("SSE2 vec icmp eq lane")),
             }
         }
@@ -2134,6 +2155,11 @@ fn emit_vec_cmp(
                 _ => return Err(CodegenError::unsupported("vec icmp sgt lane")),
             }
         } else {
+            if lane == LaneType::I64 && !f.sse42 {
+                let (t1, _) = vec_op(alloc, inst_id, 3)?;
+                let (t2, _) = vec_op(alloc, inst_id, 4)?;
+                return simd_ext::emit_sse2_i64_gt(asm, d, a, b, t1, t2, f);
+            }
             let r = if d == b && d != a {
                 emit_vec_mov(asm, width, VEC_SCRATCH, b, f)?;
                 emit_vec_mov(asm, width, d, a, f)?;
@@ -2211,98 +2237,6 @@ fn emit_vec_cmp(
         }
     }
     Ok(())
-}
-
-fn emit_vec_popcnt(
-    asm: &mut Assembler,
-    inst_id: Inst,
-    alloc: &AllocOutput,
-    width: VecWidth,
-    lane: LaneType,
-    f: X86_64Features,
-) -> Result<(), CodegenError> {
-    let (src, _) = vec_op(alloc, inst_id, 0)?;
-    let (dst, _) = vec_op(alloc, inst_id, 1)?;
-    if f.supports_avx512() && f.avx512vpopcntdq {
-        let evex = EvexConfig::new(width);
-        match lane {
-            LaneType::I32 => {
-                asm.evex_vpopcntd(evex, dst, VecRm::Reg(src))?;
-                return Ok(());
-            }
-            LaneType::I64 => {
-                asm.evex_vpopcntq(evex, dst, VecRm::Reg(src))?;
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
-    if lane == LaneType::I8 && f.ssse3 && matches!(width, VecWidth::V128 | VecWidth::V256) {
-        // SSSE3/AVX2 `pshufb` nibble-LUT byte popcount (`t1` is EarlyClobber scratch).
-        let (t1, _) = vec_op(alloc, inst_id, 2)?;
-        const LUT16: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
-        let lut_bytes = if width == VecWidth::V256 {
-            LUT16.repeat(2)
-        } else {
-            LUT16.to_vec()
-        };
-        let n = width.bytes() as usize;
-        let m0f_lbl = asm.add_const_pool(width.bytes(), vec![0x0Fu8; n]);
-        let lut_lbl = asm.add_const_pool(width.bytes(), lut_bytes);
-        let m0f_mem = VecRm::Mem(Mem::rip_label(m0f_lbl));
-        let lut_mem = VecRm::Mem(Mem::rip_label(lut_lbl));
-        if f.supports_avx2() || (width == VecWidth::V128 && f.supports_avx()) {
-            asm.vpand(width, t1, src, m0f_mem)?;
-            asm.vpsrlw_imm(width, VEC_SCRATCH, src, 4)?;
-            asm.vpand(width, VEC_SCRATCH, VEC_SCRATCH, m0f_mem)?;
-            asm.vmovdqu_rm(width, dst, lut_mem)?;
-            asm.vpshufb(width, dst, dst, VecRm::Reg(t1))?;
-            asm.vmovdqu_rm(width, t1, lut_mem)?;
-            asm.vpshufb(width, t1, t1, VecRm::Reg(VEC_SCRATCH))?;
-            asm.vpaddb(width, dst, dst, VecRm::Reg(t1))?;
-            return Ok(());
-        } else if width == VecWidth::V128 {
-            emit_vec_mov(asm, VecWidth::V128, t1, src, f)?;
-            asm.psrlw_imm(t1, 4)?;
-            asm.pand(t1, m0f_mem)?;
-            emit_vec_mov(asm, VecWidth::V128, VEC_SCRATCH, src, f)?;
-            asm.pand(VEC_SCRATCH, m0f_mem)?;
-            asm.movdqu_rm(dst, lut_mem)?;
-            asm.pshufb(dst, VecRm::Reg(VEC_SCRATCH))?;
-            asm.movdqu_rm(VEC_SCRATCH, lut_mem)?;
-            asm.pshufb(VEC_SCRATCH, VecRm::Reg(t1))?;
-            asm.paddb(dst, VecRm::Reg(VEC_SCRATCH))?;
-            return Ok(());
-        }
-    }
-    if lane == LaneType::I8 && width == VecWidth::V128 {
-        // Exact pure-SSE2 branchless SWAR byte popcount (works on every x86-64 CPU,
-        // requires only `dst` and `VEC_SCRATCH`, safe even when `dst == src`):
-        //   a = x - ((x >> 1) & 0x55)
-        //   b = (a & 0x33) + ((a >> 2) & 0x33)
-        //   c = (b + (b >> 4)) & 0x0F
-        let m55 = asm.add_const_pool(16, vec![0x55u8; 16]);
-        let m33 = asm.add_const_pool(16, vec![0x33u8; 16]);
-        let m0f = asm.add_const_pool(16, vec![0x0Fu8; 16]);
-        emit_vec_mov(asm, VecWidth::V128, VEC_SCRATCH, src, f)?;
-        emit_vec_mov(asm, VecWidth::V128, dst, src, f)?;
-        asm.psrlw_imm(VEC_SCRATCH, 1)?;
-        asm.pand(VEC_SCRATCH, VecRm::Mem(Mem::rip_label(m55)))?;
-        asm.psubb(dst, VecRm::Reg(VEC_SCRATCH))?;
-
-        emit_vec_mov(asm, VecWidth::V128, VEC_SCRATCH, dst, f)?;
-        asm.psrlw_imm(VEC_SCRATCH, 2)?;
-        asm.pand(VEC_SCRATCH, VecRm::Mem(Mem::rip_label(m33)))?;
-        asm.pand(dst, VecRm::Mem(Mem::rip_label(m33)))?;
-        asm.paddb(dst, VecRm::Reg(VEC_SCRATCH))?;
-
-        emit_vec_mov(asm, VecWidth::V128, VEC_SCRATCH, dst, f)?;
-        asm.psrlw_imm(VEC_SCRATCH, 4)?;
-        asm.paddb(dst, VecRm::Reg(VEC_SCRATCH))?;
-        asm.pand(dst, VecRm::Mem(Mem::rip_label(m0f)))?;
-        return Ok(());
-    }
-    Err(CodegenError::unsupported("VecPopcnt lane/width/ISA"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2690,30 +2624,6 @@ fn emit_vec_gather_d32(
         emit_vec_zero(asm, width, dst, f)?;
     }
     asm.vpgatherdd(width, dst, base, vidx, scale, disp, mask_clobber)?;
-    Ok(())
-}
-
-fn emit_vec_lzcnt(
-    asm: &mut Assembler,
-    inst_id: Inst,
-    alloc: &AllocOutput,
-    width: VecWidth,
-    lane: LaneType,
-    f: X86_64Features,
-) -> Result<(), CodegenError> {
-    if !(f.supports_avx512() && f.avx512bw && f.avx512dq && f.avx512vl) {
-        return Err(CodegenError::unsupported(
-            "VecLzcnt requires x86-64-v4 AVX-512CD",
-        ));
-    }
-    let (src, _) = vec_op(alloc, inst_id, 0)?;
-    let (dst, _) = vec_op(alloc, inst_id, 1)?;
-    let evex = EvexConfig::new(width);
-    match lane {
-        LaneType::I32 => asm.evex_vplzcntd(evex, dst, VecRm::Reg(src))?,
-        LaneType::I64 => asm.evex_vplzcntq(evex, dst, VecRm::Reg(src))?,
-        _ => return Err(CodegenError::unsupported("VecLzcnt lane")),
-    }
     Ok(())
 }
 
@@ -3336,7 +3246,10 @@ fn emit_vec_arith_v512(
         (VecArithOp::UMax, LaneType::I32) => asm.evex_vpmaxud(evex, dst, lhs, VecRm::Reg(rhs))?,
         (VecArithOp::UMax, LaneType::I64) => asm.evex_vpmaxuq(evex, dst, lhs, VecRm::Reg(rhs))?,
 
-        // Variable per-lane shifts (AVX-512F for I32/I64, AVX-512BW for I16)
+        // Variable per-lane shifts (AVX-512F for I32/I64, AVX-512BW for I8/I16)
+        (VecArithOp::Shl | VecArithOp::LShr | VecArithOp::AShr, LaneType::I8) if f.avx512bw => {
+            simd_ext::emit_v512_i8_shift(asm, inst_id, alloc, op, lhs, rhs, dst, f)?;
+        }
         (VecArithOp::Shl | VecArithOp::LShr | VecArithOp::AShr, LaneType::I16) if f.avx512bw => {
             let mask_lbl =
                 asm.add_const_pool(64, splat_lane_bytes(VecWidth::V512, LaneType::I16, 15));

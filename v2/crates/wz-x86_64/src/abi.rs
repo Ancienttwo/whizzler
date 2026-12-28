@@ -1137,4 +1137,97 @@ mod tests {
             assert_eq!(func_naked.chkstk_threshold, None);
         }
     }
+
+    #[test]
+    fn scalar_f16_win64_and_sysv64_abi() {
+        let feats = X86_64Features::baseline();
+
+        // Win64: 6 f16 params -> xmm0..xmm3 (positional slots 0..3), then 8-byte stack slots [rsp+32], [rsp+40];
+        // return in xmm0; size = 2, align = 2.
+        let sig_win = Signature::new(
+            vec![
+                TypeId::F16,
+                TypeId::I64,
+                TypeId::F16,
+                TypeId::F16,
+                TypeId::F16,
+                TypeId::F16,
+            ],
+            vec![TypeId::F16],
+            CallingConv::Win64,
+        );
+        let win_func = plan_func_abi(&win_target(), &sig_win).unwrap();
+        assert_eq!(win_func.params[0].locs, vec![ArgLoc::Reg(preg_xmm(0))]);
+        assert_eq!(win_func.params[0].size, 2);
+        assert_eq!(win_func.params[0].align, 2);
+        assert_eq!(
+            win_func.params[1].locs,
+            vec![ArgLoc::Reg(preg_gpr(Gpr::Rdx))]
+        );
+        assert_eq!(win_func.params[2].locs, vec![ArgLoc::Reg(preg_xmm(2))]);
+        assert_eq!(win_func.params[3].locs, vec![ArgLoc::Reg(preg_xmm(3))]);
+        assert_eq!(win_func.params[4].locs, vec![ArgLoc::Stack(32)]);
+        assert_eq!(win_func.params[5].locs, vec![ArgLoc::Stack(40)]);
+        assert_eq!(win_func.ret, RetLoc::Regs(vec![preg_xmm(0)]));
+
+        // Win64 variadic f16 mirrors into matching positional GPR.
+        let mut sig_win_va = Signature::new(vec![TypeId::PTR], vec![TypeId::F16], CallingConv::Win64);
+        sig_win_va.variadic = true;
+        let win_va = plan_call_abi(
+            &win_target(),
+            &sig_win_va,
+            &[TypeId::PTR, TypeId::F16],
+            Some(1),
+            feats,
+        )
+        .unwrap();
+        assert_eq!(win_va.args[1].locs, vec![ArgLoc::Reg(preg_xmm(1))]);
+        assert_eq!(win_va.args[1].mirror_gpr, Some(Gpr::Rdx));
+        assert_eq!(win_va.ret, RetLoc::Regs(vec![preg_xmm(0)]));
+
+        // SysV64: independent GPR (`rdi..r9`) and XMM (`xmm0..xmm7`) pools; 9th f16 spills to [rsp+0].
+        let mut sysv_params = vec![TypeId::I64];
+        sysv_params.extend([TypeId::F16; 9]);
+        let mut sig_sysv = Signature::new(sysv_params, vec![TypeId::F16], CallingConv::SysV64);
+        sig_sysv.variadic = true;
+        let sysv_call = plan_call_abi(
+            &linux_target(),
+            &sig_sysv,
+            &sig_sysv.params,
+            Some(10),
+            feats,
+        )
+        .unwrap();
+        assert_eq!(
+            sysv_call.args[0].locs,
+            vec![ArgLoc::Reg(preg_gpr(Gpr::Rdi))]
+        );
+        for k in 0..8 {
+            assert_eq!(
+                sysv_call.args[k + 1].locs,
+                vec![ArgLoc::Reg(preg_xmm(k as u8))]
+            );
+            assert_eq!(sysv_call.args[k + 1].size, 2);
+            assert_eq!(sysv_call.args[k + 1].align, 2);
+        }
+        assert_eq!(sysv_call.args[9].locs, vec![ArgLoc::Stack(0)]);
+        assert_eq!(sysv_call.al_xmm_count, Some(8));
+        assert_eq!(sysv_call.ret, RetLoc::Regs(vec![preg_xmm(0)]));
+
+        // Pair returns with f16: `(f16, f16)` -> `[xmm0, xmm1]`, `(i64, f16)` -> `[rax, xmm0]`.
+        let pair_ff = TypeId::pair(TypeId::F16, TypeId::F16).unwrap();
+        let pair_if = TypeId::pair(TypeId::I64, TypeId::F16).unwrap();
+        for target in [win_target(), linux_target()] {
+            let s_ff = Signature::new(vec![pair_ff], vec![pair_ff], CallingConv::C);
+            let l_ff = plan_func_abi(&target, &s_ff).unwrap();
+            assert_eq!(l_ff.ret, RetLoc::Regs(vec![preg_xmm(0), preg_xmm(1)]));
+
+            let s_if = Signature::new(vec![pair_if], vec![pair_if], CallingConv::C);
+            let l_if = plan_func_abi(&target, &s_if).unwrap();
+            assert_eq!(
+                l_if.ret,
+                RetLoc::Regs(vec![preg_gpr(Gpr::Rax), preg_xmm(0)])
+            );
+        }
+    }
 }

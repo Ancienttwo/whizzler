@@ -4,6 +4,8 @@
 //! SVE/SVE2 (`llvm.aarch64.sve.*`) is intentionally excluded so it fails closed
 //! cleanly on non-SVE targets such as Apple Silicon.
 
+#[path = "aarch64_f16.rs"]
+pub(crate) mod f16_round;
 #[path = "aarch64_neon_arith.rs"]
 mod neon_arith;
 #[path = "aarch64_neon_fp.rs"]
@@ -346,6 +348,17 @@ pub(super) fn emit_fixed_asm_multi(
     Some(outs)
 }
 
+/// Lowers `llvm.nearbyint.{f16,v4f16,v8f16}`, `llvm.roundeven.{f16,v4f16,v8f16}`,
+/// and `llvm.rint.{f16,v4f16,v8f16}` (dispatched from `vendor_intrinsics::try_lower_table_vendor_intrinsic`).
+pub(super) fn try_lower_f16_round<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    llvm_name: &str,
+    args: &[OperandRef<'tcx, WzValue>],
+    ret_ty: WzType,
+) -> Option<WzValue> {
+    f16_round::try_lower(bx, llvm_name, args, ret_ty)
+}
+
 /// Top-level router for non-SVE `llvm.aarch64.*` intrinsics.
 pub(crate) fn try_lower<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
@@ -358,6 +371,9 @@ pub(crate) fn try_lower<'a, 'tcx>(
         || llvm_name.starts_with("llvm.aarch64.sve.")
     {
         return None;
+    }
+    if let Some(v) = f16_round::try_lower(bx, llvm_name, args, ret_ty) {
+        return Some(v);
     }
     if let Some(v) = neon_arith::try_lower(bx, llvm_name, args, ret_ty) {
         return Some(v);
@@ -415,6 +431,7 @@ fn is_handled_aarch64_intrinsic(llvm_name: &str) -> bool {
             | "llvm.aarch64.neon.pmull64"
     );
     handled_by_base
+        || f16_round::matches(llvm_name)
         || neon_arith::matches(llvm_name)
         || neon_fp::matches(llvm_name)
         || neon_mem::matches(llvm_name)

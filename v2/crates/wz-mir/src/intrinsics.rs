@@ -43,6 +43,7 @@ pub(crate) fn emit_copysign<'a, 'tcx>(
     fty: TypeId,
 ) -> ValueId {
     let (ity, sign_mask, mag_mask) = match fty {
+        TypeId::F16 => (TypeId::I16, 0x8000u64, 0x7FFFu64),
         TypeId::F32 => (TypeId::I32, 0x8000_0000u64, 0x7FFF_FFFFu64),
         TypeId::F64 => (
             TypeId::I64,
@@ -219,15 +220,15 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 OperandValue::ZeroSized
             }
             // `va_arg(&mut VaList) -> T`: ABI-aware walk of the received `va_list`
-            // (`BuilderMethods::va_arg` takes a pointer to the `va_list` storage).
+            // using the enclosing function's calling convention and full `TyAndLayout`.
             "va_arg" => {
-                let ty = self.cx().backend_type(result_layout);
-                let v = self.va_arg(args[0].immediate(), ty);
-                if let BackendRepr::Scalar(scalar) = result_layout.backend_repr {
-                    OperandValue::Immediate(self.to_immediate_scalar(v, scalar))
-                } else {
-                    OperandValue::Immediate(v)
-                }
+                let res = crate::va_arg::codegen_va_arg_intrinsic(
+                    self,
+                    args[0].immediate(),
+                    result_layout,
+                    result_place,
+                );
+                return normalize_intrinsic_result(self, res, result_layout);
             }
             "likely" | "unlikely" => {
                 let cond = args[0].immediate();
@@ -696,207 +697,341 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 OperandValue::ZeroSized
             }
 
-            // ---- Floating-point math (supports both generic 1.102 & legacy suffixed names) ----
-            "sqrt" | "sqrtf32" | "sqrtf64" => {
+            // ---- Floating-point math (supports generic 1.101/1.102 & legacy suffixed names) ----
+            "sqrt" | "sqrtf16" | "sqrtf32" | "sqrtf64" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
-                let v = self.emit_inst(Opcode::FSqrt, fty, &[a.raw()], 0, InstFlags::NONE);
+                let v = if fty == TypeId::F16 {
+                    let w = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                    let r = self.emit_inst(Opcode::FSqrt, TypeId::F32, &[w.raw()], 0, InstFlags::NONE);
+                    self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r.raw()], 0, InstFlags::NONE)
+                } else {
+                    self.emit_inst(Opcode::FSqrt, fty, &[a.raw()], 0, InstFlags::NONE)
+                };
                 OperandValue::Immediate(self.ssa(v, fty))
             }
-            "fabs" | "fabsf32" | "fabsf64" => {
+            "fabs" | "fabsf16" | "fabsf32" | "fabsf64" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
-                let v = self.emit_inst(Opcode::FAbs, fty, &[a.raw()], 0, InstFlags::NONE);
+                let v = if fty == TypeId::F16 {
+                    let bits = self.emit_inst(Opcode::Bitcast, TypeId::I16, &[a.raw()], 0, InstFlags::NONE);
+                    let mask = self.hoist_const_int(TypeId::I16, 0x7FFF);
+                    let clr = self.emit_inst(Opcode::And, TypeId::I16, &[bits.raw(), mask.raw()], 0, InstFlags::NONE);
+                    self.emit_inst(Opcode::Bitcast, TypeId::F16, &[clr.raw()], 0, InstFlags::NONE)
+                } else {
+                    self.emit_inst(Opcode::FAbs, fty, &[a.raw()], 0, InstFlags::NONE)
+                };
                 OperandValue::Immediate(self.ssa(v, fty))
             }
-            "minnum" | "minnumf32" | "minnumf64" | "minimum_number_nsz" => {
+            "minnum"
+            | "minnumf16"
+            | "minnumf32"
+            | "minnumf64"
+            | "minimum_number_nsz"
+            | "minimum_number_nsz_f16"
+            | "minimum_number_nsz_f32"
+            | "minimum_number_nsz_f64" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                let b = self.ensure_scalar(args[1].immediate(), fty);
-                let v = self.emit_inst(Opcode::FMin, fty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
-                OperandValue::Immediate(self.ssa(v, fty))
-            }
-            "maxnum" | "maxnumf32" | "maxnumf64" | "maximum_number_nsz" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
                     return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                let b = self.ensure_scalar(args[1].immediate(), fty);
-                let v = self.emit_inst(Opcode::FMax, fty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
-                OperandValue::Immediate(self.ssa(v, fty))
-            }
-            "minimum" | "minimumf32" | "minimumf64" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let Some(ity) = (match fty {
-                    TypeId::F32 => Some(TypeId::I32),
-                    TypeId::F64 => Some(TypeId::I64),
-                    _ => None,
-                }) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                let b = self.ensure_scalar(args[1].immediate(), fty);
-                let v = emit_ieee_min_max(self, a, b, fty, ity, false);
-                OperandValue::Immediate(self.ssa(v, fty))
-            }
-            "maximum" | "maximumf32" | "maximumf64" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let Some(ity) = (match fty {
-                    TypeId::F32 => Some(TypeId::I32),
-                    TypeId::F64 => Some(TypeId::I64),
-                    _ => None,
-                }) else {
-                    return fallback_or_fail(self, instance, span);
-                };
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
-                let v = emit_ieee_min_max(self, a, b, fty, ity, true);
+                let v = if fty == TypeId::F16 {
+                    let aw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                    let bw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[b.raw()], 0, InstFlags::NONE);
+                    let r = self.emit_inst(Opcode::FMin, TypeId::F32, &[aw.raw(), bw.raw()], 0, InstFlags::NONE);
+                    self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r.raw()], 0, InstFlags::NONE)
+                } else {
+                    self.emit_inst(Opcode::FMin, fty, &[a.raw(), b.raw()], 0, InstFlags::NONE)
+                };
                 OperandValue::Immediate(self.ssa(v, fty))
             }
-            "ceil" | "ceilf32" | "ceilf64" => {
+            "maxnum"
+            | "maxnumf16"
+            | "maxnumf32"
+            | "maxnumf64"
+            | "maximum_number_nsz"
+            | "maximum_number_nsz_f16"
+            | "maximum_number_nsz_f32"
+            | "maximum_number_nsz_f64" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
-                let v = self.emit_inst(Opcode::FCeil, fty, &[a.raw()], 0, InstFlags::NONE);
+                let b = self.ensure_scalar(args[1].immediate(), fty);
+                let v = if fty == TypeId::F16 {
+                    let aw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                    let bw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[b.raw()], 0, InstFlags::NONE);
+                    let r = self.emit_inst(Opcode::FMax, TypeId::F32, &[aw.raw(), bw.raw()], 0, InstFlags::NONE);
+                    self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r.raw()], 0, InstFlags::NONE)
+                } else {
+                    self.emit_inst(Opcode::FMax, fty, &[a.raw(), b.raw()], 0, InstFlags::NONE)
+                };
                 OperandValue::Immediate(self.ssa(v, fty))
             }
-            "floor" | "floorf32" | "floorf64" => {
+            "minimum" | "minimumf16" | "minimumf32" | "minimumf64" | "maximum" | "maximumf16"
+            | "maximumf32" | "maximumf64" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                let is_max = name.as_str().starts_with("maximum");
                 let a = self.ensure_scalar(args[0].immediate(), fty);
-                let v = self.emit_inst(Opcode::FFloor, fty, &[a.raw()], 0, InstFlags::NONE);
-                OperandValue::Immediate(self.ssa(v, fty))
-            }
-            "trunc" | "truncf32" | "truncf64" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                let v = self.emit_inst(Opcode::FTrunc, fty, &[a.raw()], 0, InstFlags::NONE);
-                OperandValue::Immediate(self.ssa(v, fty))
-            }
-            "round" | "roundf32" | "roundf64" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                let v = self.emit_inst(Opcode::FRound, fty, &[a.raw()], 0, InstFlags::NONE);
-                OperandValue::Immediate(self.ssa(v, fty))
-            }
-            "round_ties_even" | "round_ties_even_f32" | "round_ties_even_f64" => {
-                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
-                    return fallback_or_fail(self, instance, span);
-                };
-                let c_sym = match fty {
-                    TypeId::F32 => "rintf",
-                    TypeId::F64 => "rint",
+                let b = self.ensure_scalar(args[1].immediate(), fty);
+                let v = match fty {
+                    TypeId::F16 => {
+                        let aw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                        let bw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[b.raw()], 0, InstFlags::NONE);
+                        let r = emit_ieee_min_max(self, aw, bw, TypeId::F32, TypeId::I32, is_max);
+                        self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r.raw()], 0, InstFlags::NONE)
+                    }
+                    TypeId::F32 => emit_ieee_min_max(self, a, b, TypeId::F32, TypeId::I32, is_max),
+                    TypeId::F64 => emit_ieee_min_max(self, a, b, TypeId::F64, TypeId::I64, is_max),
                     _ => return fallback_or_fail(self, instance, span),
                 };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                OperandValue::Immediate(emit_libm_call(self, c_sym, &[fty], fty, &[a]))
+                OperandValue::Immediate(self.ssa(v, fty))
             }
-            "copysign" | "copysignf32" | "copysignf64" => {
+            "ceil" | "ceilf16" | "ceilf32" | "ceilf64" | "floor" | "floorf16" | "floorf32"
+            | "floorf64" | "trunc" | "truncf16" | "truncf32" | "truncf64" | "round"
+            | "roundf16" | "roundf32" | "roundf64" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
+                    return fallback_or_fail(self, instance, span);
+                }
+                let s = name.as_str();
+                let op = if s.starts_with("ceil") {
+                    Opcode::FCeil
+                } else if s.starts_with("floor") {
+                    Opcode::FFloor
+                } else if s.starts_with("trunc") {
+                    Opcode::FTrunc
+                } else {
+                    Opcode::FRound
+                };
+                let a = self.ensure_scalar(args[0].immediate(), fty);
+                let v = if fty == TypeId::F16 {
+                    let w = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                    let r = self.emit_inst(op, TypeId::F32, &[w.raw()], 0, InstFlags::NONE);
+                    self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r.raw()], 0, InstFlags::NONE)
+                } else {
+                    self.emit_inst(op, fty, &[a.raw()], 0, InstFlags::NONE)
+                };
+                OperandValue::Immediate(self.ssa(v, fty))
+            }
+            "round_ties_even"
+            | "round_ties_even_f16"
+            | "round_ties_even_f32"
+            | "round_ties_even_f64"
+            | "rint"
+            | "rintf16"
+            | "rintf32"
+            | "rintf64"
+            | "nearbyint"
+            | "nearbyintf16"
+            | "nearbyintf32"
+            | "nearbyintf64" => {
+                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
+                    return fallback_or_fail(self, instance, span);
+                };
+                let a = self.ensure_scalar(args[0].immediate(), fty);
+                match fty {
+                    TypeId::F16 => {
+                        let r = crate::vendor_intrinsics::aarch64::f16_round::emit_scalar_f16_round_via_f32(
+                            self,
+                            a,
+                            crate::vendor_intrinsics::aarch64::f16_round::F16RoundKind::NearestEven,
+                        );
+                        OperandValue::Immediate(self.ssa(r, TypeId::F16))
+                    }
+                    TypeId::F32 => {
+                        OperandValue::Immediate(emit_libm_call(self, "rintf", &[fty], fty, &[a]))
+                    }
+                    TypeId::F64 => {
+                        OperandValue::Immediate(emit_libm_call(self, "rint", &[fty], fty, &[a]))
+                    }
+                    _ => return fallback_or_fail(self, instance, span),
+                }
+            }
+            "copysign" | "copysignf16" | "copysignf32" | "copysignf64" => {
+                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
+                    return fallback_or_fail(self, instance, span);
+                };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
+                    return fallback_or_fail(self, instance, span);
+                }
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
                 let r = emit_copysign(self, a, b, fty);
                 OperandValue::Immediate(self.ssa(r, fty))
             }
-            "fma" | "fmaf32" | "fmaf64" | "fmuladd" | "fmuladdf32" | "fmuladdf64" => {
+            "fma" | "fmaf16" | "fmaf32" | "fmaf64" | "fmuladd" | "fmuladdf16" | "fmuladdf32"
+            | "fmuladdf64" => {
+                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
+                    return fallback_or_fail(self, instance, span);
+                };
+                if !matches!(fty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
+                    return fallback_or_fail(self, instance, span);
+                }
+                let a = self.ensure_scalar(args[0].immediate(), fty);
+                let b = self.ensure_scalar(args[1].immediate(), fty);
+                let c = self.ensure_scalar(args[2].immediate(), fty);
+                let v = if fty == TypeId::F16 {
+                    let aw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                    let bw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[b.raw()], 0, InstFlags::NONE);
+                    let cw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[c.raw()], 0, InstFlags::NONE);
+                    let r = self.emit_inst(
+                        Opcode::Fma,
+                        TypeId::F32,
+                        &[aw.raw(), bw.raw(), cw.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r.raw()], 0, InstFlags::NONE)
+                } else {
+                    self.emit_inst(
+                        Opcode::Fma,
+                        fty,
+                        &[a.raw(), b.raw(), c.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                };
+                OperandValue::Immediate(self.ssa(v, fty))
+            }
+            "sin" | "sinf16" | "sinf32" | "sinf64" | "cos" | "cosf16" | "cosf32" | "cosf64"
+            | "exp" | "expf16" | "expf32" | "expf64" | "exp2" | "exp2f16" | "exp2f32"
+            | "exp2f64" | "log" | "logf16" | "logf32" | "logf64" | "log10" | "log10f16"
+            | "log10f32" | "log10f64" | "log2" | "log2f16" | "log2f32" | "log2f64" => {
+                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
+                    return fallback_or_fail(self, instance, span);
+                };
+                let (f32_sym, f64_sym) = match name.as_str() {
+                    "sin" | "sinf16" | "sinf32" | "sinf64" => ("sinf", "sin"),
+                    "cos" | "cosf16" | "cosf32" | "cosf64" => ("cosf", "cos"),
+                    "exp" | "expf16" | "expf32" | "expf64" => ("expf", "exp"),
+                    "exp2" | "exp2f16" | "exp2f32" | "exp2f64" => ("exp2f", "exp2"),
+                    "log" | "logf16" | "logf32" | "logf64" => ("logf", "log"),
+                    "log10" | "log10f16" | "log10f32" | "log10f64" => ("log10f", "log10"),
+                    "log2" | "log2f16" | "log2f32" | "log2f64" => ("log2f", "log2"),
+                    _ => unreachable!(),
+                };
+                let a = self.ensure_scalar(args[0].immediate(), fty);
+                match fty {
+                    TypeId::F16 => {
+                        let w = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                        let r_w = emit_libm_call(self, f32_sym, &[TypeId::F32], TypeId::F32, &[w]);
+                        let r_s = self.ensure_scalar(r_w, TypeId::F32);
+                        let h = self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r_s.raw()], 0, InstFlags::NONE);
+                        OperandValue::Immediate(self.ssa(h, TypeId::F16))
+                    }
+                    TypeId::F32 => OperandValue::Immediate(emit_libm_call(
+                        self,
+                        f32_sym,
+                        &[TypeId::F32],
+                        TypeId::F32,
+                        &[a],
+                    )),
+                    TypeId::F64 => OperandValue::Immediate(emit_libm_call(
+                        self,
+                        f64_sym,
+                        &[TypeId::F64],
+                        TypeId::F64,
+                        &[a],
+                    )),
+                    _ => return fallback_or_fail(self, instance, span),
+                }
+            }
+            "pow" | "powf" | "powf16" | "powf32" | "powf64" => {
                 let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
                     return fallback_or_fail(self, instance, span);
                 };
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), fty);
-                let c = self.ensure_scalar(args[2].immediate(), fty);
-                let v = self.emit_inst(
-                    Opcode::Fma,
-                    fty,
-                    &[a.raw(), b.raw(), c.raw()],
-                    0,
-                    InstFlags::NONE,
-                );
-                OperandValue::Immediate(self.ssa(v, fty))
+                match fty {
+                    TypeId::F16 => {
+                        let aw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                        let bw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[b.raw()], 0, InstFlags::NONE);
+                        let r_w = emit_libm_call(
+                            self,
+                            "powf",
+                            &[TypeId::F32, TypeId::F32],
+                            TypeId::F32,
+                            &[aw, bw],
+                        );
+                        let r_s = self.ensure_scalar(r_w, TypeId::F32);
+                        let h = self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r_s.raw()], 0, InstFlags::NONE);
+                        OperandValue::Immediate(self.ssa(h, TypeId::F16))
+                    }
+                    TypeId::F32 => OperandValue::Immediate(emit_libm_call(
+                        self,
+                        "powf",
+                        &[TypeId::F32, TypeId::F32],
+                        TypeId::F32,
+                        &[a, b],
+                    )),
+                    TypeId::F64 => OperandValue::Immediate(emit_libm_call(
+                        self,
+                        "pow",
+                        &[TypeId::F64, TypeId::F64],
+                        TypeId::F64,
+                        &[a, b],
+                    )),
+                    _ => return fallback_or_fail(self, instance, span),
+                }
             }
-            "sinf32" | "cosf32" | "expf32" | "exp2f32" | "logf32" | "log10f32" | "log2f32" => {
-                let c_sym = match name.as_str() {
-                    "sinf32" => "sinf",
-                    "cosf32" => "cosf",
-                    "expf32" => "expf",
-                    "exp2f32" => "exp2f",
-                    "logf32" => "logf",
-                    "log10f32" => "log10f",
-                    "log2f32" => "log2f",
-                    _ => unreachable!(),
-                };
-                let a = self.ensure_scalar(args[0].immediate(), TypeId::F32);
-                OperandValue::Immediate(emit_libm_call(
-                    self,
-                    c_sym,
-                    &[TypeId::F32],
-                    TypeId::F32,
-                    &[a],
-                ))
-            }
-            "sinf64" | "cosf64" | "expf64" | "exp2f64" | "logf64" | "log10f64" | "log2f64" => {
-                let c_sym = match name.as_str() {
-                    "sinf64" => "sin",
-                    "cosf64" => "cos",
-                    "expf64" => "exp",
-                    "exp2f64" => "exp2",
-                    "logf64" => "log",
-                    "log10f64" => "log10",
-                    "log2f64" => "log2",
-                    _ => unreachable!(),
-                };
-                let a = self.ensure_scalar(args[0].immediate(), TypeId::F64);
-                OperandValue::Immediate(emit_libm_call(
-                    self,
-                    c_sym,
-                    &[TypeId::F64],
-                    TypeId::F64,
-                    &[a],
-                ))
-            }
-            "powf32" | "powf64" => {
-                let (c_sym, fty) = if name.as_str() == "powf32" {
-                    ("powf", TypeId::F32)
-                } else {
-                    ("pow", TypeId::F64)
-                };
-                let a = self.ensure_scalar(args[0].immediate(), fty);
-                let b = self.ensure_scalar(args[1].immediate(), fty);
-                OperandValue::Immediate(emit_libm_call(self, c_sym, &[fty, fty], fty, &[a, b]))
-            }
-            "powif32" | "powif64" => {
-                let (c_sym, fty) = if name.as_str() == "powif32" {
-                    ("__powisf2", TypeId::F32)
-                } else {
-                    ("__powidf2", TypeId::F64)
+            "powi" | "powif16" | "powif32" | "powif64" => {
+                let WzType::Ir(fty) = self.cx().immediate_backend_type(result_layout) else {
+                    return fallback_or_fail(self, instance, span);
                 };
                 let a = self.ensure_scalar(args[0].immediate(), fty);
                 let b = self.ensure_scalar(args[1].immediate(), TypeId::I32);
-                OperandValue::Immediate(emit_libm_call(
-                    self,
-                    c_sym,
-                    &[fty, TypeId::I32],
-                    fty,
-                    &[a, b],
-                ))
+                match fty {
+                    TypeId::F16 => {
+                        let aw = self.emit_inst(Opcode::FPExt, TypeId::F32, &[a.raw()], 0, InstFlags::NONE);
+                        let r_w = emit_libm_call(
+                            self,
+                            "__powisf2",
+                            &[TypeId::F32, TypeId::I32],
+                            TypeId::F32,
+                            &[aw, b],
+                        );
+                        let r_s = self.ensure_scalar(r_w, TypeId::F32);
+                        let h = self.emit_inst(Opcode::FPTrunc, TypeId::F16, &[r_s.raw()], 0, InstFlags::NONE);
+                        OperandValue::Immediate(self.ssa(h, TypeId::F16))
+                    }
+                    TypeId::F32 => OperandValue::Immediate(emit_libm_call(
+                        self,
+                        "__powisf2",
+                        &[TypeId::F32, TypeId::I32],
+                        TypeId::F32,
+                        &[a, b],
+                    )),
+                    TypeId::F64 => OperandValue::Immediate(emit_libm_call(
+                        self,
+                        "__powidf2",
+                        &[TypeId::F64, TypeId::I32],
+                        TypeId::F64,
+                        &[a, b],
+                    )),
+                    _ => return fallback_or_fail(self, instance, span),
+                }
             }
 
             // ---- Pointer / Memory comparison ----

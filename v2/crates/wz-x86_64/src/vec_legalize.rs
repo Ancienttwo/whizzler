@@ -17,6 +17,9 @@ use wz_target::X86_64Features;
 use crate::CodegenError;
 use crate::cfg::ir_succs;
 
+#[path = "vec_legalize_ext.rs"]
+mod vec_legalize_ext;
+
 /// Returns `true` if `func` contains any wide vector type/op that is illegal under `features`
 /// and must be split before SEH outlining / instruction selection, or any `f16` scalar/vector
 /// type that requires IEEE-754 software bit-lowering on x86-64.
@@ -24,6 +27,7 @@ pub fn needs_legalization(func: &Function, features: X86_64Features) -> bool {
     needs_split_v512(func, features)
         || needs_split_v256(func, features)
         || needs_f16_legalization(func)
+        || vec_legalize_ext::needs_ext_legalization(func, features)
 }
 
 /// Legalizes illegal `V512` and `V256` vector types/ops (and `f16` scalar/vector types)
@@ -40,6 +44,7 @@ pub fn legalize_wide_vectors(
     func: &mut Function,
     features: X86_64Features,
 ) -> Result<(), CodegenError> {
+    vec_legalize_ext::pre_split_legalize(func)?;
     if needs_split_v512(func, features) {
         split_vec_width(func, IrVecWidth::V512, IrVecWidth::V256)?;
     }
@@ -47,8 +52,9 @@ pub fn legalize_wide_vectors(
         split_vec_width(func, IrVecWidth::V256, IrVecWidth::V128)?;
     }
     if needs_f16_legalization(func) {
-        legalize_f16(func, features)?;
+        legalize_f16(func)?;
     }
+    vec_legalize_ext::post_split_legalize(func, features)?;
     Ok(())
 }
 
@@ -66,16 +72,12 @@ fn halve_vec_type(ty: TypeId, wide: IrVecWidth, half: IrVecWidth) -> Option<Type
 }
 
 fn is_f16_ty(ty: TypeId) -> bool {
-    ty == TypeId::F16
-        || ty
-            .vec_info()
-            .is_some_and(|(_, lane, _)| lane == LaneType::F16)
+    ty.vec_info()
+        .is_some_and(|(_, lane, _)| lane == LaneType::F16)
 }
 
 fn f16_storage_ty(ty: TypeId) -> TypeId {
-    if ty == TypeId::F16 {
-        TypeId::I16
-    } else if let Some((w, LaneType::F16, _)) = ty.vec_info() {
+    if let Some((w, LaneType::F16, _)) = ty.vec_info() {
         TypeId::vec(w, LaneType::I16)
     } else {
         ty
@@ -110,245 +112,6 @@ fn needs_f16_legalization(func: &Function) -> bool {
     false
 }
 
-fn ir_bin_ty(
-    func: &mut Function,
-    before: InstId,
-    op: Opcode,
-    ty: TypeId,
-    a: ValueId,
-    b: ValueId,
-) -> ValueId {
-    insert_inst_with_val(func, before, op, InstFlags::NONE, ty, &[a.raw(), b.raw()], 0).1
-}
-
-fn ir_icmp_before(
-    func: &mut Function,
-    before: InstId,
-    pred: ICmpPred,
-    a: ValueId,
-    b: ValueId,
-) -> ValueId {
-    insert_inst_with_val(
-        func,
-        before,
-        Opcode::ICmp,
-        InstFlags::NONE,
-        TypeId::I1,
-        &[a.raw(), b.raw()],
-        pred as u16,
-    )
-    .1
-}
-
-fn ir_sel_ty(
-    func: &mut Function,
-    before: InstId,
-    ty: TypeId,
-    cond: ValueId,
-    t_val: ValueId,
-    f_val: ValueId,
-) -> ValueId {
-    insert_inst_with_val(
-        func,
-        before,
-        Opcode::Select,
-        InstFlags::NONE,
-        ty,
-        &[cond.raw(), t_val.raw(), f_val.raw()],
-        0,
-    )
-    .1
-}
-
-fn emit_rne_inc(
-    func: &mut Function,
-    before: InstId,
-    ty: TypeId,
-    rem: ValueId,
-    half: ValueId,
-    lsb_base: ValueId,
-    (c0, c1): (ValueId, ValueId),
-) -> ValueId {
-    let gt = ir_icmp_before(func, before, ICmpPred::Ugt, rem, half);
-    let eq = ir_icmp_before(func, before, ICmpPred::Eq, rem, half);
-    let lsb = ir_bin_ty(func, before, Opcode::And, ty, lsb_base, c1);
-    let odd = ir_icmp_before(func, before, ICmpPred::Ne, lsb, c0);
-    let tie = ir_bin_ty(func, before, Opcode::And, TypeId::I1, eq, odd);
-    let inc = ir_bin_ty(func, before, Opcode::Or, TypeId::I1, gt, tie);
-    insert_inst_with_val(func, before, Opcode::ZExt, InstFlags::NONE, ty, &[inc.raw()], 0).1
-}
-
-fn emit_f16_bits_to_f32_before(func: &mut Function, before: InstId, bits16: ValueId) -> ValueId {
-    let h = insert_inst_with_val(
-        func,
-        before,
-        Opcode::ZExt,
-        InstFlags::NONE,
-        TypeId::I32,
-        &[bits16.raw()],
-        0,
-    )
-    .1;
-    let [c0, c10, c13, c16, c23, c31, c112, c_sign_m, c_exp_m, c_mant_m, c_inf, c_qbit, c_scale] =
-        [
-            0u128,
-            10,
-            13,
-            16,
-            23,
-            31,
-            112,
-            0x8000,
-            0x1F,
-            0x03FF,
-            0x7F80_0000,
-            0x0040_0000,
-            0x3380_0000,
-        ]
-        .map(|v| emit_const_int_before(func, before, TypeId::I32, v));
-
-    let s_raw = ir_bin_ty(func, before, Opcode::And, TypeId::I32, h, c_sign_m);
-    let sign = ir_bin_ty(func, before, Opcode::Shl, TypeId::I32, s_raw, c16);
-    let e_sh = ir_bin_ty(func, before, Opcode::LShr, TypeId::I32, h, c10);
-    let exp = ir_bin_ty(func, before, Opcode::And, TypeId::I32, e_sh, c_exp_m);
-    let mant = ir_bin_ty(func, before, Opcode::And, TypeId::I32, h, c_mant_m);
-
-    let e_bias = ir_bin_ty(func, before, Opcode::Add, TypeId::I32, exp, c112);
-    let e_pos = ir_bin_ty(func, before, Opcode::Shl, TypeId::I32, e_bias, c23);
-    let m_pos = ir_bin_ty(func, before, Opcode::Shl, TypeId::I32, mant, c13);
-    let se_norm = ir_bin_ty(func, before, Opcode::Or, TypeId::I32, sign, e_pos);
-    let norm_bits = ir_bin_ty(func, before, Opcode::Or, TypeId::I32, se_norm, m_pos);
-
-    let mant_nz = ir_icmp_before(func, before, ICmpPred::Ne, mant, c0);
-    let nan_pay = ir_bin_ty(func, before, Opcode::Or, TypeId::I32, m_pos, c_qbit);
-    let pay = ir_sel_ty(func, before, TypeId::I32, mant_nz, nan_pay, c0);
-    let s_inf = ir_bin_ty(func, before, Opcode::Or, TypeId::I32, sign, c_inf);
-    let spec_bits = ir_bin_ty(func, before, Opcode::Or, TypeId::I32, s_inf, pay);
-
-    let mant_f = insert_inst_with_val(
-        func,
-        before,
-        Opcode::UIToFP,
-        InstFlags::NONE,
-        TypeId::F32,
-        &[mant.raw()],
-        0,
-    )
-    .1;
-    let scale_f = insert_inst_with_val(
-        func,
-        before,
-        Opcode::Bitcast,
-        InstFlags::NONE,
-        TypeId::F32,
-        &[c_scale.raw()],
-        0,
-    )
-    .1;
-    let sub_f = ir_bin_ty(func, before, Opcode::FMul, TypeId::F32, mant_f, scale_f);
-    let sub_mag = insert_inst_with_val(
-        func,
-        before,
-        Opcode::Bitcast,
-        InstFlags::NONE,
-        TypeId::I32,
-        &[sub_f.raw()],
-        0,
-    )
-    .1;
-    let sub_bits = ir_bin_ty(func, before, Opcode::Or, TypeId::I32, sign, sub_mag);
-
-    let is_e0 = ir_icmp_before(func, before, ICmpPred::Eq, exp, c0);
-    let is_emax = ir_icmp_before(func, before, ICmpPred::Eq, exp, c31);
-    let nz_e = ir_sel_ty(func, before, TypeId::I32, is_emax, spec_bits, norm_bits);
-    ir_sel_ty(func, before, TypeId::I32, is_e0, sub_bits, nz_e)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_float_to_f16_bits_before(
-    func: &mut Function,
-    before: InstId,
-    val: ValueId,
-    ty: TypeId,
-    consts: &[u128; 21],
-) -> ValueId {
-    let bits = insert_inst_with_val(
-        func,
-        before,
-        Opcode::Bitcast,
-        InstFlags::NONE,
-        ty,
-        &[val.raw()],
-        0,
-    )
-    .1;
-    let [
-        c0, c1, c10, c_rsh, c_sbase, c_s_sh, c_ebits, c_lo_e, c_bias_d, c_sub_top, c_ovf_e,
-        c_abs_m, c_sign_m, c_mant_m, c_inf, c_frac, c_imp, c_f16_inf, c_f16_qnan, c_rem_m, c_half,
-    ] = consts.map(|v| emit_const_int_before(func, before, ty, v));
-
-    let s_sh = ir_bin_ty(func, before, Opcode::LShr, ty, bits, c_s_sh);
-    let sign = ir_bin_ty(func, before, Opcode::And, ty, s_sh, c_sign_m);
-    let abs = ir_bin_ty(func, before, Opcode::And, ty, bits, c_abs_m);
-    let exp = ir_bin_ty(func, before, Opcode::LShr, ty, abs, c_ebits);
-
-    let is_nan = ir_icmp_before(func, before, ICmpPred::Ugt, abs, c_inf);
-    let m_sh = ir_bin_ty(func, before, Opcode::LShr, ty, abs, c_rsh);
-    let nan_m = ir_bin_ty(func, before, Opcode::And, ty, m_sh, c_mant_m);
-    let nan_mag = ir_bin_ty(func, before, Opcode::Or, ty, c_f16_qnan, nan_m);
-    let spec_mag = ir_sel_ty(func, before, ty, is_nan, nan_mag, c_f16_inf);
-    let spec_res = ir_bin_ty(func, before, Opcode::Or, ty, sign, spec_mag);
-    let ovf_res = ir_bin_ty(func, before, Opcode::Or, ty, sign, c_f16_inf);
-
-    let h_exp = ir_bin_ty(func, before, Opcode::Sub, ty, exp, c_bias_d);
-    let h_exp_pos = ir_bin_ty(func, before, Opcode::Shl, ty, h_exp, c10);
-    let h_mant = ir_bin_ty(func, before, Opcode::And, ty, m_sh, c_mant_m);
-    let rem_n = ir_bin_ty(func, before, Opcode::And, ty, abs, c_rem_m);
-    let inc_n = emit_rne_inc(func, before, ty, rem_n, c_half, h_mant, (c0, c1));
-    let base_n = ir_bin_ty(func, before, Opcode::Or, ty, h_exp_pos, h_mant);
-    let mag_n = ir_bin_ty(func, before, Opcode::Add, ty, base_n, inc_n);
-    let norm_res = ir_bin_ty(func, before, Opcode::Or, ty, sign, mag_n);
-
-    // Clamp `shift` to the valid subnormal window so neither `1 << shift` nor `shift - 1`
-    // can ever overshift (f32: 14..=24, f64: 43..=53).
-    let frac = ir_bin_ty(func, before, Opcode::And, ty, abs, c_frac);
-    let full_m = ir_bin_ty(func, before, Opcode::Or, ty, frac, c_imp);
-    let shift_raw = ir_bin_ty(func, before, Opcode::Sub, ty, c_sub_top, exp);
-    let is_ge_lo = ir_icmp_before(func, before, ICmpPred::Uge, exp, c_lo_e);
-    let is_le_bd = ir_icmp_before(func, before, ICmpPred::Ule, exp, c_bias_d);
-    let in_sub = ir_bin_ty(func, before, Opcode::And, TypeId::I1, is_ge_lo, is_le_bd);
-    let shift = ir_sel_ty(func, before, ty, in_sub, shift_raw, c_sbase);
-    let sub_m = ir_bin_ty(func, before, Opcode::LShr, ty, full_m, shift);
-    let one_sh = ir_bin_ty(func, before, Opcode::Shl, ty, c1, shift);
-    let rem_mask = ir_bin_ty(func, before, Opcode::Sub, ty, one_sh, c1);
-    let rem_s = ir_bin_ty(func, before, Opcode::And, ty, full_m, rem_mask);
-    let sh_m1 = ir_bin_ty(func, before, Opcode::Sub, ty, shift, c1);
-    let half_s = ir_bin_ty(func, before, Opcode::Shl, ty, c1, sh_m1);
-    let inc_s = emit_rne_inc(func, before, ty, rem_s, half_s, sub_m, (c0, c1));
-    let sub_mag = ir_bin_ty(func, before, Opcode::Add, ty, sub_m, inc_s);
-    let sub_res = ir_bin_ty(func, before, Opcode::Or, ty, sign, sub_mag);
-    let le_bd_res = ir_sel_ty(func, before, ty, in_sub, sub_res, sign);
-
-    let is_spec = ir_icmp_before(func, before, ICmpPred::Uge, abs, c_inf);
-    let is_ovf = ir_icmp_before(func, before, ICmpPred::Ugt, exp, c_ovf_e);
-    let fin = ir_sel_ty(func, before, ty, is_le_bd, le_bd_res, norm_res);
-    let fin_ovf = ir_sel_ty(func, before, ty, is_ovf, ovf_res, fin);
-    ir_sel_ty(func, before, ty, is_spec, spec_res, fin_ovf)
-}
-
-const F32_TO_F16_CONSTS: [u128; 21] = [
-    0, 1, 10, 13, 14, 16, 23, 102, 112, 126, 142,
-    0x7FFF_FFFF, 0x8000, 0x03FF, 0x7F80_0000, 0x007F_FFFF, 0x0080_0000,
-    0x7C00, 0x7E00, 0x1FFF, 0x1000,
-];
-
-const F64_TO_F16_CONSTS: [u128; 21] = [
-    0, 1, 10, 42, 43, 48, 52, 998, 1008, 1051, 1038,
-    0x7FFF_FFFF_FFFF_FFFF, 0x8000, 0x03FF, 0x7FF0_0000_0000_0000,
-    0x000F_FFFF_FFFF_FFFF, 0x0010_0000_0000_0000,
-    0x7C00, 0x7E00, 0x03FF_FFFF_FFFF, 0x0200_0000_0000,
-];
-
 fn overwrite_unary_inst(func: &mut Function, iid: InstId, op: Opcode, src: ValueId) {
     let (ops_start, ops_len) = func.push_operands(&[src.raw()]);
     let inst = &mut func.insts[iid.index()];
@@ -359,13 +122,7 @@ fn overwrite_unary_inst(func: &mut Function, iid: InstId, op: Opcode, src: Value
     inst.aux = 0;
 }
 
-fn legalize_f16(func: &mut Function, features: X86_64Features) -> Result<(), CodegenError> {
-    let hw_f16c = features.f16c && features.supports_avx();
-    if func.sig.params.contains(&TypeId::F16) || func.sig.returns.contains(&TypeId::F16) {
-        return Err(CodegenError::unsupported(
-            "scalar f16 in function signature",
-        ));
-    }
+fn legalize_f16(func: &mut Function) -> Result<(), CodegenError> {
     for t in &mut func.sig.params {
         if is_f16_ty(*t) {
             *t = f16_storage_ty(*t);
@@ -399,97 +156,67 @@ fn legalize_f16(func: &mut Function, features: X86_64Features) -> Result<(), Cod
             None
         };
         let uses = iter_value_uses(func, &inst);
-        let any_use_scalar_f16 = uses
-            .iter()
-            .any(|(_, v)| orig_tys.get(v).copied() == Some(TypeId::F16));
         let any_use_f16 = uses.iter().any(|(_, v)| orig_tys.contains_key(v));
         if res_orig.is_none() && !any_use_f16 {
             continue;
         }
-        let res_is_scalar = res_orig == Some(TypeId::F16);
         match inst.op {
-            Opcode::ConstFloat if res_is_scalar => {
-                let ConstData::Float(bits) = func
-                    .aux_consts
-                    .get(inst.ops_start as usize)
-                    .copied()
-                    .ok_or_else(|| {
-                        CodegenError::new("wz-x86_64: invalid f16 ConstFloat index".to_owned())
-                    })?
-                else {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: f16 ConstFloat aux mismatch".to_owned(),
-                    ));
-                };
-                let cidx = func.aux_consts.len() as u32;
-                func.aux_consts.push(ConstData::Int(bits & 0xFFFF));
-                let slot = &mut func.insts[iid.index()];
-                slot.op = Opcode::ConstInt;
-                slot.flags = InstFlags::NONE;
-                slot.ops_start = cidx;
-                slot.ops_len = 0;
-                slot.aux = 0;
+            Opcode::VecExtractLane if any_use_f16 => {
+                let raw_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+                let (_, ext_i16) = insert_inst_with_val(
+                    func,
+                    iid,
+                    Opcode::VecExtractLane,
+                    inst.flags,
+                    TypeId::I16,
+                    &raw_ops,
+                    inst.aux,
+                );
+                overwrite_unary_inst(func, iid, Opcode::Bitcast, ext_i16);
             }
-            Opcode::FPExt if any_use_scalar_f16 && res_orig.is_none() => {
-                let src_v = ValueId::new(func.inst_raw_operands(&inst)[0]);
-                let dst_ty = func.value_type(inst.result).unwrap_or(TypeId::VOID);
-                if hw_f16c && matches!(dst_ty, TypeId::F32 | TypeId::F64) {
-                    // Leave `FPExt(i16_f16bits -> f32/f64)` for hardware F16C `vcvtph2ps`.
-                    continue;
-                }
-                let out_bits = emit_f16_bits_to_f32_before(func, iid, src_v);
-                if dst_ty == TypeId::F32 {
-                    overwrite_unary_inst(func, iid, Opcode::Bitcast, out_bits);
-                } else if dst_ty == TypeId::F64 {
-                    let f32_v = insert_inst_with_val(
-                        func,
-                        iid,
-                        Opcode::Bitcast,
-                        InstFlags::NONE,
-                        TypeId::F32,
-                        &[out_bits.raw()],
-                        0,
-                    )
-                    .1;
-                    overwrite_unary_inst(func, iid, Opcode::FPExt, f32_v);
-                } else {
-                    return Err(CodegenError::unsupported(&format!(
-                        "f16 FPExt target {dst_ty}"
-                    )));
+            Opcode::VecInsertLane if res_orig.is_some() => {
+                let mut raw_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+                if raw_ops.len() >= 2 {
+                    let elem = ValueId::new(raw_ops[1]);
+                    if func.value_type(elem) == Some(TypeId::F16) {
+                        let (_, elem_i16) = insert_inst_with_val(
+                            func,
+                            iid,
+                            Opcode::Bitcast,
+                            InstFlags::NONE,
+                            TypeId::I16,
+                            &[elem.raw()],
+                            0,
+                        );
+                        raw_ops[1] = elem_i16.raw();
+                        let (ops_start, ops_len) = func.push_operands(&raw_ops);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                    }
                 }
             }
-            Opcode::FPTrunc if res_is_scalar && !any_use_f16 => {
-                let src_v = ValueId::new(func.inst_raw_operands(&inst)[0]);
-                let src_ty = func.value_type(src_v).unwrap_or(TypeId::VOID);
-                if hw_f16c && src_ty == TypeId::F32 {
-                    // Leave `FPTrunc(f32 -> i16_f16bits)` for hardware F16C `vcvtps2ph` RNE.
-                    // (`f64 -> f16` stays software below to avoid double rounding!)
-                    continue;
+            Opcode::VecSplat if res_orig.is_some() => {
+                let mut raw_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+                if !raw_ops.is_empty() {
+                    let elem = ValueId::new(raw_ops[0]);
+                    if func.value_type(elem) == Some(TypeId::F16) {
+                        let (_, elem_i16) = insert_inst_with_val(
+                            func,
+                            iid,
+                            Opcode::Bitcast,
+                            InstFlags::NONE,
+                            TypeId::I16,
+                            &[elem.raw()],
+                            0,
+                        );
+                        raw_ops[0] = elem_i16.raw();
+                        let (ops_start, ops_len) = func.push_operands(&raw_ops);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                    }
                 }
-                let out_wide = if src_ty == TypeId::F32 {
-                    emit_float_to_f16_bits_before(
-                        func,
-                        iid,
-                        src_v,
-                        TypeId::I32,
-                        &F32_TO_F16_CONSTS,
-                    )
-                } else if src_ty == TypeId::F64 {
-                    // Single-rounded direct 64-bit IEEE-754 conversion (avoids f64->f32->f16
-                    // double-rounding such as `1 + 2^-10 + 2^-11 - 2^-35`).
-                    emit_float_to_f16_bits_before(
-                        func,
-                        iid,
-                        src_v,
-                        TypeId::I64,
-                        &F64_TO_F16_CONSTS,
-                    )
-                } else {
-                    return Err(CodegenError::unsupported(&format!(
-                        "f16 FPTrunc source {src_ty}"
-                    )));
-                };
-                overwrite_unary_inst(func, iid, Opcode::Trunc, out_wide);
             }
             Opcode::ConstZero
             | Opcode::ConstUndef
@@ -500,20 +227,16 @@ fn legalize_f16(func: &mut Function, features: X86_64Features) -> Result<(), Cod
             | Opcode::Bitcast
             | Opcode::Phi
             | Opcode::Select
-            | Opcode::VecExtractLane
-            | Opcode::VecInsertLane
             | Opcode::VecShuffle
-            | Opcode::VecSplat
             | Opcode::VecSelect
             | Opcode::VecMaskedLoad
-            | Opcode::VecMaskedStore => {}
-            Opcode::Call
+            | Opcode::VecMaskedStore
+            | Opcode::Call
             | Opcode::IndirectCall
             | Opcode::TailCall
             | Opcode::Invoke
             | Opcode::Return
-            | Opcode::InlineAsm
-                if !res_is_scalar && !any_use_scalar_f16 => {}
+            | Opcode::InlineAsm => {}
             other => {
                 return Err(CodegenError::unsupported(&format!(
                     "f16 {}",
@@ -621,7 +344,8 @@ fn needs_split_v256(func: &Function, features: X86_64Features) -> bool {
             if !touches_v256 {
                 continue;
             }
-            let avx1_legal = matches!(
+            let avx1_legal = (inst.op == Opcode::Fma && features.fma)
+                || matches!(
                 inst.op,
                 Opcode::Load
                     | Opcode::Store
@@ -652,7 +376,6 @@ fn needs_split_v256(func: &Function, features: X86_64Features) -> bool {
                     | Opcode::FNeg
                     | Opcode::FAbs
                     | Opcode::FSqrt
-                    | Opcode::Fma
             );
             if !avx1_legal {
                 return true;
@@ -1511,6 +1234,14 @@ fn lower_wide_inst(
                 split_map.insert(inst.result, (lo, hi));
             }
         }
+
+        Opcode::VecSwizzle
+        | Opcode::VecMaskedLoad
+        | Opcode::VecMaskedStore
+        | Opcode::ZExt
+        | Opcode::SExt => vec_legalize_ext::lower_wide_ext_inst(
+            func, iid, inst, res_ty, wide, half, split_map, scalar_remap,
+        )?,
 
         other => {
             return Err(CodegenError::unsupported(&format!(

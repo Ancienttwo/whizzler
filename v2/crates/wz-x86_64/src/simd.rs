@@ -45,6 +45,7 @@ pub const fn evaluate_cpuid_xcr0(snap: CpuidSnapshot) -> X86_64Features {
     let sse41 = (snap.leaf1_ecx & (1 << 19)) != 0;
     let sse42 = (snap.leaf1_ecx & (1 << 20)) != 0;
     let popcnt = (snap.leaf1_ecx & (1 << 23)) != 0;
+    let cx16 = (snap.leaf1_ecx & (1 << 13)) != 0;
     let bmi1 = (snap.leaf7_ebx & (1 << 3)) != 0;
     let bmi2 = (snap.leaf7_ebx & (1 << 8)) != 0;
     let lzcnt = (snap.leaf8000_0001_ecx & (1 << 5)) != 0;
@@ -99,6 +100,7 @@ pub const fn evaluate_cpuid_xcr0(snap: CpuidSnapshot) -> X86_64Features {
         avx512_vbmi2,
         avx_ifma,
         avx512_ifma,
+        cx16,
         xsave_xgetbv: os_avx,
     }
 }

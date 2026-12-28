@@ -6,6 +6,7 @@ mod asm;
 mod asm_tests;
 pub(crate) mod asm_x86_ext;
 mod asm_x86_sys;
+mod f16;
 mod naked;
 mod scalar;
 mod simd;
@@ -566,9 +567,7 @@ pub(super) fn single_reg_class(
         TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR => {
             Ok(RegClass::Gpr64)
         }
-        TypeId::F32 | TypeId::F64 => Ok(RegClass::Vec128),
-        TypeId::F16 if features.f16c && features.supports_avx() => Ok(RegClass::Gpr64),
-        TypeId::F16 => Err(CodegenError::unsupported("scalar f16")),
+        TypeId::F16 | TypeId::F32 | TypeId::F64 => Ok(RegClass::Vec128),
         TypeId::F128 => Err(CodegenError::unsupported("scalar f128")),
         other => {
             if let Some((w, _, _)) = other.vec_info() {
@@ -2300,6 +2299,9 @@ impl<'a> LowerCtx<'a> {
         addr: VAddr,
         addr_ops: &[Operand],
     ) -> Result<(), CodegenError> {
+        if ty == TypeId::F16 {
+            return f16::emit_load_f16(self, dst, addr, addr_ops);
+        }
         let mut ops = addr_ops.to_vec();
         match ty {
             TypeId::I1 | TypeId::I8 => {
@@ -2313,7 +2315,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I16 | TypeId::F16 => {
+            TypeId::I16 => {
                 ops.push(def_any(dst));
                 self.vcode.push_inst(
                     MKind::Load {
@@ -2324,7 +2326,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I32 => {
+            TypeId::I32 | TypeId::F32 => {
                 ops.push(def_any(dst));
                 self.vcode.push_inst(
                     MKind::Load {
@@ -2335,29 +2337,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I64 | TypeId::PTR => {
-                ops.push(def_any(dst));
-                self.vcode.push_inst(
-                    MKind::Load {
-                        size: GprSize::B64,
-                        signed: false,
-                        addr,
-                    },
-                    &ops,
-                );
-            }
-            TypeId::F32 => {
-                ops.push(def_any(dst));
-                self.vcode.push_inst(
-                    MKind::Load {
-                        size: GprSize::B32,
-                        signed: false,
-                        addr,
-                    },
-                    &ops,
-                );
-            }
-            TypeId::F64 => {
+            TypeId::I64 | TypeId::PTR | TypeId::F64 => {
                 ops.push(def_any(dst));
                 self.vcode.push_inst(
                     MKind::Load {
@@ -2396,6 +2376,9 @@ impl<'a> LowerCtx<'a> {
         addr: VAddr,
         addr_ops: &[Operand],
     ) -> Result<(), CodegenError> {
+        if ty == TypeId::F16 {
+            return f16::emit_store_f16(self, val, addr, addr_ops);
+        }
         let mut ops = addr_ops.to_vec();
         match ty {
             TypeId::I1 | TypeId::I8 => {
@@ -2408,7 +2391,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I16 | TypeId::F16 => {
+            TypeId::I16 => {
                 ops.push(use_any(val));
                 self.vcode.push_inst(
                     MKind::Store {
@@ -2418,7 +2401,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I32 => {
+            TypeId::I32 | TypeId::F32 => {
                 ops.push(use_any(val));
                 self.vcode.push_inst(
                     MKind::Store {
@@ -2428,27 +2411,7 @@ impl<'a> LowerCtx<'a> {
                     &ops,
                 );
             }
-            TypeId::I64 | TypeId::PTR => {
-                ops.push(use_any(val));
-                self.vcode.push_inst(
-                    MKind::Store {
-                        size: GprSize::B64,
-                        addr,
-                    },
-                    &ops,
-                );
-            }
-            TypeId::F32 => {
-                ops.push(use_any(val));
-                self.vcode.push_inst(
-                    MKind::Store {
-                        size: GprSize::B32,
-                        addr,
-                    },
-                    &ops,
-                );
-            }
-            TypeId::F64 => {
+            TypeId::I64 | TypeId::PTR | TypeId::F64 => {
                 ops.push(use_any(val));
                 self.vcode.push_inst(
                     MKind::Store {
@@ -3007,7 +2970,7 @@ impl<'a> LowerCtx<'a> {
         let lhs_ty = self.val_ty(ValueId::new(dops[0]));
         match def.op {
             Opcode::ICmp if !lhs_ty.is_vec() && lhs_ty != TypeId::I128 => Some(cond_v),
-            Opcode::FCmp if matches!(lhs_ty, TypeId::F32 | TypeId::F64) => {
+            Opcode::FCmp if matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64) => {
                 let pred = FCmpPred::from_u16(def.aux)?;
                 match pred {
                     FCmpPred::Ogt
@@ -3054,7 +3017,7 @@ impl<'a> LowerCtx<'a> {
         let fusible = match c_inst.op {
             Opcode::ICmp => !lhs_ty.is_vec() && lhs_ty != TypeId::I128,
             Opcode::FCmp => {
-                matches!(lhs_ty, TypeId::F32 | TypeId::F64)
+                matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64)
                     && FCmpPred::from_u16(c_inst.aux).is_some_and(|pred| {
                         matches!(
                             pred,

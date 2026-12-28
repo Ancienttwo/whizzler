@@ -421,6 +421,7 @@ fn x86_64_feature_levels_and_set_algebra() {
         X86_64Features { avx512_vbmi2: true, ..v1 },
         X86_64Features { avx_ifma: true, ..v1 },
         X86_64Features { avx512_ifma: true, ..v1 },
+        X86_64Features { cx16: true, ..v1 },
         X86_64Features { xsave_xgetbv: true, ..v1 },
     ];
     let mut all_enabled = v1;

@@ -298,6 +298,7 @@ fn lower_const_float(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenEr
     };
     let dst = ctx.val_reg(inst.result)?;
     match ty {
+        TypeId::F16 => return super::f16::lower_const_f16(ctx, dst, bits as u16),
         TypeId::F32 => {
             let raw = bits as u32;
             if raw == 0 {
@@ -358,7 +359,7 @@ fn lower_const_zero(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
                     },
                     &[def_any(v)],
                 );
-                if ty == TypeId::F32 {
+                if matches!(ty, TypeId::F16 | TypeId::F32) {
                     ctx.vcode.set_remat(v, RematKind::ConstF32(0));
                 } else if ty == TypeId::F64 {
                     ctx.vcode.set_remat(v, RematKind::ConstF64(0));
@@ -3044,7 +3045,7 @@ fn emit_bitrev_bits(ctx: &mut LowerCtx<'_>, src: VReg, dst: VReg, size: GprSize)
     );
 }
 
-fn emit_alu_rr(ctx: &mut LowerCtx<'_>, op: AluOp, size: GprSize, a: VReg, b: VReg) -> VReg {
+pub(super) fn emit_alu_rr(ctx: &mut LowerCtx<'_>, op: AluOp, size: GprSize, a: VReg, b: VReg) -> VReg {
     let dst = ctx.vcode.new_vreg(RegClass::Gpr64);
     ctx.vcode.push_inst(
         MKind::AluRR { op, size },
@@ -3053,7 +3054,7 @@ fn emit_alu_rr(ctx: &mut LowerCtx<'_>, op: AluOp, size: GprSize, a: VReg, b: VRe
     dst
 }
 
-fn emit_alu_ri(ctx: &mut LowerCtx<'_>, op: AluOp, size: GprSize, a: VReg, imm: i32) -> VReg {
+pub(super) fn emit_alu_ri(ctx: &mut LowerCtx<'_>, op: AluOp, size: GprSize, a: VReg, imm: i32) -> VReg {
     let dst = ctx.vcode.new_vreg(RegClass::Gpr64);
     ctx.vcode
         .push_inst(MKind::AluRI { op, size, imm }, &[use_any(a), def_tied(dst, 0)]);
@@ -3241,7 +3242,7 @@ fn emit_select_single(
     dst: VReg,
     ty: TypeId,
 ) -> Result<(), CodegenError> {
-    if ty == TypeId::F32 || ty == TypeId::F64 {
+    if matches!(ty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
         let is_f64 = ty == TypeId::F64;
         let tg = ctx.vcode.new_vreg(RegClass::Gpr64);
         let fg = ctx.vcode.new_vreg(RegClass::Gpr64);
@@ -3786,6 +3787,9 @@ fn lower_bitcast(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError>
             .push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
         return Ok(());
     }
+    if src_ty == TypeId::F16 || dst_ty == TypeId::F16 {
+        return super::f16::lower_f16_bitcast(ctx, src, src_ty, dst, dst_ty);
+    }
     let kind = match (src_ty, dst_ty) {
         (TypeId::I32, TypeId::F32) => ScalarCvtKind::GprToXmm32,
         (TypeId::I64 | TypeId::PTR, TypeId::F64) => ScalarCvtKind::GprToXmm64,
@@ -3816,6 +3820,7 @@ fn fp_is_double(ty: TypeId) -> Result<bool, CodegenError> {
 
 fn lower_scalar_fp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ty = ctx.result_ty(inst);
+    if ty == TypeId::F16 { return super::f16::lower_f16_fp(ctx, inst); }
     let double = fp_is_double(ty)?;
     let ops = ctx.func.inst_raw_operands(&inst);
     let dst = ctx.val_reg(inst.result)?;
@@ -3969,6 +3974,7 @@ fn match_const_pow2_fp_exp(ctx: &LowerCtx<'_>, v: ValueId, double: bool) -> Opti
 
 fn lower_frem(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ty = ctx.result_ty(inst);
+    if ty == TypeId::F16 { return super::f16::lower_f16_frem(ctx, inst); }
     let double = fp_is_double(ty)?;
     let ops = ctx.func.inst_raw_operands(&inst);
     let a_v = ValueId::new(ops[0]);
@@ -4000,6 +4006,7 @@ fn lower_frem(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
 fn lower_fcopysign(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     ctx.flush_carry_before_clobber();
     let ty = ctx.result_ty(inst);
+    if ty == TypeId::F16 { return super::f16::lower_f16_fcopysign(ctx, inst); }
     let double = fp_is_double(ty)?;
     let ops = ctx.func.inst_raw_operands(&inst);
     let mag = ctx.val_reg(ValueId::new(ops[0]))?;
@@ -4197,6 +4204,7 @@ pub(super) fn try_emit_scalar_fcmp_single_cc_flags(
     let ops = ctx.func.inst_raw_operands(&inst);
     let lhs_v = ValueId::new(ops[0]);
     let rhs_v = ValueId::new(ops[1]);
+    if ctx.val_ty(lhs_v) == TypeId::F16 { return super::f16::try_emit_f16_fcmp_single_cc(ctx, inst); }
     let double = fp_is_double(ctx.val_ty(lhs_v))?;
     let pred = FCmpPred::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid FCmpPred".to_owned()))?;
@@ -4239,6 +4247,7 @@ fn lower_fcmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
     let lhs_v = ValueId::new(ops[0]);
     let rhs_v = ValueId::new(ops[1]);
+    if ctx.val_ty(lhs_v) == TypeId::F16 { return super::f16::lower_f16_fcmp_two_cc(ctx, inst); }
     let double = fp_is_double(ctx.val_ty(lhs_v))?;
     let pred = FCmpPred::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid FCmpPred".to_owned()))?;
@@ -4273,38 +4282,12 @@ fn lower_fp_width_cast(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
     let dst_ty = ctx.result_ty(inst);
     let src = ctx.val_reg(src_v)?;
     let dst = ctx.val_reg(inst.result)?;
-    if matches!((src_ty, dst_ty), (TypeId::I16 | TypeId::F16, TypeId::F64))
-        && ctx.features.f16c
-        && ctx.features.supports_avx()
-    {
-        let f32_tmp = ctx.vcode.new_vreg(RegClass::Vec128);
-        ctx.vcode.push_inst(
-            MKind::ScalarCvt {
-                kind: ScalarCvtKind::F16ToF32,
-            },
-            &[use_any(src), def_any(f32_tmp)],
-        );
-        ctx.vcode.push_inst(
-            MKind::ScalarCvt {
-                kind: ScalarCvtKind::F32ToF64,
-            },
-            &[use_any(f32_tmp), def_any(dst)],
-        );
-        return Ok(());
+    if matches!(src_ty, TypeId::F16 | TypeId::I16) || matches!(dst_ty, TypeId::F16 | TypeId::I16) {
+        return super::f16::lower_f16_width_cast(ctx, src, src_ty, dst, dst_ty);
     }
     let kind = match (src_ty, dst_ty) {
         (TypeId::F64, TypeId::F32) => ScalarCvtKind::F64ToF32,
         (TypeId::F32, TypeId::F64) => ScalarCvtKind::F32ToF64,
-        (TypeId::I16 | TypeId::F16, TypeId::F32)
-            if ctx.features.f16c && ctx.features.supports_avx() =>
-        {
-            ScalarCvtKind::F16ToF32
-        }
-        (TypeId::F32, TypeId::I16 | TypeId::F16)
-            if ctx.features.f16c && ctx.features.supports_avx() =>
-        {
-            ScalarCvtKind::F32ToF16
-        }
         _ => {
             return Err(CodegenError::unsupported(&format!(
                 "fp cast {src_ty} -> {dst_ty}"
@@ -4320,9 +4303,11 @@ fn lower_int_to_fp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
     let src_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let src_ty = ctx.val_ty(src_v);
     let dst_ty = ctx.result_ty(inst);
-    let double = fp_is_double(dst_ty)?;
+    let is_f16 = dst_ty == TypeId::F16;
+    let double = if is_f16 { false } else { fp_is_double(dst_ty)? };
     let signed = inst.op == Opcode::SIToFP;
-    let dst = ctx.val_reg(inst.result)?;
+    let final_dst = ctx.val_reg(inst.result)?;
+    let dst = if is_f16 { ctx.vcode.new_vreg(RegClass::Vec128) } else { final_dst };
 
     if src_ty == TypeId::I128 {
         ctx.flush_carry_before_clobber();
@@ -4354,140 +4339,118 @@ fn lower_int_to_fp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
             },
             &[use_any(out_bits), def_any(dst)],
         );
-        return Ok(());
-    }
-
-    let src = ctx.val_reg(src_v)?;
-
-    if signed {
-        match src_ty {
+    } else if signed {
+        let src = ctx.val_reg(src_v)?;
+        let (in_r, kind) = match src_ty {
             TypeId::I1 | TypeId::I8 | TypeId::I16 => {
                 let ext = ctx.vcode.new_vreg(RegClass::Gpr64);
                 emit_sext_to_gpr64(ctx, src, src_ty, ext)?;
-                let kind = if double {
-                    ScalarCvtKind::I32ToF64
-                } else {
-                    ScalarCvtKind::I32ToF32
-                };
-                ctx.vcode
-                    .push_inst(MKind::ScalarCvt { kind }, &[use_any(ext), def_any(dst)]);
+                (ext, if double { ScalarCvtKind::I32ToF64 } else { ScalarCvtKind::I32ToF32 })
             }
-            TypeId::I32 => {
-                let kind = if double {
-                    ScalarCvtKind::I32ToF64
-                } else {
-                    ScalarCvtKind::I32ToF32
-                };
-                ctx.vcode
-                    .push_inst(MKind::ScalarCvt { kind }, &[use_any(src), def_any(dst)]);
-            }
-            TypeId::I64 => {
+            TypeId::I32 => (src, if double { ScalarCvtKind::I32ToF64 } else { ScalarCvtKind::I32ToF32 }),
+            TypeId::I64 => (src, if double { ScalarCvtKind::I64ToF64 } else { ScalarCvtKind::I64ToF32 }),
+            other => return Err(CodegenError::unsupported(&format!("sitofp from {other}"))),
+        };
+        ctx.vcode
+            .push_inst(MKind::ScalarCvt { kind }, &[use_any(in_r), def_any(dst)]);
+    } else {
+        let src = ctx.val_reg(src_v)?;
+        match src_ty {
+            TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 => {
+                let ext = ctx.vcode.new_vreg(RegClass::Gpr64);
+                emit_zext_to_gpr64(ctx, src, src_ty, ext)?;
                 let kind = if double {
                     ScalarCvtKind::I64ToF64
                 } else {
                     ScalarCvtKind::I64ToF32
                 };
                 ctx.vcode
-                    .push_inst(MKind::ScalarCvt { kind }, &[use_any(src), def_any(dst)]);
+                    .push_inst(MKind::ScalarCvt { kind }, &[use_any(ext), def_any(dst)]);
             }
-            other => return Err(CodegenError::unsupported(&format!("sitofp from {other}"))),
+            TypeId::I64 => {
+                ctx.flush_carry_before_clobber();
+                // Branchless exact IEEE-754 u64 -> f32/f64:
+                // small (< 2^63): cvt(x); large (>= 2^63): cvt((x >> 1) | (x & 1)) * 2.0.
+                let cvt_kind = if double {
+                    ScalarCvtKind::I64ToF64
+                } else {
+                    ScalarCvtKind::I64ToF32
+                };
+                let to_gpr = if double {
+                    ScalarCvtKind::XmmToGpr64
+                } else {
+                    ScalarCvtKind::XmmToGpr32
+                };
+                let to_xmm = if double {
+                    ScalarCvtKind::GprToXmm64
+                } else {
+                    ScalarCvtKind::GprToXmm32
+                };
+                let gpr_sz = if double { GprSize::B64 } else { GprSize::B32 };
+
+                let small_f = ctx.vcode.new_vreg(RegClass::Vec128);
+                ctx.vcode.push_inst(
+                    MKind::ScalarCvt { kind: cvt_kind },
+                    &[use_any(src), def_any(small_f)],
+                );
+
+                let shr1 = emit_alu_ri(ctx, AluOp::Shr, GprSize::B64, src, 1);
+                let lsb = emit_alu_ri(ctx, AluOp::And, GprSize::B64, src, 1);
+                let half = emit_alu_rr(ctx, AluOp::Or, GprSize::B64, shr1, lsb);
+                let half_f = ctx.vcode.new_vreg(RegClass::Vec128);
+                ctx.vcode.push_inst(
+                    MKind::ScalarCvt { kind: cvt_kind },
+                    &[use_any(half), def_any(half_f)],
+                );
+                let large_f = ctx.vcode.new_vreg(RegClass::Vec128);
+                let d = if ctx.features.supports_avx() {
+                    def_any(large_f)
+                } else {
+                    def_tied(large_f, 0)
+                };
+                ctx.vcode.push_inst(
+                    MKind::ScalarFp {
+                        op: ScalarFpOp::Add,
+                        double,
+                    },
+                    &[use_any(half_f), use_any(half_f), d],
+                );
+
+                let sg = ctx.vcode.new_vreg(RegClass::Gpr64);
+                let lg = ctx.vcode.new_vreg(RegClass::Gpr64);
+                let sel = ctx.vcode.new_vreg(RegClass::Gpr64);
+                ctx.vcode.push_inst(
+                    MKind::ScalarCvt { kind: to_gpr },
+                    &[use_any(small_f), def_any(sg)],
+                );
+                ctx.vcode.push_inst(
+                    MKind::ScalarCvt { kind: to_gpr },
+                    &[use_any(large_f), def_any(lg)],
+                );
+                ctx.vcode.push_inst(
+                    MKind::Test {
+                        size: GprSize::B64,
+                        imm: None,
+                    },
+                    &[use_any(src), use_any(src)],
+                );
+                ctx.vcode.push_inst(
+                    MKind::CmovCc {
+                        cc: Cc::S,
+                        size: gpr_sz,
+                    },
+                    &[use_any(sg), use_any(lg), def_tied(sel, 0)],
+                );
+                ctx.vcode.push_inst(
+                    MKind::ScalarCvt { kind: to_xmm },
+                    &[use_any(sel), def_any(dst)],
+                );
+            }
+            other => return Err(CodegenError::unsupported(&format!("uitofp from {other}"))),
         }
-        return Ok(());
     }
-
-    // Unsigned integer -> float.
-    match src_ty {
-        TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 => {
-            let ext = ctx.vcode.new_vreg(RegClass::Gpr64);
-            emit_zext_to_gpr64(ctx, src, src_ty, ext)?;
-            let kind = if double {
-                ScalarCvtKind::I64ToF64
-            } else {
-                ScalarCvtKind::I64ToF32
-            };
-            ctx.vcode
-                .push_inst(MKind::ScalarCvt { kind }, &[use_any(ext), def_any(dst)]);
-        }
-        TypeId::I64 => {
-            ctx.flush_carry_before_clobber();
-            // Branchless exact IEEE-754 u64 -> f32/f64:
-            // small (< 2^63): cvt(x); large (>= 2^63): cvt((x >> 1) | (x & 1)) * 2.0.
-            let cvt_kind = if double {
-                ScalarCvtKind::I64ToF64
-            } else {
-                ScalarCvtKind::I64ToF32
-            };
-            let to_gpr = if double {
-                ScalarCvtKind::XmmToGpr64
-            } else {
-                ScalarCvtKind::XmmToGpr32
-            };
-            let to_xmm = if double {
-                ScalarCvtKind::GprToXmm64
-            } else {
-                ScalarCvtKind::GprToXmm32
-            };
-            let gpr_sz = if double { GprSize::B64 } else { GprSize::B32 };
-
-            let small_f = ctx.vcode.new_vreg(RegClass::Vec128);
-            ctx.vcode.push_inst(
-                MKind::ScalarCvt { kind: cvt_kind },
-                &[use_any(src), def_any(small_f)],
-            );
-
-            let shr1 = emit_alu_ri(ctx, AluOp::Shr, GprSize::B64, src, 1);
-            let lsb = emit_alu_ri(ctx, AluOp::And, GprSize::B64, src, 1);
-            let half = emit_alu_rr(ctx, AluOp::Or, GprSize::B64, shr1, lsb);
-            let half_f = ctx.vcode.new_vreg(RegClass::Vec128);
-            ctx.vcode.push_inst(
-                MKind::ScalarCvt { kind: cvt_kind },
-                &[use_any(half), def_any(half_f)],
-            );
-            let large_f = ctx.vcode.new_vreg(RegClass::Vec128);
-            let d = if ctx.features.supports_avx() {
-                def_any(large_f)
-            } else {
-                def_tied(large_f, 0)
-            };
-            ctx.vcode.push_inst(
-                MKind::ScalarFp {
-                    op: ScalarFpOp::Add,
-                    double,
-                },
-                &[use_any(half_f), use_any(half_f), d],
-            );
-
-            let sg = ctx.vcode.new_vreg(RegClass::Gpr64);
-            let lg = ctx.vcode.new_vreg(RegClass::Gpr64);
-            let sel = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::ScalarCvt { kind: to_gpr },
-                &[use_any(small_f), def_any(sg)],
-            );
-            ctx.vcode.push_inst(
-                MKind::ScalarCvt { kind: to_gpr },
-                &[use_any(large_f), def_any(lg)],
-            );
-            ctx.vcode.push_inst(
-                MKind::Test {
-                    size: GprSize::B64,
-                    imm: None,
-                },
-                &[use_any(src), use_any(src)],
-            );
-            ctx.vcode.push_inst(
-                MKind::CmovCc {
-                    cc: Cc::S,
-                    size: gpr_sz,
-                },
-                &[use_any(sg), use_any(lg), def_tied(sel, 0)],
-            );
-            ctx.vcode.push_inst(
-                MKind::ScalarCvt { kind: to_xmm },
-                &[use_any(sel), def_any(dst)],
-            );
-        }
-        other => return Err(CodegenError::unsupported(&format!("uitofp from {other}"))),
+    if is_f16 {
+        super::f16::emit_f32_to_f16_xmm(ctx, dst, final_dst)?;
     }
     Ok(())
 }
@@ -4496,9 +4459,13 @@ fn lower_fp_to_int(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
     let src_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let src_ty = ctx.val_ty(src_v);
     let dst_ty = ctx.result_ty(inst);
-    let double = fp_is_double(src_ty)?;
     let signed = inst.op == Opcode::FPToSI;
-    let src = ctx.val_reg(src_v)?;
+    let (src, double) = if src_ty == TypeId::F16 {
+        let sv = ctx.val_reg(src_v)?;
+        (super::f16::promote_f16_to_f32(ctx, sv), false)
+    } else {
+        (ctx.val_reg(src_v)?, fp_is_double(src_ty)?)
+    };
     if dst_ty == TypeId::I128 {
         return lower_fp_to_int128(ctx, src, double, signed, inst.result);
     }
@@ -4681,9 +4648,13 @@ fn lower_fp_to_int_sat(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
     let src_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let src_ty = ctx.val_ty(src_v);
     let dst_ty = ctx.result_ty(inst);
-    let double = fp_is_double(src_ty)?;
     let signed = inst.op == Opcode::FPToSISat;
-    let src = ctx.val_reg(src_v)?;
+    let (src, double) = if src_ty == TypeId::F16 {
+        let sv = ctx.val_reg(src_v)?;
+        (super::f16::promote_f16_to_f32(ctx, sv), false)
+    } else {
+        (ctx.val_reg(src_v)?, fp_is_double(src_ty)?)
+    };
     if dst_ty == TypeId::I128 {
         return lower_fp_to_int128(ctx, src, double, signed, inst.result);
     }

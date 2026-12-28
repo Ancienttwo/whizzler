@@ -464,6 +464,7 @@ pub fn cpu_features_from_symbols<'a>(
                             clear_avx_dependents(&mut f);
                         }
                         "popcnt" => f.popcnt = false,
+                        "cmpxchg16b" | "cx16" => f.cx16 = false,
                         "bmi1" => f.bmi1 = false,
                         "bmi2" => f.bmi2 = false,
                         "lzcnt" => f.lzcnt = false,
@@ -515,6 +516,7 @@ pub fn cpu_features_from_symbols<'a>(
                         f.sse42 = true;
                     }
                     "popcnt" => f.popcnt = true,
+                    "cmpxchg16b" | "cx16" => f.cx16 = true,
                     "bmi1" => f.bmi1 = true,
                     "bmi2" => f.bmi2 = true,
                     "lzcnt" => f.lzcnt = true,
@@ -1016,6 +1018,53 @@ mod tests {
             panic!("expected x86_64 features");
         };
         assert!(avx10.avx512f && avx10.avx512vl && avx10.avx512_vnni && !avx10.avx512_ifma);
+    }
+
+    #[test]
+    fn cpu_features_from_symbols_x86_cmpxchg16b_positive_negative_and_v2() {
+        let CpuFeatures::X86_64(base) = cpu_features_from_symbols(Arch::X86_64, ["sse3"]) else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!base.cx16);
+
+        for sym in ["+cmpxchg16b", "cmpxchg16b", "+cx16", "cx16"] {
+            let CpuFeatures::X86_64(enabled) = cpu_features_from_symbols(Arch::X86_64, [sym])
+            else {
+                panic!("expected x86_64 features");
+            };
+            assert!(enabled.cx16, "expected cx16=true for {sym}");
+        }
+
+        let CpuFeatures::X86_64(disabled) =
+            cpu_features_from_symbols(Arch::X86_64, ["+cmpxchg16b", "-cmpxchg16b"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!disabled.cx16);
+
+        let CpuFeatures::X86_64(disabled_alias) =
+            cpu_features_from_symbols(Arch::X86_64, ["+cx16", "-cx16"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!disabled_alias.cx16);
+
+        let CpuFeatures::X86_64(re_enabled) =
+            cpu_features_from_symbols(Arch::X86_64, ["-cmpxchg16b", "+cmpxchg16b"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(re_enabled.cx16);
+
+        for cpu in ["x86-64-v2", "x86-64-v3", "x86-64-v4"] {
+            let expanded = crate::driver::expand_x86_64_target_cpu(cpu);
+            let CpuFeatures::X86_64(v) =
+                cpu_features_from_symbols(Arch::X86_64, expanded.iter().copied())
+            else {
+                panic!("expected x86_64 features");
+            };
+            assert!(v.cx16, "expected cx16=true for {cpu}");
+        }
     }
 
     #[test]

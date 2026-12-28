@@ -1,12 +1,28 @@
 //! Atomic, control-flow, EH, and Wave 3A magic division/remainder scalar lowering helpers.
 
 use super::*;
-use wz_target::ObjectFormat;
+use wz_target::{ObjectFormat, Os};
+
+/// Ensures `CMPXCHG16B` is available for 128-bit atomics.
+///
+/// Windows x64 and Intel macOS architecturally require `cmpxchg16b` on all supported CPUs
+/// (matching LLVM/rustc on `x86_64-pc-windows-msvc` and `x86_64-apple-darwin`), while Linux
+/// baseline (`x86-64-v1`) gates 128-bit atomics on `features.cx16`.
+fn require_cx16(ctx: &LowerCtx<'_>) -> Result<(), CodegenError> {
+    if ctx.features.cx16 || matches!(ctx.mi.module.target.os, Os::Windows | Os::MacOs) {
+        Ok(())
+    } else {
+        Err(CodegenError::unsupported(
+            "128-bit atomic requires x86-64 +cmpxchg16b (cx16)",
+        ))
+    }
+}
 
 pub(super) fn lower_atomic_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ptr = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let ty = ctx.result_ty(inst);
     if ty == TypeId::I128 {
+        require_cx16(ctx)?;
         ctx.flush_carry_before_clobber();
         let base = ctx.val_reg(ptr)?;
         let (dlo, dhi) = ctx.val_pair(inst.result)?;
@@ -56,6 +72,7 @@ pub(super) fn lower_atomic_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(
     let val_v = ValueId::new(ops[1]);
     let ty = ctx.val_ty(val_v);
     if ty == TypeId::I128 {
+        require_cx16(ctx)?;
         ctx.flush_carry_before_clobber();
         let base = ctx.val_reg(ptr)?;
         let (vlo, vhi) = ctx.val_pair(val_v)?;
@@ -104,13 +121,43 @@ pub(super) fn lower_atomic_rmw(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     let ptr = ValueId::new(ops[0]);
     let val_v = ValueId::new(ops[1]);
     let ty = ctx.result_ty(inst);
-    if ty == TypeId::I128 || ty.is_float() {
+    if ty.is_float() {
         return Err(CodegenError::unsupported(&format!("atomic_rmw on {ty}")));
     }
     let rmw_op = AtomicRmwOp::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid AtomicRmwOp".to_owned()))?;
     if rmw_op == AtomicRmwOp::FAdd {
         return Err(CodegenError::unsupported("atomic_rmw fadd"));
+    }
+    if ty == TypeId::I128 {
+        require_cx16(ctx)?;
+        let base = ctx.val_reg(ptr)?;
+        let (vlo, vhi) = ctx.val_pair(val_v)?;
+        let (old_lo, old_hi) = ctx.val_pair(inst.result)?;
+        let tmp_bx = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let tmp_cx = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let addr = VAddr::BaseDisp {
+            base_op: 0,
+            disp: 0,
+            seg: None,
+        };
+        // `lock cmpxchg16b [mem]` uses `rdx:rax` for expected/old and `rcx:rbx` for desired.
+        // Marking all four as `EarlyClobber` fixed defs guarantees `base`, `vlo`, and `vhi` are
+        // allocated outside `{rax, rdx, rbx, rcx}` while permitting `vlo == vhi` or
+        // `base == vlo` aliasing (inputs are read-only across CAS retries).
+        ctx.vcode.push_inst(
+            MKind::LockRmw128 { op: rmw_op, addr },
+            &[
+                use_any(base),
+                use_any(vlo),
+                use_any(vhi),
+                Operand::EarlyClobber(old_lo, Constraint::Fixed(preg_gpr(Gpr::Rax))),
+                Operand::EarlyClobber(old_hi, Constraint::Fixed(preg_gpr(Gpr::Rdx))),
+                Operand::EarlyClobber(tmp_bx, Constraint::Fixed(preg_gpr(Gpr::Rbx))),
+                Operand::EarlyClobber(tmp_cx, Constraint::Fixed(preg_gpr(Gpr::Rcx))),
+            ],
+        );
+        return Ok(());
     }
     let order = inst
         .flags
@@ -185,6 +232,7 @@ pub(super) fn lower_atomic_cmpxchg(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result
     let desired_v = ValueId::new(ops[2]);
     let ty = ctx.val_ty(expected_v);
     if ty == TypeId::I128 {
+        require_cx16(ctx)?;
         let base = ctx.val_reg(ptr)?;
         let (exp_lo, exp_hi) = ctx.val_pair(expected_v)?;
         let (des_lo, des_hi) = ctx.val_pair(desired_v)?;

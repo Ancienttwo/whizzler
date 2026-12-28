@@ -599,6 +599,8 @@ pub struct X86_64Features {
     pub avx_ifma: bool,
     /// AVX-512 Integer Fused Multiply-Add (`VPMADD52LUQ`, `VPMADD52HUQ`).
     pub avx512_ifma: bool,
+    /// 16-byte compare-and-swap (`CMPXCHG16B`, x86-64-v2 baseline).
+    pub cx16: bool,
     /// OS-enabled `XSAVE`/`OSXSAVE` and `XGETBV` extended register save-state support.
     ///
     /// Required to gate dynamic AVX/AVX2 (`YMM`) and AVX-512 (`ZMM`/opmask) execution.
@@ -633,6 +635,7 @@ impl X86_64Features {
             avx512_vbmi2: false,
             avx_ifma: false,
             avx512_ifma: false,
+            cx16: false,
             xsave_xgetbv: false,
         }
     }
@@ -656,6 +659,7 @@ impl X86_64Features {
             sse41: true,
             sse42: true,
             popcnt: true,
+            cx16: true,
             ..Self::baseline()
         }
     }
@@ -713,6 +717,7 @@ impl X86_64Features {
             avx512_vbmi2,
             avx_ifma,
             avx512_ifma,
+            cx16,
             xsave_xgetbv,
         } = *self;
         (!sse3 || superset.sse3)
@@ -739,6 +744,7 @@ impl X86_64Features {
             && (!avx512_vbmi2 || superset.avx512_vbmi2)
             && (!avx_ifma || superset.avx_ifma)
             && (!avx512_ifma || superset.avx512_ifma)
+            && (!cx16 || superset.cx16)
             && (!xsave_xgetbv || superset.xsave_xgetbv)
     }
 
@@ -769,6 +775,7 @@ impl X86_64Features {
             avx512_vbmi2,
             avx_ifma,
             avx512_ifma,
+            cx16,
             xsave_xgetbv,
         } = *self;
         Self {
@@ -796,6 +803,7 @@ impl X86_64Features {
             avx512_vbmi2: avx512_vbmi2 || other.avx512_vbmi2,
             avx_ifma: avx_ifma || other.avx_ifma,
             avx512_ifma: avx512_ifma || other.avx512_ifma,
+            cx16: cx16 || other.cx16,
             xsave_xgetbv: xsave_xgetbv || other.xsave_xgetbv,
         }
     }
@@ -827,6 +835,7 @@ impl X86_64Features {
             avx512_vbmi2,
             avx_ifma,
             avx512_ifma,
+            cx16,
             xsave_xgetbv,
         } = *self;
         Self {
@@ -854,6 +863,7 @@ impl X86_64Features {
             avx512_vbmi2: avx512_vbmi2 && other.avx512_vbmi2,
             avx_ifma: avx_ifma && other.avx_ifma,
             avx512_ifma: avx512_ifma && other.avx512_ifma,
+            cx16: cx16 && other.cx16,
             xsave_xgetbv: xsave_xgetbv && other.xsave_xgetbv,
         }
     }
@@ -963,6 +973,7 @@ impl X86_64Features {
                 avx512_vbmi2: avx512f && std::arch::is_x86_feature_detected!("avx512vbmi2"),
                 avx_ifma: avx2 && std::arch::is_x86_feature_detected!("avxifma"),
                 avx512_ifma: avx512f && std::arch::is_x86_feature_detected!("avx512ifma"),
+                cx16: std::arch::is_x86_feature_detected!("cmpxchg16b"),
                 xsave_xgetbv: avx || avx2 || avx512f,
             }
         }

@@ -198,6 +198,13 @@ pub enum VecArithOp {
     Neg,
     Not,
     Abs,
+    Swizzle,
+    SwizzleInLane16,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    ConcatHalves,
 }
 
 /// Vector lane comparison predicate (integer or IEEE-754 floating-point).
@@ -722,6 +729,8 @@ pub enum MKind {
     LockCmpXchg16B { addr: VAddr },
     /// Atomic 128-bit store via `lock cmpxchg16b [addr]` retry loop (`rcx:rbx` desired; clobbers `rax`/`rdx`).
     LockStore16B { addr: VAddr },
+    /// Atomic 128-bit RMW via `lock cmpxchg16b [addr]` CAS retry loop (returns old value in `rdx:rax`).
+    LockRmw128 { op: AtomicRmwOp, addr: VAddr },
     /// Memory barrier (`mfence` for `SeqCst`; compiler barrier for weaker x86-64 TSO orderings).
     Fence { order: AtomicOrder },
     /// Non-trapping hardware cache prefetch (`rw_loc = rw | (locality << 1)`).
@@ -1052,6 +1061,7 @@ impl MKind {
             | MKind::LockCmpXchg { addr, .. }
             | MKind::LockCmpXchg16B { addr }
             | MKind::LockStore16B { addr }
+            | MKind::LockRmw128 { addr, .. }
             | MKind::LeaMem { addr }
             | MKind::VecLoad { addr, .. }
             | MKind::VecStore { addr, .. } => Some(addr),
@@ -1317,7 +1327,8 @@ impl VCode {
                         let mut can_drop = true;
                         for op in ops {
                             match *op {
-                                Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_)) => {
+                                Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_))
+                                | Operand::EarlyClobber(v, Constraint::AnyReg) => {
                                     def_count += 1;
                                     if uses[v.index()] != 0 {
                                         can_drop = false;
@@ -1325,7 +1336,7 @@ impl VCode {
                                     }
                                 }
                                 Operand::Def(_, Constraint::Fixed(_))
-                                | Operand::EarlyClobber(..)
+                                | Operand::EarlyClobber(_, Constraint::Fixed(_) | Constraint::Tied(_))
                                 | Operand::CallClobberSet(_) => {
                                     can_drop = false;
                                     break;
@@ -1344,7 +1355,7 @@ impl VCode {
                                     Operand::Use(v, _) => {
                                         uses[v.index()] = uses[v.index()].saturating_sub(1);
                                     }
-                                    Operand::Def(v, _) => {
+                                    Operand::Def(v, _) | Operand::EarlyClobber(v, _) => {
                                         self.remat[v.index()] = None;
                                         self.lea_remat[v.index()] = None;
                                     }
@@ -1429,6 +1440,8 @@ fn is_dce_safe_x86(kind: &MKind, slots: &[wz_ir::StackSlot], flags_needed: bool)
             | MKind::AluRI { .. }
             | MKind::UnaryR { .. }
             | MKind::Bmi1 { .. }
+            | MKind::VecExtractLane { .. }
+            | MKind::VecInsertLane { .. }
     )
 }
 
@@ -1453,8 +1466,13 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
         MKind::Bmi2 { op, .. } if !matches!(op, Bmi2Op::Bzhi)
     ) || matches!(
         kind,
+        MKind::VecArith { op, .. } if !matches!(op, VecArithOp::Swizzle)
+    ) || matches!(
+        kind,
         MKind::ScalarCvt { .. }
             | MKind::VecConst { .. }
+            | MKind::VecCmp { .. }
+            | MKind::VecSelect { .. }
             | MKind::UnaryR {
                 op: UnaryOp::Not,
                 ..

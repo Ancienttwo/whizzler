@@ -178,6 +178,7 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             avx512_vbmi2,
             avx_ifma,
             avx512_ifma,
+            cx16,
             xsave_xgetbv,
         }) => {
             push("sse3", sse3);
@@ -204,6 +205,7 @@ fn write_features(w: &mut String, f: CpuFeatures) {
             push("avx512_vbmi2", avx512_vbmi2);
             push("avx_ifma", avx_ifma);
             push("avx512_ifma", avx512_ifma);
+            push("cx16", cx16);
             push("xsave_xgetbv", xsave_xgetbv);
         }
         CpuFeatures::Wasm32(WasmFeatures {
