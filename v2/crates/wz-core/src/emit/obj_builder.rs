@@ -268,6 +268,10 @@ pub struct ObjectSymbolMap {
     pub data_syms: Vec<u32>,
     /// `true` for data objects declared as undefined imports (`extern static`).
     pub extern_data: Vec<bool>,
+    /// COFF `__imp_<name>` IAT symbol id for each `dllimport` external function.
+    pub dllimport_imp_func_syms: FxHashMap<FuncId, u32>,
+    /// COFF `__imp_<name>` IAT symbol id for each `dllimport` external data global.
+    pub dllimport_imp_data_syms: FxHashMap<DataId, u32>,
     /// First unused symbol id (backend helper symbols are allocated from here).
     pub first_free_sym: u32,
 }
@@ -331,13 +335,18 @@ pub fn build_object_module_with_code(
     )
 }
 
-/// Optional `#[link_section]`, `#[align]`, static alias, and `#[used]` metadata forwarded from [`WzModule`].
+/// Optional `#[link_section]`, `#[align]`, static alias, `#[used]`, and DLL storage-class
+/// metadata forwarded from [`WzModule`].
 pub(crate) struct WzLinkMeta<'a> {
     fn_link_sections: &'a rustc_hash::FxHashMap<wz_ir::FuncId, String>,
     data_link_sections: &'a rustc_hash::FxHashMap<DataId, String>,
     fn_aligns: &'a rustc_hash::FxHashMap<wz_ir::FuncId, u32>,
     data_aliases: &'a [(DataId, DataId, IrLinkage, IrVisibility)],
     used_symbols: &'a [String],
+    pub(crate) dllimport_funcs: &'a FxHashSet<FuncId>,
+    pub(crate) dllimport_data: &'a FxHashSet<DataId>,
+    pub(crate) dllexport_funcs: &'a FxHashSet<FuncId>,
+    pub(crate) dllexport_data: &'a FxHashSet<DataId>,
 }
 
 impl<'a> WzLinkMeta<'a> {
@@ -348,6 +357,10 @@ impl<'a> WzLinkMeta<'a> {
             fn_aligns: &module.fn_aligns,
             data_aliases: &module.data_aliases,
             used_symbols: &module.used_symbols,
+            dllimport_funcs: &module.dllimport_funcs,
+            dllimport_data: &module.dllimport_data,
+            dllexport_funcs: &module.dllexport_funcs,
+            dllexport_data: &module.dllexport_data,
         }
     }
 }
@@ -563,15 +576,166 @@ pub(crate) fn build_object_module_with_meta(
     }
     let alias_sym_ids: Vec<ObjSymbolId> = (0..module.aliases.len()).map(|_| alloc_id()).collect();
 
-    // 3a. Machine code (when a machine backend supplies it) keyed by the symbol ids
-    //     assigned above. Extra backend symbols (`extra_externs`, `extra_functions`)
-    //     are validated and appended after steps 3–4 so they can never collide with
-    //     or silently mangle defined IR symbol names.
     let is_extern_data = |idx: usize| -> bool {
         let did = DataId::from_usize(idx);
         extern_data.contains(&did)
             || module.data_objects[idx].linkage == IrLinkage::AvailableExternally
     };
+    let data_alias_map: FxHashMap<DataId, (DataId, IrLinkage, IrVisibility)> = wz_meta
+        .map(|m| {
+            m.data_aliases
+                .iter()
+                .map(|&(alias_did, target_did, link, vis)| (alias_did, (target_did, link, vis)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 2b. On PE/COFF, synthesize paired `__imp_<linker_name>` IAT extern symbols (`SymbolKind::Data`)
+    //     for `dllimport` functions and external data globals so machine codegen indirects through
+    //     the IAT while keeping the original bare symbol IDs intact when referenced (e.g. by static
+    //     relocations) and pruning unreferenced bare imports before COFF emission.
+    let mut dllimport_imp_func_syms: FxHashMap<FuncId, u32> = FxHashMap::default();
+    let mut dllimport_imp_data_syms: FxHashMap<DataId, u32> = FxHashMap::default();
+    let mut bare_dllimport_ids: FxHashSet<ObjSymbolId> = FxHashSet::default();
+    if obj_fmt == ObjectFormat::Coff
+        && let Some(meta) = wz_meta
+        && (!meta.dllimport_funcs.is_empty() || !meta.dllimport_data.is_empty())
+    {
+        let is_defined_data_alias = |idx: usize| -> bool {
+            data_alias_map
+                .get(&DataId(idx as u32))
+                .is_some_and(|&(target_did, _, _)| {
+                    target_did.index() < module.data_objects.len()
+                        && !is_extern_data(target_did.index())
+                })
+        };
+        let find_existing_imp_sym = |imp_name: &str, externs: &[SymbolDecl]| -> Option<ObjSymbolId> {
+            if let Some(id) = externs
+                .iter()
+                .find(|ext| ext.linker_name(ObjectFormat::Coff) == imp_name)
+                .map(|ext| ext.id)
+            {
+                return Some(id);
+            }
+            (0..module.data_objects.len())
+                .find(|&j| {
+                    is_extern_data(j)
+                        && !is_defined_data_alias(j)
+                        && module.data_objects[j]
+                            .name
+                            .strip_prefix('\x01')
+                            .unwrap_or(&module.data_objects[j].name)
+                            == imp_name
+                })
+                .map(|j| data_sym_ids[j])
+        };
+
+        for (idx, entry) in module.func_index.iter().enumerate() {
+            let FuncEntry::Extern(_) = *entry else {
+                continue;
+            };
+            let fid = FuncId(idx as u32);
+            if !meta.dllimport_funcs.contains(&fid) {
+                continue;
+            }
+            let bare_id = func_sym_ids[idx];
+            let Some((raw_name, linkage, weak_import)) = obj
+                .extern_symbols
+                .iter()
+                .find(|ext| ext.id == bare_id)
+                .map(|ext| {
+                    (
+                        ext.raw_name_and_verbatim().0.to_owned(),
+                        ext.linkage,
+                        ext.weak_import,
+                    )
+                })
+            else {
+                continue;
+            };
+            if raw_name.starts_with("__imp_") {
+                dllimport_imp_func_syms.insert(fid, bare_id.0);
+                continue;
+            }
+            let imp_name = format!("__imp_{raw_name}");
+            let imp_id = if let Some(existing) = find_existing_imp_sym(&imp_name, &obj.extern_symbols)
+            {
+                existing
+            } else {
+                let id = alloc_id();
+                seen_linker_names.insert(LinkerNameKey::from_linker_name(imp_name.clone()));
+                obj.extern_symbols.push(SymbolDecl {
+                    id,
+                    name: imp_name,
+                    linkage,
+                    visibility: ObjVisibility::Default,
+                    kind: SymbolKind::Data,
+                    weak_import,
+                    verbatim_name: true,
+                });
+                id
+            };
+            dllimport_imp_func_syms.insert(fid, imp_id.0);
+            bare_dllimport_ids.insert(bare_id);
+        }
+
+        for (idx, d) in module.data_objects.iter().enumerate() {
+            let did = DataId(idx as u32);
+            if !meta.dllimport_data.contains(&did)
+                || !is_extern_data(idx)
+                || is_defined_data_alias(idx)
+                || d.section == IrDataSection::Tls
+            {
+                continue;
+            }
+            let raw_name = d.name.strip_prefix('\x01').unwrap_or(&d.name);
+            if raw_name.is_empty() || raw_name.as_bytes().contains(&0) {
+                continue;
+            }
+            let bare_id = data_sym_ids[idx];
+            if raw_name.starts_with("__imp_") {
+                dllimport_imp_data_syms.insert(did, bare_id.0);
+                continue;
+            }
+            let imp_name = format!("__imp_{raw_name}");
+            let imp_id = if let Some(existing) = find_existing_imp_sym(&imp_name, &obj.extern_symbols)
+            {
+                existing
+            } else {
+                let is_weak = matches!(
+                    d.linkage,
+                    IrLinkage::WeakAny
+                        | IrLinkage::WeakOdr
+                        | IrLinkage::LinkOnceAny
+                        | IrLinkage::LinkOnceOdr
+                );
+                let linkage = if is_weak {
+                    ObjLinkage::ExternalWeak
+                } else {
+                    ObjLinkage::External
+                };
+                let id = alloc_id();
+                seen_linker_names.insert(LinkerNameKey::from_linker_name(imp_name.clone()));
+                obj.extern_symbols.push(SymbolDecl {
+                    id,
+                    name: imp_name,
+                    linkage,
+                    visibility: ObjVisibility::Default,
+                    kind: SymbolKind::Data,
+                    weak_import: is_weak,
+                    verbatim_name: true,
+                });
+                id
+            };
+            dllimport_imp_data_syms.insert(did, imp_id.0);
+            bare_dllimport_ids.insert(bare_id);
+        }
+    }
+
+    // 3a. Machine code (when a machine backend supplies it) keyed by the symbol ids
+    //     assigned above. Extra backend symbols (`extra_externs`, `extra_functions`)
+    //     are validated and appended after steps 3–4 so they can never collide with
+    //     or silently mangle defined IR symbol names.
     let first_free_sym = next_sym_id;
     let mut machine = match code {
         Some(gen_code) => {
@@ -579,6 +743,8 @@ pub(crate) fn build_object_module_with_meta(
                 func_syms: func_sym_ids.iter().map(|s| s.0).collect(),
                 data_syms: data_sym_ids.iter().map(|s| s.0).collect(),
                 extern_data: (0..module.data_objects.len()).map(is_extern_data).collect(),
+                dllimport_imp_func_syms,
+                dllimport_imp_data_syms,
                 first_free_sym,
             };
             Some(gen_code(&map)?)
@@ -648,6 +814,9 @@ pub(crate) fn build_object_module_with_meta(
         if used_set.contains(func.name.as_str()) {
             obj.retained_symbols.push(id);
         }
+        if wz_meta.is_some_and(|m| m.dllexport_funcs.contains(&FuncId(idx as u32))) {
+            obj.dllexport_symbols.push(id);
+        }
         obj.functions.push(ObjDefinedFunction {
             symbol: SymbolDecl {
                 id,
@@ -711,14 +880,6 @@ pub(crate) fn build_object_module_with_meta(
             );
         }
     };
-    let data_alias_map: FxHashMap<DataId, (DataId, IrLinkage, IrVisibility)> = wz_meta
-        .map(|m| {
-            m.data_aliases
-                .iter()
-                .map(|&(alias_did, target_did, link, vis)| (alias_did, (target_did, link, vis)))
-                .collect()
-        })
-        .unwrap_or_default();
 
     // Disqualify data objects targeted by `data_aliases` or non-zero-addend relocations
     // (e.g., const sub-slices, `as_ptr_range().end`, or wrapping pointer offsets) from
@@ -786,6 +947,9 @@ pub(crate) fn build_object_module_with_meta(
             } else {
                 SymbolKind::Data
             };
+            if wz_meta.is_some_and(|m| m.dllexport_data.contains(&DataId(idx as u32))) {
+                obj.dllexport_symbols.push(id);
+            }
             obj.data_aliases.push(ObjSymbolAlias {
                 symbol: SymbolDecl {
                     id,
@@ -1019,6 +1183,9 @@ pub(crate) fn build_object_module_with_meta(
         {
             obj.retained_symbols.push(id);
         }
+        if wz_meta.is_some_and(|m| m.dllexport_data.contains(&DataId(idx as u32))) {
+            obj.dllexport_symbols.push(id);
+        }
         obj.data.push(ObjDataObject {
             symbol: SymbolDecl {
                 id,
@@ -1242,9 +1409,113 @@ pub(crate) fn build_object_module_with_meta(
         obj.retained_symbols.append(&mut mc.global_asm_retained);
     }
 
+    if !bare_dllimport_ids.is_empty() {
+        prune_unreferenced_bare_dllimport_externs(&mut obj, &bare_dllimport_ids);
+    }
+
     obj_checks::prune_or_reject_llvm_extern_symbols(&mut obj)?;
 
     Ok(obj)
+}
+
+fn prune_unreferenced_bare_dllimport_externs(
+    obj: &mut ObjectModule,
+    bare_ids: &FxHashSet<ObjSymbolId>,
+) {
+    let mut referenced: FxHashSet<ObjSymbolId> = FxHashSet::default();
+    if let Some(p) = obj.personality {
+        referenced.insert(p);
+    }
+    for &id in &obj.retained_symbols {
+        referenced.insert(id);
+    }
+    for &id in &obj.dllexport_symbols {
+        referenced.insert(id);
+    }
+    for alias in &obj.function_aliases {
+        referenced.insert(alias.target);
+    }
+    for alias in &obj.data_aliases {
+        referenced.insert(alias.target);
+    }
+    for data in &obj.data {
+        for r in &data.relocs {
+            referenced.insert(r.symbol);
+        }
+    }
+    for func in &obj.functions {
+        for r in &func.relocs {
+            referenced.insert(r.symbol);
+        }
+        if let Some(ref unwind) = func.unwind {
+            let record_lsda = |lsda: &wz_obj::ItaniumLsda, refs: &mut FxHashSet<ObjSymbolId>| {
+                for sym in lsda.type_table.iter().flatten() {
+                    refs.insert(*sym);
+                }
+            };
+            let record_seh =
+                |seh: &wz_obj::MsvcSehFuncInfo, refs: &mut FxHashSet<ObjSymbolId>| {
+                    for u in &seh.unwind_map {
+                        if let Some(a) = u.action {
+                            refs.insert(a);
+                        }
+                    }
+                    for tb in &seh.try_blocks {
+                        for h in &tb.handlers {
+                            if let Some(td) = h.type_desc {
+                                refs.insert(td);
+                            }
+                            refs.insert(h.catch_handler);
+                        }
+                    }
+                };
+            match unwind {
+                wz_obj::UnwindRecord::DwarfCfi {
+                    lsda, personality, ..
+                }
+                | wz_obj::UnwindRecord::MachoCompact {
+                    lsda, personality, ..
+                } => {
+                    if let Some(p) = personality {
+                        referenced.insert(*p);
+                    }
+                    if let Some(l) = lsda {
+                        record_lsda(l, &mut referenced);
+                    }
+                }
+                wz_obj::UnwindRecord::Win64Unwind {
+                    handler,
+                    seh_func_info,
+                    chained_parent,
+                    ..
+                } => {
+                    if let Some(h) = handler {
+                        referenced.insert(*h);
+                    }
+                    if let Some(p) = chained_parent {
+                        referenced.insert(*p);
+                    }
+                    if let Some(seh) = seh_func_info {
+                        record_seh(seh, &mut referenced);
+                    }
+                }
+                wz_obj::UnwindRecord::WinArm64Unwind {
+                    handler,
+                    seh_func_info,
+                    ..
+                } => {
+                    if let Some(h) = handler {
+                        referenced.insert(*h);
+                    }
+                    if let Some(seh) = seh_func_info {
+                        record_seh(seh, &mut referenced);
+                    }
+                }
+            }
+        }
+    }
+    obj.extern_symbols
+        .retain(|ext| !bare_ids.contains(&ext.id) || referenced.contains(&ext.id));
 }
 
 pub(crate) fn map_defined_linkage_visibility(
@@ -1271,5 +1542,137 @@ pub(crate) fn map_defined_linkage_visibility(
         }
     };
     (obj_linkage, obj_vis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wz_ir::{CallingConv, ModuleBuilder, TypeId};
+
+    #[test]
+    fn coff_dllimport_and_dllexport_wiring_in_obj_builder_and_x86_64() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let imp_fn = mb.declare_extern(
+            "dll_add",
+            IrSignature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+        let imp_data = mb.add_data("dll_magic", 8, IrDataSection::Data, Vec::new());
+        let exp_data = mb.add_data(
+            "exported_val",
+            8,
+            IrDataSection::Data,
+            0x1234_5678u64.to_le_bytes().to_vec(),
+        );
+        let exp_fn = mb.declare_function(
+            "exported_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(exp_fn);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let a = fb.param(0);
+            let p = fb.addr_of_data(imp_data);
+            let b = fb.load(p, TypeId::I64, 8);
+            let res = fb.call(imp_fn, &[a, b], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let mut cm = WzModule::from_ir("dll_wiring".to_owned(), mb.finish());
+        cm.extern_data.insert(imp_data);
+        cm.dllimport_funcs.insert(imp_fn);
+        cm.dllimport_data.insert(imp_data);
+        cm.dllexport_funcs.insert(exp_fn);
+        cm.dllexport_data.insert(exp_data);
+
+        // 1. Inspect `ObjectModule` built directly via `X86_64Emitter` + `build_object_module_with_meta`.
+        let meta = WzLinkMeta::from_module(&cm);
+        let gen_code = |map: &ObjectSymbolMap| -> Result<MachineModuleCode, String> {
+            assert!(map.dllimport_imp_func_syms.contains_key(&imp_fn));
+            assert!(map.dllimport_imp_data_syms.contains_key(&imp_data));
+            let func_syms: Vec<wz_x86_64::SymRef> =
+                map.func_syms.iter().map(|&s| wz_x86_64::SymRef(s)).collect();
+            let data_syms: Vec<wz_x86_64::SymRef> =
+                map.data_syms.iter().map(|&s| wz_x86_64::SymRef(s)).collect();
+            let func_imp_syms: FxHashMap<FuncId, wz_x86_64::SymRef> = map
+                .dllimport_imp_func_syms
+                .iter()
+                .map(|(&k, &v)| (k, wz_x86_64::SymRef(v)))
+                .collect();
+            let data_imp_syms: FxHashMap<DataId, wz_x86_64::SymRef> = map
+                .dllimport_imp_data_syms
+                .iter()
+                .map(|(&k, &v)| (k, wz_x86_64::SymRef(v)))
+                .collect();
+            let ctx = wz_x86_64::ModuleCtx {
+                func_syms: &func_syms,
+                data_syms: &data_syms,
+                extern_data: &map.extern_data,
+                first_free_sym: map.first_free_sym,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                patchable_min_prefix: 0,
+            };
+            let compiled = wz_x86_64::compile_module_with_mono_cache_threads_and_dllimport(
+                &cm.ir,
+                &ctx,
+                None,
+                1,
+                Some(wz_x86_64::DllImportMap {
+                    func_imp_syms: &func_imp_syms,
+                    data_imp_syms: &data_imp_syms,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut functions = vec![None; cm.ir.func_index.len()];
+            for cf in compiled.functions {
+                functions[cf.func.index()] = Some(MachineFunctionCode {
+                    bytes: cf.bytes,
+                    align: cf.align,
+                    relocs: cf.relocs,
+                    unwind: Some(cf.unwind),
+                    ..MachineFunctionCode::default()
+                });
+            }
+            Ok(MachineModuleCode {
+                functions,
+                ..MachineModuleCode::default()
+            })
+        };
+        let obj = build_object_module_with_meta(
+            &cm.ir,
+            &cm.extern_data,
+            &target,
+            &EmitOptions::default(),
+            Some(&gen_code),
+            Some(&meta),
+        )
+        .expect("build_object_module_with_meta");
+
+        let ext_names: Vec<&str> = obj.extern_symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(ext_names.contains(&"__imp_dll_add"), "ext_names={ext_names:?}");
+        assert!(ext_names.contains(&"__imp_dll_magic"), "ext_names={ext_names:?}");
+        assert!(
+            !ext_names.contains(&"dll_add") && !ext_names.contains(&"dll_magic"),
+            "unreferenced bare dllimport externs should be pruned, got {ext_names:?}"
+        );
+        assert_eq!(obj.dllexport_symbols.len(), 2);
+
+        // 2. End-to-end COFF emission via `X86_64Emitter::emit_wz_object` emits `.drectve` exports
+        //    and `__imp_` symbol table entries.
+        let coff_bytes = X86_64Emitter
+            .emit_wz_object(&cm, &target, &EmitOptions::default())
+            .expect("X86_64Emitter::emit_wz_object");
+        assert!(coff_bytes.windows(b"/EXPORT:exported_caller".len()).any(|w| w == b"/EXPORT:exported_caller"));
+        assert!(coff_bytes.windows(b"/EXPORT:exported_val,DATA".len()).any(|w| w == b"/EXPORT:exported_val,DATA"));
+        assert!(coff_bytes.windows(b"__imp_dll_add".len()).any(|w| w == b"__imp_dll_add"));
+        assert!(coff_bytes.windows(b"__imp_dll_magic".len()).any(|w| w == b"__imp_dll_magic"));
+    }
 }
 

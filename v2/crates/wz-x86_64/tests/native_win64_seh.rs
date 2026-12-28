@@ -710,7 +710,7 @@ fn win64_seh_inline_asm_uses_parent_value_in_funclet_and_across_catchret() {
 }
 
 #[test]
-fn win64_seh_nested_cleanup_pad_inside_catch_pad_fails_closed() {
+fn win64_seh_nested_cleanup_pad_inside_catch_pad_compiles_with_xdata() {
     let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
     let mut mb = ModuleBuilder::new(target);
 
@@ -760,7 +760,7 @@ fn win64_seh_nested_cleanup_pad_inside_catch_pad_fails_closed() {
         fb.switch_to_block(bb_catch_ok);
         fb.catch_ret(cp_tok, bb_caught);
 
-        // Nested CleanupPad inside CatchPad must fail closed!
+        // Nested CleanupPad inside CatchPad must outline cleanly into parent's EH state table.
         fb.switch_to_block(bb_nested_cleanup);
         let (_, nested_dtor) = fb.cleanup_pad(Some(cp_tok), &[]);
         fb.call(drop_fn, &[], TypeId::VOID, None, Some(nested_dtor));
@@ -772,25 +772,49 @@ fn win64_seh_nested_cleanup_pad_inside_catch_pad_fails_closed() {
         fb.finish();
     }
 
-    let ir = mb.module();
-    verify_module(ir).expect("IR must verify");
-    let func_syms: Vec<SymRef> = (0..ir.func_index.len() as u32).map(SymRef).collect();
-    let ctx = ModuleCtx {
-        func_syms: &func_syms,
-        data_syms: &[],
-        extern_data: &[],
-        first_free_sym: func_syms.len() as u32,
-        pic: true,
-        emit_debug: false,
-        verify_regalloc: true,
-        patchable_min_prefix: 0,
+    let (compiled, coff) = build_coff_object(mb.module(), &[]);
+    assert_eq!(compiled.funclets.len(), 2);
+    assert!(compiled.funclets[0].name.starts_with("?catch$0@0@nested_cleanup_in_catch"));
+    assert!(compiled.funclets[1].name.starts_with("?dtor$1@0@nested_cleanup_in_catch"));
+
+    let UnwindRecord::Win64Unwind {
+        seh_func_info: Some(parent_seh),
+        ..
+    } = &compiled.functions[0].unwind
+    else {
+        panic!("expected MsvcSehFuncInfo on parent");
     };
-    let err = compile_module(ir, &ctx)
-        .expect_err("nested CleanupPad inside CatchPad must fail closed");
-    assert!(
-        err.message.contains("unsupported"),
-        "expected unsupported diagnostic, got: {err}"
+    // State 0: try (to=-1, action=None)
+    // State 1: catch_base (to=-1, action=None)
+    // State 2: nested cleanup inside catch (to=1, action=Some(?dtor$1))
+    assert_eq!(parent_seh.max_state, 3);
+    assert_eq!(parent_seh.unwind_map.len(), 3);
+    assert_eq!(parent_seh.unwind_map[0].to_state, -1);
+    assert_eq!(parent_seh.unwind_map[1].to_state, -1);
+    assert_eq!(parent_seh.unwind_map[2].to_state, 1);
+    assert_eq!(
+        parent_seh.unwind_map[2].action,
+        Some(ObjSymbolId(compiled.funclets[1].sym.0))
     );
+    assert_eq!(parent_seh.try_blocks.len(), 1);
+    let tb = &parent_seh.try_blocks[0];
+    assert_eq!(tb.try_low, 0);
+    assert_eq!(tb.try_high, 0);
+    assert_eq!(tb.catch_high, 2);
+
+    // CatchPad funclet must carry its own `MsvcSehFuncInfo` mapping base PCs to state 1 and
+    // its nested `Invoke` call site to state 2.
+    let UnwindRecord::Win64Unwind {
+        seh_func_info: Some(catch_seh),
+        ..
+    } = &compiled.funclets[0].unwind
+    else {
+        panic!("expected MsvcSehFuncInfo on CatchPad funclet");
+    };
+    assert_eq!(catch_seh.ip_to_state[0].ip_offset, 0);
+    assert_eq!(catch_seh.ip_to_state[0].state, 1);
+    assert!(catch_seh.ip_to_state.iter().any(|e| e.state == 2));
+    assert!(coff.len() > 256);
 }
 
 #[test]

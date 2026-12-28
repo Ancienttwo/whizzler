@@ -1447,54 +1447,7 @@ impl WzTargetMachine {
         module: &mut WzModule,
         run: impl FnOnce(&mut IrModule) -> Result<(), String>,
     ) -> Result<(), String> {
-        let has_meta = !module.used_symbols.is_empty()
-            || !module.fn_link_sections.is_empty()
-            || !module.fn_aligns.is_empty();
-        let mut saved_sections: Vec<(String, String)> = Vec::new();
-        let mut saved_aligns: Vec<(String, u32)> = Vec::new();
-        if has_meta {
-            let used_set: HashSet<&str> = module.used_symbols.iter().map(String::as_str).collect();
-            for func in &mut module.ir.functions {
-                let mut pin = used_set.contains(func.name.as_str());
-                if let Some(sec) = module.fn_link_sections.get(&func.id) {
-                    saved_sections.push((func.name.clone(), sec.clone()));
-                    pin = true;
-                }
-                if let Some(&al) = module.fn_aligns.get(&func.id) {
-                    saved_aligns.push((func.name.clone(), al));
-                    pin = true;
-                }
-                if pin {
-                    func.meta.pin_identity = true;
-                }
-            }
-        }
-        run(&mut module.ir)?;
-        if !saved_sections.is_empty() || !saved_aligns.is_empty() {
-            let by_name: rustc_hash::FxHashMap<&str, wz_ir::FuncId> = module
-                .ir
-                .functions
-                .iter()
-                .map(|f| (f.name.as_str(), f.id))
-                .collect();
-            if !saved_sections.is_empty() {
-                module.fn_link_sections.clear();
-                for (name, sec) in saved_sections {
-                    if let Some(&fid) = by_name.get(name.as_str()) {
-                        module.fn_link_sections.insert(fid, sec);
-                    }
-                }
-            }
-            if !saved_aligns.is_empty() {
-                module.fn_aligns.clear();
-                for (name, al) in saved_aligns {
-                    if let Some(&fid) = by_name.get(name.as_str()) {
-                        module.fn_aligns.insert(fid, al);
-                    }
-                }
-            }
-        }
-        Ok(())
+        crate::win_dll::run_opt_preserving_fn_meta(module, run)
     }
 }
 

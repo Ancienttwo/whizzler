@@ -185,6 +185,10 @@ pub struct CoreModule {
     pub fn_aligns: FxHashMap<FuncId, u32>,
     pub data_aliases: Vec<(DataId, DataId, Linkage, Visibility)>,
     pub used_symbols: Vec<String>,
+    pub dllimport_funcs: FxHashSet<FuncId>,
+    pub dllimport_data: FxHashSet<DataId>,
+    pub dllexport_funcs: FxHashSet<FuncId>,
+    pub dllexport_data: FxHashSet<DataId>,
     pub pre_lto_only: bool,
     /// `true` when this module represents a deferred lazy-stub rlib or local module.
     pub is_deferred_lazy: bool,
@@ -203,6 +207,10 @@ impl CoreModule {
             fn_aligns: FxHashMap::default(),
             data_aliases: Vec::new(),
             used_symbols: Vec::new(),
+            dllimport_funcs: FxHashSet::default(),
+            dllimport_data: FxHashSet::default(),
+            dllexport_funcs: FxHashSet::default(),
+            dllexport_data: FxHashSet::default(),
             pre_lto_only: false,
             is_deferred_lazy: false,
         }
@@ -210,11 +218,16 @@ impl CoreModule {
 }
 
 // ---------------------------------------------------------------------------
-// Compact binary wire format (`WZCM` v1) for zero-overhead FFI crossing
+// Compact binary wire format (`WZCM` v1/v2) for zero-overhead FFI crossing
 // ---------------------------------------------------------------------------
 
 const WZCM_MAGIC: [u8; 4] = *b"WZCM";
 const WZCM_VERSION: u16 = 1;
+const WZCM_VERSION_V2: u16 = 2;
+const WZCM_FLAG_PRE_LTO_ONLY: u16 = 1 << 0;
+const WZCM_FLAG_DEFERRED_LAZY: u16 = 1 << 1;
+const WZCM_FLAG_HAS_DEBUG: u16 = 1 << 2;
+const WZCM_FLAG_HAS_DLL_STORAGE: u16 = 1 << 3;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -235,6 +248,14 @@ fn put_u64(out: &mut Vec<u8>, v: u64) {
 fn put_str(out: &mut Vec<u8>, s: &str) {
     put_u32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
+}
+
+fn put_sorted_raw_ids(out: &mut Vec<u8>, mut ids: Vec<u32>) {
+    ids.sort_unstable();
+    put_u32(out, ids.len() as u32);
+    for raw in ids {
+        put_u32(out, raw);
+    }
 }
 
 fn linkage_to_u8(l: Linkage) -> u8 {
@@ -283,20 +304,28 @@ fn u8_to_visibility(b: u8) -> Result<Visibility, String> {
     }
 }
 
-/// Encodes a [`CoreModule`] into compact binary `WZCM` v1 bytes.
+/// Encodes a [`CoreModule`] into compact binary `WZCM` bytes (backward-compatible v1 header
+/// with optional trailing DLL storage-class section gated by `flags & (1 << 3)`).
 pub fn encode_core_module(m: &CoreModule) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(&WZCM_MAGIC);
     put_u16(&mut out, WZCM_VERSION);
     let mut flags = 0u16;
     if m.pre_lto_only {
-        flags |= 1 << 0;
+        flags |= WZCM_FLAG_PRE_LTO_ONLY;
     }
     if m.is_deferred_lazy {
-        flags |= 1 << 1;
+        flags |= WZCM_FLAG_DEFERRED_LAZY;
     }
     if !m.debug.is_empty() {
-        flags |= 1 << 2;
+        flags |= WZCM_FLAG_HAS_DEBUG;
+    }
+    let has_dll_storage = !m.dllimport_funcs.is_empty()
+        || !m.dllimport_data.is_empty()
+        || !m.dllexport_funcs.is_empty()
+        || !m.dllexport_data.is_empty();
+    if has_dll_storage {
+        flags |= WZCM_FLAG_HAS_DLL_STORAGE;
     }
     put_u16(&mut out, flags);
     put_str(&mut out, &m.name);
@@ -342,8 +371,28 @@ pub fn encode_core_module(m: &CoreModule) -> Result<Vec<u8>, String> {
     }
 
     // 3. Optional debug side table (omitted completely when empty).
-    if (flags & (1 << 2)) != 0 {
+    if (flags & WZCM_FLAG_HAS_DEBUG) != 0 {
         encode_debug_unit_info(&m.debug, &mut out);
+    }
+
+    // 4. Optional DLL import/export storage-class side table (omitted when all sets are empty).
+    if (flags & WZCM_FLAG_HAS_DLL_STORAGE) != 0 {
+        put_sorted_raw_ids(
+            &mut out,
+            m.dllimport_funcs.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            m.dllimport_data.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            m.dllexport_funcs.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            m.dllexport_data.iter().map(|id| id.raw()).collect(),
+        );
     }
     Ok(out)
 }
@@ -511,7 +560,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes a [`CoreModule`] from compact binary `WZCM` v1 bytes.
+/// Decodes a [`CoreModule`] from compact binary `WZCM` v1/v2 bytes.
 pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
     let mut r = Reader::new(bytes);
     let magic = r.take(4)?;
@@ -519,7 +568,7 @@ pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
         return Err("invalid WZCM magic".to_owned());
     }
     let version = r.u16()?;
-    if version != WZCM_VERSION {
+    if version != WZCM_VERSION && version != WZCM_VERSION_V2 {
         return Err(format!("unsupported WZCM version {version}"));
     }
     let flags = r.u16()?;
@@ -569,11 +618,48 @@ pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
         used_symbols.push(r.string()?);
     }
 
-    let debug = if (flags & (1 << 2)) != 0 {
+    let debug = if (flags & WZCM_FLAG_HAS_DEBUG) != 0 {
         decode_debug_unit_info(&mut r)?
     } else {
         CoreDebugUnitInfo::default()
     };
+
+    let (dllimport_funcs, dllimport_data, dllexport_funcs, dllexport_data) =
+        if (flags & WZCM_FLAG_HAS_DLL_STORAGE) != 0
+            || (version >= WZCM_VERSION_V2 && r.pos < r.buf.len())
+        {
+            let read_func_set = |r: &mut Reader<'_>| -> Result<FxHashSet<FuncId>, String> {
+                let n = r.u32()? as usize;
+                let cap = n.min((r.buf.len() - r.pos) / 4);
+                let mut set = FxHashSet::with_capacity_and_hasher(cap, Default::default());
+                for _ in 0..n {
+                    set.insert(FuncId::new(r.u32()?));
+                }
+                Ok(set)
+            };
+            let read_data_set = |r: &mut Reader<'_>| -> Result<FxHashSet<DataId>, String> {
+                let n = r.u32()? as usize;
+                let cap = n.min((r.buf.len() - r.pos) / 4);
+                let mut set = FxHashSet::with_capacity_and_hasher(cap, Default::default());
+                for _ in 0..n {
+                    set.insert(DataId::new(r.u32()?));
+                }
+                Ok(set)
+            };
+            (
+                read_func_set(&mut r)?,
+                read_data_set(&mut r)?,
+                read_func_set(&mut r)?,
+                read_data_set(&mut r)?,
+            )
+        } else {
+            (
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+            )
+        };
 
     Ok(CoreModule {
         name,
@@ -586,8 +672,12 @@ pub fn decode_core_module(bytes: &[u8]) -> Result<CoreModule, String> {
         fn_aligns,
         data_aliases,
         used_symbols,
-        pre_lto_only: (flags & (1 << 0)) != 0,
-        is_deferred_lazy: (flags & (1 << 1)) != 0,
+        dllimport_funcs,
+        dllimport_data,
+        dllexport_funcs,
+        dllexport_data,
+        pre_lto_only: (flags & WZCM_FLAG_PRE_LTO_ONLY) != 0,
+        is_deferred_lazy: (flags & WZCM_FLAG_DEFERRED_LAZY) != 0,
     })
 }
 
@@ -742,4 +832,83 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<CoreDebugUnitInfo, Strin
         var_bindings,
         ir_anchors_invalidated: (dflags & (1 << 1)) != 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wz_ir::{CallingConv, DataSection, ModuleBuilder, Signature, TypeId};
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn wzcm_roundtrip_dll_storage_sets_and_v1_v2_compatibility() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let imp_fn = mb.declare_extern(
+            "imp_fn",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+        let exp_fn = mb.declare_function(
+            "exp_fn",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(exp_fn);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let x = fb.param(0);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+        let imp_data = mb.add_data("imp_data", 8, DataSection::Data, Vec::new());
+        let exp_data = mb.add_data("exp_data", 8, DataSection::Data, 42u64.to_le_bytes().to_vec());
+        let ir = mb.finish();
+
+        // Empty DLL sets keep flag bit 3 clear and decode to empty sets.
+        let base = CoreModule::from_ir("empty_dll".to_owned(), ir.clone());
+        let base_bytes = encode_core_module(&base).expect("encode empty");
+        assert_eq!(u16::from_le_bytes([base_bytes[4], base_bytes[5]]), 1);
+        assert_eq!(
+            u16::from_le_bytes([base_bytes[6], base_bytes[7]]) & WZCM_FLAG_HAS_DLL_STORAGE,
+            0
+        );
+        let decoded_base = decode_core_module(&base_bytes).expect("decode empty");
+        assert!(decoded_base.dllimport_funcs.is_empty());
+        assert!(decoded_base.dllimport_data.is_empty());
+        assert!(decoded_base.dllexport_funcs.is_empty());
+        assert!(decoded_base.dllexport_data.is_empty());
+
+        // Populated DLL sets round-trip cleanly and deterministically.
+        let mut full = CoreModule::from_ir("with_dll".to_owned(), ir);
+        full.extern_data.insert(imp_data);
+        full.dllimport_funcs.insert(imp_fn);
+        full.dllimport_data.insert(imp_data);
+        full.dllexport_funcs.insert(exp_fn);
+        full.dllexport_data.insert(exp_data);
+
+        let full_bytes = encode_core_module(&full).expect("encode full");
+        let flags = u16::from_le_bytes([full_bytes[6], full_bytes[7]]);
+        assert_ne!(flags & WZCM_FLAG_HAS_DLL_STORAGE, 0);
+        let decoded = decode_core_module(&full_bytes).expect("decode full");
+        assert_eq!(decoded.dllimport_funcs, full.dllimport_funcs);
+        assert_eq!(decoded.dllimport_data, full.dllimport_data);
+        assert_eq!(decoded.dllexport_funcs, full.dllexport_funcs);
+        assert_eq!(decoded.dllexport_data, full.dllexport_data);
+
+        // WZCM v2 header is also accepted cleanly (both with and without flag bit 3).
+        let mut v2_bytes = full_bytes.clone();
+        v2_bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let decoded_v2 = decode_core_module(&v2_bytes).expect("decode v2");
+        assert_eq!(decoded_v2.dllimport_funcs, full.dllimport_funcs);
+        assert_eq!(decoded_v2.dllexport_data, full.dllexport_data);
+
+        let mut v2_no_flag = v2_bytes;
+        let cleared = flags & !WZCM_FLAG_HAS_DLL_STORAGE;
+        v2_no_flag[6..8].copy_from_slice(&cleared.to_le_bytes());
+        let decoded_v2_nf = decode_core_module(&v2_no_flag).expect("decode v2 trailing");
+        assert_eq!(decoded_v2_nf.dllimport_data, full.dllimport_data);
+        assert_eq!(decoded_v2_nf.dllexport_funcs, full.dllexport_funcs);
+    }
 }

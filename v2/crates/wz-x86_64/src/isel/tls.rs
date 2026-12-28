@@ -1,8 +1,9 @@
 //! Global-address PIC/GOT selection and Thread-Local Storage (`TlsAddr`)
 //! instruction selection for `wz-x86_64`.
 
+use rustc_hash::FxHashMap;
 use wz_ir::{DataId, DataSection, FuncEntry, FuncId, Inst, InstFlags, Linkage, Visibility};
-use wz_regalloc::{Operand, RematKind};
+use wz_regalloc::{Operand, RegClass, RematKind, VReg};
 use wz_target::{CallingConv, ObjectFormat, Os};
 
 use crate::CodegenError;
@@ -11,6 +12,53 @@ use crate::regs::{call_clobbers, preg_gpr};
 use crate::vcode::{MKind, TlsModel, def_any, def_fixed};
 
 use super::{LowerCtx, ModuleInfo};
+
+impl ModuleInfo<'_> {
+    /// Attaches PE/COFF `dllimport` IAT symbol mappings (`FuncId`/`DataId` -> `__imp_<name>`).
+    pub fn with_dllimport(
+        mut self,
+        func_imp_syms: FxHashMap<FuncId, SymRef>,
+        data_imp_syms: FxHashMap<DataId, SymRef>,
+    ) -> Self {
+        self.dllimport_func_syms = func_imp_syms;
+        self.dllimport_data_syms = data_imp_syms;
+        self
+    }
+
+    /// Returns the COFF `__imp_<name>` IAT symbol for `id` when targeting PE/COFF and `id` is `dllimport`.
+    #[inline]
+    pub(crate) fn dllimport_func_sym(&self, id: FuncId) -> Option<SymRef> {
+        if self.module.target.object_format() == ObjectFormat::Coff {
+            self.dllimport_func_syms.get(&id).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the COFF `__imp_<name>` IAT symbol for `id` when targeting PE/COFF and `id` is `dllimport`.
+    #[inline]
+    pub(crate) fn dllimport_data_sym(&self, id: DataId) -> Option<SymRef> {
+        if self.module.target.object_format() == ObjectFormat::Coff {
+            self.dllimport_data_syms.get(&id).copied()
+        } else {
+            None
+        }
+    }
+}
+
+/// Loads a COFF `dllimport` pointer from its IAT slot (`mov dst, qword ptr [rip + __imp_<name>]`).
+pub(super) fn emit_load_dllimport_ptr(ctx: &mut LowerCtx<'_>, imp_sym: SymRef) -> VReg {
+    let ptr = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(
+        MKind::LeaSym {
+            sym: imp_sym,
+            reloc: SymReloc::GotPcRel,
+            addend: 0,
+        },
+        &[def_any(ptr)],
+    );
+    ptr
+}
 
 /// Returns `true` when a locally defined symbol with `(linkage, visibility)` is
 /// interposable under non-Windows PIC and must be addressed through the GOT
@@ -48,6 +96,9 @@ pub(super) fn global_sym_and_reloc(
     let os = mi.module.target.os;
     if is_func {
         let fid = FuncId::new(raw_id);
+        if let Some(imp_sym) = mi.dllimport_func_sym(fid) {
+            return Ok((imp_sym, SymReloc::GotPcRel));
+        }
         let sym = mi.func_sym(fid)?;
         let use_got = if mi.pic && os != Os::Windows {
             match mi.module.func_index.get(fid.index()) {
@@ -70,6 +121,9 @@ pub(super) fn global_sym_and_reloc(
         Ok((sym, reloc))
     } else {
         let did = DataId::new(raw_id);
+        if let Some(imp_sym) = mi.dllimport_data_sym(did) {
+            return Ok((imp_sym, SymReloc::GotPcRel));
+        }
         let (sym, is_ext) = mi.data_sym(did)?;
         let use_got = if os == Os::Windows {
             false

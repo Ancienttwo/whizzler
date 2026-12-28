@@ -128,6 +128,8 @@ impl DedupEncoder {
             CallingConv::PreserveAll => 10,
             CallingConv::Naked => 11,
             CallingConv::Wasm => 12,
+            CallingConv::Vectorcall => 13,
+            CallingConv::EfiApi => 14,
         };
         self.u8(tag);
     }

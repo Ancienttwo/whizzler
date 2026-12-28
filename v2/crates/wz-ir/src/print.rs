@@ -120,6 +120,8 @@ fn cc_name(cc: CallingConv) -> &'static str {
         CallingConv::PreserveAll => "preserve_all",
         CallingConv::Naked => "naked",
         CallingConv::Wasm => "wasm",
+        CallingConv::Vectorcall => "vectorcall",
+        CallingConv::EfiApi => "efiapi",
     }
 }
 

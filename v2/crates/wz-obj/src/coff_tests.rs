@@ -162,6 +162,7 @@ fn plan_coff_comdats_enforces_priority_budget_and_atomic_seh_groups() {
         debug_info: None,
         personality: None,
         retained_symbols: &[],
+        dllexport_symbols: &[],
         embedded_wzir: None,
     };
 
@@ -268,6 +269,7 @@ fn coff_directive_arg_quotes_spaces_embedded_quotes_and_trailing_backslashes() {
         debug_info: None,
         personality: None,
         retained_symbols: &[ObjSymbolId(1)],
+        dllexport_symbols: &[],
         embedded_wzir: None,
     };
     let err = emit_coff(&target, &bad, &ObjectOptions::default()).unwrap_err();
@@ -370,6 +372,7 @@ fn plan_coff_comdats_assigns_priority1_any_for_weak_without_explicit_comdat() {
         debug_info: None,
         personality: None,
         retained_symbols: &[],
+        dllexport_symbols: &[],
         embedded_wzir: None,
     };
 

@@ -350,6 +350,10 @@ pub fn effective_fn_opt_level(
 }
 
 /// Maps a `rustc_abi::CanonAbi` to the authoritative [`wz_target::CallingConv`].
+///
+/// Note: `rustc_target::spec::AbiMap` canonicalizes `extern "efiapi"` before
+/// reaching `CanonAbi` (`CanonAbi::X86(X86Call::Win64)` on `x86_64`,
+/// `CanonAbi::C` on `aarch64`), so `CanonAbi` has no separate `EfiApi` variant.
 pub fn calling_conv_from_canon_abi(conv: CanonAbi, target: &TargetSpec) -> CallingConv {
     match conv {
         CanonAbi::C => target.default_c_call_conv(),
@@ -360,11 +364,16 @@ pub fn calling_conv_from_canon_abi(conv: CanonAbi, target: &TargetSpec) -> Calli
         CanonAbi::Custom => CallingConv::Naked,
         CanonAbi::X86(X86Call::SysV64) => CallingConv::SysV64,
         CanonAbi::X86(X86Call::Win64) => CallingConv::Win64,
-        CanonAbi::X86(X86Call::Fastcall | X86Call::Vectorcall) => CallingConv::Fast,
-        CanonAbi::Interrupt(_) => CallingConv::PreserveAll,
-        CanonAbi::Arm(_) | CanonAbi::Swift | CanonAbi::GpuKernel | CanonAbi::X86(_) => {
-            target.default_c_call_conv()
+        CanonAbi::X86(X86Call::Vectorcall) => CallingConv::Vectorcall,
+        CanonAbi::X86(X86Call::Stdcall | X86Call::Fastcall | X86Call::Thiscall) => {
+            if target.os == Os::Windows {
+                CallingConv::Win64
+            } else {
+                target.default_c_call_conv()
+            }
         }
+        CanonAbi::Interrupt(_) => CallingConv::PreserveAll,
+        CanonAbi::Arm(_) | CanonAbi::Swift | CanonAbi::GpuKernel => target.default_c_call_conv(),
     }
 }
 
@@ -1124,5 +1133,61 @@ mod tests {
                 "target_spec_from_cgcx mismatch for {triple:?}"
             );
         }
+    }
+
+    #[test]
+    fn calling_conv_from_canon_abi_maps_windows_vectorcall_legacy_x86_and_efiapi() {
+        let win_msvc_x64 = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let win_gnu_x64 = TargetSpec::parse("x86_64-pc-windows-gnu").unwrap();
+        let win_msvc_arm = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
+        let lin_x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mac_arm = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // `Vectorcall` maps directly to `CallingConv::Vectorcall` (never `CallingConv::Fast`).
+        for target in [&win_msvc_x64, &win_gnu_x64, &lin_x64] {
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(X86Call::Vectorcall), target),
+                CallingConv::Vectorcall
+            );
+        }
+
+        // Legacy x86 Windows ABIs (`stdcall`, `fastcall`, `thiscall`) map to `Win64` on Windows
+        // and the target's default C ABI elsewhere — never `CallingConv::Fast`.
+        for x86_cc in [X86Call::Stdcall, X86Call::Fastcall, X86Call::Thiscall] {
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &win_msvc_x64),
+                CallingConv::Win64
+            );
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &win_gnu_x64),
+                CallingConv::Win64
+            );
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &lin_x64),
+                CallingConv::SysV64
+            );
+            assert_eq!(
+                calling_conv_from_canon_abi(CanonAbi::X86(x86_cc), &mac_arm),
+                CallingConv::AppleAapcs64
+            );
+        }
+
+        // `extern "efiapi"` is canonicalized by rustc to `X86(Win64)` on x86_64 and `C` on aarch64.
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::X86(X86Call::Win64), &win_msvc_x64),
+            CallingConv::Win64
+        );
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::X86(X86Call::Win64), &lin_x64),
+            CallingConv::Win64
+        );
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::C, &win_msvc_arm),
+            CallingConv::Aapcs64
+        );
+        assert_eq!(
+            calling_conv_from_canon_abi(CanonAbi::X86(X86Call::SysV64), &win_msvc_x64),
+            CallingConv::SysV64
+        );
     }
 }

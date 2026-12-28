@@ -1,5 +1,5 @@
 //! Apple ARM64 calling convention (AAPCS64 with Darwin deviations) for
-//! `CallingConv::{AppleAapcs64, Aapcs64, C, Rust, Cold, Fast}`:
+//! `CallingConv::{AppleAapcs64, Aapcs64, EfiApi, C, Rust, Cold, Fast}`:
 //!
 //! - Integer/pointer parts in `x0..=x7`, `f32`/`f64` in `v0..=v7`, then stack.
 //! - `i128` occupies an even/odd register pair (NGRN rounded up to even) or a
@@ -102,6 +102,7 @@ pub fn check_cc(cc: CallingConv) -> Result<(), CodegenError> {
         | CallingConv::Rust
         | CallingConv::AppleAapcs64
         | CallingConv::Aapcs64
+        | CallingConv::EfiApi
         | CallingConv::Cold
         | CallingConv::Fast
         | CallingConv::Tail
@@ -125,7 +126,10 @@ pub fn plan_args_for_os(
     fixed: usize,
 ) -> Result<ArgPlan, CodegenError> {
     check_cc(sig.calling_conv)?;
-    let darwin_abi = os == Os::MacOs || sig.calling_conv == CallingConv::AppleAapcs64;
+    // UEFI AArch64 (`EfiApi`) always uses standard AAPCS64 (never AppleAapcs64 even on macOS).
+    let is_efiapi = sig.calling_conv == CallingConv::EfiApi;
+    let darwin_abi =
+        !is_efiapi && (os == Os::MacOs || sig.calling_conv == CallingConv::AppleAapcs64);
     let mut ngrn = 0usize;
     let mut nsrn = 0usize;
     let mut off = 0u32;
@@ -184,7 +188,7 @@ pub fn plan_args_for_os(
                 }
             }
             [Part::Fp(s)] => {
-                if os == Os::Windows && (sig.variadic || i >= fixed) {
+                if !is_efiapi && os == Os::Windows && (sig.variadic || i >= fixed) {
                     return Err(CodegenError::unsupported(
                         "Windows ARM64 variadic FP/vector argument",
                     ));
@@ -210,7 +214,7 @@ pub fn plan_args_for_os(
                 }
             }
             ps if !ps.is_empty() && ps.iter().all(|p| *p == Part::Vec) => {
-                if os == Os::Windows && (sig.variadic || i >= fixed) {
+                if !is_efiapi && os == Os::Windows && (sig.variadic || i >= fixed) {
                     return Err(CodegenError::unsupported(
                         "Windows ARM64 variadic FP/vector argument",
                     ));
@@ -276,4 +280,49 @@ pub fn plan_rets(ret_tys: &[TypeId]) -> Result<Vec<Vec<PReg>>, CodegenError> {
         out.push(regs);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn efiapi_maps_to_standard_aapcs64_even_on_macos() {
+        let params = vec![
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I8,
+            TypeId::I16,
+        ];
+        let sig = Signature::new(params.clone(), vec![TypeId::I64], CallingConv::EfiApi);
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            let plan = plan_args_for_os(os, &sig, &params, params.len()).unwrap();
+            // Standard AAPCS64: 9th and 10th integer args use 8-byte stack slots (not Darwin packed 1B/2B).
+            assert_eq!(plan.args[8], vec![ArgLoc::Stack { off: 0, size: 8 }]);
+            assert_eq!(plan.args[9], vec![ArgLoc::Stack { off: 8, size: 8 }]);
+            assert_eq!(plan.stack_size, 16);
+        }
+
+        // Variadic EfiApi uses register passing even on macOS (never Darwin stack-only variadics).
+        let mut va_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::EfiApi);
+        va_sig.variadic = true;
+        let va_plan = plan_args_for_os(
+            Os::MacOs,
+            &va_sig,
+            &[TypeId::I64, TypeId::I64, TypeId::F64],
+            1,
+        )
+        .unwrap();
+        assert_eq!(va_plan.args[1], vec![ArgLoc::Reg(ARG_GPRS[1])]);
+        assert_eq!(va_plan.args[2], vec![ArgLoc::Reg(ARG_FPRS[0])]);
+
+        // Vectorcall is x86-64-only and must fail closed on AArch64.
+        assert!(check_cc(CallingConv::Vectorcall).is_err());
+    }
 }

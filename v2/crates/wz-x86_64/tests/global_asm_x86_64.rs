@@ -235,6 +235,7 @@ fn compile_and_emit_object(module: &Module) -> (CompiledModule, Vec<u8>) {
         debug_info: None,
         personality: None,
         retained_symbols,
+        dllexport_symbols: Vec::new(),
         embedded_wzir: None,
     };
     let obj_bytes = wz_obj::write_object(&module.target, &obj_mod, &obj_mod.options)

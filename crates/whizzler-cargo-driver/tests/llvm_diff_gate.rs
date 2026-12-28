@@ -132,11 +132,6 @@ impl ParityRunner {
     fn build_bin(&self, rs_path: &Path, bin_path: &Path, opt_level: &str, whizzler: bool) -> Result<(), String> {
         let mut proc_cmd = Command::new(&self.driver);
         proc_cmd.args(["--edition", "2024", "-C", &format!("opt-level={opt_level}")]);
-        // x86_64-pc-windows-msvc whizzler omits __CxxFrameHandler3 unwind pads;
-        // build both sides with panic=abort so panic parity compares cleanly.
-        if cfg!(all(windows, target_env = "msvc")) {
-            proc_cmd.args(["-C", "panic=abort"]);
-        }
         if whizzler {
             proc_cmd.env("RUSTC_BOOTSTRAP", "1");
             proc_cmd.env("WHIZZLER_VERIFY_EACH_PASS", "1");

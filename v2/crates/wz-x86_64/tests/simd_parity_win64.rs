@@ -1072,6 +1072,7 @@ mod win64_exec {
             debug_info: None,
             personality: None,
             retained_symbols: Vec::new(),
+            dllexport_symbols: Vec::new(),
             embedded_wzir: None,
         };
         let obj_bytes = wz_obj::write_object(&module.target, &obj_mod, &obj_mod.options)

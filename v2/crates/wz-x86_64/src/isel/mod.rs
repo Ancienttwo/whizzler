@@ -15,7 +15,7 @@ mod tls;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AbiExt, AsmOperandKind, BlockId, CallData, CallTarget, ConstData, DataId, FCmpPred, FuncId,
+    AbiExt, AsmOperandKind, BlockId, CallData, ConstData, DataId, FCmpPred, FuncId,
     Function, Inst, InstId, Module, Opcode, ParamKind, Signature, TypeId, ValueFlags, ValueId,
     VecWidth as IrVecWidth,
 };
@@ -75,6 +75,8 @@ pub struct ModuleInfo<'a> {
     pub data_syms: Vec<SymRef>,
     pub extern_data: Vec<bool>,
     pub pic: bool,
+    pub dllimport_func_syms: FxHashMap<FuncId, SymRef>,
+    pub dllimport_data_syms: FxHashMap<DataId, SymRef>,
     helpers: Vec<HelperEntry>,
     next_sym: u32,
 }
@@ -127,6 +129,8 @@ impl<'a> ModuleInfo<'a> {
             data_syms,
             extern_data,
             pic: true,
+            dllimport_func_syms: FxHashMap::default(),
+            dllimport_data_syms: FxHashMap::default(),
             helpers,
             next_sym,
         }
@@ -2508,38 +2512,12 @@ impl<'a> LowerCtx<'a> {
                 _ => return Err(CodegenError::unsupported("SEH funclet call")),
             }
         }
-        let raw_ops = self.func.inst_raw_operands(&inst);
-        let (callee_ptr, arg_words, sig, direct_sym, is_extern) = match &cd.target {
-            CallTarget::Direct(fid) => {
-                let sig = self
-                    .mi
-                    .module
-                    .func_signature(*fid)
-                    .cloned()
-                    .ok_or_else(|| CodegenError::new(format!("wz-x86_64: unknown callee {fid}")))?;
-                let sym = self.mi.func_sym(*fid)?;
-                let is_ext = self.mi.module.extern_func(*fid).is_some();
-                (None, raw_ops, sig, Some(sym), is_ext)
-            }
-            CallTarget::Indirect(sig) => {
-                if raw_ops.is_empty() {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: indirect call missing callee pointer".to_owned(),
-                    ));
-                }
-                (
-                    Some(ValueId::new(raw_ops[0])),
-                    &raw_ops[1..],
-                    sig.clone(),
-                    None,
-                    true,
-                )
-            }
-        };
-
-        let arg_vals: Vec<ValueId> = arg_words.iter().map(|&w| ValueId::new(w)).collect();
+        let func = self.func;
+        let raw_ops = func.inst_raw_operands(&inst);
+        let (callee_vreg, arg_vals, sig, direct_sym, is_extern) =
+            tail_call::resolve_call_target(self, &cd.target, raw_ops, "call")?;
         self.emit_call_impl(
-            callee_ptr,
+            callee_vreg,
             direct_sym,
             &sig,
             &arg_vals,
@@ -2561,7 +2539,8 @@ impl<'a> LowerCtx<'a> {
             .cloned()
             .ok_or_else(|| CodegenError::new("wz-x86_64: invalid Invoke CallData".to_owned()))?;
 
-        let raw_ops = self.func.inst_raw_operands(&inst);
+        let func = self.func;
+        let raw_ops = func.inst_raw_operands(&inst);
         if raw_ops.len() < 2 {
             return Err(CodegenError::new(
                 "wz-x86_64: invoke missing normal/unwind destinations".to_owned(),
@@ -2569,37 +2548,8 @@ impl<'a> LowerCtx<'a> {
         }
         let normal_ir = BlockId::new(raw_ops[0]);
         let unwind_ir = BlockId::new(raw_ops[1]);
-        let call_words = &raw_ops[2..];
-
-        let (callee_ptr, arg_words, sig, direct_sym, is_extern) = match &cd.target {
-            CallTarget::Direct(fid) => {
-                let sig = self
-                    .mi
-                    .module
-                    .func_signature(*fid)
-                    .cloned()
-                    .ok_or_else(|| CodegenError::new(format!("wz-x86_64: unknown callee {fid}")))?;
-                let sym = self.mi.func_sym(*fid)?;
-                let is_ext = self.mi.module.extern_func(*fid).is_some();
-                (None, call_words, sig, Some(sym), is_ext)
-            }
-            CallTarget::Indirect(sig) => {
-                if call_words.is_empty() {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: indirect invoke missing callee pointer".to_owned(),
-                    ));
-                }
-                (
-                    Some(ValueId::new(call_words[0])),
-                    &call_words[1..],
-                    sig.clone(),
-                    None,
-                    true,
-                )
-            }
-        };
-
-        let arg_vals: Vec<ValueId> = arg_words.iter().map(|&w| ValueId::new(w)).collect();
+        let (callee_vreg, arg_vals, sig, direct_sym, is_extern) =
+            tail_call::resolve_call_target(self, &cd.target, &raw_ops[2..], "invoke")?;
         let normal_m = self.edge_target(normal_ir)?;
 
         if let Some(seh_mode) = self.seh.clone() {
@@ -2618,7 +2568,7 @@ impl<'a> LowerCtx<'a> {
             if succs.len() <= 1 {
                 // Single-successor in this CFG subgraph: emit non-terminator Call + 0-operand Jmp.
                 let call_inst = self.emit_call_impl(
-                    callee_ptr,
+                    callee_vreg,
                     direct_sym,
                     &sig,
                     &arg_vals,
@@ -2636,7 +2586,7 @@ impl<'a> LowerCtx<'a> {
                 // with NO Defs; return values are defined by `EarlyClobber` `FixedDefs` at `normal_m`.
                 let unwind_m = succs[1];
                 let invoke_inst = self.emit_call_impl(
-                    callee_ptr,
+                    callee_vreg,
                     direct_sym,
                     &sig,
                     &arg_vals,
@@ -2661,7 +2611,7 @@ impl<'a> LowerCtx<'a> {
         }
         let unwind_m = self.edge_target(unwind_ir)?;
         let invoke_inst = self.emit_call_impl(
-            callee_ptr,
+            callee_vreg,
             direct_sym,
             &sig,
             &arg_vals,
@@ -2723,7 +2673,7 @@ impl<'a> LowerCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn emit_call_impl(
         &mut self,
-        callee_ptr: Option<ValueId>,
+        callee_vreg: Option<VReg>,
         direct_sym: Option<SymRef>,
         sig: &Signature,
         args: &[ValueId],
@@ -2743,8 +2693,7 @@ impl<'a> LowerCtx<'a> {
         self.has_calls = true;
 
         let mut call_ops = Vec::new();
-        if let Some(ptr_v) = callee_ptr {
-            let r = self.val_reg(ptr_v)?;
+        if let Some(r) = callee_vreg {
             call_ops.push(use_any(r));
         }
 

@@ -50,7 +50,12 @@ pub(crate) enum VaListAbi {
 /// on Windows, `extern "win64"` on Linux) to use the exact ABI `va_list` layout.
 pub(crate) fn resolve_va_list_abi(func_cc: CallingConv, target: &TargetSpec) -> VaListAbi {
     match func_cc {
-        CallingConv::Win64 => VaListAbi::Win64,
+        CallingConv::Win64 | CallingConv::Vectorcall => VaListAbi::Win64,
+        CallingConv::EfiApi => match target.arch {
+            Arch::X86_64 => VaListAbi::Win64,
+            Arch::AArch64 => VaListAbi::Aapcs64,
+            Arch::Wasm32 => VaListAbi::Wasm32,
+        },
         CallingConv::SysV64 => VaListAbi::SysV64,
         CallingConv::AppleAapcs64 => VaListAbi::AppleAapcs64,
         CallingConv::Aapcs64 => {
@@ -1390,6 +1395,16 @@ mod tests {
         assert_eq!(resolve_va_list_abi(CallingConv::Aapcs64, &win_arm), VaListAbi::Win64);
         assert_eq!(resolve_va_list_abi(CallingConv::AppleAapcs64, &mac_arm), VaListAbi::AppleAapcs64);
         assert_eq!(resolve_va_list_abi(CallingConv::Wasm, &wasm), VaListAbi::Wasm32);
+
+        // Windows `__vectorcall` uses Microsoft's `Win64` `va_list` layout everywhere;
+        // UEFI `efiapi` uses `Win64` on x86-64 and standard `Aapcs64` on AArch64.
+        assert_eq!(resolve_va_list_abi(CallingConv::Vectorcall, &win_x64), VaListAbi::Win64);
+        assert_eq!(resolve_va_list_abi(CallingConv::Vectorcall, &lin_x64), VaListAbi::Win64);
+        assert_eq!(resolve_va_list_abi(CallingConv::EfiApi, &win_x64), VaListAbi::Win64);
+        assert_eq!(resolve_va_list_abi(CallingConv::EfiApi, &lin_x64), VaListAbi::Win64);
+        assert_eq!(resolve_va_list_abi(CallingConv::EfiApi, &lin_arm), VaListAbi::Aapcs64);
+        assert_eq!(resolve_va_list_abi(CallingConv::EfiApi, &mac_arm), VaListAbi::Aapcs64);
+        assert_eq!(resolve_va_list_abi(CallingConv::EfiApi, &win_arm), VaListAbi::Aapcs64);
     }
 
     #[test]

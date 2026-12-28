@@ -227,7 +227,7 @@ fn compile_to_coff_obj(module: &Module) -> (CompiledModule, Vec<u8>) {
         extern_symbols,
         debug_info: None,
         personality: None,
-        retained_symbols: Vec::new(),
+        retained_symbols: Vec::new(), dllexport_symbols: Vec::new(),
         embedded_wzir: None,
     };
     let obj_bytes = wz_obj::write_object(&module.target, &obj_mod, &obj_mod.options)

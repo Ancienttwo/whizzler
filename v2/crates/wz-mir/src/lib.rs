@@ -56,6 +56,8 @@ pub mod timings;
 pub mod types;
 pub(crate) mod va_arg;
 pub(crate) mod vendor_intrinsics;
+pub(crate) mod win_dll;
+pub(crate) mod win_seh;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 

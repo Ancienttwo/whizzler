@@ -204,6 +204,10 @@ pub enum CallingConv {
     Naked,
     /// WebAssembly C/basic ABI calling convention.
     Wasm,
+    /// Microsoft x64 `__vectorcall` calling convention (`xmm0..xmm5` vector/HVA args, `xmm0..xmm3` returns).
+    Vectorcall,
+    /// UEFI calling convention (`Win64` on x86-64, `Aapcs64` on AArch64).
+    EfiApi,
 }
 
 impl CallingConv {
@@ -223,6 +227,8 @@ impl CallingConv {
             Self::PreserveAll => "preserve-all",
             Self::Naked => "naked",
             Self::Wasm => "wasm",
+            Self::Vectorcall => "vectorcall",
+            Self::EfiApi => "efiapi",
         }
     }
 

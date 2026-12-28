@@ -790,6 +790,7 @@ pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 
 const WZCM_MAGIC: [u8; 4] = *b"WZCM";
 const WZCM_VERSION: u16 = 1;
+const WZCM_VERSION_V2: u16 = 2;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -806,6 +807,13 @@ fn put_u64(out: &mut Vec<u8>, v: u64) {
 fn put_str(out: &mut Vec<u8>, s: &str) {
     put_u32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
+}
+fn put_sorted_raw_ids(out: &mut Vec<u8>, mut ids: Vec<u32>) {
+    ids.sort_unstable();
+    put_u32(out, ids.len() as u32);
+    for raw in ids {
+        put_u32(out, raw);
+    }
 }
 
 fn linkage_to_u8(l: Linkage) -> u8 {
@@ -854,13 +862,17 @@ fn u8_to_visibility(b: u8) -> Result<Visibility, String> {
     }
 }
 
+/// Optional `WZCM` v1 flags bit indicating a trailing Windows DLL storage table
+/// (`dllimport_funcs`, `dllimport_data`, `dllexport_funcs`, `dllexport_data`).
+const WZCM_FLAG_DLL_STORAGE: u16 = 1 << 3;
+
 /// Encodes a [`WzModule`] into compact binary `WZCM` v1 bytes for `libwhizzler_core`.
 pub fn encode_wz_module_wire(m: &WzModule) -> Result<Vec<u8>, String> {
     let is_deferred_lazy = m.ir.global_asm.is_empty()
         && m.target_machine
             .as_ref()
             .is_some_and(|tm| tm.lazy_rlib || tm.defer_local_codegen);
-    encode_wz_module_parts_wire(
+    encode_wz_module_parts_wire_with_dll(
         &m.name,
         &m.ir,
         &m.extern_data,
@@ -872,6 +884,12 @@ pub fn encode_wz_module_wire(m: &WzModule) -> Result<Vec<u8>, String> {
         Some(&m.debug),
         m.pre_lto_only,
         is_deferred_lazy,
+        (
+            &m.dllimport_funcs,
+            &m.dllimport_data,
+            &m.dllexport_funcs,
+            &m.dllexport_data,
+        ),
     )
 }
 
@@ -889,12 +907,55 @@ pub fn encode_wz_module_parts_wire(
     pre_lto_only: bool,
     is_deferred_lazy: bool,
 ) -> Result<Vec<u8>, String> {
+    let empty_funcs = FxHashSet::default();
+    let empty_data = FxHashSet::default();
+    encode_wz_module_parts_wire_with_dll(
+        name,
+        ir,
+        extern_data,
+        data_link_sections,
+        fn_link_sections,
+        fn_aligns,
+        data_aliases,
+        used_symbols,
+        debug,
+        pre_lto_only,
+        is_deferred_lazy,
+        (&empty_funcs, &empty_data, &empty_funcs, &empty_data),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_wz_module_parts_wire_with_dll(
+    name: &str,
+    ir: &IrModule,
+    extern_data: &FxHashSet<DataId>,
+    data_link_sections: &FxHashMap<DataId, String>,
+    fn_link_sections: &FxHashMap<FuncId, String>,
+    fn_aligns: &FxHashMap<FuncId, u32>,
+    data_aliases: &[(DataId, DataId, Linkage, Visibility)],
+    used_symbols: &[String],
+    debug: Option<&DebugUnitInfo>,
+    pre_lto_only: bool,
+    is_deferred_lazy: bool,
+    dll: (
+        &FxHashSet<FuncId>,
+        &FxHashSet<DataId>,
+        &FxHashSet<FuncId>,
+        &FxHashSet<DataId>,
+    ),
+) -> Result<Vec<u8>, String> {
+    let (dllimport_funcs, dllimport_data, dllexport_funcs, dllexport_data) = dll;
     let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(&WZCM_MAGIC);
     put_u16(&mut out, WZCM_VERSION);
     let has_debug = debug.is_some_and(|d| {
         !d.is_empty() || !d.files.is_empty() || !d.scopes.is_empty() || !d.locs.is_empty()
     });
+    let has_dll = !dllimport_funcs.is_empty()
+        || !dllimport_data.is_empty()
+        || !dllexport_funcs.is_empty()
+        || !dllexport_data.is_empty();
     let mut flags = 0u16;
     if pre_lto_only {
         flags |= 1 << 0;
@@ -904,6 +965,9 @@ pub fn encode_wz_module_parts_wire(
     }
     if has_debug {
         flags |= 1 << 2;
+    }
+    if has_dll {
+        flags |= WZCM_FLAG_DLL_STORAGE;
     }
     put_u16(&mut out, flags);
     put_str(&mut out, name);
@@ -950,6 +1014,24 @@ pub fn encode_wz_module_parts_wire(
         && has_debug
     {
         encode_debug_unit_info(dbg, &mut out);
+    }
+    if has_dll {
+        put_sorted_raw_ids(
+            &mut out,
+            dllimport_funcs.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            dllimport_data.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            dllexport_funcs.iter().map(|id| id.raw()).collect(),
+        );
+        put_sorted_raw_ids(
+            &mut out,
+            dllexport_data.iter().map(|id| id.raw()).collect(),
+        );
     }
     Ok(out)
 }
@@ -1112,7 +1194,7 @@ pub fn decode_wz_module_wire(bytes: &[u8]) -> Result<WzModule, String> {
         return Err("invalid WZCM magic".to_owned());
     }
     let ver = r.u16()?;
-    if ver != WZCM_VERSION {
+    if ver != WZCM_VERSION && ver != WZCM_VERSION_V2 {
         return Err(format!("unsupported WZCM version {ver}"));
     }
     let flags = r.u16()?;
@@ -1156,6 +1238,24 @@ pub fn decode_wz_module_wire(bytes: &[u8]) -> Result<WzModule, String> {
     }
     if (flags & (1 << 2)) != 0 {
         m.debug = decode_debug_unit_info(&mut r)?;
+    }
+    if (flags & WZCM_FLAG_DLL_STORAGE) != 0 || (ver >= WZCM_VERSION_V2 && r.pos < r.buf.len()) {
+        let n_imp_f = r.u32()? as usize;
+        for _ in 0..n_imp_f {
+            m.dllimport_funcs.insert(FuncId::new(r.u32()?));
+        }
+        let n_imp_d = r.u32()? as usize;
+        for _ in 0..n_imp_d {
+            m.dllimport_data.insert(DataId::new(r.u32()?));
+        }
+        let n_exp_f = r.u32()? as usize;
+        for _ in 0..n_exp_f {
+            m.dllexport_funcs.insert(FuncId::new(r.u32()?));
+        }
+        let n_exp_d = r.u32()? as usize;
+        for _ in 0..n_exp_d {
+            m.dllexport_data.insert(DataId::new(r.u32()?));
+        }
     }
     Ok(m)
 }

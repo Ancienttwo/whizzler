@@ -7,11 +7,54 @@ use wz_target::CallingConv;
 
 use crate::CodegenError;
 use crate::abi::{AbiKind, ArgLoc, CallAbiLayout, RetLoc, plan_call_abi};
-use crate::enc::regs::{Gpr, GprSize, VecWidth};
+use crate::enc::regs::{Gpr, GprSize, SymRef, VecWidth};
 use crate::regs::{callee_saved_reg_set, preg_class, preg_gpr, vec_reg_of};
 use crate::vcode::{MKind, ScalarCvtKind, VAddr, def_any, def_fixed, use_any, use_fixed};
 
 use super::{LowerCtx, ValRep};
+
+pub(super) type ResolvedCallTarget =
+    (Option<VReg>, Vec<ValueId>, Signature, Option<SymRef>, bool);
+
+/// Resolves a `Call`/`Invoke`/`TailCall` target into `(callee_vreg, arg_vals, sig, direct_sym, is_extern)`.
+///
+/// On PE/COFF targets, direct calls to `dllimport` functions load the runtime function pointer
+/// from `[rip + __imp_<name>]` (`RelocKind::CoffRel32`) and lower as an indirect call/tail-jump.
+pub(super) fn resolve_call_target(
+    ctx: &mut LowerCtx<'_>,
+    target: &CallTarget,
+    raw_ops: &[u32],
+    kind_label: &str,
+) -> Result<ResolvedCallTarget, CodegenError> {
+    match target {
+        CallTarget::Direct(fid) => {
+            let sig = ctx
+                .mi
+                .module
+                .func_signature(*fid)
+                .cloned()
+                .ok_or_else(|| CodegenError::new(format!("wz-x86_64: unknown callee {fid}")))?;
+            let args: Vec<ValueId> = raw_ops.iter().map(|&w| ValueId::new(w)).collect();
+            if let Some(imp_sym) = ctx.mi.dllimport_func_sym(*fid) {
+                let ptr = super::tls::emit_load_dllimport_ptr(ctx, imp_sym);
+                return Ok((Some(ptr), args, sig, None, true));
+            }
+            let sym = ctx.mi.func_sym(*fid)?;
+            let is_ext = ctx.mi.module.extern_func(*fid).is_some();
+            Ok((None, args, sig, Some(sym), is_ext))
+        }
+        CallTarget::Indirect(sig) => {
+            if raw_ops.is_empty() {
+                return Err(CodegenError::new(format!(
+                    "wz-x86_64: indirect {kind_label} missing callee pointer"
+                )));
+            }
+            let ptr = ctx.val_reg(ValueId::new(raw_ops[0]))?;
+            let args: Vec<ValueId> = raw_ops[1..].iter().map(|&w| ValueId::new(w)).collect();
+            Ok((Some(ptr), args, sig.clone(), None, true))
+        }
+    }
+}
 
 /// Copies `size` bytes from `[src_ptr + 0..size)` into the outgoing stack argument area
 /// starting at `[rsp + out_disp]`.
@@ -237,10 +280,12 @@ pub(super) fn can_direct_tail_call(
         return false;
     }
 
-    // 2. Caller and callee must share the exact same ABI family and callee-saved register set.
+    // 2. Caller and callee must share the exact same ABI family, callee-saved register set,
+    //    and Vectorcall vs standard Win64 argument/shadow-space discipline.
     if ctx.abi != layout.abi
         || callee_saved_reg_set(ctx.abi, caller_cc)
             != callee_saved_reg_set(layout.abi, callee_cc)
+        || (caller_cc == CallingConv::Vectorcall) != (callee_cc == CallingConv::Vectorcall)
     {
         return false;
     }
@@ -262,14 +307,18 @@ pub(super) fn can_direct_tail_call(
         return false;
     }
 
-    // 5. No callee stack arguments, `byval` arguments, or SysV64 variadic `al` count.
+    // 5. No callee stack arguments, `byval` arguments, SysV64 variadic `al` count, or
+    //    outgoing shadow space exceeding the caller's incoming argument/home area.
     let has_stack_or_byval_args = layout.args.iter().any(|a| {
         a.locs
             .iter()
             .any(|l| matches!(l, ArgLoc::Stack(_) | ArgLoc::IndirectStack(_)))
             || matches!(a.kind, ParamKind::ByVal { .. })
     });
-    !has_stack_or_byval_args && layout.al_xmm_count.is_none()
+    let caller_arg_area = ctx.func_abi.shadow_space_bytes + ctx.func_abi.incoming_stack_bytes;
+    !has_stack_or_byval_args
+        && layout.al_xmm_count.is_none()
+        && layout.outgoing_arg_bytes <= caller_arg_area
 }
 
 impl LowerCtx<'_> {
@@ -283,35 +332,10 @@ impl LowerCtx<'_> {
             .get(inst.aux as usize)
             .cloned()
             .ok_or_else(|| CodegenError::new("wz-x86_64: invalid TailCall CallData".to_owned()))?;
-        let raw_ops = self.func.inst_raw_operands(&inst);
-        let (callee_ptr, arg_words, sig, direct_sym, is_extern) = match &cd.target {
-            CallTarget::Direct(fid) => {
-                let sig = self
-                    .mi
-                    .module
-                    .func_signature(*fid)
-                    .cloned()
-                    .ok_or_else(|| CodegenError::new(format!("wz-x86_64: unknown callee {fid}")))?;
-                let sym = self.mi.func_sym(*fid)?;
-                let is_ext = self.mi.module.extern_func(*fid).is_some();
-                (None, raw_ops, sig, Some(sym), is_ext)
-            }
-            CallTarget::Indirect(sig) => {
-                if raw_ops.is_empty() {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: indirect tail call missing callee pointer".to_owned(),
-                    ));
-                }
-                (
-                    Some(ValueId::new(raw_ops[0])),
-                    &raw_ops[1..],
-                    sig.clone(),
-                    None,
-                    true,
-                )
-            }
-        };
-        let args: Vec<ValueId> = arg_words.iter().map(|&w| ValueId::new(w)).collect();
+        let func = self.func;
+        let raw_ops = func.inst_raw_operands(&inst);
+        let (callee_vreg, args, sig, direct_sym, is_extern) =
+            resolve_call_target(self, &cd.target, raw_ops, "tail call")?;
         let arg_tys: Vec<TypeId> = args.iter().map(|&v| self.val_ty(v)).collect();
         let layout = plan_call_abi(
             &self.mi.module.target,
@@ -323,8 +347,7 @@ impl LowerCtx<'_> {
 
         if can_direct_tail_call(self, &sig, &layout) {
             let mut fixed_uses = Vec::new();
-            if let Some(ptr_v) = callee_ptr {
-                let r = self.val_reg(ptr_v)?;
+            if let Some(r) = callee_vreg {
                 fixed_uses.push(use_fixed(r, preg_gpr(Gpr::Rax)));
             }
             let mut passes_wide_avx = false;
@@ -403,8 +426,8 @@ impl LowerCtx<'_> {
         // incompatible CCs, etc.) followed by `Ret`.
         self.has_calls = true;
         let mut call_ops = Vec::new();
-        if let Some(ptr_v) = callee_ptr {
-            call_ops.push(use_any(self.val_reg(ptr_v)?));
+        if let Some(r) = callee_vreg {
+            call_ops.push(use_any(r));
         }
         let mut touches_wide_avx = lower_call_args(self, &layout, &args, &arg_tys, &mut call_ops)?;
 
@@ -460,7 +483,6 @@ impl LowerCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enc::regs::SymRef;
     use crate::isel::{LoweredFunc, ModuleInfo, lower_function};
     use crate::{ModuleCtx, compile_module};
     use wz_ir::{Module, ModuleBuilder, ParamAttrs, verify_module};
@@ -516,6 +538,8 @@ mod tests {
         for (triple, caller_cc, callee_cc) in [
             ("x86_64-unknown-linux-gnu", CallingConv::SysV64, CallingConv::Win64),
             ("x86_64-pc-windows-msvc", CallingConv::Win64, CallingConv::SysV64),
+            ("x86_64-pc-windows-msvc", CallingConv::Win64, CallingConv::Vectorcall),
+            ("x86_64-pc-windows-msvc", CallingConv::Vectorcall, CallingConv::Win64),
         ] {
             let target = TargetSpec::parse(triple).unwrap();
             let mut mb = ModuleBuilder::new(target);

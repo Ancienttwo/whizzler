@@ -252,6 +252,9 @@ fn calling_conv_variants_display_debug_and_resolution() {
         (CallingConv::PreserveMost, "preserve-most", "PreserveMost"),
         (CallingConv::PreserveAll, "preserve-all", "PreserveAll"),
         (CallingConv::Naked, "naked", "Naked"),
+        (CallingConv::Wasm, "wasm", "Wasm"),
+        (CallingConv::Vectorcall, "vectorcall", "Vectorcall"),
+        (CallingConv::EfiApi, "efiapi", "EfiApi"),
     ];
 
     for (cc, expected_display, expected_debug) in all_variants {

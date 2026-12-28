@@ -44,6 +44,8 @@ pub const SCRATCH_KREG: KReg = KReg::K7;
 pub const WIN64_ARG_GPRS: [Gpr; 4] = [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9];
 /// Win64 positional FP/vector argument register indices (`xmm0..xmm3`).
 pub const WIN64_ARG_XMM_IDXS: [u8; 4] = [0, 1, 2, 3];
+/// Microsoft x64 `__vectorcall` FP/vector argument register indices (`xmm0..xmm5`).
+pub const VECTORCALL_ARG_XMM_IDXS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 
 /// System V AMD64 integer argument registers (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
 pub const SYSV64_ARG_GPRS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -121,7 +123,9 @@ pub const fn callee_saved_gprs(abi: AbiKind, cc: CallingConv) -> &'static [Gpr] 
     match cc {
         CallingConv::Cold => &COLD_CALLEE_SAVED_GPRS,
         CallingConv::PreserveMost | CallingConv::PreserveAll => &PRESERVE_MOST_CALLEE_SAVED_GPRS,
-        CallingConv::Win64 => &WIN64_CALLEE_SAVED_GPRS,
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
+            &WIN64_CALLEE_SAVED_GPRS
+        }
         CallingConv::SysV64 => &SYSV64_CALLEE_SAVED_GPRS,
         _ => match abi {
             AbiKind::Win64 => &WIN64_CALLEE_SAVED_GPRS,
@@ -138,7 +142,9 @@ pub const fn callee_saved_xmm_idxs(abi: AbiKind, cc: CallingConv) -> &'static [u
     match cc {
         CallingConv::Cold | CallingConv::PreserveAll => &ALL_CALLEE_SAVED_XMM_IDXS,
         CallingConv::PreserveMost => &[],
-        CallingConv::Win64 => &WIN64_CALLEE_SAVED_XMM_IDXS,
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
+            &WIN64_CALLEE_SAVED_XMM_IDXS
+        }
         CallingConv::SysV64 => &[],
         _ => match abi {
             AbiKind::Win64 => &WIN64_CALLEE_SAVED_XMM_IDXS,
@@ -488,7 +494,9 @@ pub fn env_for_func(
 ) -> MachineEnv {
     match cc {
         CallingConv::Cold | CallingConv::PreserveMost | CallingConv::PreserveAll => {}
-        CallingConv::Win64 => return win64_env(features, reserve_fp),
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
+            return win64_env(features, reserve_fp);
+        }
         CallingConv::SysV64 => return sysv64_env(features, reserve_fp),
         _ => {
             return match abi {
@@ -720,7 +728,7 @@ fn insert_win64_vec_clobbers(set: &mut PRegSet, features: X86_64Features) {
 pub fn call_clobbers(cc: CallingConv, features: X86_64Features) -> PRegSet {
     let mut set = PRegSet::empty();
     match cc {
-        CallingConv::Win64 => {
+        CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
             for g in [
                 Gpr::Rax,
                 Gpr::Rcx,
@@ -1027,6 +1035,8 @@ mod tests {
             CallingConv::C,
             CallingConv::Rust,
             CallingConv::Win64,
+            CallingConv::Vectorcall,
+            CallingConv::EfiApi,
             CallingConv::SysV64,
             CallingConv::Cold,
             CallingConv::PreserveMost,

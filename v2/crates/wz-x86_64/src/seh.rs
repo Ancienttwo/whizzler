@@ -83,11 +83,16 @@ struct FuncletInfo {
     is_catch: bool,
     catch_desc: Option<CatchPadDesc>,
     parent_pad: Color,
+    /// Enclosing funclet index in `SehAnalysis::funclets` (`None` = root parent function).
+    enclosing_funclet: Option<usize>,
+    /// `true` if any reachable nested `CleanupPad`, `CatchPad`, or `CatchSwitch` has
+    /// `parent_pad == Some(self.pad_val)`.
+    has_nested_eh: bool,
     sym: SymRef,
     name: String,
     /// For `CleanupPad`: the unwind continuation recorded on `CleanupRet` (if any).
     cleanup_unwind_dest: Option<BlockId>,
-    /// For `CatchPad`: distinct parent-color `CatchRet` target blocks.
+    /// For `CatchPad`: distinct enclosing-color `CatchRet` target blocks.
     catch_ret_targets: Vec<BlockId>,
 }
 
@@ -95,18 +100,19 @@ struct FuncletInfo {
 struct SehAnalysis {
     block_color: Vec<Option<Color>>,
     catch_switches: FxHashMap<BlockId, CatchSwitchInfo>,
-    /// Root-level (`parent_pad == None`) outlined funclets in deterministic order.
+    /// All reachable outlined funclets (root and nested) in topological parent-before-child order.
     funclets: Vec<FuncletInfo>,
     /// Maps funclet entry block -> index in `funclets`.
     funclet_by_entry: FxHashMap<BlockId, usize>,
     /// Maps funclet pad token -> index in `funclets`.
     funclet_by_pad: FxHashMap<ValueId, usize>,
-    /// All parent-color `CatchRet` target blocks.
+    /// All `CatchRet` target blocks across root and enclosing funclets.
     catch_ret_targets: FxHashSet<BlockId>,
 }
 
 /// Compiles one Win64 MSVC SEH function into its parent [`CompiledFunction`] plus all
-/// outlined [`CompiledFunclet`]s (`?dtor$N` / `?catch$N`).
+/// outlined [`CompiledFunclet`]s (`?dtor$N` / `?catch$N`), including arbitrarily nested
+/// `CleanupPad`/`CatchPad` funclets.
 pub(crate) fn compile_seh_function(
     mi: &mut ModuleInfo<'_>,
     orig_func: &Function,
@@ -116,31 +122,43 @@ pub(crate) fn compile_seh_function(
 ) -> Result<(CompiledFunction, Vec<CompiledFunclet>), CodegenError> {
     let mut func = orig_func.clone();
 
-    // 1. Analyze funclet coloring, CatchPad descriptors, and unwind chains.
+    // 1. Analyze funclet coloring (root + nested), CatchPad descriptors, and unwind chains.
     let mut analysis = analyze_seh(mi, &func)?;
 
-    // 2. Build the MSVC `__CxxFrameHandler3` state tree (UnwindMap + TryBlock skeleton +
-    //    per-block EH state lookup for parent `Invoke`s).
-    let eh_plan = build_eh_state_plan(mi, &func, &analysis)?;
+    // 2. Build the multi-domain MSVC `__CxxFrameHandler3` state plan (Domain 0 = root parent
+    //    + nested CatchPads; Domains 1.. = isolated Cleanup Sub-Domains for CleanupPads with
+    //    nested EH).
+    let mut eh_plan = build_eh_plan(mi, &func, &analysis)?;
 
-    // 3. Demote `CatchSwitch`/`CleanupPad`/`CatchPad` entry Phis and `CatchRet`-target Phis
-    //    (which may split `Invoke -> CatchRet-target` normal edges), then compute parent-color
-    //    subgraph successors (mapping `Invoke` -> `[normal, catchret_targets...]`) and demote
-    //    all cross-scope / `CatchRet`-live-in SSA values.
+    // 3. Scalarize cross-scope/EH-boundary pairs & hoist multi-result/InlineAsm-token
+    //    `ExtractResult`s, then demote `CatchSwitch`/`CleanupPad`/`CatchPad` entry Phis,
+    //    `CatchRet`-target Phis, and all cross-scope / `CatchRet`-live-in SSA values across
+    //    root and every enclosing funclet scope.
+    scalarize_seh_pairs_and_multi(&mut func, &mut analysis)?;
     demote_funclet_entry_phis(&mut func, &analysis)?;
     demote_catchret_phis(&mut func, &mut analysis)?;
-    let parent_succs = compute_parent_succs(&func, &analysis);
-    demote_cross_scope_values(&mut func, &analysis, &parent_succs)?;
+
+    let mut scope_succs_map: FxHashMap<Color, FxHashMap<BlockId, Vec<BlockId>>> =
+        FxHashMap::default();
+    scope_succs_map.insert(None, compute_scope_succs(&func, &analysis, None));
+    for fi in &analysis.funclets {
+        let col = Some(fi.pad_val);
+        scope_succs_map.insert(col, compute_scope_succs(&func, &analysis, col));
+    }
+
+    demote_cross_scope_values(&mut func, &analysis, &scope_succs_map)?;
+    insert_cleanup_subdomain_unwind_help_inits(&mut func, &analysis, &mut eh_plan);
 
     // 4. Compile the parent function first so all parent IR stack slot offsets and parent
     //    `CatchRet` continuation block byte offsets are finalized.
-    let parent_cfg = build_subgraph_cfg(&func, BlockId::new(0), &parent_succs, true)?;
+    let parent_succs = &scope_succs_map[&None];
+    let parent_cfg = build_subgraph_cfg(&func, BlockId::new(0), parent_succs, true)?;
     let parent_lowered = lower_function_with_cfg(
         mi,
         &func,
         parent_cfg.clone(),
         Some(SehLowerMode::Parent {
-            invoke_states: eh_plan.invoke_states.clone(),
+            invoke_states: eh_plan.domains[0].invoke_states.clone(),
         }),
     )?;
     if parent_lowered.abi != AbiKind::Win64 {
@@ -158,8 +176,9 @@ pub(crate) fn compile_seh_function(
     let parent_clobbered =
         crate::collect_clobbered_callee_saved(&parent_lowered, alloc, parent_cc, true);
 
-    // Collect every IR stack slot actually referenced by the parent VCode, any live
-    // block in `func` (including outlined funclets), or any SEH catch-object descriptor.
+    // Collect every IR stack slot referenced by the parent VCode, any live block in `func`
+    // (including outlined funclets), any SEH catch-object descriptor, or any Cleanup Sub-Domain
+    // `UnwindHelp` slot.
     let mut used_ir_slots = parent_lowered
         .vcode
         .collect_used_ir_slots(alloc, func.slots.len());
@@ -174,12 +193,19 @@ pub(crate) fn compile_seh_function(
             }
         }
     }
-    for tb in &eh_plan.try_blocks {
-        for h in &tb.handlers {
-            if let Some(slot) = h.catch_obj_slot
-                && let Some(u) = used_ir_slots.get_mut(slot as usize)
-            {
-                *u = true;
+    for domain in &eh_plan.domains {
+        if let Some(slot) = domain.unwind_help_slot
+            && let Some(u) = used_ir_slots.get_mut(slot as usize)
+        {
+            *u = true;
+        }
+        for tb in &domain.try_blocks {
+            for h in &tb.handlers {
+                if let Some(slot) = h.catch_obj_slot
+                    && let Some(u) = used_ir_slots.get_mut(slot as usize)
+                {
+                    *u = true;
+                }
             }
         }
     }
@@ -224,24 +250,42 @@ pub(crate) fn compile_seh_function(
     }
 
     let parent_sym = mi.func_sym(func.id)?;
+    let mut scope_block_offsets: FxHashMap<Color, FxHashMap<BlockId, u32>> = FxHashMap::default();
+    scope_block_offsets.insert(None, parent_block_offsets);
 
-    // 5. Compile each root-level outlined funclet (`?dtor$N` / `?catch$N`).
-    let mut compiled_funclets = Vec::with_capacity(analysis.funclets.len());
+    // 5. Compile all outlined funclets (`?dtor$N` / `?catch$N`) in topological parent-before-child
+    //    order so every enclosing funclet's block offsets are ready before compiling nested
+    //    child `CatchPad`s targeting `CatchRet` continuations inside it.
+    let mut raw_funclets = Vec::with_capacity(analysis.funclets.len());
     let mut funclet_disp_frames: FxHashMap<usize, u32> = FxHashMap::default();
 
     for (f_idx, fi) in analysis.funclets.iter().enumerate() {
-        let f_succs = compute_funclet_succs(&func, &analysis, fi.pad_val);
-        let f_cfg = build_subgraph_cfg(&func, fi.entry_bb, &f_succs, false)?;
-        let f_lowered = lower_function_with_cfg(
+        let f_succs = &scope_succs_map[&Some(fi.pad_val)];
+        let f_cfg = build_subgraph_cfg(&func, fi.entry_bb, f_succs, true)?;
+        let (enclosing_sym, enclosing_offsets) = match fi.enclosing_funclet {
+            None => (parent_sym, scope_block_offsets[&None].clone()),
+            Some(pf_idx) => {
+                let pf = &analysis.funclets[pf_idx];
+                (pf.sym, scope_block_offsets[&Some(pf.pad_val)].clone())
+            }
+        };
+        let mut f_lowered = lower_function_with_cfg(
             mi,
             &func,
-            f_cfg,
+            f_cfg.clone(),
             Some(SehLowerMode::Funclet {
                 pad_val: fi.pad_val,
-                parent_sym,
-                parent_block_offsets: parent_block_offsets.clone(),
+                parent_sym: enclosing_sym,
+                parent_block_offsets: enclosing_offsets,
             }),
         )?;
+        if let Some((d_idx, _)) = eh_plan.funclet_domain[f_idx] {
+            populate_funclet_invoke_states(
+                &func,
+                &mut f_lowered.vcode,
+                &eh_plan.domains[d_idx].invoke_states,
+            );
+        }
 
         let f_env = regs::win64_env(f_lowered.features, true);
         wz_regalloc::allocate_into(&f_lowered.vcode, &f_env, ra_opts, alloc).map_err(|e| {
@@ -289,13 +333,71 @@ pub(crate) fn compile_seh_function(
         };
         let f_details = emit_function_detailed(&f_lowered.vcode, alloc, &f_frame, &f_emit_cfg)?;
 
+        let mut f_block_offsets: FxHashMap<BlockId, u32> = FxHashMap::default();
+        for bb_idx in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bb_idx);
+            if let Some(mb) = f_cfg.map_block(bb) {
+                f_block_offsets.insert(bb, f_details.block_offsets[mb as usize]);
+            }
+        }
+        scope_block_offsets.insert(Some(fi.pad_val), f_block_offsets);
+
+        raw_funclets.push((f_idx, f_details.emitted, f_details.invoke_spans));
+    }
+
+    // 6. Finalize every EH domain's `TryBlockMap` and `disp_unwind_help`, then attach
+    //    `MsvcSehFuncInfo` + `__CxxFrameHandler3` to the parent and to every `CatchPad` or
+    //    nested-EH `CleanupPad` funclet.
+    let mut final_try_blocks: Vec<Vec<MsvcTryBlockMapEntry>> =
+        Vec::with_capacity(eh_plan.domains.len());
+    let mut domain_unwind_help_offs: Vec<i32> = Vec::with_capacity(eh_plan.domains.len());
+    for domain in &eh_plan.domains {
+        final_try_blocks.push(finalize_domain_try_blocks(
+            &domain.try_blocks,
+            &parent_frame,
+            &funclet_disp_frames,
+        )?);
+        let uh_off = match domain.unwind_help_slot {
+            None => parent_unwind_help_off,
+            Some(slot) => parent_frame
+                .ir_slot_offsets
+                .get(slot as usize)
+                .copied()
+                .ok_or_else(|| {
+                    CodegenError::new(format!(
+                        "wz-x86_64: SEH Cleanup Sub-Domain UnwindHelp slot {slot} out of bounds"
+                    ))
+                })?,
+        };
+        domain_unwind_help_offs.push(uh_off);
+    }
+
+    let handler_sym = ObjSymbolId(mi.cxx_frame_handler3_sym().0);
+
+    let mut compiled_funclets = Vec::with_capacity(raw_funclets.len());
+    for (f_idx, mut f_emitted, f_invoke_spans) in raw_funclets {
+        let fi = &analysis.funclets[f_idx];
+        if let Some((d_idx, base_state)) = eh_plan.funclet_domain[f_idx] {
+            let domain = &eh_plan.domains[d_idx];
+            let f_ip_to_state = build_ip_to_state_map_with_base(&f_invoke_spans, base_state);
+            let f_info = MsvcSehFuncInfo {
+                magic_number: MSVC_EH_MAGIC_NUMBER,
+                max_state: domain.unwind_map.len() as i32,
+                unwind_map: domain.unwind_map.clone(),
+                try_blocks: final_try_blocks[d_idx].clone(),
+                ip_to_state: f_ip_to_state,
+                disp_unwind_help: domain_unwind_help_offs[d_idx],
+                eh_flags: 1, // FUNC_INFO_EHS
+            };
+            attach_msvc_seh_func_info(&mut f_emitted.unwind, handler_sym, f_info);
+        }
         compiled_funclets.push(CompiledFunclet {
             sym: fi.sym,
             name: fi.name.clone(),
-            bytes: f_details.emitted.bytes,
-            relocs: f_details.emitted.relocs,
-            align: f_details.emitted.align,
-            unwind: f_details.emitted.unwind,
+            bytes: f_emitted.bytes,
+            relocs: f_emitted.relocs,
+            align: f_emitted.align,
+            unwind: f_emitted.unwind,
             // Place funclets in `.text` (matching LLVM's x64 MSVC SEH emission) so their
             // `.pdata` `RUNTIME_FUNCTION` records stay strictly RVA-monotonic within `.pdata`.
             // MSVC `link.exe` merges `.pdata` in `$`-suffix order without re-sorting entries
@@ -305,60 +407,19 @@ pub(crate) fn compile_seh_function(
         });
     }
 
-    // 6. Finalize the parent's `MsvcSehFuncInfo` (`UnwindMap`, `TryBlockMap`, `IPtoStateMap`,
-    //    `disp_unwind_help`, `eh_flags`) and attach `__CxxFrameHandler3`.
-    let try_blocks = eh_plan
-        .try_blocks
-        .into_iter()
-        .map(|tb| {
-            let handlers = tb
-                .handlers
-                .into_iter()
-                .map(|h| {
-                    let disp_frame = funclet_disp_frames.get(&h.funclet_idx).copied().unwrap_or(0);
-                    let catch_obj_disp = match h.catch_obj_slot {
-                        Some(slot) => parent_frame
-                            .ir_slot_offsets
-                            .get(slot as usize)
-                            .copied()
-                            .ok_or_else(|| {
-                                CodegenError::new(format!(
-                                    "wz-x86_64: CatchPad catch object slot {slot} out of bounds"
-                                ))
-                            })?,
-                        None => 0,
-                    };
-                    Ok(MsvcHandlerType {
-                        adjectives: h.adjectives,
-                        type_desc: h.type_desc,
-                        catch_obj_disp,
-                        catch_handler: h.catch_handler,
-                        disp_frame,
-                    })
-                })
-                .collect::<Result<Vec<_>, CodegenError>>()?;
-            Ok(MsvcTryBlockMapEntry {
-                try_low: tb.try_low,
-                try_high: tb.try_high,
-                catch_high: tb.catch_high,
-                handlers,
-            })
-        })
-        .collect::<Result<Vec<_>, CodegenError>>()?;
-
-    let ip_to_state = build_ip_to_state_map(&parent_details.invoke_spans);
+    let root_domain = &eh_plan.domains[0];
+    let ip_to_state = build_ip_to_state_map_with_base(&parent_details.invoke_spans, -1);
     let func_info = MsvcSehFuncInfo {
         magic_number: MSVC_EH_MAGIC_NUMBER,
-        max_state: eh_plan.unwind_map.len() as i32,
-        unwind_map: eh_plan.unwind_map,
-        try_blocks,
+        max_state: root_domain.unwind_map.len() as i32,
+        unwind_map: root_domain.unwind_map.clone(),
+        try_blocks: final_try_blocks[0].clone(),
         ip_to_state,
-        disp_unwind_help: parent_unwind_help_off,
+        disp_unwind_help: domain_unwind_help_offs[0],
         eh_flags: 1, // FUNC_INFO_EHS
     };
 
     let mut parent_emitted = parent_details.emitted;
-    let handler_sym = ObjSymbolId(mi.cxx_frame_handler3_sym().0);
     attach_msvc_seh_func_info(&mut parent_emitted.unwind, handler_sym, func_info);
 
     let parent_cf = CompiledFunction {
@@ -554,110 +615,16 @@ fn analyze_seh(mi: &mut ModuleInfo<'_>, func: &Function) -> Result<SehAnalysis, 
         }
     }
 
-    // Collect reachable root-level (`parent_pad == None`) funclets in deterministic BlockId order.
-    let mut funclets: Vec<FuncletInfo> = Vec::new();
-    let mut funclet_by_entry: FxHashMap<BlockId, usize> = FxHashMap::default();
-    let mut funclet_by_pad: FxHashMap<ValueId, usize> = FxHashMap::default();
-    let safe_fn_name = func.name.replace('\0', "_");
-
-    for bb_idx in 0..num_blocks {
-        let bb = BlockId::from_usize(bb_idx);
-        let Some(Some(pad_val)) = block_color[bb_idx] else {
-            continue;
-        };
-        let Some(&(entry_bb, is_catch, catch_desc)) = pad_entry_info.get(&pad_val) else {
-            continue;
-        };
-        if entry_bb != bb {
-            continue;
-        }
-        let parent_pad = pad_parent.get(&pad_val).copied().flatten();
-        if let Some(parent_tok) = parent_pad {
-            // Nested pad inside a funclet: only allow nested terminate pads whose parent is a
-            // `CleanupPad` (unwinding out of a destructor funclet aborts via `__CxxFrameHandler3`).
-            // Fail closed for any nested pad inside a `CatchPad` or any non-terminate nested pad
-            // containing `CleanupRet`/`CatchRet`.
-            let parent_is_cleanup = pad_entry_info
-                .get(&parent_tok)
-                .is_some_and(|&(_, parent_is_catch, _)| !parent_is_catch);
-            if !parent_is_cleanup {
-                return Err(CodegenError::unsupported(
-                    "nested SEH pad inside CatchPad funclet",
-                ));
-            }
-            for (b2, &c2) in block_color.iter().enumerate() {
-                if c2 == Some(Some(pad_val)) {
-                    let last_id = func.blocks[b2].last_inst;
-                    if last_id.is_valid()
-                        && matches!(
-                            func.insts[last_id.index()].op,
-                            Opcode::CleanupRet | Opcode::CatchRet
-                        )
-                    {
-                        return Err(CodegenError::unsupported(
-                            "non-terminate nested SEH pad inside funclet",
-                        ));
-                    }
-                }
-            }
-            continue;
-        }
-
-        let idx = funclets.len();
-        let sym = mi.alloc_sym();
-        let name = if is_catch {
-            format!("?catch${idx}@0@{safe_fn_name}")
-        } else {
-            format!("?dtor${idx}@0@{safe_fn_name}")
-        };
-        funclets.push(FuncletInfo {
-            pad_val,
-            entry_bb,
-            is_catch,
-            catch_desc,
-            parent_pad,
-            sym,
-            name,
-            cleanup_unwind_dest: None,
-            catch_ret_targets: Vec::new(),
-        });
-        funclet_by_entry.insert(entry_bb, idx);
-        funclet_by_pad.insert(pad_val, idx);
-    }
-
-    // Record `CleanupRet` unwind destinations and `CatchRet` targets for every root-level funclet.
-    let mut catch_ret_targets: FxHashSet<BlockId> = FxHashSet::default();
-    for (bb_idx, &col) in block_color.iter().enumerate() {
-        let Some(Some(pad_val)) = col else {
-            continue;
-        };
-        let Some(&f_idx) = funclet_by_pad.get(&pad_val) else {
-            continue;
-        };
-        let last_id = func.blocks[bb_idx].last_inst;
-        if last_id.is_invalid() {
-            continue;
-        }
-        let last = func.insts[last_id.index()];
-        let ops = func.inst_raw_operands(&last);
-        match last.op {
-            Opcode::CleanupRet if last.flags.contains(InstFlags::HAS_UNWIND_DEST) => {
-                if let Some(&u_raw) = ops.get(1) {
-                    funclets[f_idx].cleanup_unwind_dest = Some(BlockId::new(u_raw));
-                }
-            }
-            Opcode::CatchRet => {
-                if let Some(&t_raw) = ops.get(1) {
-                    let target = BlockId::new(t_raw);
-                    if !funclets[f_idx].catch_ret_targets.contains(&target) {
-                        funclets[f_idx].catch_ret_targets.push(target);
-                    }
-                    catch_ret_targets.insert(target);
-                }
-            }
-            _ => {}
-        }
-    }
+    // Collect all reachable funclets (root and nested) in topological parent-before-child order.
+    let (funclets, funclet_by_entry, funclet_by_pad, catch_ret_targets) =
+        collect_reachable_funclets(
+            mi,
+            func,
+            &block_color,
+            &pad_parent,
+            &pad_entry_info,
+            &catch_switches,
+        );
 
     Ok(SehAnalysis {
         block_color,
@@ -738,385 +705,8 @@ fn const_int_of(func: &Function, v: ValueId) -> Option<u128> {
 }
 
 // =============================================================================
-// 2. MSVC `__CxxFrameHandler3` State Machine Plan
+// 2. Subgraph CFG Builder (EH state-machine planning lives in `seh_nested.rs`)
 // =============================================================================
-
-struct PendingHandler {
-    adjectives: u32,
-    type_desc: Option<ObjSymbolId>,
-    catch_obj_slot: Option<u32>,
-    catch_handler: ObjSymbolId,
-    funclet_idx: usize,
-}
-
-struct PendingTryBlock {
-    try_low: i32,
-    try_high: i32,
-    catch_high: i32,
-    handlers: Vec<PendingHandler>,
-}
-
-struct EhStatePlan {
-    unwind_map: Vec<MsvcUnwindMapEntry>,
-    try_blocks: Vec<PendingTryBlock>,
-    /// Maps each parent IR block ending in `Invoke` to its MSVC EH state.
-    invoke_states: FxHashMap<BlockId, i32>,
-}
-
-/// Builds the MSVC `__CxxFrameHandler3` `UnwindMap` and `TryBlockMap` tree in topological
-/// parent-before-child DFS order (guaranteeing `to_state < state`, contiguous `[try_low, try_high]`
-/// ranges, and inner-before-outer `TryBlockMap` ordering).
-fn build_eh_state_plan(
-    mi: &ModuleInfo<'_>,
-    func: &Function,
-    analysis: &SehAnalysis,
-) -> Result<EhStatePlan, CodegenError> {
-    // Collect all reachable root-level EH target blocks (`CleanupPad` entries and `CatchSwitch`es)
-    // and their unwind parent link (`None` => base state `-1`).
-    let mut eh_nodes: Vec<BlockId> = Vec::new();
-    let mut unwind_parent: FxHashMap<BlockId, Option<BlockId>> = FxHashMap::default();
-    let mut is_catch_switch: FxHashSet<BlockId> = FxHashSet::default();
-
-    for bb_idx in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bb_idx);
-        if analysis.block_color[bb_idx].is_none() {
-            continue;
-        }
-        if let Some(cs) = analysis.catch_switches.get(&bb)
-            && cs.parent_pad.is_none()
-        {
-            eh_nodes.push(bb);
-            unwind_parent.insert(bb, cs.unwind_dest);
-            is_catch_switch.insert(bb);
-        } else if let Some(&f_idx) = analysis.funclet_by_entry.get(&bb) {
-            let fi = &analysis.funclets[f_idx];
-            if !fi.is_catch && fi.parent_pad.is_none() {
-                eh_nodes.push(bb);
-                unwind_parent.insert(bb, fi.cleanup_unwind_dest);
-            }
-        }
-    }
-
-    // Build children adjacency list for the unwind tree.
-    let mut children: FxHashMap<Option<BlockId>, Vec<BlockId>> = FxHashMap::default();
-    for &node in &eh_nodes {
-        let p = unwind_parent.get(&node).copied().flatten();
-        children.entry(p).or_default().push(node);
-    }
-
-    let mut unwind_map: Vec<MsvcUnwindMapEntry> = Vec::new();
-    let mut try_blocks: Vec<PendingTryBlock> = Vec::new();
-    let mut block_state: FxHashMap<BlockId, i32> = FxHashMap::default();
-
-    #[allow(clippy::too_many_arguments)]
-    fn dfs_assign(
-        node: BlockId,
-        parent_state: i32,
-        mi: &ModuleInfo<'_>,
-        analysis: &SehAnalysis,
-        is_catch_switch: &FxHashSet<BlockId>,
-        children: &FxHashMap<Option<BlockId>, Vec<BlockId>>,
-        unwind_map: &mut Vec<MsvcUnwindMapEntry>,
-        try_blocks: &mut Vec<PendingTryBlock>,
-        block_state: &mut FxHashMap<BlockId, i32>,
-    ) -> Result<(), CodegenError> {
-        if is_catch_switch.contains(&node) {
-            let try_low = unwind_map.len() as i32;
-            unwind_map.push(MsvcUnwindMapEntry {
-                to_state: parent_state,
-                action: None,
-            });
-            block_state.insert(node, try_low);
-
-            if let Some(kids) = children.get(&Some(node)) {
-                for &child in kids {
-                    dfs_assign(
-                        child,
-                        try_low,
-                        mi,
-                        analysis,
-                        is_catch_switch,
-                        children,
-                        unwind_map,
-                        try_blocks,
-                        block_state,
-                    )?;
-                }
-            }
-
-            let try_high = unwind_map.len() as i32 - 1;
-            let catch_state = unwind_map.len() as i32;
-            unwind_map.push(MsvcUnwindMapEntry {
-                to_state: parent_state,
-                action: None,
-            });
-            let catch_high = catch_state;
-
-            let cs = &analysis.catch_switches[&node];
-            let mut handlers = Vec::with_capacity(cs.handlers.len());
-            for &hbb in &cs.handlers {
-                let &f_idx = analysis.funclet_by_entry.get(&hbb).ok_or_else(|| {
-                    CodegenError::new(format!(
-                        "wz-x86_64: CatchSwitch handler {hbb} has no outlined CatchPad funclet"
-                    ))
-                })?;
-                let fi = &analysis.funclets[f_idx];
-                let desc = fi.catch_desc.unwrap_or(CatchPadDesc {
-                    type_desc: None,
-                    adjectives: 0x40,
-                    catch_obj_slot: None,
-                });
-                let type_desc = match desc.type_desc {
-                    Some(did) => {
-                        let (sym, _) = mi.data_sym(did)?;
-                        Some(ObjSymbolId(sym.0))
-                    }
-                    None => None,
-                };
-                handlers.push(PendingHandler {
-                    adjectives: desc.adjectives,
-                    type_desc,
-                    catch_obj_slot: desc.catch_obj_slot,
-                    catch_handler: ObjSymbolId(fi.sym.0),
-                    funclet_idx: f_idx,
-                });
-            }
-
-            // Push inner try blocks first (already pushed by child recursion), then outer.
-            try_blocks.push(PendingTryBlock {
-                try_low,
-                try_high,
-                catch_high,
-                handlers,
-            });
-        } else {
-            let state = unwind_map.len() as i32;
-            let &f_idx = analysis.funclet_by_entry.get(&node).ok_or_else(|| {
-                CodegenError::new(format!(
-                    "wz-x86_64: CleanupPad block {node} missing outlined funclet"
-                ))
-            })?;
-            let action_sym = ObjSymbolId(analysis.funclets[f_idx].sym.0);
-            unwind_map.push(MsvcUnwindMapEntry {
-                to_state: parent_state,
-                action: Some(action_sym),
-            });
-            block_state.insert(node, state);
-
-            if let Some(kids) = children.get(&Some(node)) {
-                for &child in kids {
-                    dfs_assign(
-                        child,
-                        state,
-                        mi,
-                        analysis,
-                        is_catch_switch,
-                        children,
-                        unwind_map,
-                        try_blocks,
-                        block_state,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    if let Some(roots) = children.get(&None) {
-        for &root in roots {
-            dfs_assign(
-                root,
-                -1,
-                mi,
-                analysis,
-                &is_catch_switch,
-                &children,
-                &mut unwind_map,
-                &mut try_blocks,
-                &mut block_state,
-            )?;
-        }
-    }
-
-    // Map every parent-color `Invoke` block to the EH state of its unwind destination.
-    let mut invoke_states: FxHashMap<BlockId, i32> = FxHashMap::default();
-    for bb_idx in 0..func.blocks.len() {
-        if analysis.block_color[bb_idx] != Some(None) {
-            continue;
-        }
-        let bb = BlockId::from_usize(bb_idx);
-        let last_id = func.blocks[bb_idx].last_inst;
-        if last_id.is_invalid() {
-            continue;
-        }
-        let last = func.insts[last_id.index()];
-        if last.op == Opcode::Invoke {
-            let ops = func.inst_raw_operands(&last);
-            if let Some(&u_raw) = ops.get(1) {
-                let unwind_bb = BlockId::new(u_raw);
-                let state = block_state.get(&unwind_bb).copied().unwrap_or(-1);
-                invoke_states.insert(bb, state);
-            }
-        }
-    }
-
-    Ok(EhStatePlan {
-        unwind_map,
-        try_blocks,
-        invoke_states,
-    })
-}
-
-/// Builds a sorted, coalesced MSVC `IPtoStateMap` from resolved `(start_off, end_off, state)`
-/// invoke call-site spans.
-fn build_ip_to_state_map(invoke_spans: &[(u32, u32, i32)]) -> Vec<MsvcIpToStateEntry> {
-    // Shift each invoke span's start by +1 byte so a non-invoke `call` immediately preceding
-    // this invoke (whose return address equals `s`) is strictly excluded from `[s + 1, e)` under
-    // `__CxxFrameHandler3::StateFromIp`. Every x86-64 `call` is >= 2 bytes and followed by a
-    // 1-byte NOP before `e`, so both `call_end - 1` and `call_end` stay strictly inside `[s + 1, e)`.
-    let mut spans: Vec<(u32, u32, i32)> = invoke_spans
-        .iter()
-        .copied()
-        .filter_map(|(s, e, st)| {
-            let shifted_start = s.saturating_add(1);
-            (e > shifted_start && st >= 0).then_some((shifted_start, e, st))
-        })
-        .collect();
-    spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
-
-    let mut out = vec![MsvcIpToStateEntry {
-        ip_offset: 0,
-        state: -1,
-    }];
-
-    for (start_off, end_off, state) in spans {
-        if let Some(last) = out.last_mut() {
-            if last.ip_offset == start_off {
-                last.state = state;
-                if out.len() >= 2 && out[out.len() - 2].state == state {
-                    out.pop();
-                }
-            } else if last.state != state {
-                out.push(MsvcIpToStateEntry {
-                    ip_offset: start_off,
-                    state,
-                });
-            }
-        }
-        out.push(MsvcIpToStateEntry {
-            ip_offset: end_off,
-            state: -1,
-        });
-    }
-    out
-}
-
-// =============================================================================
-// 3. Subgraph Successors & CFG Builder
-// =============================================================================
-
-/// Collects all distinct parent-color `CatchRet` target blocks reachable by unwinding into `unwind_bb`.
-fn collect_catchret_targets_for_unwind(
-    unwind_bb: BlockId,
-    analysis: &SehAnalysis,
-) -> Vec<BlockId> {
-    let mut out = Vec::new();
-    let mut visited: FxHashSet<BlockId> = FxHashSet::default();
-    let mut cur = Some(unwind_bb);
-    while let Some(bb) = cur {
-        if !visited.insert(bb) {
-            break;
-        }
-        if let Some(cs) = analysis.catch_switches.get(&bb) {
-            for &hbb in &cs.handlers {
-                if let Some(&f_idx) = analysis.funclet_by_entry.get(&hbb) {
-                    for &t in &analysis.funclets[f_idx].catch_ret_targets {
-                        if !out.contains(&t) {
-                            out.push(t);
-                        }
-                    }
-                }
-            }
-            cur = cs.unwind_dest;
-        } else if let Some(&f_idx) = analysis.funclet_by_entry.get(&bb) {
-            cur = analysis.funclets[f_idx].cleanup_unwind_dest;
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn compute_parent_succs(
-    func: &Function,
-    analysis: &SehAnalysis,
-) -> FxHashMap<BlockId, Vec<BlockId>> {
-    let mut map: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
-    for bb_idx in 0..func.blocks.len() {
-        if analysis.block_color[bb_idx] != Some(None) {
-            continue;
-        }
-        let bb = BlockId::from_usize(bb_idx);
-        if analysis.catch_switches.contains_key(&bb) {
-            continue;
-        }
-        let last_id = func.blocks[bb_idx].last_inst;
-        if last_id.is_invalid() {
-            continue;
-        }
-        let last = func.insts[last_id.index()];
-        let succs = match last.op {
-            Opcode::Invoke => {
-                let ops = func.inst_raw_operands(&last);
-                let normal_bb = BlockId::new(ops[0]);
-                let unwind_bb = BlockId::new(ops[1]);
-                let mut v = vec![normal_bb];
-                for t in collect_catchret_targets_for_unwind(unwind_bb, analysis) {
-                    if !v.contains(&t) {
-                        v.push(t);
-                    }
-                }
-                v
-            }
-            _ => ir_succs(func, bb).unwrap_or_default(),
-        };
-        map.insert(bb, succs);
-    }
-    map
-}
-
-fn compute_funclet_succs(
-    func: &Function,
-    analysis: &SehAnalysis,
-    pad_val: ValueId,
-) -> FxHashMap<BlockId, Vec<BlockId>> {
-    let mut map: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
-    for bb_idx in 0..func.blocks.len() {
-        if analysis.block_color[bb_idx] != Some(Some(pad_val)) {
-            continue;
-        }
-        let bb = BlockId::from_usize(bb_idx);
-        let last_id = func.blocks[bb_idx].last_inst;
-        if last_id.is_invalid() {
-            continue;
-        }
-        let last = func.insts[last_id.index()];
-        let succs = match last.op {
-            Opcode::CleanupRet | Opcode::CatchRet => Vec::new(),
-            Opcode::Invoke => {
-                let ops = func.inst_raw_operands(&last);
-                vec![BlockId::new(ops[0])]
-            }
-            _ => ir_succs(func, bb)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| analysis.block_color[t.index()] == Some(Some(pad_val)))
-                .collect(),
-        };
-        map.insert(bb, succs);
-    }
-    map
-}
 
 /// Builds a critical-edge-split, RPO-numbered [`MachCfg`] over a single color subgraph
 /// starting at `entry`.
@@ -1321,10 +911,15 @@ fn demote_funclet_entry_phis(
     let funclet_entry_set: FxHashSet<BlockId> =
         analysis.funclets.iter().map(|f| f.entry_bb).collect();
 
-    // Order `CatchSwitch` blocks topologically along `CatchSwitch -> CatchSwitch` unwind edges
-    // so an inner/earlier `CatchSwitch` Phi is always demoted before any outer `CatchSwitch` Phi
-    // that references it.
-    let mut cs_raw: Vec<BlockId> = analysis.catch_switches.keys().copied().collect();
+    // Order reachable `CatchSwitch` blocks topologically along `CatchSwitch -> CatchSwitch`
+    // unwind edges so an inner/earlier `CatchSwitch` Phi is always demoted before any outer
+    // `CatchSwitch` Phi that references it.
+    let mut cs_raw: Vec<BlockId> = analysis
+        .catch_switches
+        .keys()
+        .copied()
+        .filter(|b| analysis.block_color[b.index()].is_some())
+        .collect();
     cs_raw.sort_unstable_by_key(|b| b.raw());
     let mut cs_blocks: Vec<BlockId> = Vec::with_capacity(cs_raw.len());
     let mut cs_visited: FxHashSet<BlockId> = FxHashSet::default();
@@ -1545,57 +1140,24 @@ fn demote_catchret_phis(
     Ok(())
 }
 
-/// Demotes all cross-scope SSA values (and all parent values live-in to any `CatchRet` target)
-/// into parent stack slots, and clones pure rematerializable defs (`Const*`, `AddrOfSlot`,
-/// `AddrOfGlobal`) locally into each using block.
+/// Demotes all cross-scope SSA values (and all values live-in to any `CatchRet` target in root
+/// or any enclosing funclet) into parent stack slots, and clones pure rematerializable defs
+/// (`Const*`, `AddrOfSlot`, `AddrOfGlobal`) locally into each using block.
 fn demote_cross_scope_values(
     func: &mut Function,
     analysis: &SehAnalysis,
-    parent_succs: &FxHashMap<BlockId, Vec<BlockId>>,
+    scope_succs_map: &FxHashMap<Color, FxHashMap<BlockId, Vec<BlockId>>>,
 ) -> Result<(), CodegenError> {
     let num_blocks = func.blocks.len();
 
-    // 1. Compute exact `live_in` sets at `CatchRet` target blocks over the parent CFG so that
-    //    `live_in[T]` in the lowered parent `VCode` is guaranteed empty (zero `EdgeIn` moves
-    //    can ever be bypassed when `__CxxFrameHandler3` jumps directly to `T`!).
-    let catchret_live_in = compute_catchret_live_ins(func, analysis, parent_succs);
-
-    // 1b. Resolve shared resume common regions over the parent CFG:
-    //     - `reachable_from_catchret[b]`: parent blocks reachable from any `CatchRet` target.
-    //     - `common_resume_dom[b] = Some(R)`: unique dominating `CatchRet` target `R` with no
-    //       other intervening `CatchRet` target, allowing a single reload at `R`'s entry.
-    let (reachable_from_catchret, common_resume_dom) =
-        compute_catchret_common_regions(num_blocks, analysis, parent_succs);
+    // 1. Compute exact `live_in` sets and shared resume common regions at `CatchRet` target
+    //    blocks across root AND every enclosing funclet scope so `live_in[T]` in lowered `VCode`
+    //    is guaranteed empty (zero `EdgeIn` moves can ever be bypassed on `CatchRet`!).
+    let (scope_catchret_live_in, reachable_from_catchret, common_resume_dom) =
+        compute_all_scope_catchret_info(func, analysis, scope_succs_map);
 
     // 2. Map every ValueId -> (def_color, raw_def_block, effective_def_block, def_inst_opt).
-    //    For `Opcode::Invoke`, the result is defined upon entering `normal_bb`, so
-    //    `effective_def_block` is `normal_bb` while `raw_def_block` is `invoke_bb`.
-    let mut def_info: Vec<(Color, BlockId, BlockId, Option<InstId>)> =
-        vec![(None, BlockId::new(0), BlockId::new(0), None); func.values.len()];
-    for (vi, vm) in func.values.iter().enumerate() {
-        if vm.flags.contains(ValueFlags::IS_PARAM) {
-            def_info[vi] = (None, BlockId::new(0), BlockId::new(0), None);
-        } else {
-            let iid = InstId::new(vm.def);
-            if let Some(link) = func.inst_links.get(iid.index())
-                && link.block.is_valid()
-            {
-                let bb = link.block;
-                let inst = func.insts[iid.index()];
-                let effective_bb = if inst.op == Opcode::Invoke {
-                    func.inst_raw_operands(&inst)
-                        .first()
-                        .copied()
-                        .map(BlockId::new)
-                        .unwrap_or(bb)
-                } else {
-                    bb
-                };
-                let col = analysis.block_color[effective_bb.index()].flatten();
-                def_info[vi] = (col, bb, effective_bb, Some(iid));
-            }
-        }
-    }
+    let def_info = build_value_def_info(func, analysis);
 
     // 3. Scan every reachable block's instructions for cross-scope or catchret-boundary uses.
     struct PendingUse {
@@ -1621,7 +1183,7 @@ fn demote_cross_scope_values(
         if analysis.catch_switches.contains_key(&use_bb) {
             continue;
         }
-        // Only inspect root-level parent blocks and root-level outlined funclets.
+        // Only inspect root parent blocks and outlined funclets.
         if let Some(pad_val) = use_color
             && !analysis.funclet_by_pad.contains_key(&pad_val)
         {
@@ -1638,26 +1200,27 @@ fn demote_cross_scope_values(
                 if vm.ty.is_void() || vm.ty.is_token() {
                     continue;
                 }
-                let (def_color, raw_def_block, effective_def_block, def_inst) =
-                    def_info[val.index()];
-                let cross_color = def_color != use_color;
+                let info = def_info[val.index()];
+                let cross_color = info.def_color != use_color;
                 let same_def_block = match phi_pred {
-                    Some(pbb) => pbb == raw_def_block || pbb == effective_def_block,
-                    None => use_bb == effective_def_block,
+                    Some(pbb) => pbb == info.raw_def_block || pbb == info.effective_def_block,
+                    None => use_bb == info.effective_def_block,
                 };
                 let check_bb = phi_pred.unwrap_or(use_bb);
                 let in_resume_region = reachable_from_catchret[use_bb.index()]
                     || reachable_from_catchret[check_bb.index()];
-                let catchret_boundary = use_color.is_none()
-                    && in_resume_region
-                    && catchret_live_in.contains(&val)
+                let catchret_boundary = in_resume_region
+                    && scope_catchret_live_in
+                        .get(&use_color)
+                        .is_some_and(|li| li.contains(&val))
                     && !same_def_block;
                 if !cross_color && !catchret_boundary {
                     continue;
                 }
 
                 let is_pure =
-                    def_inst.is_some_and(|di| is_pure_cloneable(func.insts[di.index()].op));
+                    info.def_inst
+                        .is_some_and(|di| is_pure_cloneable(func.insts[di.index()].op));
                 if is_pure {
                     pure_vals_to_clone.insert(val);
                 } else {
@@ -1671,8 +1234,8 @@ fn demote_cross_scope_values(
                 if !cross_color
                     && !is_pure
                     && let Some(resume_bb) = common_resume_dom[load_bb.index()]
-                    && resume_bb != effective_def_block
-                    && resume_bb != raw_def_block
+                    && resume_bb != info.effective_def_block
+                    && resume_bb != info.raw_def_block
                 {
                     load_bb = resume_bb;
                     before_term = false;
@@ -1706,9 +1269,9 @@ fn demote_cross_scope_values(
     for val in sorted_demote {
         let ty = func.value_type(val).unwrap_or(TypeId::VOID);
         let storage = alloc_demote_storage(func, ty)?;
-        let (_, raw_def_block, effective_def_block, def_inst) = def_info[val.index()];
+        let info = def_info[val.index()];
 
-        match def_inst {
+        match info.def_inst {
             None => {
                 // Function parameter: store at very start of entry block `bb0`.
                 emit_demote_store_before(func, orig_first_body[0], &storage, val)?;
@@ -1718,7 +1281,7 @@ fn demote_cross_scope_values(
                 if d_op == Opcode::Phi {
                     emit_demote_store_before(
                         func,
-                        orig_first_body[raw_def_block.index()],
+                        orig_first_body[info.raw_def_block.index()],
                         &storage,
                         val,
                     )?;
@@ -1726,7 +1289,7 @@ fn demote_cross_scope_values(
                     // Store invoke return value at the start of its `normal` destination block.
                     emit_demote_store_before(
                         func,
-                        orig_first_body[effective_def_block.index()],
+                        orig_first_body[info.effective_def_block.index()],
                         &storage,
                         val,
                     )?;
@@ -1735,7 +1298,7 @@ fn demote_cross_scope_values(
                     if next.is_valid() {
                         emit_demote_store_before(func, next, &storage, val)?;
                     } else {
-                        let term = func.blocks[raw_def_block.index()].last_inst;
+                        let term = func.blocks[info.raw_def_block.index()].last_inst;
                         emit_demote_store_before(func, term, &storage, val)?;
                     }
                 }
@@ -1759,7 +1322,7 @@ fn demote_cross_scope_values(
             };
             let new_val = if pure_vals_to_clone.contains(&pu.val) {
                 let def_iid = def_info[pu.val.index()]
-                    .3
+                    .def_inst
                     .expect("pure cloneable value must have defining instruction");
                 clone_pure_inst_before(func, def_iid, insert_pt)
             } else {
@@ -1779,3 +1342,7 @@ fn demote_cross_scope_values(
 #[path = "seh_demote.rs"]
 mod seh_demote;
 use seh_demote::*;
+
+#[path = "seh_nested.rs"]
+mod seh_nested;
+use seh_nested::*;

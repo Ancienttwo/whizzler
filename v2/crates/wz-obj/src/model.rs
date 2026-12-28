@@ -448,6 +448,8 @@ pub struct ObjectModule {
     /// Symbols marked `#[used]` whose containing sections must be retained by linker GC
     /// (e.g., `SHF_GNU_RETAIN` on ELF).
     pub retained_symbols: Vec<ObjSymbolId>,
+    /// Symbols marked `dllexport` whose COFF `.drectve` section must emit `/EXPORT:<name>` (or `,DATA`).
+    pub dllexport_symbols: Vec<ObjSymbolId>,
     /// Optional non-alloc `.wzir` (`__WZIR,__wzir` on Mach-O) payload holding a serialized
     /// `WZLT` v1 envelope for cross-crate LTO or lazy `.rlib` materialization.
     pub embedded_wzir: Option<Vec<u8>>,
@@ -467,6 +469,7 @@ impl ObjectModule {
             debug_info: None,
             personality: None,
             retained_symbols: Vec::new(),
+            dllexport_symbols: Vec::new(),
             embedded_wzir: None,
         }
     }

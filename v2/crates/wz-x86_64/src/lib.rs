@@ -28,7 +28,7 @@ use core::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustc_hash::FxHashMap;
-use wz_ir::{FuncId, Module};
+use wz_ir::{DataId, FuncId, Module};
 use wz_obj::{
     DataObject, Linkage as ObjLinkage, ObjSymbolId, Relocation, SectionKind, SymbolDecl,
     SymbolKind, UnwindRecord, Visibility as ObjVisibility,
@@ -121,6 +121,13 @@ pub struct ModuleCtx<'a> {
     pub verify_regalloc: bool,
     /// Minimum patchable prologue prefix (`0` = disabled, `5` = standard, `14` = wide mode).
     pub patchable_min_prefix: usize,
+}
+
+/// Optional PE/COFF `dllimport` IAT symbol mappings (`FuncId`/`DataId` -> `__imp_<name>` [`SymRef`]).
+#[derive(Copy, Clone, Debug)]
+pub struct DllImportMap<'a> {
+    pub func_imp_syms: &'a FxHashMap<FuncId, SymRef>,
+    pub data_imp_syms: &'a FxHashMap<DataId, SymRef>,
 }
 
 /// Machine code of one defined function.
@@ -260,6 +267,19 @@ pub fn compile_module_with_mono_cache_and_threads(
     mono_cache: Option<&dyn MonoBodyHook>,
     threads: usize,
 ) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_mono_cache_threads_and_dllimport(module, ctx, mono_cache, threads, None)
+}
+
+/// Compiles every defined function of `module` to x86-64 machine code with an optional
+/// per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads, and
+/// optional PE/COFF `dllimport` `__imp_<name>` IAT symbol mappings.
+pub fn compile_module_with_mono_cache_threads_and_dllimport(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    mono_cache: Option<&dyn MonoBodyHook>,
+    threads: usize,
+    dllimport: Option<DllImportMap<'_>>,
+) -> Result<CompiledModule, CodegenError> {
     if module.target.arch != Arch::X86_64
         || !matches!(module.target.os, Os::Windows | Os::Linux | Os::MacOs)
     {
@@ -276,6 +296,12 @@ pub fn compile_module_with_mono_cache_and_threads(
         ));
     }
 
+    let has_coff_dllimport = module.target.object_format() == ObjectFormat::Coff
+        && dllimport.is_some_and(|d| !d.func_imp_syms.is_empty() || !d.data_imp_syms.is_empty());
+    // Skip `mono_cache` when COFF `dllimport` IAT symbols are active so cached non-`dllimport`
+    // machine bodies can never be substituted for IAT-indirected callers.
+    let mono_cache = if has_coff_dllimport { None } else { mono_cache };
+
     let mut mi = ModuleInfo::new(
         module,
         ctx.func_syms.to_vec(),
@@ -284,6 +310,9 @@ pub fn compile_module_with_mono_cache_and_threads(
         ctx.first_free_sym,
     )
     .with_pic(ctx.pic);
+    if let Some(di) = dllimport {
+        mi = mi.with_dllimport(di.func_imp_syms.clone(), di.data_imp_syms.clone());
+    }
     let fn_count = module.functions.len();
     let mut compiled_ones: Vec<CompiledOne> = Vec::with_capacity(fn_count);
     let mut funclets = Vec::new();

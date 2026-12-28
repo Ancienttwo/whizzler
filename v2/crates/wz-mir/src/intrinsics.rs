@@ -1,7 +1,7 @@
 //! Rust compiler intrinsic lowering (`IntrinsicCallBuilderMethods`) directly to
 //! `wz-ir` operations, `simd.rs` vector ops, libm extern calls, or MIR fallback bodies.
 
-use rustc_abi::{Align, BackendRepr, Size};
+use rustc_abi::{BackendRepr, Size};
 use rustc_codegen_ssa::RetagInfo;
 use rustc_codegen_ssa::common::IntPredicate;
 use rustc_codegen_ssa::diagnostics::InvalidMonomorphization;
@@ -17,9 +17,8 @@ use rustc_middle::ty::{self, Instance, Ty};
 use rustc_span::Span;
 
 use wz_ir::{
-    CallData, CallTarget, CallingConv, DataReloc, DataRelocKind, DataSection, EhAux, EhClause,
-    GlobalRef, ICmpPred, InstFlags, Linkage, Opcode, Signature, TrapCode, TypeId, ValueFlags,
-    ValueId,
+    CallData, CallTarget, CallingConv, EhAux, EhClause, ICmpPred, InstFlags, Opcode, Signature,
+    TrapCode, TypeId, ValueFlags, ValueId,
 };
 
 use crate::builder::WzBuilder;
@@ -91,91 +90,6 @@ pub(crate) fn emit_libm_call<'a, 'tcx>(
     let callee = bx.cx().declare_extern_ir_fn(sym_name, sig.clone());
     let v = bx.emit_direct_ir_call(callee, sig, arg_vals);
     bx.ssa(v, ret_ty)
-}
-
-fn emit_indirect_ir_call_in_funclet<'a, 'tcx>(
-    bx: &mut WzBuilder<'a, 'tcx>,
-    callee_ptr: ValueId,
-    sig: Signature,
-    args: &[ValueId],
-    funclet_tok: ValueId,
-) {
-    let aux = {
-        let mut st = bx.cx().state.borrow_mut();
-        let func = st.module.defined_func_mut(bx.func).expect("defined func");
-        let idx = func.aux_calls.len() as u16;
-        func.aux_calls.push(CallData {
-            target: CallTarget::Indirect(sig.clone()),
-            fixed_arg_count: if sig.variadic {
-                Some(sig.params.len() as u16)
-            } else {
-                None
-            },
-            funclet: Some(funclet_tok),
-        });
-        idx
-    };
-    let mut words = Vec::with_capacity(1 + args.len());
-    words.push(callee_ptr.raw());
-    for &a in args {
-        words.push(a.raw());
-    }
-    bx.emit_void(Opcode::IndirectCall, InstFlags::NONE, &words, aux);
-}
-
-/// Returns (or emits once per CGU) the MSVC C++ RTTI `TypeDescriptor` for `"rust_panic\0"`
-/// referencing the external `??_7type_info@@6B@` vtable symbol.
-fn get_or_create_msvc_rust_panic_type_desc<'a, 'tcx>(bx: &mut WzBuilder<'a, 'tcx>) -> WzValue {
-    let mut st = bx.cx().state.borrow_mut();
-    let vtable_did = if let Some(&existing) = st.data_by_name.get("??_7type_info@@6B@") {
-        existing
-    } else {
-        let did = st.module.add_data_object(
-            "??_7type_info@@6B@",
-            8,
-            DataSection::Rodata,
-            Vec::new(),
-        );
-        {
-            let obj = &mut st.module.data_objects[did.index()];
-            obj.linkage = Linkage::External;
-            obj.writable = false;
-        }
-        st.extern_data.insert(did);
-        st.data_by_name.insert("??_7type_info@@6B@".to_owned(), did);
-        did
-    };
-
-    let td_name = "__wz_rust_panic_type_info";
-    let td_did = if let Some(&existing) = st.data_by_name.get(td_name) {
-        existing
-    } else {
-        // MSVC `TypeDescriptor` layout:
-        //   [0..8]   pVFTable = &??_7type_info@@6B@
-        //   [8..16]  spare    = 0
-        //   [16..27] name     = b"rust_panic\0"
-        let mut bytes = vec![0u8; 27];
-        bytes[16..27].copy_from_slice(b"rust_panic\0");
-        let did = st.module.add_data_object(td_name, 8, DataSection::Data, bytes);
-        {
-            let obj = &mut st.module.data_objects[did.index()];
-            obj.linkage = Linkage::Internal;
-            obj.writable = true;
-            obj.relocs.push(DataReloc {
-                offset: 0,
-                target: GlobalRef::Data(vtable_did),
-                addend: 0,
-                kind: DataRelocKind::AbsPtr,
-            });
-        }
-        st.data_by_name.insert(td_name.to_owned(), did);
-        did
-    };
-
-    st.intern_const(ConstDef::GlobalAddr {
-        gref: GlobalRef::Data(td_did),
-        offset: 0,
-    })
 }
 
 impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
@@ -1199,123 +1113,15 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let pers_fn = self.cx().eh_personality();
                 self.set_personality_fn(pers_fn);
 
-                let try_sig = Signature::new(vec![TypeId::PTR], Vec::new(), CallingConv::Rust);
-                let catch_sig = Signature::new(
-                    vec![TypeId::PTR, TypeId::PTR],
-                    Vec::new(),
-                    CallingConv::Rust,
-                );
-
                 if self.tcx().sess.target.is_like_msvc {
-                    // Windows MSVC `__CxxFrameHandler3` SEH lowering:
-                    //   try { try_fn(data); res = 0; }
-                    //   catch (rust_panic& exn) { catch_fn(data, exn); res = 1; }
-                    //   catch (...)             { catch_fn(data, null); res = 1; }
-                    let type_desc_ptr = get_or_create_msvc_rust_panic_type_desc(self);
-                    let exn_slot = self.alloca(Size::from_bytes(8), Align::EIGHT);
-                    if let WzValue::SlotAddr { slot, .. } = exn_slot {
-                        let mut st = self.cx().state.borrow_mut();
-                        if let Some(f) = st.module.defined_func_mut(self.func)
-                            && let Some(s) = f.slots.get_mut(slot.index())
-                        {
-                            s.addr_taken = true;
-                        }
-                    }
-                    let res_slot = self.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
-
-                    let normal_bb = self.append_sibling_block("catch_unwind_ok");
-                    let catchswitch_bb = self.append_sibling_block("catch_unwind_cs");
-                    let catchpad_rust_bb = self.append_sibling_block("catch_unwind_rust");
-                    let catchpad_foreign_bb = self.append_sibling_block("catch_unwind_foreign");
-                    let caught_bb = self.append_sibling_block("catch_unwind_caught");
-                    let merge_bb = self.append_sibling_block("catch_unwind_merge");
-
-                    let invoke_aux = {
-                        let mut st = self.cx().state.borrow_mut();
-                        let f = st.module.defined_func_mut(self.func).expect("defined func");
-                        let idx = f.aux_calls.len() as u16;
-                        f.aux_calls.push(CallData {
-                            target: CallTarget::Indirect(try_sig),
-                            fixed_arg_count: None,
-                            funclet: None,
-                        });
-                        idx
-                    };
-                    self.emit_void(
-                        Opcode::Invoke,
-                        InstFlags::NONE,
-                        &[
-                            normal_bb.block.raw(),
-                            catchswitch_bb.block.raw(),
-                            try_fn.raw(),
-                            data.raw(),
-                        ],
-                        invoke_aux,
-                    );
-
-                    // Normal return path -> result = 0.
-                    self.switch_to_block(normal_bb);
-                    let zero = self.const_i32(0);
-                    self.store(zero, res_slot, crate::rustc_compat::ALIGN_4);
-                    self.br(merge_bb);
-
-                    // CatchSwitch dispatching Rust panics first, then foreign C++ exceptions.
-                    self.switch_to_block(catchswitch_bb);
-                    let cs =
-                        self.catch_switch(None, None, &[catchpad_rust_bb, catchpad_foreign_bb]);
-
-                    // Handler 1: Rust panic (`"rust_panic"`, adjectives = 8, catch obj in `exn_slot`).
-                    self.switch_to_block(catchpad_rust_bb);
-                    let adj_rust = self.const_i32(8);
-                    let cp1 = self.catch_pad(cs, &[type_desc_ptr, adj_rust, exn_slot]);
-                    let cp1_tok = self.materialize_ir(cp1.pad_token);
-                    let payload_val = self.load(WzType::Ir(TypeId::PTR), exn_slot, Align::EIGHT);
-                    let payload = self.ensure_scalar(payload_val, TypeId::PTR);
-                    emit_indirect_ir_call_in_funclet(
-                        self,
-                        catch_fn,
-                        catch_sig.clone(),
-                        &[data, payload],
-                        cp1_tok,
-                    );
-                    self.emit_void(
-                        Opcode::CatchRet,
-                        InstFlags::NONE,
-                        &[cp1_tok.raw(), caught_bb.block.raw()],
-                        0,
-                    );
-
-                    // Handler 2: Foreign exception catch-all (`adjectives = 64`, null payload).
-                    self.switch_to_block(catchpad_foreign_bb);
-                    let null_ptr_wz = self.const_null(WzType::Ir(TypeId::PTR));
-                    let adj_all = self.const_i32(64);
-                    let cp2 = self.catch_pad(cs, &[null_ptr_wz, adj_all, null_ptr_wz]);
-                    let cp2_tok = self.materialize_ir(cp2.pad_token);
-                    let null_ptr = self.ensure_scalar(null_ptr_wz, TypeId::PTR);
-                    emit_indirect_ir_call_in_funclet(
-                        self,
-                        catch_fn,
-                        catch_sig,
-                        &[data, null_ptr],
-                        cp2_tok,
-                    );
-                    self.emit_void(
-                        Opcode::CatchRet,
-                        InstFlags::NONE,
-                        &[cp2_tok.raw(), caught_bb.block.raw()],
-                        0,
-                    );
-
-                    // Caught continuation -> result = 1.
-                    self.switch_to_block(caught_bb);
-                    let one = self.const_i32(1);
-                    self.store(one, res_slot, crate::rustc_compat::ALIGN_4);
-                    self.br(merge_bb);
-
-                    self.switch_to_block(merge_bb);
-                    let res = self.load(WzType::Ir(TypeId::I32), res_slot, crate::rustc_compat::ALIGN_4);
-                    OperandValue::Immediate(res)
+                    crate::win_seh::codegen_msvc_catch_unwind(self, try_fn, data, catch_fn)
                 } else {
+                    let try_sig = Signature::new(vec![TypeId::PTR], Vec::new(), CallingConv::Rust);
+                    let catch_sig = Signature::new(
+                        vec![TypeId::PTR, TypeId::PTR],
+                        Vec::new(),
+                        CallingConv::Rust,
+                    );
                     let res_slot = self.alloca(Size::from_bytes(4), crate::rustc_compat::ALIGN_4);
                     let normal_bb = self.append_sibling_block("catch_unwind_ok");
                     let catch_bb = self.append_sibling_block("catch_unwind_lpad");
