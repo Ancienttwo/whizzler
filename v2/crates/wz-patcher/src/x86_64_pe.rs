@@ -26,13 +26,11 @@
 //! redefined exported `.rdata` statics, custom sections, TLS definitions, slack
 //! exhaustion, or unsupported relocations return [`PatchOutcome::Fallback`].
 
-use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use object::pe;
-use object::read::coff::CoffFile;
 use object::{
     Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, SectionKind, SymbolKind,
 };
@@ -45,7 +43,12 @@ use crate::x86_64_pe_ext::{
     apply_coff_x86_64_reloc, classify_pe_roots, collect_delta_ref_summary,
     extract_coff_text_func_spans, parse_pe_iat_from_file, pdata_entry_targets_skipped_section,
     plan_comdat_and_weak_dedup, read_base_pdata_state, read_base_reloc_state, read_pe_headers,
-    validate_coff_sections_and_exports,
+};
+use crate::x86_64_pe_ext2::{
+    MapSymbol, ParsedCoffObj, PeExportTable, ensure_pe_guard_cf_safe, lookup_pe_base_sym,
+    normalize_obj_path_stem, parse_msvc_map, parse_pe_exports_from_bytes,
+    parse_pe_exports_from_file, validate_coff_section_align, validate_coff_sections_and_rdata_reuse,
+    verify_pe_require_unwind, write_pe_symbol_index,
 };
 
 pub const PE_PATCH_TEXT_SIZE: usize = 4 * 1024 * 1024; // 4 MiB RX slack
@@ -58,13 +61,13 @@ const WZDAT_NAME: [u8; 8] = *b".wzdat\0\0";
 const WZREL_NAME: [u8; 8] = *b".wzrel\0\0";
 const WZPDA_NAME: [u8; 8] = *b".wzpda\0\0";
 
-const PE_SYMIDX_MAGIC: &[u8; 8] = b"WZPESYM1";
-const PE_SYMIDX_HEADER_LEN: usize = 32;
-const PE_SYMIDX_ENTRY_LEN: usize = 24;
+pub(crate) const PE_SYMIDX_MAGIC: &[u8; 8] = b"WZPESYM1";
+pub(crate) const PE_SYMIDX_HEADER_LEN: usize = 32;
+pub(crate) const PE_SYMIDX_ENTRY_LEN: usize = 24;
 
-const SYM_FLAG_IN_TEXT: u16 = 1 << 0;
-const SYM_FLAG_ALIASED_TEXT: u16 = 1 << 1;
-const SYM_FLAG_AMBIGUOUS: u16 = 1 << 2;
+pub(crate) const SYM_FLAG_IN_TEXT: u16 = 1 << 0;
+pub(crate) const SYM_FLAG_ALIASED_TEXT: u16 = 1 << 1;
+pub(crate) const SYM_FLAG_AMBIGUOUS: u16 = 1 << 2;
 
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
@@ -81,7 +84,7 @@ pub(crate) const IMAGE_REL_BASED_DIR64: u16 = 10;
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn read_le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
+pub(crate) fn read_le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
     let b: [u8; 2] = buf
         .get(off..off + 2)
         .ok_or_else(|| format!("out-of-bounds u16 read at {off:#x}"))?
@@ -139,7 +142,7 @@ fn align_up_usize(v: usize, align: usize) -> usize {
 }
 
 #[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     wz_runtime::fnv1a64(bytes)
 }
 
@@ -168,7 +171,7 @@ fn file_source_stamp(path: &Path) -> Option<String> {
     }
 }
 
-fn write_atomic(dest: &Path, payload: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(dest: &Path, payload: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -234,11 +237,14 @@ pub(crate) struct PeInfo {
     data_dir_off: usize,
     num_data_dirs: usize,
     num_sections: u16,
+    pub(crate) file_characteristics: u16,
     pub(crate) image_base: u64,
-    section_alignment: u32,
+    pub(crate) section_alignment: u32,
     file_alignment: u32,
     size_of_headers: u32,
     pub(crate) dll_characteristics: u16,
+    pub(crate) export_rva: u32,
+    pub(crate) export_size: u32,
     pub(crate) import_rva: u32,
     pub(crate) import_size: u32,
     security_size: u32,
@@ -248,6 +254,8 @@ pub(crate) struct PeInfo {
     pub(crate) basereloc_size: u32,
     debug_rva: u32,
     debug_size: u32,
+    pub(crate) load_config_rva: u32,
+    pub(crate) load_config_size: u32,
     pub(crate) sections: Vec<PeSection>,
 }
 
@@ -267,6 +275,7 @@ impl PeInfo {
         }
         let num_sections = read_le_u16(buf, file_hdr_off + 2)?;
         let size_of_opt = read_le_u16(buf, file_hdr_off + 16)? as usize;
+        let file_characteristics = read_le_u16(buf, file_hdr_off + 18)?;
         let opt_hdr_off = file_hdr_off + 20;
         if size_of_opt < 112 || opt_hdr_off + size_of_opt > buf.len() {
             return Err("truncated PE optional header".into());
@@ -299,11 +308,13 @@ impl PeInfo {
             let o = data_dir_off + idx * 8;
             Ok((read_le_u32(buf, o)?, read_le_u32(buf, o + 4)?))
         };
+        let (export_rva, export_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_EXPORT)?;
         let (import_rva, import_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_IMPORT)?;
         let (exception_rva, exception_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?;
         let (_, security_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_SECURITY)?;
         let (basereloc_rva, basereloc_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)?;
         let (debug_rva, debug_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_DEBUG)?;
+        let (load_config_rva, load_config_size) = dir_entry(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)?;
 
         let sec_table_off = opt_hdr_off + size_of_opt;
         let table_end = sec_table_off + (num_sections as usize) * 40;
@@ -331,11 +342,14 @@ impl PeInfo {
             data_dir_off,
             num_data_dirs,
             num_sections,
+            file_characteristics,
             image_base,
             section_alignment,
             file_alignment,
             size_of_headers,
             dll_characteristics,
+            export_rva,
+            export_size,
             import_rva,
             import_size,
             security_size,
@@ -345,15 +359,21 @@ impl PeInfo {
             basereloc_size,
             debug_rva,
             debug_size,
+            load_config_rva,
+            load_config_size,
             sections,
         })
+    }
+
+    pub(crate) fn is_dll(&self) -> bool {
+        (self.file_characteristics & pe::IMAGE_FILE_DLL) != 0
     }
 
     pub(crate) fn find_section(&self, name: &[u8; 8]) -> Option<&PeSection> {
         self.sections.iter().find(|s| &s.name == name)
     }
 
-    fn text_section(&self) -> Option<&PeSection> {
+    pub(crate) fn text_section(&self) -> Option<&PeSection> {
         self.sections.iter().find(|s| s.name_str() == ".text")
     }
 
@@ -380,87 +400,6 @@ impl PeInfo {
 // MSVC / lld-link `/MAP` Parser + Compact `WZPESYM1` Binary Symbol Index
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct MapSymbol {
-    name: String,
-    rva: u32,
-}
-
-/// Parse an MSVC `link.exe` / `lld-link` `/MAP` file into `(preferred_base, symbols)`.
-fn parse_msvc_map(text: &str, fallback_base: u64) -> Result<(u64, Vec<MapSymbol>), String> {
-    let mut preferred_base = fallback_base;
-    let mut symbols: Vec<MapSymbol> = Vec::new();
-    let mut in_symbols = false;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("Preferred load address is") {
-            if let Ok(base) = u64::from_str_radix(rest.trim(), 16) {
-                preferred_base = base;
-            }
-            continue;
-        }
-        if (line.starts_with("Address") && line.contains("Publics by Value"))
-            || line == "Static symbols"
-        {
-            in_symbols = true;
-            continue;
-        }
-        if line.starts_with("entry point at") || line.starts_with("Start") {
-            continue;
-        }
-        if !in_symbols {
-            continue;
-        }
-
-        // Format: `0001:00000130       symbol_name      0000000140001130 f   obj`
-        let mut parts = line.split_whitespace();
-        let Some(sec_off) = parts.next() else {
-            continue;
-        };
-        let Some((sec_hex, _off_hex)) = sec_off.split_once(':') else {
-            continue;
-        };
-        if sec_hex.len() != 4 {
-            continue;
-        }
-        let Ok(sec_num) = u16::from_str_radix(sec_hex, 16) else {
-            continue;
-        };
-        if sec_num == 0 {
-            continue;
-        }
-        let Some(name) = parts.next() else { continue };
-        if name.is_empty() || name.starts_with('.') {
-            continue;
-        }
-        let Some(addr_hex) = parts.next() else {
-            continue;
-        };
-        let Ok(va) = u64::from_str_radix(addr_hex, 16) else {
-            continue;
-        };
-        if va < preferred_base {
-            continue;
-        }
-        let Ok(rva) = u32::try_from(va - preferred_base) else {
-            continue;
-        };
-        symbols.push(MapSymbol {
-            name: name.to_string(),
-            rva,
-        });
-    }
-
-    if symbols.is_empty() {
-        return Err("no symbols parsed from /MAP file".into());
-    }
-    Ok((preferred_base, symbols))
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SymLookup {
     pub(crate) rva: u32,
@@ -469,6 +408,14 @@ pub(crate) struct SymLookup {
 }
 
 impl SymLookup {
+    pub(crate) const fn from_parts(rva: u32, slot_size: u32, flags: u16) -> Self {
+        Self {
+            rva,
+            slot_size,
+            flags,
+        }
+    }
+
     pub(crate) fn in_text(self) -> bool {
         (self.flags & SYM_FLAG_IN_TEXT) != 0
     }
@@ -480,124 +427,6 @@ impl SymLookup {
     pub(crate) fn ambiguous(self) -> bool {
         (self.flags & SYM_FLAG_AMBIGUOUS) != 0
     }
-}
-
-/// Write a self-contained sorted-by-hash `WZPESYM1` symbol index from `symbols`.
-fn write_pe_symbol_index(
-    pe: &PeInfo,
-    symbols: &[MapSymbol],
-    symidx_path: &Path,
-) -> Result<(), String> {
-    let text = pe
-        .text_section()
-        .ok_or_else(|| "PE binary has no .text section".to_string())?;
-    let text_start = text.virtual_address;
-    let text_end = text_start.saturating_add(text.virtual_size.max(text.size_of_raw_data));
-
-    // Collect all distinct (name, rva) pairs first so duplicate-named static symbols at
-    // different `.text` RVAs still bound preceding `.text` slot sizes and mark aliases,
-    // then exclude ambiguous multi-RVA names from the lookup index (fail closed).
-    enum NameRva {
-        Unique(u32),
-        Ambiguous,
-    }
-    let mut distinct_pairs: HashSet<(&str, u32)> = HashSet::with_capacity(symbols.len());
-    let mut by_name: HashMap<&str, NameRva> = HashMap::with_capacity(symbols.len());
-    for s in symbols {
-        if !distinct_pairs.insert((s.name.as_str(), s.rva)) {
-            continue;
-        }
-        match by_name.get_mut(s.name.as_str()) {
-            None => {
-                by_name.insert(s.name.as_str(), NameRva::Unique(s.rva));
-            }
-            Some(slot) => {
-                *slot = NameRva::Ambiguous;
-            }
-        }
-    }
-
-    let mut text_rva_counts: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut all_text_rvas: Vec<u32> = Vec::new();
-    for &(_, rva) in &distinct_pairs {
-        if rva >= text_start && rva < text_end {
-            *text_rva_counts.entry(rva).or_insert(0) += 1;
-            all_text_rvas.push(rva);
-        }
-    }
-    all_text_rvas.sort_unstable();
-    all_text_rvas.dedup();
-
-    struct RawEntry {
-        hash: u64,
-        str_off: u32,
-        str_len: u16,
-        flags: u16,
-        rva: u32,
-        slot_size: u32,
-    }
-
-    let mut strtab: Vec<u8> = Vec::with_capacity(by_name.len() * 48);
-    let mut entries: Vec<RawEntry> = Vec::with_capacity(by_name.len());
-
-    for (name, slot) in by_name {
-        let nb = name.as_bytes();
-        let str_len = u16::try_from(nb.len())
-            .map_err(|_| format!("PE symbol name exceeds u16::MAX bytes ({}B)", nb.len()))?;
-        let str_off = u32::try_from(strtab.len())
-            .map_err(|_| "PE symbol string table exceeds 4 GiB".to_string())?;
-        strtab.extend_from_slice(nb);
-        let (rva, flags, slot_size) = match slot {
-            NameRva::Ambiguous => (0, SYM_FLAG_AMBIGUOUS, 0),
-            NameRva::Unique(rva) => {
-                let in_text = rva >= text_start && rva < text_end;
-                let mut flags = 0u16;
-                let slot_size = if in_text {
-                    flags |= SYM_FLAG_IN_TEXT;
-                    if text_rva_counts.get(&rva).copied().unwrap_or(0) > 1 {
-                        flags |= SYM_FLAG_ALIASED_TEXT;
-                    }
-                    let next_rva = match all_text_rvas.binary_search(&rva) {
-                        Ok(idx) if idx + 1 < all_text_rvas.len() => all_text_rvas[idx + 1],
-                        _ => text_end,
-                    };
-                    next_rva.saturating_sub(rva)
-                } else {
-                    0
-                };
-                (rva, flags, slot_size)
-            }
-        };
-        entries.push(RawEntry {
-            hash: fnv1a_64(nb),
-            str_off,
-            str_len,
-            flags,
-            rva,
-            slot_size,
-        });
-    }
-
-    entries.sort_unstable_by_key(|e| e.hash);
-    let count = u32::try_from(entries.len()).map_err(|_| "symbol table too large".to_string())?;
-    let strtab_off = (PE_SYMIDX_HEADER_LEN + entries.len() * PE_SYMIDX_ENTRY_LEN) as u64;
-
-    let mut out = Vec::with_capacity(strtab_off as usize + strtab.len());
-    out.extend_from_slice(PE_SYMIDX_MAGIC);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&pe.image_base.to_le_bytes());
-    out.extend_from_slice(&strtab_off.to_le_bytes());
-    for e in &entries {
-        out.extend_from_slice(&e.hash.to_le_bytes());
-        out.extend_from_slice(&e.str_off.to_le_bytes());
-        out.extend_from_slice(&e.str_len.to_le_bytes());
-        out.extend_from_slice(&e.flags.to_le_bytes());
-        out.extend_from_slice(&e.rva.to_le_bytes());
-        out.extend_from_slice(&e.slot_size.to_le_bytes());
-    }
-    out.extend_from_slice(&strtab);
-    write_atomic(symidx_path, &out).map_err(|e| format!("write {}: {e}", symidx_path.display()))
 }
 
 #[cfg(windows)]
@@ -721,6 +550,27 @@ impl PeBaseBinarySymbols {
             .filter(|sym| !sym.ambiguous())
     }
 
+    pub(crate) fn lookup_raw_with_provenance(
+        &self,
+        name: &str,
+        obj_stem: Option<&str>,
+    ) -> Option<SymLookup> {
+        let raw = self.lookup_raw_bytes(name.as_bytes())?;
+        if !raw.ambiguous() {
+            return Some(raw);
+        }
+        if let Some(stem) = obj_stem {
+            let mut key = Vec::with_capacity(name.len() + 1 + stem.len());
+            key.extend_from_slice(name.as_bytes());
+            key.push(0);
+            key.extend_from_slice(stem.as_bytes());
+            if let Some(disambig) = self.lookup_bytes(&key) {
+                return Some(disambig);
+            }
+        }
+        Some(raw)
+    }
+
     /// Return indices into `names` whose symbols exist in this PE executable.
     pub fn present_indices(&self, names: &[&[u8]]) -> FxHashSet<usize> {
         let mut present = FxHashSet::default();
@@ -766,9 +616,6 @@ pub fn prepare_patchable_pe_base(
     let Some(stamp_before) = file_source_stamp(src_exe) else {
         return Ok(false);
     };
-    let Ok(map_text) = fs::read_to_string(map_path) else {
-        return Ok(false);
-    };
     let mut buf =
         fs::read(src_exe).map_err(|e| PatchError::io(format!("read {}", src_exe.display()), e))?;
     let Ok(pe) = PeInfo::parse(&buf) else {
@@ -778,10 +625,33 @@ pub fn prepare_patchable_pe_base(
         return Ok(false);
     }
 
-    let Ok((preferred_base, symbols)) = parse_msvc_map(&map_text, pe.image_base) else {
+    let exports = parse_pe_exports_from_bytes(&pe, &buf);
+    let mut symbols: Vec<MapSymbol> = if let Ok(map_text) = fs::read_to_string(map_path) {
+        let Ok((preferred_base, parsed)) = parse_msvc_map(&map_text, pe.image_base) else {
+            return Ok(false);
+        };
+        if preferred_base != pe.image_base {
+            return Ok(false);
+        }
+        parsed
+    } else if !exports.is_empty() {
+        Vec::new()
+    } else {
         return Ok(false);
     };
-    if preferred_base != pe.image_base {
+    if !exports.is_empty() {
+        let existing_names: FxHashSet<String> = symbols.iter().map(|s| s.name.clone()).collect();
+        for (name, esym) in &exports.by_name {
+            if !existing_names.contains(name) {
+                symbols.push(MapSymbol {
+                    name: name.clone(),
+                    rva: esym.rva,
+                    provenance: None,
+                });
+            }
+        }
+    }
+    if symbols.is_empty() {
         return Ok(false);
     }
 
@@ -998,7 +868,7 @@ fn is_standard_section(name: &str, prefix: &str) -> bool {
 }
 
 pub(crate) fn classify_coff_section(
-    sec: &object::read::coff::CoffSection<'_, '_>,
+    sec: &object::Section<'_, '_>,
 ) -> Result<Option<TargetBucket>, String> {
     let name = sec.name().unwrap_or("");
     let raw_len = sec.data().map_or(0, <[u8]>::len);
@@ -1063,6 +933,9 @@ pub struct PePatchOptions {
     /// skipped rather than forcing a full-link fallback. Ambiguous
     /// duplicate-named static symbols still fail closed.
     pub allow_dead_stripped_roots: bool,
+    /// When `true`, any patched non-leaf function (frame setup, stack adjustment,
+    /// or `call`) lacking `.pdata`/`.xdata` unwind metadata fails closed.
+    pub require_unwind: bool,
 }
 
 impl Default for PePatchOptions {
@@ -1070,6 +943,7 @@ impl Default for PePatchOptions {
         Self {
             wide_trampolines: false,
             allow_dead_stripped_roots: true,
+            require_unwind: false,
         }
     }
 }
@@ -1162,12 +1036,6 @@ pub fn patch_pe_amd64_with_options(
     if obj_paths.is_empty() {
         return Ok(PatchOutcome::Fallback("no delta objects provided".into()));
     }
-    let Some(symidx) = PeBaseBinarySymbols::open(symidx_path) else {
-        return Ok(PatchOutcome::Fallback(format!(
-            "missing or invalid PE symbol index {}",
-            symidx_path.display()
-        )));
-    };
 
     // Read complete PE headers (supporting `SizeOfHeaders > 64 KiB`).
     let mut exe_file = OpenOptions::new()
@@ -1185,6 +1053,19 @@ pub fn patch_pe_amd64_with_options(
         Ok(p) => p,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
+    let symidx = PeBaseBinarySymbols::open(symidx_path);
+    let mut exports_cache: Option<PeExportTable> = None;
+    if symidx.is_none() {
+        let exports = parse_pe_exports_from_file(&pe, &mut exe_file, file_len);
+        if pe.is_dll() && !exports.is_empty() {
+            exports_cache = Some(exports);
+        } else {
+            return Ok(PatchOutcome::Fallback(format!(
+                "missing or invalid PE symbol index {}",
+                symidx_path.display()
+            )));
+        }
+    }
     if pe.security_size != 0 {
         return Ok(PatchOutcome::Fallback(
             "Authenticode-signed PE cannot be patched in place".into(),
@@ -1218,17 +1099,19 @@ pub fn patch_pe_amd64_with_options(
             Err(e) => return Err(e),
         };
 
-    // Read all delta COFF objects into memory.
+    // Read all delta COFF / COFF BigObj objects into memory.
     let mut obj_buffers: Vec<Vec<u8>> = Vec::with_capacity(obj_paths.len());
+    let mut obj_stems: Vec<Option<String>> = Vec::with_capacity(obj_paths.len());
     for p in obj_paths {
         let bytes = fs::read(p)
             .map_err(|e| PatchError::io(format!("read delta object {}", p.display()), e))?;
         obj_buffers.push(bytes);
+        obj_stems.push(normalize_obj_path_stem(p));
     }
 
-    let mut coffs: Vec<CoffFile<'_>> = Vec::with_capacity(obj_buffers.len());
+    let mut coffs: Vec<ParsedCoffObj<'_>> = Vec::with_capacity(obj_buffers.len());
     for (idx, bytes) in obj_buffers.iter().enumerate() {
-        let cf = match CoffFile::parse(bytes.as_slice()) {
+        let cf = match ParsedCoffObj::parse(bytes.as_slice()) {
             Ok(c) => c,
             Err(e) => {
                 return Ok(PatchOutcome::Fallback(format!(
@@ -1242,11 +1125,25 @@ pub fn patch_pe_amd64_with_options(
         coffs.push(cf);
     }
 
-    // Deduplicate COMDAT groups (`IMAGE_SCN_LNK_COMDAT`) and weak symbols across objects.
+    // Deduplicate COMDAT groups (`IMAGE_SCN_LNK_COMDAT`) and weak symbols across objects,
+    // validate section kinds/alignments, and detect safe identical-content `.rdata` reuse.
     let dedup = plan_comdat_and_weak_dedup(&coffs);
-    if let Err(reason) = validate_coff_sections_and_exports(&coffs, &dedup, &symidx) {
-        return Ok(PatchOutcome::Fallback(reason));
-    }
+    let mut iat_cache: Option<PeIatTable> = None;
+    let reused_rdata = match validate_coff_sections_and_rdata_reuse(
+        &pe,
+        &coffs,
+        &obj_stems,
+        &dedup,
+        symidx.as_ref(),
+        &mut exports_cache,
+        &mut iat_cache,
+        &base_relocs,
+        &mut exe_file,
+        file_len,
+    )? {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+    };
 
     // Extract defined code spans (global AND static/local) and classify roots into:
     // dead-stripped skips, in-place leaf overwrites / unchanged skips, or `.wztxt` trampolines.
@@ -1254,9 +1151,9 @@ pub fn patch_pe_amd64_with_options(
     let func_spans =
         extract_coff_text_func_spans(&coffs, &dedup.skipped_sections, &dedup.skipped_symbols);
 
-    let mut iat_cache: Option<PeIatTable> = None;
     let ClassifiedPeRoots {
         in_place_patches,
+        in_place_spans,
         handled_in_place_syms,
         trampoline_specs,
         skipped_dead_roots,
@@ -1265,10 +1162,13 @@ pub fn patch_pe_amd64_with_options(
         &pe,
         &text_sec,
         &coffs,
+        &obj_stems,
         required_roots,
         &func_spans,
-        &symidx,
+        symidx.as_ref(),
+        &mut exports_cache,
         &mut iat_cache,
+        &reused_rdata,
         &mut exe_file,
         file_len,
         &base_pdata,
@@ -1293,6 +1193,28 @@ pub fn patch_pe_amd64_with_options(
         return Ok(PatchOutcome::Fallback(
             "no matching base .text roots to patch".into(),
         ));
+    }
+
+    // Fail closed with `PatchError` when GuardCF is active and the patch introduces new
+    // trampoline targets in `.wztxt` or indirect call targets outside the base CFG table.
+    ensure_pe_guard_cf_safe(
+        &pe,
+        &mut exe_file,
+        file_len,
+        &coffs,
+        &dedup.skipped_sections,
+        &trampoline_specs,
+    )?;
+
+    if options.require_unwind
+        && let Err(reason) = verify_pe_require_unwind(
+            &coffs,
+            &dedup.skipped_sections,
+            &trampoline_specs,
+            &in_place_spans,
+        )
+    {
+        return Ok(PatchOutcome::Fallback(reason));
     }
 
     // Phase 1-4: Place sections into `.wztxt`/`.wzdat`/`.pdata` and resolve relocations
@@ -1335,7 +1257,9 @@ pub fn patch_pe_amd64_with_options(
 
         for (obj_idx, cf) in coffs.iter().enumerate() {
             for sec in cf.sections() {
-                if dedup.skipped_sections.contains(&(obj_idx, sec.index())) {
+                if dedup.skipped_sections.contains(&(obj_idx, sec.index()))
+                    || reused_rdata.reused_secs.contains_key(&(obj_idx, sec.index()))
+                {
                     continue;
                 }
                 let bucket = match classify_coff_section(&sec) {
@@ -1349,11 +1273,9 @@ pub fn patch_pe_amd64_with_options(
                 {
                     continue;
                 }
-                let align = match bucket {
-                    TargetBucket::Text => (sec.align() as usize).clamp(16, 4096),
-                    TargetBucket::Data => (sec.align() as usize).clamp(1, 4096),
-                    TargetBucket::Xdata => (sec.align() as usize).clamp(4, 4096),
-                    TargetBucket::Pdata => 4,
+                let align = match validate_coff_section_align(&sec, bucket, pe.section_alignment) {
+                    Ok(a) => a,
+                    Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
                 };
                 let raw_data = sec.data().unwrap_or(&[]);
                 let sec_len = (sec.size() as usize).max(raw_data.len());
@@ -1426,18 +1348,26 @@ pub fn patch_pe_amd64_with_options(
             }
         }
 
-        // Phase 2: Index defined symbols (per-object local + cross-object global).
-        let mut local_sym_rvas: FxHashMap<(usize, object::SymbolIndex), u32> = FxHashMap::default();
-        let mut global_def_rvas: FxHashMap<String, u32> = FxHashMap::default();
+        // Phase 2: Index defined symbols (reused base `.rdata` + per-object local + cross-object global).
+        let mut local_sym_rvas: FxHashMap<(usize, object::SymbolIndex), u32> =
+            reused_rdata.reused_syms.clone();
+        let mut global_def_rvas: FxHashMap<String, u32> = reused_rdata.reused_globals.clone();
 
         for (obj_idx, cf) in coffs.iter().enumerate() {
             for sym in cf.symbols() {
-                if dedup.skipped_symbols.contains(&(obj_idx, sym.index())) {
+                if dedup.skipped_symbols.contains(&(obj_idx, sym.index()))
+                    || reused_rdata.reused_syms.contains_key(&(obj_idx, sym.index()))
+                {
                     continue;
                 }
                 let Some(sec_idx) = sym.section_index() else {
                     continue;
                 };
+                if let Some(&sec_base_rva) = reused_rdata.reused_secs.get(&(obj_idx, sec_idx)) {
+                    let sym_rva = sec_base_rva.wrapping_add(sym.address() as u32);
+                    local_sym_rvas.insert((obj_idx, sym.index()), sym_rva);
+                    continue;
+                }
                 let Some(&(_, _, sec_rva)) = section_rvas.get(&(obj_idx, sec_idx)) else {
                     continue;
                 };
@@ -1517,9 +1447,18 @@ pub fn patch_pe_amd64_with_options(
                             "relocation references unnamed symbol".into(),
                         ));
                     };
+                    let obj_stem = obj_stems.get(placed.obj_idx).and_then(|s| s.as_deref());
                     if let Some(&rva) = global_def_rvas.get(name) {
                         rva
-                    } else if let Some(base_sym) = symidx.lookup_bytes(name.as_bytes()) {
+                    } else if let Some(base_sym) = lookup_pe_base_sym(
+                        symidx.as_ref(),
+                        &mut exports_cache,
+                        &pe,
+                        &mut exe_file,
+                        file_len,
+                        name,
+                        obj_stem,
+                    ) {
                         base_sym.rva
                     } else {
                         let iat = iat_cache.get_or_insert_with(|| {

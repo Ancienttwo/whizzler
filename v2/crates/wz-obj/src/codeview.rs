@@ -1,9 +1,14 @@
 //! Clean-room Microsoft CodeView (C13) debug information emitter for PE/COFF 64
 //! (`.debug$T` type stream and `.debug$S` symbol, line, file checksum, and string
-//! table streams).
+//! table streams, including associative per-COMDAT `.debug$S` sections).
+
+use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
 use wz_target::Arch;
+
+#[path = "codeview_ext.rs"]
+mod ext;
 
 use crate::model::{
     DebugBaseEncoding, DebugInfo, DebugLocation, DebugType, DebugTypeId, DefinedFunction, Linkage,
@@ -42,12 +47,14 @@ const LF_ENUM: u16 = 0x1507;
 const LF_MEMBER: u16 = 0x150D;
 const LF_FUNC_ID: u16 = 0x1601;
 
-// Built-in simple CodeView type indices.
+// Built-in simple CodeView type indices (official Microsoft `cvinfo.h`).
 const T_VOID: u32 = 0x0003;
 const T_CHAR: u32 = 0x0010;
 const T_BOOL08: u32 = 0x0030;
 const T_REAL32: u32 = 0x0040;
 const T_REAL64: u32 = 0x0041;
+const T_REAL128: u32 = 0x0043;
+const T_REAL16: u32 = 0x0046;
 const T_INT1: u32 = 0x0068;
 const T_UINT1: u32 = 0x0069;
 const T_INT2: u32 = 0x0072;
@@ -56,16 +63,17 @@ const T_INT4: u32 = 0x0074;
 const T_UINT4: u32 = 0x0075;
 const T_INT8: u32 = 0x0076;
 const T_UINT8: u32 = 0x0077;
+const T_INT16: u32 = 0x0078;
+const T_UINT16: u32 = 0x0079;
+const T_CHAR16: u32 = 0x007A;
+const T_CHAR32: u32 = 0x007B;
+const T_CHAR8: u32 = 0x007C;
 const T_64PVOID: u32 = 0x0603;
 
 const CV_FIRST_NONPRIM_TI: u32 = 0x1000;
 const CV_CFL_RUST: u32 = 0x15;
 const CV_CFL_X64: u16 = 0x00D0;
 const CV_CFL_ARM64: u16 = 0x00F6;
-
-// CodeView stack pointer register numbers for `S_DEFRANGE_REGISTER_REL`.
-const CV_AMD64_RSP: u16 = 335;
-const CV_ARM64_SP: u16 = 81;
 
 // Checksum kinds in `DEBUG_S_FILECHKSMS`.
 const CHKSUM_TYPE_NONE: u8 = 0;
@@ -89,18 +97,32 @@ pub(crate) struct CvReloc {
     pub addend: i64,
 }
 
-/// Built CodeView `.debug$T` and `.debug$S` sections.
+/// Associative `.debug$S` payload bound to one COMDAT function group.
+pub(crate) struct ComdatDebugS {
+    pub group_index: usize,
+    pub debug_s: Vec<u8>,
+    pub relocs: Vec<CvReloc>,
+}
+
+/// Built CodeView `.debug$T`, primary `.debug$S`, and associative per-COMDAT `.debug$S` streams.
 pub(crate) struct BuiltCodeView {
     pub debug_t: Vec<u8>,
     pub debug_s: Vec<u8>,
     pub debug_s_relocs: Vec<CvReloc>,
+    pub comdat_debug_s: Vec<ComdatDebugS>,
 }
 
-/// Builds `.debug$T` and `.debug$S` for `debug_info` and `functions`.
+/// Builds `.debug$T`, primary `.debug$S`, and optional associative per-COMDAT `.debug$S`
+/// sections for `debug_info` and `functions`.
+///
+/// Any function whose symbol ID appears in `func_comdat_groups` is emitted into an
+/// associative `.debug$S` for its COMDAT group (referencing the file-checksum offsets in
+/// the primary `.debug$S`); all non-COMDAT functions remain in the primary `.debug$S`.
 pub(crate) fn build_codeview(
     arch: Arch,
     debug_info: &DebugInfo,
     functions: &[DefinedFunction],
+    func_comdat_groups: Option<&FxHashMap<ObjSymbolId, usize>>,
 ) -> Result<BuiltCodeView, ObjectError> {
     // 1. Build `.debug$T` type stream and map every DebugTypeId + function to CodeView TI.
     let mut type_writer = CvTypeStream::new();
@@ -124,46 +146,79 @@ pub(crate) fn build_codeview(
         }
     }
 
-    // Pass 2: emit compound types iteratively (handle any ordering deterministically).
-    for _ in 0..=sorted_types.len() {
-        let mut progressed = false;
-        for ty in &sorted_types {
-            if type_map.contains_key(&ty.id()) {
-                continue;
+    // Pass 2: emit acyclic compound types iteratively in deterministic topological order.
+    lower_compound_types(&mut type_writer, &sorted_types, &mut type_map, &mut size_map, true)?;
+
+    // Pass 3: break recursive struct cycles via forward-declaration `LF_STRUCTURE` (`CV_PROP_FWDREF`).
+    let remaining: Vec<&DebugType> = sorted_types
+        .iter()
+        .copied()
+        .filter(|t| !type_map.contains_key(&t.id()))
+        .collect();
+    if !remaining.is_empty() {
+        let cyclic_structs = ext::find_cyclic_structs(&remaining);
+        let mut deferred_full: Vec<&DebugType> = Vec::with_capacity(cyclic_structs.len());
+        for ty in cyclic_structs {
+            if let DebugType::Struct {
+                id,
+                name,
+                byte_size,
+                ..
+            } = ty
+            {
+                let fwd_ti = type_writer.emit_struct_forward_decl(name)?;
+                type_map.insert(*id, fwd_ti);
+                size_map.insert(*id, u64::from(*byte_size));
+                deferred_full.push(ty);
             }
-            if let Some((ti, byte_size)) =
+        }
+
+        // Emit non-struct types (`Pointer`, `Reference`, `Slice`, `Array`, `Function`)
+        // that depend on the forward declarations first so self-referential fields resolve.
+        lower_compound_types(&mut type_writer, &sorted_types, &mut type_map, &mut size_map, false)?;
+
+        // Emit full `LF_STRUCTURE` definitions for every cyclic struct and publish full TIs.
+        for ty in deferred_full {
+            if let Some((full_ti, byte_size)) =
                 try_emit_compound_type(&mut type_writer, ty, &type_map, &size_map)?
             {
-                type_map.insert(ty.id(), ti);
+                type_map.insert(ty.id(), full_ti);
                 size_map.insert(ty.id(), byte_size);
-                progressed = true;
             }
         }
-        if !progressed {
-            break;
-        }
+
+        // Emit any remaining outer types (e.g. non-cyclic wrappers around cyclic structs).
+        lower_compound_types(&mut type_writer, &sorted_types, &mut type_map, &mut size_map, true)?;
     }
-    // Fallback for cyclic references: map any remaining unemitted type IDs to T_64PVOID.
+
+    // Pass 4: defensive fallback for pathological struct-free cycles.
     for ty in &sorted_types {
         type_map.entry(ty.id()).or_insert(T_64PVOID);
         size_map.entry(ty.id()).or_insert(8);
     }
 
     // Emit LF_ARGLIST + LF_PROCEDURE + LF_FUNC_ID for every defined function.
+    let unique_func_sigs = ext::build_unique_func_sig_map(&sorted_types, &type_map);
     let mut func_ids: Vec<u32> = Vec::with_capacity(functions.len());
     let empty_arglist_ti = type_writer.emit_arglist(&[])?;
     let default_proc_ti = type_writer.emit_procedure(T_VOID, empty_arglist_ti, 0)?;
 
     for func in functions {
-        let param_tis: Vec<u32> = func
+        let param_type_ids: Vec<DebugTypeId> = func
             .local_vars
             .iter()
             .filter(|v| v.is_param)
-            .map(|v| type_map.get(&v.type_id).copied().unwrap_or(T_VOID))
+            .map(|v| v.type_id)
             .collect();
-        let proc_ti = if param_tis.is_empty() {
+        let proc_ti = if let Some(&matched_ti) = unique_func_sigs.get(&param_type_ids) {
+            matched_ti
+        } else if param_type_ids.is_empty() {
             default_proc_ti
         } else {
+            let param_tis: Vec<u32> = param_type_ids
+                .iter()
+                .map(|tid| type_map.get(tid).copied().unwrap_or(T_VOID))
+                .collect();
             let param_count = u16::try_from(param_tis.len()).map_err(|_| {
                 ObjectError::EmitError(format!(
                     "CodeView function {:?} parameter count {} exceeds u16::MAX",
@@ -202,7 +257,21 @@ pub(crate) fn build_codeview(
         }
     }
 
-    // 3. Assemble `.debug$S`.
+    // Partition functions into primary `.debug$S` vs associative per-COMDAT `.debug$S`.
+    let mut primary_funcs: Vec<(&DefinedFunction, u32)> = Vec::new();
+    let mut grouped_funcs: BTreeMap<usize, Vec<(&DefinedFunction, u32)>> = BTreeMap::new();
+    for (func, &func_id_ti) in functions.iter().zip(func_ids.iter()) {
+        if let Some(group_idx) = func_comdat_groups.and_then(|m| m.get(&func.symbol.id).copied()) {
+            grouped_funcs
+                .entry(group_idx)
+                .or_default()
+                .push((func, func_id_ti));
+        } else {
+            primary_funcs.push((func, func_id_ti));
+        }
+    }
+
+    // 3. Assemble primary `.debug$S`.
     let mut debug_s: Vec<u8> = Vec::new();
     let mut debug_s_relocs: Vec<CvReloc> = Vec::new();
     debug_s.extend_from_slice(&CV_SIGNATURE_C13.to_le_bytes());
@@ -244,210 +313,27 @@ pub(crate) fn build_codeview(
         buf.push(0);
     })?;
 
-    // Per-function S_GPROC32_ID / S_LPROC32_ID + S_LOCAL + S_DEFRANGE_* + S_PROC_ID_END.
-    for (func, &func_id_ti) in functions.iter().zip(func_ids.iter()) {
-        let proc_kind = if func.symbol.linkage == Linkage::Local {
-            S_LPROC32_ID
-        } else {
-            S_GPROC32_ID
-        };
-        let code_len = checked_u32(func.bytes.len(), "CodeView function code_len")?;
-        let (raw_name, _) = func.symbol.raw_name_and_verbatim();
-
-        emit_sym_record_with_relocs(&mut debug_s, proc_kind, |buf, base_off| {
-            buf.extend_from_slice(&0u32.to_le_bytes()); // pParent
-            buf.extend_from_slice(&0u32.to_le_bytes()); // pEnd
-            buf.extend_from_slice(&0u32.to_le_bytes()); // pNext
-            buf.extend_from_slice(&code_len.to_le_bytes()); // len
-            buf.extend_from_slice(&0u32.to_le_bytes()); // dbgStart
-            buf.extend_from_slice(&code_len.to_le_bytes()); // dbgEnd
-            buf.extend_from_slice(&func_id_ti.to_le_bytes()); // func_id
-            let secrel_off = checked_u32(base_off + buf.len(), "CodeView S_PROC32 secrel offset")?;
-            buf.extend_from_slice(&0u32.to_le_bytes()); // offset
-            debug_s_relocs.push(CvReloc {
-                offset: secrel_off,
-                symbol: func.symbol.id,
-                kind: CvRelocKind::SecRel,
-                addend: 0,
-            });
-            let sec_off = checked_u32(base_off + buf.len(), "CodeView S_PROC32 section offset")?;
-            buf.extend_from_slice(&0u16.to_le_bytes()); // segment
-            debug_s_relocs.push(CvReloc {
-                offset: sec_off,
-                symbol: func.symbol.id,
-                kind: CvRelocKind::Section,
-                addend: 0,
-            });
-            buf.push(0); // flags
-            buf.extend_from_slice(raw_name.as_bytes());
-            buf.push(0);
-            Ok(())
-        })?;
-
-        for var in &func.local_vars {
-            let var_ti = type_map.get(&var.type_id).copied().unwrap_or(T_VOID);
-            let local_flags: u16 = if var.is_param { 0x0001 } else { 0x0000 };
-            emit_sym_record(&mut debug_s, S_LOCAL, |buf| {
-                buf.extend_from_slice(&var_ti.to_le_bytes());
-                buf.extend_from_slice(&local_flags.to_le_bytes());
-                buf.extend_from_slice(var.name.as_bytes());
-                buf.push(0);
-            })?;
-
-            let range_len = (var.scope_end.saturating_sub(var.scope_start))
-                .min(u32::from(u16::MAX)) as u16;
-            match var.location {
-                DebugLocation::Register(reg) => {
-                    emit_sym_record_with_relocs(
-                        &mut debug_s,
-                        S_DEFRANGE_REGISTER,
-                        |buf, base_off| {
-                            buf.extend_from_slice(&reg.to_le_bytes());
-                            buf.extend_from_slice(&0u16.to_le_bytes()); // mayHaveNoName
-                            push_cv_addr_range(
-                                buf,
-                                base_off,
-                                func.symbol.id,
-                                var.scope_start,
-                                range_len,
-                                &mut debug_s_relocs,
-                            )
-                        },
-                    )?;
-                }
-                DebugLocation::FrameOffset(off) => {
-                    emit_sym_record_with_relocs(
-                        &mut debug_s,
-                        S_DEFRANGE_FRAMEPOINTER_REL,
-                        |buf, base_off| {
-                            buf.extend_from_slice(&off.to_le_bytes());
-                            push_cv_addr_range(
-                                buf,
-                                base_off,
-                                func.symbol.id,
-                                var.scope_start,
-                                range_len,
-                                &mut debug_s_relocs,
-                            )
-                        },
-                    )?;
-                }
-                DebugLocation::StackOffset(off) => {
-                    let sp_reg = match arch {
-                        Arch::X86_64 => CV_AMD64_RSP,
-                        Arch::AArch64 => CV_ARM64_SP,
-                        Arch::Wasm32 => {
-                            return Err(ObjectError::EmitError(
-                                "CodeView stack register is unsupported for wasm32".into(),
-                            ));
-                        }
-                    };
-                    emit_sym_record_with_relocs(
-                        &mut debug_s,
-                        S_DEFRANGE_REGISTER_REL,
-                        |buf, base_off| {
-                            buf.extend_from_slice(&sp_reg.to_le_bytes());
-                            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
-                            buf.extend_from_slice(&off.to_le_bytes());
-                            push_cv_addr_range(
-                                buf,
-                                base_off,
-                                func.symbol.id,
-                                var.scope_start,
-                                range_len,
-                                &mut debug_s_relocs,
-                            )
-                        },
-                    )?;
-                }
-                DebugLocation::ConstInt(_) => {
-                    emit_sym_record_with_relocs(
-                        &mut debug_s,
-                        S_DEFRANGE_REGISTER,
-                        |buf, base_off| {
-                            buf.extend_from_slice(&0u16.to_le_bytes());
-                            buf.extend_from_slice(&0u16.to_le_bytes());
-                            push_cv_addr_range(
-                                buf,
-                                base_off,
-                                func.symbol.id,
-                                var.scope_start,
-                                range_len,
-                                &mut debug_s_relocs,
-                            )
-                        },
-                    )?;
-                }
-            }
-        }
-
-        emit_sym_record(&mut debug_s, S_PROC_ID_END, |_| {})?;
+    for &(func, func_id_ti) in &primary_funcs {
+        emit_function_proc_symbols(
+            &mut debug_s,
+            &mut debug_s_relocs,
+            sym_sub_body_start,
+            arch,
+            func,
+            func_id_ti,
+            &type_map,
+        )?;
     }
-
     finish_subsection(&mut debug_s, sym_sub_body_start)?;
 
-    // 3b. DEBUG_S_LINES subsection per function with line entries.
-    for func in functions {
-        if func.line_entries.is_empty() {
-            continue;
-        }
-        let body_start = begin_subsection(&mut debug_s, DEBUG_S_LINES);
-
-        let off_con = checked_u32(debug_s.len(), "DEBUG_S_LINES offCon offset")?;
-        debug_s.extend_from_slice(&0u32.to_le_bytes());
-        debug_s_relocs.push(CvReloc {
-            offset: off_con,
-            symbol: func.symbol.id,
-            kind: CvRelocKind::SecRel,
-            addend: 0,
-        });
-        let seg_con = checked_u32(debug_s.len(), "DEBUG_S_LINES segCon offset")?;
-        debug_s.extend_from_slice(&0u16.to_le_bytes());
-        debug_s_relocs.push(CvReloc {
-            offset: seg_con,
-            symbol: func.symbol.id,
-            kind: CvRelocKind::Section,
-            addend: 0,
-        });
-        debug_s.extend_from_slice(&0u16.to_le_bytes()); // flags
-        let cb_con = checked_u32(func.bytes.len(), "DEBUG_S_LINES cbCon")?;
-        debug_s.extend_from_slice(&cb_con.to_le_bytes()); // cbCon
-
-        // Group consecutive entries by file_id.
-        let mut idx = 0;
-        while idx < func.line_entries.len() {
-            let file_id = func.line_entries[idx].file_id;
-            let start = idx;
-            while idx < func.line_entries.len() && func.line_entries[idx].file_id == file_id {
-                idx += 1;
-            }
-            let group = &func.line_entries[start..idx];
-            let chksm_off = file_chksm_offsets
-                .get(file_id as usize)
-                .copied()
-                .unwrap_or(0);
-            let n_lines = checked_u32(group.len(), "DEBUG_S_LINES nLines")?;
-            let cb_block = n_lines
-                .checked_mul(8)
-                .and_then(|v| v.checked_add(12))
-                .ok_or_else(|| {
-                    ObjectError::EmitError("CodeView DEBUG_S_LINES block size overflow".into())
-                })?;
-
-            debug_s.extend_from_slice(&chksm_off.to_le_bytes());
-            debug_s.extend_from_slice(&n_lines.to_le_bytes());
-            debug_s.extend_from_slice(&cb_block.to_le_bytes());
-            for entry in group {
-                debug_s.extend_from_slice(&entry.code_offset.to_le_bytes());
-                let mut line_info = entry.line & 0x00ff_ffff;
-                if entry.is_stmt {
-                    line_info |= CV_LINE_FLAG_STATEMENT;
-                }
-                debug_s.extend_from_slice(&line_info.to_le_bytes());
-            }
-        }
-
-        finish_subsection(&mut debug_s, body_start)?;
+    // 3b. DEBUG_S_LINES subsection per primary function with line entries.
+    for &(func, _) in &primary_funcs {
+        ext::emit_debug_s_lines_subsection(
+            &mut debug_s,
+            &mut debug_s_relocs,
+            func,
+            &file_chksm_offsets,
+        )?;
     }
 
     // 3c. DEBUG_S_FILECHKSMS subsection.
@@ -460,14 +346,163 @@ pub(crate) fn build_codeview(
     debug_s.extend_from_slice(&string_table);
     finish_subsection(&mut debug_s, str_start)?;
 
+    // 4. Assemble associative per-COMDAT `.debug$S` sections.
+    let mut comdat_debug_s = Vec::with_capacity(grouped_funcs.len());
+    for (group_index, group_fns) in grouped_funcs {
+        let mut c_buf: Vec<u8> = Vec::new();
+        let mut c_relocs: Vec<CvReloc> = Vec::new();
+        c_buf.extend_from_slice(&CV_SIGNATURE_C13.to_le_bytes());
+
+        let c_sym_start = begin_subsection(&mut c_buf, DEBUG_S_SYMBOLS);
+        for &(func, func_id_ti) in &group_fns {
+            emit_function_proc_symbols(
+                &mut c_buf,
+                &mut c_relocs,
+                c_sym_start,
+                arch,
+                func,
+                func_id_ti,
+                &type_map,
+            )?;
+        }
+        finish_subsection(&mut c_buf, c_sym_start)?;
+
+        for &(func, _) in &group_fns {
+            ext::emit_debug_s_lines_subsection(
+                &mut c_buf,
+                &mut c_relocs,
+                func,
+                &file_chksm_offsets,
+            )?;
+        }
+
+        comdat_debug_s.push(ComdatDebugS {
+            group_index,
+            debug_s: c_buf,
+            relocs: c_relocs,
+        });
+    }
+
     Ok(BuiltCodeView {
         debug_t: type_writer.bytes,
         debug_s,
         debug_s_relocs,
+        comdat_debug_s,
     })
 }
 
-struct CvTypeStream {
+fn lower_compound_types(
+    type_writer: &mut CvTypeStream,
+    sorted_types: &[&DebugType],
+    type_map: &mut FxHashMap<DebugTypeId, u32>,
+    size_map: &mut FxHashMap<DebugTypeId, u64>,
+    include_structs: bool,
+) -> Result<(), ObjectError> {
+    for _ in 0..=sorted_types.len() {
+        let mut progressed = false;
+        for ty in sorted_types {
+            if type_map.contains_key(&ty.id()) {
+                continue;
+            }
+            if !include_structs && matches!(ty, DebugType::Struct { .. }) {
+                continue;
+            }
+            if let Some((ti, byte_size)) =
+                try_emit_compound_type(type_writer, ty, type_map, size_map)?
+            {
+                type_map.insert(ty.id(), ti);
+                size_map.insert(ty.id(), byte_size);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_function_proc_symbols(
+    out: &mut Vec<u8>,
+    relocs: &mut Vec<CvReloc>,
+    sym_sub_body_start: usize,
+    arch: Arch,
+    func: &DefinedFunction,
+    func_id_ti: u32,
+    type_map: &FxHashMap<DebugTypeId, u32>,
+) -> Result<(), ObjectError> {
+    let proc_kind = if func.symbol.linkage == Linkage::Local {
+        S_LPROC32_ID
+    } else {
+        S_GPROC32_ID
+    };
+    let code_len = checked_u32(func.bytes.len(), "CodeView function code_len")?;
+    let (raw_name, _) = func.symbol.raw_name_and_verbatim();
+
+    let proc_record_start = out.len();
+    emit_sym_record_with_relocs(out, proc_kind, |buf, base_off| {
+        buf.extend_from_slice(&0u32.to_le_bytes()); // pParent
+        buf.extend_from_slice(&0u32.to_le_bytes()); // pEnd (backpatched before S_PROC_ID_END)
+        buf.extend_from_slice(&0u32.to_le_bytes()); // pNext
+        buf.extend_from_slice(&code_len.to_le_bytes()); // len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // dbgStart
+        buf.extend_from_slice(&code_len.to_le_bytes()); // dbgEnd
+        buf.extend_from_slice(&func_id_ti.to_le_bytes()); // func_id
+        let secrel_off = checked_u32(base_off + buf.len(), "CodeView S_PROC32 secrel offset")?;
+        buf.extend_from_slice(&0u32.to_le_bytes()); // offset
+        relocs.push(CvReloc {
+            offset: secrel_off,
+            symbol: func.symbol.id,
+            kind: CvRelocKind::SecRel,
+            addend: 0,
+        });
+        let sec_off = checked_u32(base_off + buf.len(), "CodeView S_PROC32 section offset")?;
+        buf.extend_from_slice(&0u16.to_le_bytes()); // segment
+        relocs.push(CvReloc {
+            offset: sec_off,
+            symbol: func.symbol.id,
+            kind: CvRelocKind::Section,
+            addend: 0,
+        });
+        buf.push(0); // flags
+        buf.extend_from_slice(raw_name.as_bytes());
+        buf.push(0);
+        Ok(())
+    })?;
+
+    ext::emit_frameproc(out, func)?;
+
+    for var in &func.local_vars {
+        let var_ti = type_map.get(&var.type_id).copied().unwrap_or(T_VOID);
+        if let DebugLocation::ConstInt(val) = var.location {
+            ext::emit_constant_var(out, var_ti, &var.name, val)?;
+            continue;
+        }
+        let local_flags: u16 = if var.is_param { 0x0001 } else { 0x0000 };
+        emit_sym_record(out, S_LOCAL, |buf| {
+            buf.extend_from_slice(&var_ti.to_le_bytes());
+            buf.extend_from_slice(&local_flags.to_le_bytes());
+            buf.extend_from_slice(var.name.as_bytes());
+            buf.push(0);
+        })?;
+        ext::emit_defrange_chunks(
+            out,
+            relocs,
+            arch,
+            func.symbol.id,
+            &var.location,
+            var.scope_start,
+            var.scope_end,
+        )?;
+    }
+
+    let s_end_off = checked_u32(out.len() - sym_sub_body_start, "CodeView S_PROC32 pEnd")?;
+    out[proc_record_start + 8..proc_record_start + 12].copy_from_slice(&s_end_off.to_le_bytes());
+    emit_sym_record(out, S_PROC_ID_END, |_| {})
+}
+
+pub(super) struct CvTypeStream {
     bytes: Vec<u8>,
     next_ti: u32,
 }
@@ -482,7 +517,11 @@ impl CvTypeStream {
         }
     }
 
-    fn emit_record(&mut self, leaf: u16, f: impl FnOnce(&mut Vec<u8>)) -> Result<u32, ObjectError> {
+    pub(super) fn emit_record(
+        &mut self,
+        leaf: u16,
+        f: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<u32, ObjectError> {
         let ti = self.next_ti;
         self.next_ti = self
             .next_ti
@@ -566,6 +605,19 @@ impl CvTypeStream {
         })
     }
 
+    fn emit_struct_forward_decl(&mut self, name: &str) -> Result<u32, ObjectError> {
+        self.emit_record(LF_STRUCTURE, |buf| {
+            buf.extend_from_slice(&0u16.to_le_bytes()); // count = 0
+            buf.extend_from_slice(&ext::CV_PROP_FWDREF.to_le_bytes()); // properties |= CV_PROP_FWDREF
+            buf.extend_from_slice(&0u32.to_le_bytes()); // field_list = 0
+            buf.extend_from_slice(&0u32.to_le_bytes()); // derived = 0
+            buf.extend_from_slice(&0u32.to_le_bytes()); // vshape = 0
+            encode_cv_numeric(buf, 0); // size = 0
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+        })
+    }
+
     fn emit_struct(
         &mut self,
         name: &str,
@@ -578,17 +630,19 @@ impl CvTypeStream {
                 members.len()
             ))
         })?;
-        let fieldlist_ti = self.emit_record(LF_FIELDLIST, |buf| {
-            for &(m_name, m_ti, m_off) in members {
-                buf.extend_from_slice(&LF_MEMBER.to_le_bytes());
-                buf.extend_from_slice(&0x0003u16.to_le_bytes()); // public access
-                buf.extend_from_slice(&m_ti.to_le_bytes());
-                encode_cv_numeric(buf, u64::from(m_off));
-                buf.extend_from_slice(m_name.as_bytes());
-                buf.push(0);
-                align_fieldlist_entry(buf);
-            }
-        })?;
+        let mut entries = Vec::with_capacity(members.len());
+        for &(m_name, m_ti, m_off) in members {
+            let mut entry = Vec::with_capacity(16 + m_name.len());
+            entry.extend_from_slice(&LF_MEMBER.to_le_bytes());
+            entry.extend_from_slice(&0x0003u16.to_le_bytes()); // public access
+            entry.extend_from_slice(&m_ti.to_le_bytes());
+            encode_cv_numeric(&mut entry, u64::from(m_off));
+            entry.extend_from_slice(m_name.as_bytes());
+            entry.push(0);
+            align_fieldlist_entry(&mut entry);
+            entries.push(entry);
+        }
+        let fieldlist_ti = ext::emit_fieldlist_chunks(self, &entries)?;
         self.emit_record(LF_STRUCTURE, |buf| {
             buf.extend_from_slice(&member_count.to_le_bytes());
             buf.extend_from_slice(&0u16.to_le_bytes()); // properties
@@ -614,16 +668,18 @@ impl CvTypeStream {
             ))
         })?;
         let underlying_ti = map_primitive_ti(byte_size, DebugBaseEncoding::Signed);
-        let fieldlist_ti = self.emit_record(LF_FIELDLIST, |buf| {
-            for &(v_name, v_val) in variants {
-                buf.extend_from_slice(&LF_ENUMERATE.to_le_bytes());
-                buf.extend_from_slice(&0x0003u16.to_le_bytes()); // public
-                encode_cv_signed_numeric(buf, v_val);
-                buf.extend_from_slice(v_name.as_bytes());
-                buf.push(0);
-                align_fieldlist_entry(buf);
-            }
-        })?;
+        let mut entries = Vec::with_capacity(variants.len());
+        for &(v_name, v_val) in variants {
+            let mut entry = Vec::with_capacity(16 + v_name.len());
+            entry.extend_from_slice(&LF_ENUMERATE.to_le_bytes());
+            entry.extend_from_slice(&0x0003u16.to_le_bytes()); // public
+            encode_cv_signed_numeric(&mut entry, v_val);
+            entry.extend_from_slice(v_name.as_bytes());
+            entry.push(0);
+            align_fieldlist_entry(&mut entry);
+            entries.push(entry);
+        }
+        let fieldlist_ti = ext::emit_fieldlist_chunks(self, &entries)?;
         self.emit_record(LF_ENUM, |buf| {
             buf.extend_from_slice(&variant_count.to_le_bytes());
             buf.extend_from_slice(&0u16.to_le_bytes()); // properties
@@ -648,6 +704,9 @@ fn align_fieldlist_entry(buf: &mut Vec<u8>) {
 fn encode_cv_numeric(buf: &mut Vec<u8>, value: u64) {
     if value < 0x8000 {
         buf.extend_from_slice(&(value as u16).to_le_bytes());
+    } else if value <= u64::from(u16::MAX) {
+        buf.extend_from_slice(&0x8002u16.to_le_bytes()); // LF_USHORT
+        buf.extend_from_slice(&(value as u16).to_le_bytes());
     } else if value <= u64::from(u32::MAX) {
         buf.extend_from_slice(&0x8004u16.to_le_bytes()); // LF_ULONG
         buf.extend_from_slice(&(value as u32).to_le_bytes());
@@ -657,7 +716,7 @@ fn encode_cv_numeric(buf: &mut Vec<u8>, value: u64) {
     }
 }
 
-fn encode_cv_signed_numeric(buf: &mut Vec<u8>, value: i64) {
+pub(super) fn encode_cv_signed_numeric(buf: &mut Vec<u8>, value: i64) {
     if value >= 0 {
         encode_cv_numeric(buf, value as u64);
     } else if let Ok(v) = i8::try_from(value) {
@@ -675,7 +734,7 @@ fn encode_cv_signed_numeric(buf: &mut Vec<u8>, value: i64) {
     }
 }
 
-fn checked_u32(val: usize, context: &str) -> Result<u32, ObjectError> {
+pub(super) fn checked_u32(val: usize, context: &str) -> Result<u32, ObjectError> {
     u32::try_from(val).map_err(|_| {
         ObjectError::EmitError(format!("{context} ({val}) exceeds u32::MAX"))
     })
@@ -685,17 +744,23 @@ fn map_primitive_ti(byte_size: u32, enc: DebugBaseEncoding) -> u32 {
     match (enc, byte_size) {
         (DebugBaseEncoding::Boolean, _) => T_BOOL08,
         (DebugBaseEncoding::Char, 1) => T_CHAR,
-        (DebugBaseEncoding::Utf, 4) => T_UINT4,
+        (DebugBaseEncoding::Utf, 1) => T_CHAR8,
+        (DebugBaseEncoding::Utf, 2) => T_CHAR16,
+        (DebugBaseEncoding::Utf, 4) => T_CHAR32,
+        (DebugBaseEncoding::Float, 2) => T_REAL16,
         (DebugBaseEncoding::Float, 4) => T_REAL32,
         (DebugBaseEncoding::Float, 8) => T_REAL64,
+        (DebugBaseEncoding::Float, 16) => T_REAL128,
         (DebugBaseEncoding::Signed, 1) => T_INT1,
         (DebugBaseEncoding::Signed, 2) => T_INT2,
         (DebugBaseEncoding::Signed, 4) => T_INT4,
         (DebugBaseEncoding::Signed, 8) => T_INT8,
+        (DebugBaseEncoding::Signed, 16) => T_INT16,
         (DebugBaseEncoding::Unsigned, 1) => T_UINT1,
         (DebugBaseEncoding::Unsigned, 2) => T_UINT2,
         (DebugBaseEncoding::Unsigned, 4) => T_UINT4,
         (DebugBaseEncoding::Unsigned, 8) => T_UINT8,
+        (DebugBaseEncoding::Unsigned, 16) => T_UINT16,
         _ => T_VOID,
     }
 }
@@ -838,13 +903,13 @@ fn write_file_chksm(out: &mut Vec<u8>, str_off: u32, md5: Option<[u8; 16]>) {
     }
 }
 
-fn begin_subsection(out: &mut Vec<u8>, kind: u32) -> usize {
+pub(super) fn begin_subsection(out: &mut Vec<u8>, kind: u32) -> usize {
     out.extend_from_slice(&kind.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // length patched in finish_subsection
     out.len()
 }
 
-fn finish_subsection(out: &mut Vec<u8>, body_start: usize) -> Result<(), ObjectError> {
+pub(super) fn finish_subsection(out: &mut Vec<u8>, body_start: usize) -> Result<(), ObjectError> {
     let body_len = checked_u32(out.len() - body_start, "CodeView subsection length")?;
     out[body_start - 4..body_start].copy_from_slice(&body_len.to_le_bytes());
     let rem = out.len() & 3;
@@ -854,7 +919,7 @@ fn finish_subsection(out: &mut Vec<u8>, body_start: usize) -> Result<(), ObjectE
     Ok(())
 }
 
-fn emit_sym_record(
+pub(super) fn emit_sym_record(
     out: &mut Vec<u8>,
     kind: u16,
     f: impl FnOnce(&mut Vec<u8>),
@@ -877,7 +942,7 @@ fn emit_sym_record(
     Ok(())
 }
 
-fn emit_sym_record_with_relocs(
+pub(super) fn emit_sym_record_with_relocs(
     out: &mut Vec<u8>,
     kind: u16,
     f: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), ObjectError>,
@@ -903,7 +968,7 @@ fn emit_sym_record_with_relocs(
     Ok(())
 }
 
-fn push_cv_addr_range(
+pub(super) fn push_cv_addr_range(
     buf: &mut Vec<u8>,
     base_off: usize,
     symbol: ObjSymbolId,

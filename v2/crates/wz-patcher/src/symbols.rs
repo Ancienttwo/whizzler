@@ -26,6 +26,9 @@ use crate::x86_64_elf::Elf64Info;
 use crate::x86_64_elf_ext::{ElfSymIdx, parse_elf64_with_symidx};
 use crate::x86_64_pe::{PeBaseBinarySymbols, PeInfo, WZTXT_NAME};
 use crate::x86_64_pe_ext::{PeIatTable, parse_pe_iat_from_bytes};
+use crate::x86_64_pe_ext2::{
+    PeExportTable, normalize_obj_provenance_str, parse_pe_exports_from_bytes,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct SymbolRecord {
@@ -77,9 +80,11 @@ struct ElfIndex {
 
 struct PeIndex {
     image_base: u64,
+    is_dll: bool,
     has_slack_segment: bool,
     slack_capacity: usize,
     symidx: Option<PeBaseBinarySymbols>,
+    exports: PeExportTable,
     iat_imports: PeIatTable,
 }
 
@@ -604,6 +609,9 @@ impl ElfIndex {
         }
         if let Some(ref symidx) = self.symidx {
             let entry = symidx.lookup(stripped.as_bytes())?;
+            if entry.ambiguous() {
+                return None;
+            }
             let in_text = entry.in_text();
             return Some(SymbolRecord {
                 address: entry.vaddr,
@@ -612,6 +620,9 @@ impl ElfIndex {
                 in_text,
                 aliased_text: entry.aliased_text(),
             });
+        }
+        if self.info.ambiguous_syms.contains(stripped) {
+            return None;
         }
         if let Some(slot) = self.info.text_slots.get(stripped) {
             return Some(SymbolRecord {
@@ -645,9 +656,12 @@ impl ElfIndex {
         let mut out = FxHashSet::default();
         for (idx, &raw) in names.iter().enumerate() {
             let in_defs = if let Some(ref symidx) = self.symidx {
-                symidx.lookup(raw).is_some()
+                symidx.lookup(raw).is_some_and(|e| !e.ambiguous())
             } else {
-                std::str::from_utf8(raw).is_ok_and(|name| self.info.sym_addrs.contains_key(name))
+                std::str::from_utf8(raw).is_ok_and(|name| {
+                    !self.info.ambiguous_syms.contains(name)
+                        && self.info.sym_addrs.contains_key(name)
+                })
             };
             let in_dyn = std::str::from_utf8(raw).is_ok_and(|name| {
                 self.info.plt_addrs.contains_key(name) || self.info.got_addrs.contains_key(name)
@@ -666,6 +680,7 @@ impl PeIndex {
         let wztxt = pe.find_section(&WZTXT_NAME);
         let has_slack_segment = wztxt.is_some();
         let slack_capacity = wztxt.map_or(0, |s| s.size_of_raw_data as usize);
+        let exports = parse_pe_exports_from_bytes(&pe, binary_bytes);
         let iat_imports = parse_pe_iat_from_bytes(&pe, binary_bytes);
 
         let symidx = symidx_path
@@ -681,27 +696,39 @@ impl PeIndex {
 
         Ok(Self {
             image_base: pe.image_base,
+            is_dll: pe.is_dll(),
             has_slack_segment,
             slack_capacity,
             symidx,
+            exports,
             iat_imports,
         })
     }
 
-    fn lookup(&self, name: &str) -> Option<SymbolRecord> {
+    fn lookup_with_provenance(&self, name: &str, obj_stem: Option<&str>) -> Option<SymbolRecord> {
         let (stripped, _) = strip_verbatim_prefix(name);
-        if let Some(sym) = self
-            .symidx
-            .as_ref()
-            .and_then(|s| s.lookup_bytes(stripped.as_bytes()))
+        if let Some(ref symidx) = self.symidx
+            && let Some(raw) = symidx.lookup_raw_with_provenance(stripped, obj_stem)
         {
-            let in_text = sym.in_text();
+            if raw.ambiguous() {
+                return None;
+            }
+            let in_text = raw.in_text();
             return Some(SymbolRecord {
-                address: self.image_base.wrapping_add(sym.rva as u64),
-                st_size: in_text.then_some(sym.slot_size as u64),
-                slot_size: in_text.then_some(sym.slot_size as u64),
+                address: self.image_base.wrapping_add(raw.rva as u64),
+                st_size: in_text.then_some(raw.slot_size as u64),
+                slot_size: in_text.then_some(raw.slot_size as u64),
                 in_text,
-                aliased_text: sym.aliased_text(),
+                aliased_text: raw.aliased_text(),
+            });
+        }
+        if let Some(exp) = self.exports.lookup(stripped) {
+            return Some(SymbolRecord {
+                address: self.image_base.wrapping_add(exp.rva as u64),
+                st_size: exp.in_text.then_some(exp.slot_size as u64),
+                slot_size: exp.in_text.then_some(exp.slot_size as u64),
+                in_text: exp.in_text,
+                aliased_text: exp.aliased_text,
             });
         }
         let rva = self.iat_imports.lookup_any(stripped)?;
@@ -714,13 +741,17 @@ impl PeIndex {
         })
     }
 
+    fn lookup(&self, name: &str) -> Option<SymbolRecord> {
+        self.lookup_with_provenance(name, None)
+    }
+
     fn present_indices(&self, names: &[&[u8]]) -> FxHashSet<usize> {
         let mut out = self
             .symidx
             .as_ref()
             .map_or_else(FxHashSet::default, |s| s.present_indices(names));
         for (idx, &raw) in names.iter().enumerate() {
-            if self.iat_imports.contains_bytes(raw) {
+            if self.exports.contains_bytes(raw) || self.iat_imports.contains_bytes(raw) {
                 out.insert(idx);
             }
         }
@@ -894,9 +925,28 @@ impl BaseBinarySymbols {
         }
     }
 
+    /// Returns `true` if the base binary is a PE32+ DLL (`IMAGE_FILE_DLL`).
+    pub fn is_dll(&self) -> bool {
+        matches!(&self.inner, BaseInner::Pe(p) if p.is_dll)
+    }
+
     /// Returns the virtual address of `name` if defined in the base binary.
     pub fn address_of(&self, name: &str) -> Option<u64> {
         self.lookup_record(name).map(|r| r.address)
+    }
+
+    /// Returns the virtual address of `name`, using `/MAP` object-file provenance
+    /// (`obj_provenance`, e.g. `"a.obj"` or `"lib:a.obj"`) to disambiguate duplicate
+    /// static symbols in PE32+ binaries when available.
+    pub fn address_of_with_provenance(&self, name: &str, obj_provenance: &str) -> Option<u64> {
+        match &self.inner {
+            BaseInner::Pe(p) => {
+                let stem = normalize_obj_provenance_str(obj_provenance);
+                p.lookup_with_provenance(name, stem.as_deref())
+                    .map(|r| r.address)
+            }
+            _ => self.address_of(name),
+        }
     }
 
     /// Returns the known symbol byte size of `name`, if available.

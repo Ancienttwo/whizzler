@@ -161,9 +161,9 @@ macro_rules! map_reloc_kinds {
 map_reloc_kinds!(
     abs => { Subtractor64, Abs64, Abs32, Abs32Signed },
     x86_64 => {
-        PcRel32, PcRel32Off1, PcRel32Off2, PcRel32Off3, PcRel32Off4, PcRel32Off5,
+        PcRel32, PcRel64, PcRel32Off1, PcRel32Off2, PcRel32Off3, PcRel32Off4, PcRel32Off5,
         CallRel32, GotPcRel32, GotPcRelX32, GotLoadPcRel32,
-        TlsGdX86, TlsIeX86, TlsLeX86, TlsTlvX86, TlsLdX86, Dtpoff32X86,
+        TlsGdX86, TlsIeX86, TlsLeX86, TlsLe64X86, TlsTlvX86, TlsLdX86, Dtpoff32X86,
     },
     arm64 => {
         Arm64Branch26, Arm64Call26, Arm64Page21, Arm64PageOff12,
@@ -171,6 +171,7 @@ map_reloc_kinds!(
         Arm64PageOff12LdSt8, Arm64PageOff12LdSt16,
         Arm64GotLoadPage21, Arm64GotLoadPageOff12, Arm64PointerToGot,
         Arm64TlsGdPage21, Arm64TlsGdPageOff12, Arm64TlsGdAddLo12, Arm64TlsGdCall,
+        Arm64TlsLdPage21, Arm64TlsLdPageOff12, Arm64TlsLdDtpoffHi12, Arm64TlsLdDtpoffLo12,
         Arm64TlsIePage21, Arm64TlsIePageOff12, Arm64TlsLeHi12, Arm64TlsLeLo12,
         Arm64TlvpLoadPage21, Arm64TlvpLoadPageOff12,
     },
@@ -179,6 +180,7 @@ map_reloc_kinds!(
         CoffAddr64, CoffAddr32Nb, CoffSecRel, CoffSection,
         CoffArm64Branch26, CoffArm64PageBaseRel21,
         CoffArm64PageOffset12A, CoffArm64PageOffset12L,
+        CoffArm64SecRelLow12A, CoffArm64SecRelHigh12A, CoffArm64SecRelLow12L,
     },
 );
 

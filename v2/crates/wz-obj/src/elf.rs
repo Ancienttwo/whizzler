@@ -7,8 +7,11 @@ use object::elf;
 use object::endian::Endianness;
 use object::write::StringId;
 use object::write::elf::{FileHeader, Rel, SectionHeader, SectionIndex, Sym, SymbolIndex, Writer};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wz_target::{Arch, ObjectFormat, TargetSpec};
+
+#[path = "elf_ext.rs"]
+mod elf_ext;
 
 use crate::dwarf::{DwarfRelocTarget, DwarfSectionKind, build_dwarf};
 use crate::eh_frame::{
@@ -41,6 +44,7 @@ struct ElfSection {
     data: Vec<u8>,
     relocs: Vec<ElfReloc>,
     section_sym_idx: Option<usize>,
+    link_section: Option<usize>,
 }
 
 impl ElfSection {
@@ -55,6 +59,7 @@ impl ElfSection {
             data: Vec::new(),
             relocs: Vec::new(),
             section_sym_idx: None,
+            link_section: None,
         }
     }
 
@@ -210,9 +215,9 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
 
     // 1. Emit defined functions.
     const SHF_GNU_RETAIN: u64 = 0x0020_0000;
-    let retained_set: rustc_hash::FxHashSet<ObjSymbolId> =
-        module.retained_symbols.iter().copied().collect();
+    let retained_set: FxHashSet<ObjSymbolId> = module.retained_symbols.iter().copied().collect();
     let mut func_placements: FxHashMap<ObjSymbolId, (usize, u64, u64)> = FxHashMap::default();
+    let mut per_func_text_secs: FxHashSet<usize> = FxHashSet::default();
     for func in module.functions.iter() {
         let linker_name = func.symbol.linker_name(ObjectFormat::Elf);
         let mut sh_flags = u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR);
@@ -233,6 +238,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                 u64::from(func.align),
                 0,
             ));
+            per_func_text_secs.insert(idx);
             idx
         } else if let Some(ref sec_name) = func.section_override {
             let idx = get_or_create_section(
@@ -256,6 +262,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                 u64::from(func.align),
                 0,
             ));
+            per_func_text_secs.insert(idx);
             idx
         } else if options.emit_per_symbol_comdats {
             let sec_name = format!(".text.{linker_name}");
@@ -267,6 +274,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                 u64::from(func.align),
                 0,
             ));
+            per_func_text_secs.insert(idx);
             idx
         } else {
             let idx = get_or_create_section(
@@ -335,8 +343,13 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         }
 
         let linker_name = obj.symbol.linker_name(ObjectFormat::Elf);
-        let (default_name, sh_type, mut sh_flags, sh_entsize) =
-            elf_data_section_spec(&obj.section, !obj.relocs.is_empty());
+        let is_bss = obj.section.is_bss() || obj.zero_fill_len > 0;
+        let (default_name, sh_type, mut sh_flags, sh_entsize) = elf_data_section_spec(
+            &obj.section,
+            obj.section_override.as_deref(),
+            !obj.relocs.is_empty(),
+            is_bss,
+        );
         if retained_set.contains(&obj.symbol.id) {
             sh_flags |= SHF_GNU_RETAIN;
         }
@@ -398,9 +411,13 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
             idx
         };
 
-        let (offset, size) = if obj.section.is_bss() {
+        let (offset, size) = if is_bss {
             let off = sections[sec_idx].append_bss(obj.zero_fill_len, u64::from(obj.align))?;
             (off, obj.zero_fill_len)
+        } else if sh_type == elf::SHT_NOBITS {
+            let len = obj.bytes.len() as u64;
+            let off = sections[sec_idx].append_bss(len, u64::from(obj.align))?;
+            (off, len)
         } else {
             let off = sections[sec_idx].append_bytes(&obj.bytes, u64::from(obj.align))?;
             (off, obj.bytes.len() as u64)
@@ -522,9 +539,15 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                         ".gcc_except_table.{}",
                         func.symbol.linker_name(ObjectFormat::Elf)
                     );
+                    let link_text_sec = func_placements
+                        .get(&func.symbol.id)
+                        .and_then(|&(s, _, _)| per_func_text_secs.contains(&s).then_some(s));
                     let mut sh_flags = u64::from(elf::SHF_ALLOC);
                     if func.comdat.is_some() {
                         sh_flags |= u64::from(elf::SHF_GROUP);
+                    }
+                    if link_text_sec.is_some() {
+                        sh_flags |= u64::from(elf::SHF_LINK_ORDER);
                     }
                     let mut sec = ElfSection::new(
                         sec_name.into_bytes(),
@@ -533,6 +556,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
                         4,
                         0,
                     );
+                    sec.link_section = link_text_sec;
                     sec.append_bytes(&built.bytes, 4)?;
                     for r in built.relocs {
                         if let EhRelocTarget::Symbol(sym_id) = r.target {
@@ -590,14 +614,23 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
 
         if !fde_inputs.is_empty() {
             let built_eh = build_eh_frame(arch, ObjectFormat::Elf, &fde_inputs);
+            let eh_sh_type = match arch {
+                Arch::X86_64 => elf::SHT_X86_64_UNWIND,
+                Arch::AArch64 => elf::SHT_PROGBITS,
+                Arch::Wasm32 => {
+                    return Err(ObjectError::EmitError(
+                        "ELF unwind emission is unsupported for wasm32".into(),
+                    ));
+                }
+            };
             let mut eh_sec = ElfSection::new(
                 b".eh_frame".to_vec(),
-                elf::SHT_PROGBITS,
+                eh_sh_type,
                 u64::from(elf::SHF_ALLOC),
-                4,
+                8,
                 0,
             );
-            eh_sec.append_bytes(&built_eh.bytes, 4)?;
+            eh_sec.append_bytes(&built_eh.bytes, 8)?;
             for r in built_eh.relocs {
                 let (target_sym, addend) = match (r.target, r.kind) {
                     (EhRelocTarget::Symbol(sym_id), EhRelocKind::ElfIndirectPcRel32) => {
@@ -649,9 +682,18 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     }
 
     // 6. Emit DWARF debug sections if enabled.
-    let emit_dwarf = matches!(options.debug_format, DebugFormat::Dwarf | DebugFormat::Auto);
-    if emit_dwarf && let Some(debug_info) = module.debug_info {
-        let built_dwarf = build_dwarf(arch, ObjectFormat::Elf, debug_info, &module.functions, None);
+    let emit_debug = matches!(options.debug_format, DebugFormat::Dwarf | DebugFormat::Auto)
+        && module.debug_info.is_some();
+    if emit_debug && let Some(debug_info) = module.debug_info {
+        let single_text_range =
+            elf_ext::compute_single_text_range(&module.functions, &func_placements, &sections);
+        let built_dwarf = build_dwarf(
+            arch,
+            ObjectFormat::Elf,
+            debug_info,
+            &module.functions,
+            single_text_range,
+        );
         let mut dwarf_sec_syms: FxHashMap<DwarfSectionKind, usize> = FxHashMap::default();
         let mut dwarf_sec_indices: Vec<usize> = Vec::with_capacity(built_dwarf.sections.len());
 
@@ -712,14 +754,31 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         }
     }
 
-    // 7. Always emit `.note.GNU-stack` (non-executable stack marker).
-    sections.push(ElfSection::new(
-        b".note.GNU-stack".to_vec(),
-        elf::SHT_PROGBITS,
-        0,
-        1,
-        0,
-    ));
+    // 7. Always emit `.note.GNU-stack` (non-executable stack marker) unless already defined.
+    if !sections.iter().any(|s| s.name == b".note.GNU-stack") {
+        sections.push(ElfSection::new(
+            b".note.GNU-stack".to_vec(),
+            elf::SHT_PROGBITS,
+            0,
+            1,
+            0,
+        ));
+    }
+
+    // 7a. Emit 8-byte-aligned `.note.gnu.property` unless the module already defined one.
+    if !sections.iter().any(|s| s.name == b".note.gnu.property")
+        && let Some(prop_bytes) = elf_ext::default_gnu_property_note(arch)
+    {
+        let mut prop_sec = ElfSection::new(
+            b".note.gnu.property".to_vec(),
+            elf::SHT_NOTE,
+            u64::from(elf::SHF_ALLOC),
+            8,
+            0,
+        );
+        prop_sec.append_bytes(&prop_bytes, 8)?;
+        sections.push(prop_sec);
+    }
 
     // 7b. Optional non-alloc `.wzir` section (`SHT_PROGBITS | SHF_EXCLUDE`) discarded at link time.
     if let Some(wzir) = module.embedded_wzir
@@ -839,11 +898,23 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     }
 
     // Reserve symbol indices (ELF invariant: all STB_LOCAL symbols precede STB_GLOBAL/STB_WEAK).
+    let omitted_syms: Vec<bool> = if options.strip_local_symbols && !emit_debug {
+        elf_ext::compute_omitted_local_symbols(
+            module,
+            options,
+            &sections,
+            &symbols,
+            &sym_id_to_idx,
+            &comdat_list,
+        )
+    } else {
+        vec![false; symbols.len()]
+    };
     let mut sym_indices: Vec<SymbolIndex> = vec![SymbolIndex(0); symbols.len()];
     let mut sym_str_ids: Vec<Option<StringId>> = vec![None; symbols.len()];
     writer.reserve_null_symbol_index();
     for (idx, sym) in symbols.iter().enumerate() {
-        if sym.is_local {
+        if sym.is_local && !omitted_syms[idx] {
             let sh = match sym.section {
                 ElfSymSection::Section(s) => Some(sec_layouts[s].index),
                 _ => None,
@@ -853,7 +924,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     }
     let symtab_num_local = writer.symbol_count();
     for (idx, sym) in symbols.iter().enumerate() {
-        if !sym.is_local {
+        if !sym.is_local && !omitted_syms[idx] {
             let sh = match sym.section {
                 ElfSymSection::Section(s) => Some(sec_layouts[s].index),
                 _ => None,
@@ -862,7 +933,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         }
     }
     for (idx, sym) in symbols.iter().enumerate() {
-        if !sym.is_section_sym && !sym.name.is_empty() {
+        if !omitted_syms[idx] && !sym.is_section_sym && !sym.name.is_empty() {
             sym_str_ids[idx] = Some(writer.add_string(&sym.name));
         }
     }
@@ -873,7 +944,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         let mut sig_indices: Vec<u32> = symbols
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.address_significant)
+            .filter(|(i, s)| !omitted_syms[*i] && s.address_significant)
             .map(|(i, _)| sym_indices[i].0)
             .collect();
         sig_indices.sort_unstable();
@@ -972,12 +1043,12 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         });
     };
     for (idx, sym) in symbols.iter().enumerate() {
-        if sym.is_local {
+        if sym.is_local && !omitted_syms[idx] {
             write_one_sym(&mut writer, idx, sym);
         }
     }
     for (idx, sym) in symbols.iter().enumerate() {
-        if !sym.is_local {
+        if !sym.is_local && !omitted_syms[idx] {
             write_one_sym(&mut writer, idx, sym);
         }
     }
@@ -989,6 +1060,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
         if !sec.relocs.is_empty() {
             writer.write_align_relocation();
             for r in &sec.relocs {
+                debug_assert!(!omitted_syms[r.sym_idx]);
                 writer.write_relocation(
                     true,
                     &Rel {
@@ -1018,6 +1090,9 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
     }
     for (idx, sec) in sections.iter().enumerate() {
         let layout = &sec_layouts[idx];
+        let sh_link = sec
+            .link_section
+            .map_or(0, |target_idx| sec_layouts[target_idx].index.0);
         writer.write_section_header(&SectionHeader {
             name: Some(layout.str_id),
             sh_type: sec.sh_type,
@@ -1025,7 +1100,7 @@ fn emit_elf_into<B: object::write::WritableBuffer>(
             sh_addr: 0,
             sh_offset: layout.offset as u64,
             sh_size: sec.size,
-            sh_link: 0,
+            sh_link,
             sh_info: 0,
             sh_addralign: sec.align,
             sh_entsize: sec.sh_entsize,
@@ -1210,7 +1285,12 @@ fn map_elf_visibility(vis: Visibility) -> u8 {
     }
 }
 
-fn elf_data_section_spec(section: &SectionKind, has_relocs: bool) -> (String, u32, u64, u64) {
+fn elf_data_section_spec(
+    section: &SectionKind,
+    section_override: Option<&str>,
+    has_relocs: bool,
+    is_bss: bool,
+) -> (String, u32, u64, u64) {
     match section {
         SectionKind::Rodata => (".rodata".into(), elf::SHT_PROGBITS, u64::from(elf::SHF_ALLOC), 0),
         SectionKind::RodataCString if !has_relocs => (
@@ -1288,12 +1368,12 @@ fn elf_data_section_spec(section: &SectionKind, has_relocs: bool) -> (String, u3
             u64::from(elf::SHF_ALLOC | elf::SHF_WRITE),
             8,
         ),
-        SectionKind::Custom(name) => (
-            name.clone(),
-            elf::SHT_PROGBITS,
-            u64::from(elf::SHF_ALLOC | elf::SHF_WRITE),
-            0,
-        ),
+        SectionKind::Custom(name) => {
+            let effective_name = section_override.unwrap_or(name.as_str());
+            let (sh_type, sh_flags, sh_entsize) =
+                elf_ext::elf_custom_section_meta(effective_name, is_bss);
+            (name.clone(), sh_type, sh_flags, sh_entsize)
+        }
         SectionKind::Text | SectionKind::TextCold => (
             ".text".into(),
             elf::SHT_PROGBITS,
@@ -1337,6 +1417,7 @@ fn map_elf_reloc(
         (Arch::AArch64, RelocKind::Abs64) => (elf::R_AARCH64_ABS64, addend),
         (Arch::AArch64, RelocKind::Abs32) => (elf::R_AARCH64_ABS32, addend),
         (Arch::AArch64, RelocKind::PcRel32) => (elf::R_AARCH64_PREL32, addend),
+        (Arch::AArch64, RelocKind::PcRel64) => (elf::R_AARCH64_PREL64, addend),
         (Arch::AArch64, RelocKind::Arm64Branch26) => (elf::R_AARCH64_JUMP26, addend),
         (Arch::AArch64, RelocKind::Arm64Call26) => (elf::R_AARCH64_CALL26, addend),
         (Arch::AArch64, RelocKind::Arm64Page21) => (elf::R_AARCH64_ADR_PREL_PG_HI21, addend),
@@ -1370,6 +1451,18 @@ fn map_elf_reloc(
             (elf::R_AARCH64_TLSDESC_ADD_LO12, addend)
         }
         (Arch::AArch64, RelocKind::Arm64TlsGdCall) => (elf::R_AARCH64_TLSDESC_CALL, addend),
+        (Arch::AArch64, RelocKind::Arm64TlsLdPage21) => {
+            (elf::R_AARCH64_TLSLD_ADR_PAGE21, addend)
+        }
+        (Arch::AArch64, RelocKind::Arm64TlsLdPageOff12) => {
+            (elf::R_AARCH64_TLSLD_ADD_LO12_NC, addend)
+        }
+        (Arch::AArch64, RelocKind::Arm64TlsLdDtpoffHi12) => {
+            (elf::R_AARCH64_TLSLD_ADD_DTPREL_HI12, addend)
+        }
+        (Arch::AArch64, RelocKind::Arm64TlsLdDtpoffLo12) => {
+            (elf::R_AARCH64_TLSLD_ADD_DTPREL_LO12_NC, addend)
+        }
         (Arch::AArch64, RelocKind::Arm64TlsIePage21) => {
             (elf::R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21, addend)
         }
@@ -1388,6 +1481,7 @@ fn map_elf_reloc(
         (Arch::X86_64, RelocKind::Abs32) => (elf::R_X86_64_32, addend),
         (Arch::X86_64, RelocKind::Abs32Signed) => (elf::R_X86_64_32S, addend),
         (Arch::X86_64, RelocKind::PcRel32) => (elf::R_X86_64_PC32, addend),
+        (Arch::X86_64, RelocKind::PcRel64) => (elf::R_X86_64_PC64, addend),
         (Arch::X86_64, RelocKind::PcRel32Off1) => (elf::R_X86_64_PC32, sub_bias(5)?),
         (Arch::X86_64, RelocKind::PcRel32Off2) => (elf::R_X86_64_PC32, sub_bias(6)?),
         (Arch::X86_64, RelocKind::PcRel32Off3) => (elf::R_X86_64_PC32, sub_bias(7)?),
@@ -1402,6 +1496,7 @@ fn map_elf_reloc(
         (Arch::X86_64, RelocKind::Dtpoff32X86) => (elf::R_X86_64_DTPOFF32, addend),
         (Arch::X86_64, RelocKind::TlsIeX86) => (elf::R_X86_64_GOTTPOFF, sub_bias(4)?),
         (Arch::X86_64, RelocKind::TlsLeX86) => (elf::R_X86_64_TPOFF32, addend),
+        (Arch::X86_64, RelocKind::TlsLe64X86) => (elf::R_X86_64_TPOFF64, addend),
 
         _ => {
             return Err(ObjectError::EmitError(format!(

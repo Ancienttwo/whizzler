@@ -1215,29 +1215,10 @@ fn validate_reloc_addend(
         }
 
         // PE/COFF addend bounds.
-        (
-            ObjectFormat::Coff,
-            Arch::AArch64,
-            RelocKind::Arm64Branch26
-            | RelocKind::Arm64Call26
-            | RelocKind::Arm64Page21
-            | RelocKind::Arm64PageOff12
-            | RelocKind::Arm64PageOff12LdSt1
-            | RelocKind::Arm64PageOff12LdSt2
-            | RelocKind::Arm64PageOff12LdSt4
-            | RelocKind::Arm64PageOff12LdSt8
-            | RelocKind::Arm64PageOff12LdSt16
-            | RelocKind::CoffArm64Branch26
-            | RelocKind::CoffArm64PageBaseRel21
-            | RelocKind::CoffArm64PageOffset12A
-            | RelocKind::CoffArm64PageOffset12L,
-        ) if reloc.addend != 0 => {
-            return Err(ObjectError::InvalidRelocationAddend {
-                symbol: owner,
-                kind: reloc.kind,
-                addend: reloc.addend,
-                reason: "COFF ARM64 instruction relocation requires zero explicit addend".into(),
-            });
+        (ObjectFormat::Coff, Arch::AArch64, kind)
+            if kind.requires_arm64_align4() =>
+        {
+            crate::coff_arm64_unwind::validate_coff_arm64_reloc_addend(owner, kind, reloc.addend)?;
         }
         (ObjectFormat::Coff, _, RelocKind::CoffSection) if reloc.addend != 0 => {
             return Err(ObjectError::InvalidRelocationAddend {
@@ -1564,11 +1545,13 @@ fn validate_unwind(
                     ),
                 });
             }
-            if func.bytes.len() > 0x3_ffff * 4 {
+            if matches!(packed_or_xdata, WinArm64UnwindData::Packed(_))
+                && func.bytes.len() > 0x3_ffff * 4
+            {
                 return Err(ObjectError::InvalidUnwindRecord {
                     symbol: owner,
                     reason: format!(
-                        "WinArm64 function length {} exceeds 18-bit word maximum ({} bytes)",
+                        "WinArm64 Packed function length {} exceeds 18-bit word maximum ({} bytes)",
                         func.bytes.len(),
                         0x3_ffff * 4
                     ),
@@ -1637,13 +1620,12 @@ fn validate_unwind(
                             });
                         }
                         if !scope.start_offset.is_multiple_of(4)
-                            || (scope.start_offset / 4) > 0x3_ffff
                             || u64::from(scope.start_offset) > code_len
                         {
                             return Err(ObjectError::InvalidUnwindRecord {
                                 symbol: owner,
                                 reason: format!(
-                                    "WinArm64 epilog start_offset {} must be 4-byte aligned, <= 0x3ffff words, and within function length {code_len}",
+                                    "WinArm64 epilog start_offset {} must be 4-byte aligned and within function length {code_len}",
                                     scope.start_offset
                                 ),
                             });

@@ -886,6 +886,19 @@ fn map_obj_reloc_to_jit(kind: RelocKind) -> Result<JitRelocationKind, CodegenErr
         RelocKind::Arm64GotLoadPage21 => Ok(JitRelocationKind::Arm64GotPage21),
         RelocKind::Arm64GotLoadPageOff12 => Ok(JitRelocationKind::Arm64GotPageOff12),
         RelocKind::Abs64 | RelocKind::CoffAddr64 => Ok(JitRelocationKind::Absolute64),
+        RelocKind::Subtractor64 => Ok(JitRelocationKind::MachoSubtractor64),
+        RelocKind::Arm64TlsLeHi12 => Ok(JitRelocationKind::Arm64TlsLeHi12),
+        RelocKind::Arm64TlsLeLo12 => Ok(JitRelocationKind::Arm64TlsLeLo12),
+        RelocKind::Arm64TlsIePage21 => Ok(JitRelocationKind::Arm64TlsIePage21),
+        RelocKind::Arm64TlsIePageOff12 => Ok(JitRelocationKind::Arm64TlsIePageOff12),
+        RelocKind::Arm64TlsGdPage21 => Ok(JitRelocationKind::Arm64TlsGdPage21),
+        RelocKind::Arm64TlsGdPageOff12 => Ok(JitRelocationKind::Arm64TlsGdPageOff12),
+        RelocKind::CoffAddr32Nb => Ok(JitRelocationKind::CoffAddr32Nb),
+        RelocKind::CoffSecRel => Ok(JitRelocationKind::CoffSecRel),
+        RelocKind::CoffSection => Ok(JitRelocationKind::CoffSection),
+        RelocKind::CoffArm64SecRelLow12A => Ok(JitRelocationKind::CoffArm64SecRelLow12A),
+        RelocKind::CoffArm64SecRelHigh12A => Ok(JitRelocationKind::CoffArm64SecRelHigh12A),
+        RelocKind::CoffArm64SecRelLow12L => Ok(JitRelocationKind::CoffArm64SecRelLow12L),
         other => Err(CodegenError::unsupported(&format!(
             "JIT patch bundle relocation {other:?}"
         ))),
@@ -971,6 +984,7 @@ pub fn compile_module_to_jit_bundle(
             };
             relocations.push(JitDataRelocation {
                 offset: r.offset,
+                kind: JitRelocationKind::Absolute64,
                 target: resolve(sym_id)?,
                 addend: r.addend,
             });

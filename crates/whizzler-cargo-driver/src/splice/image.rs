@@ -427,7 +427,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], _require_unwind: bool) -> GraftVerdict {
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
     use wz_patcher::x86_64_pe::{PePatchOptions, patch_pe_amd64_with_options};
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
@@ -441,7 +441,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    let opts = PePatchOptions { allow_dead_stripped_roots: true, ..PePatchOptions::default() };
+    let opts = PePatchOptions { allow_dead_stripped_roots: true, require_unwind, ..PePatchOptions::default() };
     match patch_pe_amd64_with_options(twin, &objs, &root_refs, &dir.symidx(), opts) {
         Ok(PatchOutcome::Patched(rep)) => {
             let patched = rep.functions_trampolined + rep.functions_patched_in_place;

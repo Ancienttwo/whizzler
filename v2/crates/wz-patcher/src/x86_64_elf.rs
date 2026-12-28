@@ -36,7 +36,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use object::elf;
-use object::read::elf::ElfFile64;
+use object::read::elf::{ElfFile64, SectionHeader as _};
 use object::{
     Architecture, Endianness, Object as _, ObjectKind, ObjectSection as _, ObjectSymbol as _,
     RelocationFlags, RelocationTarget, SectionIndex, SectionKind, SymbolKind,
@@ -46,21 +46,25 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::PatchError;
 use crate::arm64_macho::{PatchOutcome, PatchReport, file_source_stamp};
 pub use crate::eh_frame::EhFrameDeltaInfo;
-use crate::eh_frame::{
-    DW_EH_PE_ABSPTR, DW_EH_PE_PCREL, EH_FRAME_TRAILER_LEN, ParsedEhFrame, parse_eh_frame,
-    patch_fde_cie_ptr, patch_fde_pc_begin,
+use crate::eh_frame::{EH_FRAME_TRAILER_LEN, ParsedEhFrame};
+use crate::x86_64_elf_eh::{
+    build_relocated_elf_eh_frame, commit_pt_gnu_eh_frame_phdr, encode_eh_frame_hdr,
+    fde_unwind_matches_base, merge_eh_frame_hdr_entries, parse_base_eh_frame_hdr,
+    parse_delta_elf_eh_frame,
 };
 use crate::x86_64_elf_ext::{
-    ElfTlsInfo, PieRelaPatchPlan, apply_elf_tls_reloc, build_elf_symbol_index,
-    build_pie_rela_patch, commit_pie_rela_dynamic_entries, dt_rela_lives_in_wz_data,
-    existing_dt_rela_size, is_elf_tls_reloc, parse_elf_got_and_plt, parse_elf_tls_info,
-    parse_elf64_with_symidx,
+    ElfDedupPlan, ElfTlsInfo, PieRelaPatchPlan, append_elf_slack_segments, apply_elf_tls_reloc,
+    apply_gotpcrelx_relaxation, build_elf_symbol_index, build_pie_rela_patch,
+    commit_pie_rela_dynamic_entries, dt_rela_lives_in_wz_data, encode_elf_trampoline_for_patch,
+    find_symtab_shndx_table, is_elf_tls_reloc, parse_elf_got_and_plt, parse_elf_tls_info,
+    parse_elf64_shdrs_and_shstrndx, parse_elf64_with_symidx, plan_elf_comdat_and_weak_dedup,
+    resolve_sym_shndx,
 };
 
-const ELF_PAGE_SIZE: u64 = 0x1000;
-const ELF64_EHDR_SIZE: usize = 64;
-const ELF64_PHDR_SIZE: usize = 56;
-const ELF64_SHDR_SIZE: usize = 64;
+pub(crate) const ELF_PAGE_SIZE: u64 = 0x1000;
+pub(crate) const ELF64_EHDR_SIZE: usize = 64;
+pub(crate) const ELF64_PHDR_SIZE: usize = 56;
+pub(crate) const ELF64_SHDR_SIZE: usize = 64;
 pub(crate) const ELF64_SYM_SIZE: usize = 24;
 pub(crate) const ELF64_RELA_SIZE: usize = 24;
 
@@ -79,6 +83,7 @@ pub(crate) const ELF_SYMIDX_ENTRY_LEN: usize = 32;
 
 pub(crate) const ELF_SYM_FLAG_IN_TEXT: u16 = 1 << 0;
 pub(crate) const ELF_SYM_FLAG_ALIASED_TEXT: u16 = 1 << 1;
+pub(crate) const ELF_SYM_FLAG_AMBIGUOUS: u16 = 1 << 2;
 
 // ---------------------------------------------------------------------------
 // Little-endian binary helpers
@@ -115,7 +120,7 @@ pub(crate) fn read_le_u64(buf: &[u8], off: usize) -> Result<u64, String> {
 }
 
 #[inline]
-fn write_le_u16(buf: &mut [u8], off: usize, val: u16) {
+pub(crate) fn write_le_u16(buf: &mut [u8], off: usize, val: u16) {
     buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
@@ -140,7 +145,7 @@ pub(crate) fn align_up_u64(v: u64, align: u64) -> u64 {
 }
 
 #[inline]
-fn align_up_usize(v: usize, align: usize) -> usize {
+pub(crate) fn align_up_usize(v: usize, align: usize) -> usize {
     if align <= 1 {
         return v;
     }
@@ -206,7 +211,7 @@ pub(crate) struct ElfPhdr {
 }
 
 impl ElfPhdr {
-    fn parse(buf: &[u8], off: usize) -> Result<Self, String> {
+    pub(crate) fn parse(buf: &[u8], off: usize) -> Result<Self, String> {
         Ok(Self {
             p_type: read_le_u32(buf, off)?,
             p_flags: read_le_u32(buf, off + 4)?,
@@ -219,7 +224,7 @@ impl ElfPhdr {
         })
     }
 
-    fn encode(&self) -> [u8; ELF64_PHDR_SIZE] {
+    pub(crate) fn encode(&self) -> [u8; ELF64_PHDR_SIZE] {
         let mut out = [0u8; ELF64_PHDR_SIZE];
         write_le_u32(&mut out, 0, self.p_type);
         write_le_u32(&mut out, 4, self.p_flags);
@@ -249,7 +254,7 @@ pub(crate) struct ElfShdr {
 }
 
 impl ElfShdr {
-    fn parse(buf: &[u8], off: usize) -> Result<Self, String> {
+    pub(crate) fn parse(buf: &[u8], off: usize) -> Result<Self, String> {
         Ok(Self {
             name: String::new(),
             sh_name: read_le_u32(buf, off)?,
@@ -265,7 +270,7 @@ impl ElfShdr {
         })
     }
 
-    fn encode(&self) -> [u8; ELF64_SHDR_SIZE] {
+    pub(crate) fn encode(&self) -> [u8; ELF64_SHDR_SIZE] {
         let mut out = [0u8; ELF64_SHDR_SIZE];
         write_le_u32(&mut out, 0, self.sh_name);
         write_le_u32(&mut out, 4, self.sh_type);
@@ -296,7 +301,7 @@ pub(crate) struct Elf64Info {
     pub(crate) e_machine: u16,
     pub(crate) e_phoff: u64,
     pub(crate) e_phnum: u16,
-    pub(crate) e_shstrndx: u16,
+    pub(crate) shstrndx: usize,
     pub(crate) phdrs: Vec<ElfPhdr>,
     pub(crate) shdrs: Vec<ElfShdr>,
     pub(crate) text_shndx: usize,
@@ -304,6 +309,8 @@ pub(crate) struct Elf64Info {
     pub(crate) wz_data_shndx: Option<usize>,
     /// Defined non-file/non-section symbols -> (vaddr, st_size).
     pub(crate) sym_addrs: FxHashMap<String, (u64, u64)>,
+    /// Symbol names appearing at multiple distinct addresses in `.symtab`/`.dynsym`.
+    pub(crate) ambiguous_syms: FxHashSet<String>,
     /// Defined `.text` symbols -> exact slot metadata.
     pub(crate) text_slots: FxHashMap<String, ElfTextSlot>,
     /// Verified PLT stubs for dynamic symbols -> stub vaddr.
@@ -353,12 +360,8 @@ impl Elf64Info {
             ));
         }
         let e_phoff = read_le_u64(buf, 32)?;
-        let e_shoff = read_le_u64(buf, 40)?;
         let e_phentsize = read_le_u16(buf, 54)? as usize;
         let e_phnum = read_le_u16(buf, 56)?;
-        let e_shentsize = read_le_u16(buf, 58)? as usize;
-        let e_shnum = read_le_u16(buf, 60)?;
-        let e_shstrndx = read_le_u16(buf, 62)?;
 
         if e_phnum == 0 || e_phentsize != ELF64_PHDR_SIZE {
             return Err("ELF64 missing or non-standard program headers".into());
@@ -374,33 +377,7 @@ impl Elf64Info {
             phdrs.push(ElfPhdr::parse(buf, e_phoff as usize + i * ELF64_PHDR_SIZE)?);
         }
 
-        if e_shoff == 0 || e_shnum == 0 || e_shentsize != ELF64_SHDR_SIZE {
-            return Err("ELF64 missing or non-standard section headers".into());
-        }
-        let sh_end = (e_shoff as usize)
-            .checked_add((e_shnum as usize) * ELF64_SHDR_SIZE)
-            .ok_or_else(|| "ELF64 section header table overflow".to_string())?;
-        if sh_end > buf.len() {
-            return Err("ELF64 section header table out of bounds".into());
-        }
-        if (e_shstrndx as usize) >= (e_shnum as usize) {
-            return Err("ELF64 invalid e_shstrndx".into());
-        }
-        let mut shdrs = Vec::with_capacity(e_shnum as usize);
-        for i in 0..(e_shnum as usize) {
-            shdrs.push(ElfShdr::parse(buf, e_shoff as usize + i * ELF64_SHDR_SIZE)?);
-        }
-        let shstr_off = shdrs[e_shstrndx as usize].sh_offset as usize;
-        let shstr_size = shdrs[e_shstrndx as usize].sh_size as usize;
-        if shstr_off.saturating_add(shstr_size) > buf.len() {
-            return Err("ELF64 .shstrtab out of bounds".into());
-        }
-        let shstr_slice = &buf[shstr_off..shstr_off + shstr_size];
-        for sh in &mut shdrs {
-            if (sh.sh_name as usize) < shstr_slice.len() {
-                sh.name = cstr_at(shstr_slice, sh.sh_name as usize).to_string();
-            }
-        }
+        let (shdrs, shstrndx) = parse_elf64_shdrs_and_shstrndx(buf)?;
 
         let text_shndx = shdrs
             .iter()
@@ -447,12 +424,13 @@ impl Elf64Info {
         // Parse `.symtab` (primary) and defined symbols in `.dynsym` (fallback / dynamic defs),
         // unless skipped in favor of an O(K log N) `WZELFSY1` sidecar / `.wz.symidx` lookup.
         let mut sym_addrs: FxHashMap<String, (u64, u64)> = FxHashMap::default();
+        let mut ambiguous_syms: FxHashSet<String> = FxHashSet::default();
         let mut text_defs: Vec<(String, u64, u64)> = Vec::new();
         let mut seen_text_pairs: FxHashSet<(String, u64)> = FxHashSet::default();
 
         if scan_symtab {
             for sym_sh_type in [elf::SHT_SYMTAB, elf::SHT_DYNSYM] {
-                for sh in &shdrs {
+                for (sh_idx, sh) in shdrs.iter().enumerate() {
                     if sh.sh_type != sym_sh_type {
                         continue;
                     }
@@ -460,6 +438,7 @@ impl Elf64Info {
                     if str_idx >= shdrs.len() {
                         continue;
                     }
+                    let shndx_table = find_symtab_shndx_table(buf, &shdrs, sh_idx)?;
                     let str_sh = &shdrs[str_idx];
                     let str_off = str_sh.sh_offset as usize;
                     let str_sz = str_sh.sh_size as usize;
@@ -482,26 +461,30 @@ impl Elf64Info {
                         let o = sym_off + i * entsize;
                         let st_name = read_le_u32(buf, o)? as usize;
                         let st_info = buf[o + 4];
-                        let st_shndx = read_le_u16(buf, o + 6)?;
+                        let raw_shndx = read_le_u16(buf, o + 6)?;
                         let st_value = read_le_u64(buf, o + 8)?;
                         let st_size = read_le_u64(buf, o + 16)?;
                         let st_type = st_info & 0x0F;
-                        if st_shndx == elf::SHN_UNDEF
-                            || st_type == elf::STT_FILE
-                            || st_type == elf::STT_SECTION
-                        {
+                        if st_type == elf::STT_FILE || st_type == elf::STT_SECTION {
                             continue;
                         }
-                        if st_name >= str_slice.len() {
+                        let st_shndx = resolve_sym_shndx(raw_shndx, i, shndx_table)?;
+                        if st_shndx == elf::SHN_UNDEF as u32 || st_name >= str_slice.len() {
                             continue;
                         }
                         let name = cstr_at(str_slice, st_name);
                         if name.is_empty() {
                             continue;
                         }
-                        sym_addrs
-                            .entry(name.to_string())
-                            .or_insert((st_value, st_size));
+                        if let Some(&(prev_val, prev_sz)) = sym_addrs.get(name) {
+                            if prev_val != st_value {
+                                ambiguous_syms.insert(name.to_string());
+                            } else if st_size > prev_sz {
+                                sym_addrs.insert(name.to_string(), (st_value, st_size));
+                            }
+                        } else if !ambiguous_syms.contains(name) {
+                            sym_addrs.insert(name.to_string(), (st_value, st_size));
+                        }
                         let in_text = (st_shndx as usize == text_shndx)
                             && st_value >= text_vaddr
                             && st_value < text_end;
@@ -510,6 +493,9 @@ impl Elf64Info {
                         }
                     }
                 }
+            }
+            for ambig in &ambiguous_syms {
+                sym_addrs.remove(ambig);
             }
         }
 
@@ -525,6 +511,9 @@ impl Elf64Info {
 
         let mut text_slots: FxHashMap<String, ElfTextSlot> = FxHashMap::default();
         for (name, vaddr, st_size) in text_defs {
+            if ambiguous_syms.contains(&name) {
+                continue;
+            }
             let next_addr = match unique_addrs.binary_search(&vaddr) {
                 Ok(idx) if idx + 1 < unique_addrs.len() => unique_addrs[idx + 1],
                 _ => text_end,
@@ -552,13 +541,14 @@ impl Elf64Info {
             e_machine,
             e_phoff,
             e_phnum,
-            e_shstrndx,
+            shstrndx,
             phdrs,
             shdrs,
             text_shndx,
             wz_patch_shndx,
             wz_data_shndx,
             sym_addrs,
+            ambiguous_syms,
             text_slots,
             plt_addrs,
             got_addrs,
@@ -632,213 +622,19 @@ pub fn prepare_patchable_elf_base_with_sizes(
         return Ok(true);
     }
 
-    let Some(last_load_idx) = info
-        .phdrs
-        .iter()
-        .rposition(|p| p.p_type == elf::PT_LOAD)
-    else {
-        return Ok(false);
-    };
-    let max_vaddr_end = info
-        .phdrs
-        .iter()
-        .filter(|p| p.p_type == elf::PT_LOAD)
-        .map(|p| align_up_u64(p.p_vaddr.saturating_add(p.p_memsz), ELF_PAGE_SIZE))
-        .max()
-        .unwrap_or(ELF_PAGE_SIZE);
-
-    let new_phnum_usize = (info.e_phnum as usize) + 2;
-    let Ok(new_phnum) = u16::try_from(new_phnum_usize) else {
-        return Ok(false);
-    };
-    let new_ph_bytes = (new_phnum_usize * ELF64_PHDR_SIZE) as u64;
-    let old_ph_end = info.e_phoff + (info.e_phnum as u64) * (ELF64_PHDR_SIZE as u64);
-    let new_ph_end_inplace = info.e_phoff + new_ph_bytes;
-
-    // Determine whether 2 new PHDR entries fit cleanly right after the existing PHDR table.
-    let can_expand_phdr_in_place = {
-        let no_section_overlap = info.shdrs.iter().all(|s| {
-            s.sh_type == elf::SHT_NULL
-                || s.sh_type == elf::SHT_NOBITS
-                || s.sh_offset < info.e_phoff
-                || s.sh_offset >= new_ph_end_inplace
-        });
-        let zero_padding = (new_ph_end_inplace as usize) <= buf.len()
-            && buf[old_ph_end as usize..new_ph_end_inplace as usize]
-                .iter()
-                .all(|&b| b == 0);
-        let covered_by_load = info.phdrs.iter().any(|p| {
-            p.p_type == elf::PT_LOAD
-                && info.e_phoff >= p.p_offset
-                && new_ph_end_inplace <= p.p_offset.saturating_add(p.p_filesz)
-        });
-        no_section_overlap && zero_padding && covered_by_load
-    };
-
-    let patch_code_size = align_up_u64(patch_text_size as u64, ELF_PAGE_SIZE).max(ELF_PAGE_SIZE);
-    let extra_rela_sz = if info.e_type == elf::ET_DYN {
-        existing_dt_rela_size(&buf, &info.phdrs)
-    } else {
-        0
-    };
-    let data_seg_size = align_up_u64(
-        (patch_data_size as u64).saturating_add(extra_rela_sz),
-        ELF_PAGE_SIZE,
-    )
-    .max(ELF_PAGE_SIZE);
-
-    let append_base = align_up_u64(buf.len() as u64, ELF_PAGE_SIZE);
-    let patch_seg_fileoff = append_base;
-    let patch_seg_vaddr = max_vaddr_end;
-
-    let (new_phoff, phdr_reserved) = if can_expand_phdr_in_place {
-        (info.e_phoff, 0u64)
-    } else {
-        (patch_seg_fileoff, align_up_u64(new_ph_bytes, ELF_PAGE_SIZE))
-    };
-
-    let patch_sec_fileoff = patch_seg_fileoff + phdr_reserved;
-    let patch_sec_vaddr = patch_seg_vaddr + phdr_reserved;
-    let patch_seg_size = align_up_u64(phdr_reserved + patch_code_size, ELF_PAGE_SIZE);
-
-    let data_seg_fileoff = patch_seg_fileoff + patch_seg_size;
-    let data_seg_vaddr = patch_seg_vaddr + patch_seg_size;
-
-    // Build the updated program header table: insert the 2 new PT_LOADs immediately after
-    // the last existing PT_LOAD so all PT_LOADs remain contiguous and strictly ascending.
-    let mut new_phdrs = info.phdrs.clone();
-    for p in &mut new_phdrs {
-        if p.p_type == elf::PT_PHDR {
-            if !can_expand_phdr_in_place {
-                p.p_offset = patch_seg_fileoff;
-                p.p_vaddr = patch_seg_vaddr;
-                p.p_paddr = patch_seg_vaddr;
-            }
-            p.p_filesz = new_ph_bytes;
-            p.p_memsz = new_ph_bytes;
-        }
-    }
-    let rx_load = ElfPhdr {
-        p_type: elf::PT_LOAD,
-        p_flags: elf::PF_R | elf::PF_X,
-        p_offset: patch_seg_fileoff,
-        p_vaddr: patch_seg_vaddr,
-        p_paddr: patch_seg_vaddr,
-        p_filesz: patch_seg_size,
-        p_memsz: patch_seg_size,
-        p_align: ELF_PAGE_SIZE,
-    };
-    let rw_load = ElfPhdr {
-        p_type: elf::PT_LOAD,
-        p_flags: elf::PF_R | elf::PF_W,
-        p_offset: data_seg_fileoff,
-        p_vaddr: data_seg_vaddr,
-        p_paddr: data_seg_vaddr,
-        p_filesz: data_seg_size,
-        p_memsz: data_seg_size,
-        p_align: ELF_PAGE_SIZE,
-    };
-    new_phdrs.insert(last_load_idx + 1, rw_load);
-    new_phdrs.insert(last_load_idx + 1, rx_load);
-
-    // Grow file to hold `.wz.patch` (filled with `0xCC`) and `.wz.data` (zero-filled).
-    buf.resize(patch_sec_fileoff as usize, 0);
-    buf.resize((patch_seg_fileoff + patch_seg_size) as usize, 0xCC);
-    buf.resize((data_seg_fileoff + data_seg_size) as usize, 0);
-
-    // Serialize program header table at `new_phoff`.
-    for (idx, phdr) in new_phdrs.iter().enumerate() {
-        let o = (new_phoff as usize) + idx * ELF64_PHDR_SIZE;
-        buf[o..o + ELF64_PHDR_SIZE].copy_from_slice(&phdr.encode());
-    }
-
-    // Build `.wz.symidx` (`WZELFSY1`) payload and append after `.wz.data` (non-SHF_ALLOC).
     let symidx_bytes = build_elf_symbol_index(&info).map_err(PatchError::format)?;
-    let symidx_fileoff = align_up_usize(buf.len(), 8);
-    buf.resize(symidx_fileoff, 0);
-    buf.extend_from_slice(&symidx_bytes);
-
-    // Append extended `.shstrtab` containing original names + `.wz.patch`, `.wz.data`, `.wz.symidx`.
-    let shstr_idx = info.e_shstrndx as usize;
-    let orig_shstr_off = info.shdrs[shstr_idx].sh_offset as usize;
-    let orig_shstr_sz = info.shdrs[shstr_idx].sh_size as usize;
-    let mut new_shstrtab = buf[orig_shstr_off..orig_shstr_off + orig_shstr_sz].to_vec();
-    if new_shstrtab.last() != Some(&0) {
-        new_shstrtab.push(0);
-    }
-    let patch_name_off = new_shstrtab.len() as u32;
-    new_shstrtab.extend_from_slice(WZ_PATCH_SECTION.as_bytes());
-    new_shstrtab.push(0);
-    let data_name_off = new_shstrtab.len() as u32;
-    new_shstrtab.extend_from_slice(WZ_DATA_SECTION.as_bytes());
-    new_shstrtab.push(0);
-    let symidx_name_off = new_shstrtab.len() as u32;
-    new_shstrtab.extend_from_slice(WZ_SYMIDX_SECTION.as_bytes());
-    new_shstrtab.push(0);
-
-    let new_shstr_fileoff = buf.len() as u64;
-    let new_shstr_size = new_shstrtab.len() as u64;
-    buf.extend_from_slice(&new_shstrtab);
-
-    // Append updated section header table (8-byte aligned).
-    let mut new_shdrs = info.shdrs.clone();
-    new_shdrs[shstr_idx].sh_offset = new_shstr_fileoff;
-    new_shdrs[shstr_idx].sh_size = new_shstr_size;
-
-    new_shdrs.push(ElfShdr {
-        name: WZ_PATCH_SECTION.to_string(),
-        sh_name: patch_name_off,
-        sh_type: elf::SHT_PROGBITS,
-        sh_flags: (elf::SHF_ALLOC | elf::SHF_EXECINSTR) as u64,
-        sh_addr: patch_sec_vaddr,
-        sh_offset: patch_sec_fileoff,
-        sh_size: patch_code_size,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: ELF_PAGE_SIZE,
-        sh_entsize: 0,
-    });
-    new_shdrs.push(ElfShdr {
-        name: WZ_DATA_SECTION.to_string(),
-        sh_name: data_name_off,
-        sh_type: elf::SHT_PROGBITS,
-        sh_flags: (elf::SHF_ALLOC | elf::SHF_WRITE) as u64,
-        sh_addr: data_seg_vaddr,
-        sh_offset: data_seg_fileoff,
-        sh_size: data_seg_size,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: ELF_PAGE_SIZE,
-        sh_entsize: 0,
-    });
-    new_shdrs.push(ElfShdr {
-        name: WZ_SYMIDX_SECTION.to_string(),
-        sh_name: symidx_name_off,
-        sh_type: elf::SHT_PROGBITS,
-        sh_flags: 0,
-        sh_addr: 0,
-        sh_offset: symidx_fileoff as u64,
-        sh_size: symidx_bytes.len() as u64,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: 8,
-        sh_entsize: 0,
-    });
-
-    let Ok(new_shnum) = u16::try_from(new_shdrs.len()) else {
+    if append_elf_slack_segments(
+        &mut buf,
+        &info,
+        patch_text_size,
+        patch_data_size,
+        Some(&symidx_bytes),
+        false,
+    )
+    .is_err()
+    {
         return Ok(false);
-    };
-    let new_shoff = align_up_usize(buf.len(), 8);
-    buf.resize(new_shoff, 0);
-    for shdr in &new_shdrs {
-        buf.extend_from_slice(&shdr.encode());
     }
-
-    // Update ELF64 header fields (`e_phoff`, `e_shoff`, `e_phnum`, `e_shnum`).
-    write_le_u64(&mut buf, 32, new_phoff);
-    write_le_u64(&mut buf, 40, new_shoff as u64);
-    write_le_u16(&mut buf, 56, new_phnum);
-    write_le_u16(&mut buf, 60, new_shnum);
 
     // Write prepared binary + `.prepared.symidx` + `.prepared.src` atomically.
     let symidx_path = dst_prepared.with_extension("prepared.symidx");
@@ -865,6 +661,7 @@ pub fn prepare_patchable_elf_base_with_sizes(
 enum ElfObjRelocTarget {
     Symbol(String),
     LocalSection { sec_idx: SectionIndex, offset: usize },
+    LocalText { func_name: String, func_offset: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -890,33 +687,35 @@ struct ElfObjDataSect {
     align: usize,
     bytes: Vec<u8>,
     relocs: Vec<ElfObjReloc>,
+    defined_syms: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone)]
-enum ElfEhRelocTarget {
+pub(crate) enum ElfEhRelocTarget {
     FuncName(String),
     Symbol(String),
     LocalSection { sec_idx: SectionIndex, offset: usize },
+    SkippedComdat,
 }
 
 #[derive(Debug, Clone)]
-struct ElfEhReloc {
-    offset: usize,
-    r_type: u32,
-    target: ElfEhRelocTarget,
-    addend: i64,
+pub(crate) struct ElfEhReloc {
+    pub(crate) offset: usize,
+    pub(crate) r_type: u32,
+    pub(crate) target: ElfEhRelocTarget,
+    pub(crate) addend: i64,
 }
 
-struct ElfObjEhFrame {
-    parsed: ParsedEhFrame,
-    relocs: Vec<ElfEhReloc>,
+pub(crate) struct ElfObjEhFrame {
+    pub(crate) parsed: ParsedEhFrame,
+    pub(crate) relocs: Vec<ElfEhReloc>,
 }
 
-struct ParsedElfObject {
+pub(crate) struct ParsedElfObject {
     funcs: Vec<ElfObjFunc>,
     rodata_sects: Vec<ElfObjDataSect>,
     relro_sects: Vec<ElfObjDataSect>,
-    eh_frame: Option<ElfObjEhFrame>,
+    pub(crate) eh_frame: Option<ElfObjEhFrame>,
 }
 
 fn is_ignorable_elf_section(name: &str, kind: SectionKind) -> bool {
@@ -966,8 +765,18 @@ fn parse_section_align(raw_align: u64, min_align: usize, sec_name: &str) -> Resu
     Ok((raw_align as usize).max(min_align))
 }
 
+#[cfg(test)]
 fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
     let obj = ElfFile64::<Endianness>::parse(buf).map_err(|e| format!("invalid ELF64 .o: {e}"))?;
+    let empty_dedup = ElfDedupPlan::default();
+    parse_delta_elf_object_with_dedup(0, &obj, &empty_dedup)
+}
+
+fn parse_delta_elf_object_with_dedup(
+    obj_idx: usize,
+    obj: &ElfFile64<'_, Endianness>,
+    dedup: &ElfDedupPlan,
+) -> Result<ParsedElfObject, String> {
     if obj.architecture() != Architecture::X86_64
         || obj.endianness() != Endianness::Little
         || obj.kind() != ObjectKind::Relocatable
@@ -981,6 +790,12 @@ fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
     let mut eh_frame_idx: Option<SectionIndex> = None;
 
     for sec in obj.sections() {
+        if dedup.skipped_sections.contains(&(obj_idx, sec.index())) {
+            continue;
+        }
+        if sec.elf_section_header().sh_type(Endianness::Little) == elf::SHT_GROUP {
+            continue;
+        }
         let name = sec.name().unwrap_or("");
         let kind = sec.kind();
         let data = sec.data().unwrap_or(&[]);
@@ -1045,51 +860,275 @@ fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
         }
     }
 
-    let resolve_reloc_target =
-        |target: RelocationTarget| -> Result<(ElfObjRelocTarget, bool), String> {
-            match target {
-                RelocationTarget::Symbol(sym_idx) => {
-                    let sym = obj
-                        .symbol_by_index(sym_idx)
-                        .map_err(|e| format!("invalid relocation symbol index: {e}"))?;
-                    if let Some(sec_idx) = sym.section_index() {
-                        if rodata_indices.contains(&sec_idx) || relro_indices.contains(&sec_idx) {
-                            return Ok((
-                                ElfObjRelocTarget::LocalSection {
-                                    sec_idx,
-                                    offset: sym.address() as usize,
-                                },
-                                true,
-                            ));
-                        }
-                        if sym.kind() == SymbolKind::Section {
-                            return Err(format!(
-                                "unsupported section-relative relocation into section index {:?}",
-                                sec_idx
-                            ));
-                        }
-                    }
-                    let name = sym
-                        .name()
-                        .map_err(|e| format!("unnamed relocation symbol: {e}"))?;
-                    if name.is_empty() {
-                        return Err("relocation references empty symbol name".into());
-                    }
-                    Ok((ElfObjRelocTarget::Symbol(name.to_string()), false))
-                }
-                RelocationTarget::Section(sec_idx) => {
-                    if rodata_indices.contains(&sec_idx) || relro_indices.contains(&sec_idx) {
-                        Ok((ElfObjRelocTarget::LocalSection { sec_idx, offset: 0 }, true))
-                    } else {
-                        Err(format!(
-                            "unsupported relocation targeting section {:?}",
-                            sec_idx
-                        ))
-                    }
-                }
-                other => Err(format!("unsupported ELF relocation target {other:?}")),
+    // Collect function boundary ranges across all non-skipped `.text*` sections BEFORE
+    // resolving relocations so jump tables and local `.text` labels resolve via `LocalText`.
+    let mut text_func_ranges: FxHashMap<SectionIndex, Vec<(usize, usize, String)>> =
+        FxHashMap::default();
+    let mut text_func_names: FxHashSet<String> = FxHashSet::default();
+    let mut text_sec_aligns: FxHashMap<SectionIndex, usize> = FxHashMap::default();
+    for &text_idx in &text_sections {
+        let sec = obj
+            .section_by_index(text_idx)
+            .map_err(|e| format!("read text section: {e}"))?;
+        let text_bytes = sec
+            .data()
+            .map_err(|e| format!("read text bytes: {e}"))?;
+        let sec_name = sec.name().unwrap_or(".text");
+        text_sec_aligns.insert(text_idx, parse_section_align(sec.align(), 16, sec_name)?);
+
+        let mut defs: Vec<(usize, usize, String)> = Vec::new();
+        for sym in obj.symbols() {
+            if sym.section_index() != Some(text_idx)
+                || !sym.is_definition()
+                || dedup.skipped_symbols.contains(&(obj_idx, sym.index()))
+                || sym.kind() == SymbolKind::Section
+                || sym.kind() == SymbolKind::File
+                || sym.kind() == SymbolKind::Label
+            {
+                continue;
             }
+            let Ok(name) = sym.name() else { continue };
+            if name.is_empty() || name.starts_with(".L") {
+                continue;
+            }
+            let start = sym.address() as usize;
+            if start > text_bytes.len() {
+                return Err(format!("function `{name}` offset exceeds text section"));
+            }
+            defs.push((start, sym.size() as usize, name.to_string()));
+        }
+        defs.sort_by_key(|(off, _, _)| *off);
+
+        let mut ranges_for_sec = Vec::with_capacity(defs.len());
+        for i in 0..defs.len() {
+            let (start, sym_size, ref name) = defs[i];
+            let next_start = defs[i + 1..]
+                .iter()
+                .find(|(o, _, _)| *o > start)
+                .map_or(text_bytes.len(), |(o, _, _)| *o);
+            let end = if sym_size > 0 {
+                start.saturating_add(sym_size).min(next_start)
+            } else {
+                next_start
+            };
+            if end <= start || end > text_bytes.len() {
+                return Err(format!("invalid code range for `{name}`"));
+            }
+            text_func_names.insert(name.clone());
+            ranges_for_sec.push((start, end, name.clone()));
+        }
+        text_func_ranges.insert(text_idx, ranges_for_sec);
+    }
+
+    let resolve_local_text = |sec_idx: SectionIndex,
+                              sym_off: Option<usize>,
+                              addend: i64,
+                              r_type: u32,
+                              in_text_code: bool|
+     -> Result<(ElfObjRelocTarget, i64), String> {
+        let ranges = text_func_ranges.get(&sec_idx).ok_or_else(|| {
+            format!("missing .text function ranges for section {:?}", sec_idx)
+        })?;
+        if ranges.is_empty() {
+            return Err(format!(
+                "section-relative .text relocation into section {:?} with no defined functions",
+                sec_idx
+            ));
+        }
+        if let Some(off) = sym_off {
+            let found = ranges
+                .iter()
+                .find(|&&(s, e, _)| off >= s && off < e)
+                .or_else(|| ranges.iter().find(|&&(s, e, _)| off >= s && off <= e));
+            if let Some((f_start, _, f_name)) = found {
+                return Ok((
+                    ElfObjRelocTarget::LocalText {
+                        func_name: f_name.clone(),
+                        func_offset: off - *f_start,
+                    },
+                    addend,
+                ));
+            }
+            return Err(format!(
+                "local .text label offset {off:#x} falls outside any defined function"
+            ));
+        }
+        // Section-symbol relocation: single-function sections resolve directly even for large
+        // jump-table / PC-relative addends; multi-function sections probe the target offset.
+        if ranges.len() == 1 {
+            let (f_start, _, ref f_name) = ranges[0];
+            return Ok((
+                ElfObjRelocTarget::LocalText {
+                    func_name: f_name.clone(),
+                    func_offset: 0,
+                },
+                addend - (f_start as i64),
+            ));
+        }
+        let primary_probe =
+            if in_text_code && matches!(r_type, elf::R_X86_64_PC32 | elf::R_X86_64_PLT32) {
+                addend.saturating_add(4)
+            } else {
+                addend
+            };
+        for probe in [primary_probe, addend] {
+            if let Ok(off) = usize::try_from(probe)
+                && let Some((f_start, _, f_name)) = ranges
+                    .iter()
+                    .find(|&&(s, e, _)| off >= s && off < e)
+                    .or_else(|| ranges.iter().find(|&&(s, e, _)| off >= s && off <= e))
+            {
+                return Ok((
+                    ElfObjRelocTarget::LocalText {
+                        func_name: f_name.clone(),
+                        func_offset: off - *f_start,
+                    },
+                    addend - probe,
+                ));
+            }
+        }
+        Err(format!(
+            "section-relative .text relocation addend {addend} outside any defined function"
+        ))
+    };
+
+    let resolve_reloc_target = |target: RelocationTarget,
+                                r_type: u32,
+                                addend: i64,
+                                in_text_code: bool|
+     -> Result<(ElfObjRelocTarget, i64, bool), String> {
+        match target {
+            RelocationTarget::Symbol(sym_idx) => {
+                let sym = obj
+                    .symbol_by_index(sym_idx)
+                    .map_err(|e| format!("invalid relocation symbol index: {e}"))?;
+                if let Some(sec_idx) = sym.section_index() {
+                    if dedup.skipped_sections.contains(&(obj_idx, sec_idx)) {
+                        let name = if sym.kind() != SymbolKind::Section {
+                            sym.name().unwrap_or("").to_string()
+                        } else {
+                            String::new()
+                        };
+                        let resolved = if !name.is_empty() {
+                            name
+                        } else {
+                            dedup
+                                .skipped_sec_leaders
+                                .get(&(obj_idx, sec_idx))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "relocation references skipped COMDAT section {:?} without leader symbol",
+                                        sec_idx
+                                    )
+                                })?
+                        };
+                        return Ok((ElfObjRelocTarget::Symbol(resolved), addend, false));
+                    }
+                    if rodata_indices.contains(&sec_idx) || relro_indices.contains(&sec_idx) {
+                        return Ok((
+                            ElfObjRelocTarget::LocalSection {
+                                sec_idx,
+                                offset: sym.address() as usize,
+                            },
+                            addend,
+                            true,
+                        ));
+                    }
+                    if text_func_ranges.contains_key(&sec_idx) {
+                        let sym_name = sym.name().unwrap_or("");
+                        if sym.kind() == SymbolKind::Section {
+                            let (t, a) =
+                                resolve_local_text(sec_idx, None, addend, r_type, in_text_code)?;
+                            return Ok((t, a, false));
+                        }
+                        if sym_name.is_empty()
+                            || sym_name.starts_with(".L")
+                            || !text_func_names.contains(sym_name)
+                        {
+                            let (t, a) = resolve_local_text(
+                                sec_idx,
+                                Some(sym.address() as usize),
+                                addend,
+                                r_type,
+                                in_text_code,
+                            )?;
+                            return Ok((t, a, false));
+                        }
+                    } else if sym.kind() == SymbolKind::Section {
+                        return Err(format!(
+                            "unsupported section-relative relocation into section index {:?}",
+                            sec_idx
+                        ));
+                    }
+                }
+                let name = sym
+                    .name()
+                    .map_err(|e| format!("unnamed relocation symbol: {e}"))?;
+                if name.is_empty() {
+                    return Err("relocation references empty symbol name".into());
+                }
+                Ok((ElfObjRelocTarget::Symbol(name.to_string()), addend, false))
+            }
+            RelocationTarget::Section(sec_idx) => {
+                if dedup.skipped_sections.contains(&(obj_idx, sec_idx)) {
+                    let leader = dedup
+                        .skipped_sec_leaders
+                        .get(&(obj_idx, sec_idx))
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!(
+                                "relocation targets skipped COMDAT section {:?} without leader symbol",
+                                sec_idx
+                            )
+                        })?;
+                    return Ok((ElfObjRelocTarget::Symbol(leader), addend, false));
+                }
+                if rodata_indices.contains(&sec_idx) || relro_indices.contains(&sec_idx) {
+                    Ok((
+                        ElfObjRelocTarget::LocalSection { sec_idx, offset: 0 },
+                        addend,
+                        true,
+                    ))
+                } else if text_func_ranges.contains_key(&sec_idx) {
+                    let (t, a) = resolve_local_text(sec_idx, None, addend, r_type, in_text_code)?;
+                    Ok((t, a, false))
+                } else {
+                    Err(format!(
+                        "unsupported relocation targeting section {:?}",
+                        sec_idx
+                    ))
+                }
+            }
+            other => Err(format!("unsupported ELF relocation target {other:?}")),
+        }
+    };
+
+    // Index global/weak symbols defined in non-skipped rodata/relro sections (for COMDAT cross-object refs).
+    let mut data_sec_syms: FxHashMap<SectionIndex, Vec<(String, usize)>> = FxHashMap::default();
+    for sym in obj.symbols() {
+        let Some(sec_idx) = sym.section_index() else {
+            continue;
         };
+        if !(rodata_indices.contains(&sec_idx) || relro_indices.contains(&sec_idx))
+            || !sym.is_definition()
+            || dedup.skipped_symbols.contains(&(obj_idx, sym.index()))
+            || sym.kind() == SymbolKind::Section
+            || sym.kind() == SymbolKind::File
+            || (!sym.is_global() && !sym.is_weak())
+        {
+            continue;
+        }
+        if let Ok(name) = sym.name()
+            && !name.is_empty()
+            && !name.starts_with(".L")
+        {
+            data_sec_syms
+                .entry(sec_idx)
+                .or_default()
+                .push((name.to_string(), sym.address() as usize));
+        }
+    }
 
     let mut rodata_sects = Vec::new();
     let mut relro_sects = Vec::new();
@@ -1113,20 +1152,23 @@ fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
             };
             let offset = usize::try_from(off)
                 .map_err(|_| "relocation offset overflows usize".to_string())?;
-            let (target, _) = resolve_reloc_target(rel.target())?;
+            let (target, eff_addend, _) =
+                resolve_reloc_target(rel.target(), r_type, rel.addend(), false)?;
             relocs.push(ElfObjReloc {
                 offset,
                 r_type,
                 target,
-                addend: rel.addend(),
+                addend: eff_addend,
             });
         }
+        let defined_syms = data_sec_syms.remove(&sec.index()).unwrap_or_default();
         if is_ro && relocs.is_empty() {
             rodata_sects.push(ElfObjDataSect {
                 sec_idx: sec.index(),
                 align,
                 bytes,
                 relocs,
+                defined_syms,
             });
         } else {
             relro_sects.push(ElfObjDataSect {
@@ -1134,46 +1176,20 @@ fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
                 align,
                 bytes,
                 relocs,
+                defined_syms,
             });
         }
     }
 
     let mut funcs = Vec::new();
-    let mut text_func_ranges: FxHashMap<SectionIndex, Vec<(usize, usize, String)>> =
-        FxHashMap::default();
-    for text_idx in &text_sections {
-        let text_idx = *text_idx;
+    for &text_idx in &text_sections {
         let sec = obj
             .section_by_index(text_idx)
             .map_err(|e| format!("read text section: {e}"))?;
         let text_bytes = sec
             .data()
             .map_err(|e| format!("read text bytes: {e}"))?;
-        let sec_name = sec.name().unwrap_or(".text");
-        let sec_align = parse_section_align(sec.align(), 16, sec_name)?;
-
-        let mut defs: Vec<(usize, usize, String)> = Vec::new();
-        for sym in obj.symbols() {
-            if sym.section_index() != Some(text_idx) || !sym.is_definition() {
-                continue;
-            }
-            if sym.kind() == SymbolKind::Section || sym.kind() == SymbolKind::File {
-                continue;
-            }
-            let Ok(name) = sym.name() else { continue };
-            if name.is_empty() || name.starts_with(".L") {
-                continue;
-            }
-            if sym.is_weak() {
-                return Err(format!("unsupported weak function `{name}` in delta object"));
-            }
-            let start = sym.address() as usize;
-            if start > text_bytes.len() {
-                return Err(format!("function `{name}` offset exceeds text section"));
-            }
-            defs.push((start, sym.size() as usize, name.to_string()));
-        }
-        defs.sort_by_key(|(off, _, _)| *off);
+        let sec_align = text_sec_aligns[&text_idx];
 
         let mut sec_relocs: Vec<(usize, u32, ElfObjRelocTarget, i64, bool)> = Vec::new();
         for (off, rel) in sec.relocations() {
@@ -1183,25 +1199,12 @@ fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
             };
             let offset = usize::try_from(off)
                 .map_err(|_| "relocation offset overflows usize".to_string())?;
-            let (target, is_local_data) = resolve_reloc_target(rel.target())?;
-            sec_relocs.push((offset, r_type, target, rel.addend(), is_local_data));
+            let (target, eff_addend, is_local_data) =
+                resolve_reloc_target(rel.target(), r_type, rel.addend(), true)?;
+            sec_relocs.push((offset, r_type, target, eff_addend, is_local_data));
         }
 
-        let mut ranges_for_sec = Vec::with_capacity(defs.len());
-        for i in 0..defs.len() {
-            let (start, sym_size, ref name) = defs[i];
-            let next_start = defs[i + 1..]
-                .iter()
-                .find(|(o, _, _)| *o > start)
-                .map_or(text_bytes.len(), |(o, _, _)| *o);
-            let end = if sym_size > 0 {
-                start.saturating_add(sym_size).min(next_start)
-            } else {
-                next_start
-            };
-            if end <= start || end > text_bytes.len() {
-                return Err(format!("invalid code range for `{name}`"));
-            }
+        for &(start, end, ref name) in &text_func_ranges[&text_idx] {
             let code = text_bytes[start..end].to_vec();
             let mut relocs = Vec::new();
             let mut uses_local_data = false;
@@ -1218,7 +1221,6 @@ fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
                     });
                 }
             }
-            ranges_for_sec.push((start, end, name.clone()));
             funcs.push(ElfObjFunc {
                 name: name.clone(),
                 code,
@@ -1227,123 +1229,18 @@ fn parse_delta_elf_object(buf: &[u8]) -> Result<ParsedElfObject, String> {
                 uses_local_data,
             });
         }
-        text_func_ranges.insert(text_idx, ranges_for_sec);
     }
 
     let eh_frame = if let Some(eh_idx) = eh_frame_idx {
-        let sec = obj
-            .section_by_index(eh_idx)
-            .map_err(|e| format!("read .eh_frame section: {e}"))?;
-        let eh_bytes = sec
-            .data()
-            .map_err(|e| format!("read .eh_frame bytes: {e}"))?;
-        let parsed = parse_eh_frame(eh_bytes)?;
-        let mut relocs = Vec::new();
-        for (off, rel) in sec.relocations() {
-            let r_type = match rel.flags() {
-                RelocationFlags::Elf { r_type } => r_type,
-                other => return Err(format!("unexpected non-ELF .eh_frame relocation {other:?}")),
-            };
-            let offset = usize::try_from(off)
-                .map_err(|_| ".eh_frame relocation offset overflows usize".to_string())?;
-            let addend = rel.addend();
-            let (target, eff_addend) = match rel.target() {
-                RelocationTarget::Symbol(sym_idx) => {
-                    let sym = obj
-                        .symbol_by_index(sym_idx)
-                        .map_err(|e| format!("invalid .eh_frame reloc symbol index: {e}"))?;
-                    if let Some(sec_idx) = sym.section_index() {
-                        if let Some(ranges) = text_func_ranges.get(&sec_idx) {
-                            let raw_off = (sym.address() as i128) + (addend as i128);
-                            let text_off = usize::try_from(raw_off).map_err(|_| {
-                                format!(".eh_frame text relocation offset out of range: {raw_off}")
-                            })?;
-                            if let Some((f_start, _, f_name)) =
-                                ranges.iter().find(|&&(s, e, _)| text_off >= s && text_off < e)
-                            {
-                                (
-                                    ElfEhRelocTarget::FuncName(f_name.clone()),
-                                    (text_off - *f_start) as i64,
-                                )
-                            } else {
-                                return Err(format!(
-                                    ".eh_frame relocation at {offset:#x} targets .text+{text_off:#x} outside any defined function"
-                                ));
-                            }
-                        } else if rodata_indices.contains(&sec_idx)
-                            || relro_indices.contains(&sec_idx)
-                        {
-                            (
-                                ElfEhRelocTarget::LocalSection {
-                                    sec_idx,
-                                    offset: sym.address() as usize,
-                                },
-                                addend,
-                            )
-                        } else if sym.kind() == SymbolKind::Section {
-                            return Err(format!(
-                                "unsupported .eh_frame section relocation into {:?}",
-                                sec_idx
-                            ));
-                        } else {
-                            let name = sym
-                                .name()
-                                .map_err(|e| format!("unnamed .eh_frame reloc symbol: {e}"))?;
-                            if name.is_empty() {
-                                return Err(".eh_frame relocation references empty symbol name".into());
-                            }
-                            (ElfEhRelocTarget::Symbol(name.to_string()), addend)
-                        }
-                    } else {
-                        let name = sym
-                            .name()
-                            .map_err(|e| format!("unnamed .eh_frame reloc symbol: {e}"))?;
-                        if name.is_empty() {
-                            return Err(".eh_frame relocation references empty symbol name".into());
-                        }
-                        (ElfEhRelocTarget::Symbol(name.to_string()), addend)
-                    }
-                }
-                RelocationTarget::Section(sec_idx) => {
-                    if let Some(ranges) = text_func_ranges.get(&sec_idx) {
-                        let text_off = usize::try_from(addend).map_err(|_| {
-                            format!(".eh_frame section relocation offset out of range: {addend}")
-                        })?;
-                        if let Some((f_start, _, f_name)) =
-                            ranges.iter().find(|&&(s, e, _)| text_off >= s && text_off < e)
-                        {
-                            (
-                                ElfEhRelocTarget::FuncName(f_name.clone()),
-                                (text_off - *f_start) as i64,
-                            )
-                        } else {
-                            return Err(format!(
-                                ".eh_frame section relocation at {offset:#x} targets .text+{text_off:#x} outside any defined function"
-                            ));
-                        }
-                    } else if rodata_indices.contains(&sec_idx)
-                        || relro_indices.contains(&sec_idx)
-                    {
-                        (ElfEhRelocTarget::LocalSection { sec_idx, offset: 0 }, addend)
-                    } else {
-                        return Err(format!(
-                            "unsupported .eh_frame relocation targeting section {:?}",
-                            sec_idx
-                        ));
-                    }
-                }
-                other => {
-                    return Err(format!("unsupported .eh_frame relocation target {other:?}"));
-                }
-            };
-            relocs.push(ElfEhReloc {
-                offset,
-                r_type,
-                target,
-                addend: eff_addend,
-            });
-        }
-        Some(ElfObjEhFrame { parsed, relocs })
+        Some(parse_delta_elf_eh_frame(
+            obj_idx,
+            obj,
+            eh_idx,
+            dedup,
+            &text_func_ranges,
+            &rodata_indices,
+            &relro_indices,
+        )?)
     } else {
         None
     };
@@ -1362,6 +1259,8 @@ fn resolve_elf_symbol(
     exe: &Elf64Info,
     local_sec_addrs: &FxHashMap<SectionIndex, u64>,
     placed_func_addrs: &FxHashMap<String, u64>,
+    all_patched_func_vaddrs: &FxHashMap<String, u64>,
+    placed_data_addrs: &FxHashMap<String, u64>,
 ) -> Result<(u64, bool), String> {
     match target {
         ElfObjRelocTarget::LocalSection { sec_idx, offset } => {
@@ -1373,41 +1272,73 @@ fn resolve_elf_symbol(
                 .ok_or_else(|| "local section relocation address overflow".to_string())?;
             Ok((addr, false))
         }
-        ElfObjRelocTarget::Symbol(name) => match r_type {
-            elf::R_X86_64_GOTPCREL | elf::R_X86_64_GOTPCRELX | elf::R_X86_64_REX_GOTPCRELX => {
-                if let Some(&got_addr) = exe.got_addrs.get(name) {
-                    Ok((got_addr, false))
-                } else if r_type != elf::R_X86_64_GOTPCREL {
-                    // Allow safe MOV -> LEA relaxation when target is locally defined.
-                    let direct = placed_func_addrs
+        ElfObjRelocTarget::LocalText {
+            func_name,
+            func_offset,
+        } => {
+            let base = all_patched_func_vaddrs
+                .get(func_name)
+                .copied()
+                .or_else(|| placed_func_addrs.get(func_name).copied())
+                .or_else(|| {
+                    if exe.ambiguous_syms.contains(func_name) {
+                        None
+                    } else {
+                        exe.sym_addrs.get(func_name).map(|&(a, _)| a)
+                    }
+                })
+                .ok_or_else(|| format!("unresolved local .text function `{func_name}`"))?;
+            let addr = base
+                .checked_add(*func_offset as u64)
+                .ok_or_else(|| "local .text relocation address overflow".to_string())?;
+            Ok((addr, false))
+        }
+        ElfObjRelocTarget::Symbol(name) => {
+            if !placed_func_addrs.contains_key(name)
+                && !placed_data_addrs.contains_key(name)
+                && exe.ambiguous_syms.contains(name)
+            {
+                return Err(format!(
+                    "ambiguous duplicate base symbol `{name}` (multiple distinct addresses)"
+                ));
+            }
+            match r_type {
+                elf::R_X86_64_GOTPCREL | elf::R_X86_64_GOTPCRELX | elf::R_X86_64_REX_GOTPCRELX => {
+                    if let Some(&got_addr) = exe.got_addrs.get(name) {
+                        Ok((got_addr, false))
+                    } else if r_type != elf::R_X86_64_GOTPCREL {
+                        let direct = placed_func_addrs
+                            .get(name)
+                            .copied()
+                            .or_else(|| placed_data_addrs.get(name).copied())
+                            .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
+                            .ok_or_else(|| format!("unresolved GOT symbol `{name}`"))?;
+                        Ok((direct, true))
+                    } else {
+                        Err(format!("unresolved GOT symbol `{name}`"))
+                    }
+                }
+                elf::R_X86_64_PLT32 => {
+                    let addr = placed_func_addrs
                         .get(name)
                         .copied()
                         .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
-                        .ok_or_else(|| format!("unresolved GOT symbol `{name}`"))?;
-                    Ok((direct, true))
-                } else {
-                    Err(format!("unresolved GOT symbol `{name}`"))
+                        .or_else(|| exe.plt_addrs.get(name).copied())
+                        .ok_or_else(|| format!("unresolved PLT/call symbol `{name}`"))?;
+                    Ok((addr, false))
+                }
+                _ => {
+                    let addr = placed_func_addrs
+                        .get(name)
+                        .copied()
+                        .or_else(|| placed_data_addrs.get(name).copied())
+                        .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
+                        .or_else(|| exe.plt_addrs.get(name).copied())
+                        .ok_or_else(|| format!("unresolved symbol `{name}`"))?;
+                    Ok((addr, false))
                 }
             }
-            elf::R_X86_64_PLT32 => {
-                let addr = placed_func_addrs
-                    .get(name)
-                    .copied()
-                    .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
-                    .or_else(|| exe.plt_addrs.get(name).copied())
-                    .ok_or_else(|| format!("unresolved PLT/call symbol `{name}`"))?;
-                Ok((addr, false))
-            }
-            _ => {
-                let addr = placed_func_addrs
-                    .get(name)
-                    .copied()
-                    .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
-                    .or_else(|| exe.plt_addrs.get(name).copied())
-                    .ok_or_else(|| format!("unresolved symbol `{name}`"))?;
-                Ok((addr, false))
-            }
-        },
+        }
     }
 }
 
@@ -1419,23 +1350,33 @@ fn apply_x86_64_elf_relocs(
     exe: &Elf64Info,
     local_sec_addrs: &FxHashMap<SectionIndex, u64>,
     placed_func_addrs: &FxHashMap<String, u64>,
+    all_patched_func_vaddrs: &FxHashMap<String, u64>,
+    placed_data_addrs: &FxHashMap<String, u64>,
     tls: Option<&ElfTlsInfo>,
     mut pie_relatives: Option<&mut Vec<(u64, u64)>>,
 ) -> Result<(), String> {
     let is_pie = exe.e_type == elf::ET_DYN;
-    for r in relocs {
-        if r.r_type == elf::R_X86_64_NONE {
+    let has_tls = relocs.iter().any(|r| is_elf_tls_reloc(r.r_type));
+    let mut order: Vec<usize> = (0..relocs.len()).collect();
+    if has_tls {
+        order.sort_by_key(|&i| relocs[i].offset);
+    }
+    let mut skip_offsets: FxHashSet<usize> = FxHashSet::default();
+
+    for idx in order {
+        let r = &relocs[idx];
+        if r.r_type == elf::R_X86_64_NONE || skip_offsets.contains(&r.offset) {
             continue;
         }
         if is_elf_tls_reloc(r.r_type) {
             let sym_name = match &r.target {
                 ElfObjRelocTarget::Symbol(name) => name.as_str(),
-                ElfObjRelocTarget::LocalSection { .. } => {
+                ElfObjRelocTarget::LocalSection { .. } | ElfObjRelocTarget::LocalText { .. } => {
                     return Err("TLS relocation targeting local section is unsupported".into());
                 }
             };
             let tls_info = tls.ok_or_else(|| "base ELF TLS metadata unavailable".to_string())?;
-            apply_elf_tls_reloc(
+            if let Some(skip_off) = apply_elf_tls_reloc(
                 bytes,
                 base_vaddr,
                 r.offset,
@@ -1443,11 +1384,20 @@ fn apply_x86_64_elf_relocs(
                 sym_name,
                 r.addend,
                 tls_info,
-            )?;
+            )? {
+                skip_offsets.insert(skip_off);
+            }
             continue;
         }
-        let (target_addr, relax_got_to_lea) =
-            resolve_elf_symbol(&r.target, r.r_type, exe, local_sec_addrs, placed_func_addrs)?;
+        let (target_addr, relax_got) = resolve_elf_symbol(
+            &r.target,
+            r.r_type,
+            exe,
+            local_sec_addrs,
+            placed_func_addrs,
+            all_patched_func_vaddrs,
+            placed_data_addrs,
+        )?;
         match r.r_type {
             elf::R_X86_64_PC32 | elf::R_X86_64_PLT32 => {
                 if r.offset.checked_add(4).is_none_or(|end| end > bytes.len()) {
@@ -1469,25 +1419,23 @@ fn apply_x86_64_elf_relocs(
                 let p = base_vaddr
                     .checked_add(r.offset as u64)
                     .ok_or_else(|| "GOTPCREL relocation virtual address overflow".to_string())?;
-                if relax_got_to_lea {
-                    // Relax `mov r64, [rip + disp32]` (opcode 0x8B + ModRM [rip+disp32])
-                    // to `lea r64, [rip + disp32]` (opcode 0x8D).
-                    if r.offset < 2
-                        || bytes[r.offset - 2] != 0x8B
-                        || (bytes[r.offset - 1] & 0xC7) != 0x05
-                    {
-                        return Err(
-                            "cannot relax GOTPCRELX instruction that is not MOV reg, [rip+disp32]"
-                                .into(),
-                        );
-                    }
-                    bytes[r.offset - 2] = 0x8D;
+                if relax_got {
+                    apply_gotpcrelx_relaxation(
+                        bytes,
+                        r.offset,
+                        p,
+                        target_addr,
+                        r.addend,
+                        r.r_type,
+                        is_pie,
+                    )?;
+                } else {
+                    let val = (target_addr as i128) + (r.addend as i128) - (p as i128);
+                    let Ok(disp32) = i32::try_from(val) else {
+                        return Err(format!("GOTPCREL displacement overflow: {val}"));
+                    };
+                    bytes[r.offset..r.offset + 4].copy_from_slice(&disp32.to_le_bytes());
                 }
-                let val = (target_addr as i128) + (r.addend as i128) - (p as i128);
-                let Ok(disp32) = i32::try_from(val) else {
-                    return Err(format!("GOTPCREL displacement overflow: {val}"));
-                };
-                bytes[r.offset..r.offset + 4].copy_from_slice(&disp32.to_le_bytes());
             }
             elf::R_X86_64_64 => {
                 if r.offset.checked_add(8).is_none_or(|end| end > bytes.len()) {
@@ -1632,234 +1580,13 @@ pub fn read_elf_eh_frame_delta(binary: &[u8]) -> Result<Option<EhFrameDeltaInfo>
     EhFrameDeltaInfo::decode_trailer(binary, wz_patch.sh_addr, wz_patch.sh_offset, wz_patch.sh_size)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_extra_elf_eh_reloc(
-    record: &mut [u8],
-    rel_off: usize,
-    record_vaddr: u64,
-    reloc: &ElfEhReloc,
-    exe: &Elf64Info,
-    local_sec_addrs: &FxHashMap<SectionIndex, u64>,
-    patched_func_vaddrs: &FxHashMap<String, u64>,
-    pie_relatives: Option<&mut Vec<(u64, u64)>>,
-) -> Result<(), String> {
-    let is_pie = exe.e_type == elf::ET_DYN;
-    let target_vaddr = match &reloc.target {
-        ElfEhRelocTarget::FuncName(name) => patched_func_vaddrs
-            .get(name)
-            .copied()
-            .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
-            .ok_or_else(|| format!(".eh_frame unresolved function `{name}`"))?,
-        ElfEhRelocTarget::LocalSection { sec_idx, offset } => local_sec_addrs
-            .get(sec_idx)
-            .copied()
-            .and_then(|b| b.checked_add(*offset as u64))
-            .ok_or_else(|| format!(".eh_frame unresolved local section {:?}", sec_idx))?,
-        ElfEhRelocTarget::Symbol(name) => {
-            if matches!(
-                reloc.r_type,
-                elf::R_X86_64_GOTPCREL | elf::R_X86_64_GOTPCRELX | elf::R_X86_64_REX_GOTPCRELX
-            ) {
-                exe.got_addrs
-                    .get(name)
-                    .copied()
-                    .ok_or_else(|| format!(".eh_frame unresolved GOT symbol `{name}`"))?
-            } else {
-                patched_func_vaddrs
-                    .get(name)
-                    .copied()
-                    .or_else(|| exe.sym_addrs.get(name).map(|&(a, _)| a))
-                    .or_else(|| exe.plt_addrs.get(name).copied())
-                    .ok_or_else(|| format!(".eh_frame unresolved symbol `{name}`"))?
-            }
-        }
-    };
-    let p = record_vaddr
-        .checked_add(rel_off as u64)
-        .ok_or_else(|| ".eh_frame relocation vaddr overflow".to_string())?;
-    match reloc.r_type {
-        elf::R_X86_64_NONE => Ok(()),
-        elf::R_X86_64_PC32
-        | elf::R_X86_64_PLT32
-        | elf::R_X86_64_GOTPCREL
-        | elf::R_X86_64_GOTPCRELX
-        | elf::R_X86_64_REX_GOTPCRELX => {
-            if rel_off.checked_add(4).is_none_or(|end| end > record.len()) {
-                return Err(".eh_frame PC32 relocation out of record bounds".into());
-            }
-            let val = (target_vaddr as i128) + (reloc.addend as i128) - (p as i128);
-            let disp32 =
-                i32::try_from(val).map_err(|_| format!(".eh_frame PC32 overflow: {val}"))?;
-            record[rel_off..rel_off + 4].copy_from_slice(&disp32.to_le_bytes());
-            Ok(())
-        }
-        elf::R_X86_64_PC64 => {
-            if rel_off.checked_add(8).is_none_or(|end| end > record.len()) {
-                return Err(".eh_frame PC64 relocation out of record bounds".into());
-            }
-            let val = (target_vaddr as i128) + (reloc.addend as i128) - (p as i128);
-            let disp64 =
-                i64::try_from(val).map_err(|_| format!(".eh_frame PC64 overflow: {val}"))?;
-            record[rel_off..rel_off + 8].copy_from_slice(&disp64.to_le_bytes());
-            Ok(())
-        }
-        elf::R_X86_64_64 => {
-            if rel_off.checked_add(8).is_none_or(|end| end > record.len()) {
-                return Err(".eh_frame R_X86_64_64 relocation out of record bounds".into());
-            }
-            let val = (target_vaddr as i128) + (reloc.addend as i128);
-            let val64 = u64::try_from(val)
-                .map_err(|_| format!(".eh_frame R_X86_64_64 overflow: {val}"))?;
-            if is_pie {
-                let Some(rel_out) = pie_relatives else {
-                    return Err(".eh_frame R_X86_64_64 relocation unsupported in PIE".into());
-                };
-                rel_out.push((p, val64));
-            }
-            record[rel_off..rel_off + 8].copy_from_slice(&val64.to_le_bytes());
-            Ok(())
-        }
-        other => Err(format!(
-            "unsupported ELF64 .eh_frame relocation type {other}"
-        )),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_relocated_elf_eh_frame(
-    parsed_objs: &[ParsedElfObject],
-    eh_base_vaddr: u64,
-    exe: &Elf64Info,
-    local_sec_addrs: &[FxHashMap<SectionIndex, u64>],
-    patched_func_vaddrs: &FxHashMap<String, u64>,
-    is_pie: bool,
-    mut pie_relatives: Option<&mut Vec<(u64, u64)>>,
-) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
-    let mut eh_out: Vec<u8> = Vec::new();
-    let mut cie_count = 0u32;
-    let mut fde_count = 0u32;
-
-    for (obj_idx, pobj) in parsed_objs.iter().enumerate() {
-        let Some(ref eh) = pobj.eh_frame else {
-            continue;
-        };
-        let mut emitted_cie_off: FxHashMap<usize, usize> = FxHashMap::default();
-        for fde in &eh.parsed.fdes {
-            let Some(pc_reloc) = eh.relocs.iter().find(|r| r.offset == fde.pc_begin_off) else {
-                return Err(format!(
-                    ".eh_frame FDE at {:#x} missing pc_begin relocation in .rela.eh_frame",
-                    fde.start
-                ));
-            };
-            let func_name = match &pc_reloc.target {
-                ElfEhRelocTarget::FuncName(name) | ElfEhRelocTarget::Symbol(name) => name.as_str(),
-                ElfEhRelocTarget::LocalSection { .. } => {
-                    return Err(format!(
-                        ".eh_frame FDE at {:#x} pc_begin targets non-function section",
-                        fde.start
-                    ));
-                }
-            };
-            let Some(&new_func_vaddr) = patched_func_vaddrs.get(func_name) else {
-                continue;
-            };
-
-            let new_cie_off = if let Some(&off) = emitted_cie_off.get(&fde.cie_idx) {
-                off
-            } else {
-                let cie = &eh.parsed.cies[fde.cie_idx];
-                let off = eh_out.len();
-                let cie_vaddr = eh_base_vaddr + off as u64;
-                let mut cie_bytes = cie.bytes.clone();
-                for r in &eh.relocs {
-                    if r.offset >= cie.start && r.offset < cie.end {
-                        apply_extra_elf_eh_reloc(
-                            &mut cie_bytes,
-                            r.offset - cie.start,
-                            cie_vaddr,
-                            r,
-                            exe,
-                            &local_sec_addrs[obj_idx],
-                            patched_func_vaddrs,
-                            pie_relatives.as_deref_mut(),
-                        )?;
-                    }
-                }
-                eh_out.extend_from_slice(&cie_bytes);
-                emitted_cie_off.insert(fde.cie_idx, off);
-                cie_count += 1;
-                off
-            };
-
-            let new_fde_off = eh_out.len();
-            let fde_vaddr = eh_base_vaddr + new_fde_off as u64;
-            let mut fde_bytes = fde.bytes.clone();
-            patch_fde_cie_ptr(
-                &mut fde_bytes,
-                fde.cie_ptr_off - fde.start,
-                fde.is_dwarf64,
-                new_fde_off,
-                new_cie_off,
-            )?;
-
-            // Validate relocation type matches the CIE's FDE pointer encoding.
-            let app = fde.fde_encoding & 0x70;
-            match (pc_reloc.r_type, app) {
-                (elf::R_X86_64_PC32 | elf::R_X86_64_PC64, DW_EH_PE_PCREL)
-                | (elf::R_X86_64_64 | elf::R_X86_64_32 | elf::R_X86_64_32S, DW_EH_PE_ABSPTR) => {}
-                (rt, _) => {
-                    return Err(format!(
-                        ".eh_frame FDE pc_begin relocation type {rt} incompatible with CIE encoding {:#x}",
-                        fde.fde_encoding
-                    ));
-                }
-            }
-            let target_signed = (new_func_vaddr as i128) + (pc_reloc.addend as i128);
-            let target_vaddr = u64::try_from(target_signed).map_err(|_| {
-                format!(".eh_frame FDE pc_begin target underflow: {target_signed}")
-            })?;
-            let rel_pc_off = fde.pc_begin_off - fde.start;
-            let pc_begin_vaddr = fde_vaddr + rel_pc_off as u64;
-            patch_fde_pc_begin(
-                &mut fde_bytes,
-                rel_pc_off,
-                fde.pc_width,
-                fde.fde_encoding,
-                pc_begin_vaddr,
-                target_vaddr,
-                is_pie,
-            )?;
-
-            for r in &eh.relocs {
-                if r.offset >= fde.start && r.offset < fde.end && r.offset != fde.pc_begin_off {
-                    apply_extra_elf_eh_reloc(
-                        &mut fde_bytes,
-                        r.offset - fde.start,
-                        fde_vaddr,
-                        r,
-                        exe,
-                        &local_sec_addrs[obj_idx],
-                        patched_func_vaddrs,
-                        pie_relatives.as_deref_mut(),
-                    )?;
-                }
-            }
-            eh_out.extend_from_slice(&fde_bytes);
-            fde_count += 1;
-        }
-    }
-
-    if fde_count == 0 {
-        return Ok(None);
-    }
-    eh_out.extend_from_slice(&0u32.to_le_bytes()); // 4-byte zero terminator
-    Ok(Some((eh_out, cie_count, fde_count)))
-}
-
 fn elf_func_refs_new_func(func: &ElfObjFunc, new_func_names: &FxHashSet<&str>) -> bool {
     !new_func_names.is_empty()
         && func.relocs.iter().any(|r| match &r.target {
             ElfObjRelocTarget::Symbol(name) => new_func_names.contains(name.as_str()),
+            ElfObjRelocTarget::LocalText { func_name, .. } => {
+                new_func_names.contains(func_name.as_str())
+            }
             ElfObjRelocTarget::LocalSection { .. } => false,
         })
 }
@@ -1890,7 +1617,7 @@ pub fn patch_elf_x86_64_with_roots(
 }
 
 /// Variant of [`patch_elf_x86_64_with_roots`] with explicit [`ElfPatchOptions`]
-/// (e.g., forced 14-byte wide-mode trampolines on `ET_EXEC`).
+/// (e.g., forced wide trampolines on `ET_EXEC` or PIE).
 pub fn patch_elf_x86_64_with_options(
     binary_path: &Path,
     changed_objects: &[&Path],
@@ -1901,23 +1628,39 @@ pub fn patch_elf_x86_64_with_options(
         return Ok(PatchOutcome::Fallback("no changed object files".into()));
     }
 
-    let mut parsed_objs = Vec::with_capacity(changed_objects.len());
+    let mut obj_buffers: Vec<Vec<u8>> = Vec::with_capacity(changed_objects.len());
     for obj_path in changed_objects {
-        let obj_bytes = match fs::read(obj_path) {
-            Ok(b) => b,
+        match fs::read(obj_path) {
+            Ok(b) => obj_buffers.push(b),
             Err(e) => {
                 return Ok(PatchOutcome::Fallback(format!(
                     "read {}: {e}",
                     obj_path.display()
                 )));
             }
-        };
-        match parse_delta_elf_object(&obj_bytes) {
+        }
+    }
+    let mut elf_files: Vec<ElfFile64<'_, Endianness>> = Vec::with_capacity(obj_buffers.len());
+    for (idx, buf) in obj_buffers.iter().enumerate() {
+        match ElfFile64::<Endianness>::parse(buf.as_slice()) {
+            Ok(ef) => elf_files.push(ef),
+            Err(e) => {
+                return Ok(PatchOutcome::Fallback(format!(
+                    "{}: invalid ELF64 .o: {e}",
+                    changed_objects[idx].display()
+                )));
+            }
+        }
+    }
+    let dedup = plan_elf_comdat_and_weak_dedup(&elf_files);
+    let mut parsed_objs = Vec::with_capacity(elf_files.len());
+    for (idx, ef) in elf_files.iter().enumerate() {
+        match parse_delta_elf_object_with_dedup(idx, ef, &dedup) {
             Ok(p) => parsed_objs.push(p),
             Err(reason) => {
                 return Ok(PatchOutcome::Fallback(format!(
                     "{}: {reason}",
-                    obj_path.display()
+                    changed_objects[idx].display()
                 )));
             }
         }
@@ -1930,6 +1673,7 @@ pub fn patch_elf_x86_64_with_options(
     // `.wz.symidx` lookup resolves them in O(K log N) without scanning `.symtab`.
     let mut needed_names: FxHashSet<String> = FxHashSet::default();
     let mut has_any_tls_reloc = false;
+    let mut cross_obj_data_refs: FxHashSet<String> = FxHashSet::default();
     for &root in required_roots {
         if !root.is_empty() {
             needed_names.insert(root.to_string());
@@ -1942,8 +1686,15 @@ pub fn patch_elf_x86_64_with_options(
                 if is_elf_tls_reloc(r.r_type) {
                     has_any_tls_reloc = true;
                 }
-                if let ElfObjRelocTarget::Symbol(name) = &r.target {
-                    needed_names.insert(name.clone());
+                match &r.target {
+                    ElfObjRelocTarget::Symbol(name) => {
+                        needed_names.insert(name.clone());
+                        cross_obj_data_refs.insert(name.clone());
+                    }
+                    ElfObjRelocTarget::LocalText { func_name, .. } => {
+                        needed_names.insert(func_name.clone());
+                    }
+                    ElfObjRelocTarget::LocalSection { .. } => {}
                 }
             }
         }
@@ -1952,8 +1703,15 @@ pub fn patch_elf_x86_64_with_options(
                 if is_elf_tls_reloc(r.r_type) {
                     has_any_tls_reloc = true;
                 }
-                if let ElfObjRelocTarget::Symbol(name) = &r.target {
-                    needed_names.insert(name.clone());
+                match &r.target {
+                    ElfObjRelocTarget::Symbol(name) => {
+                        needed_names.insert(name.clone());
+                        cross_obj_data_refs.insert(name.clone());
+                    }
+                    ElfObjRelocTarget::LocalText { func_name, .. } => {
+                        needed_names.insert(func_name.clone());
+                    }
+                    ElfObjRelocTarget::LocalSection { .. } => {}
                 }
             }
         }
@@ -1963,12 +1721,12 @@ pub fn patch_elf_x86_64_with_options(
                     ElfEhRelocTarget::FuncName(n) | ElfEhRelocTarget::Symbol(n) => {
                         needed_names.insert(n.clone());
                     }
-                    ElfEhRelocTarget::LocalSection { .. } => {}
+                    ElfEhRelocTarget::LocalSection { .. } | ElfEhRelocTarget::SkippedComdat => {}
                 }
             }
         }
     }
-    let (exe, _symidx) =
+    let (mut exe, _symidx) =
         match parse_elf64_with_symidx(&binary, true, Some(binary_path), None, Some(&needed_names)) {
             Ok(parsed) => parsed,
             Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
@@ -1981,9 +1739,14 @@ pub fn patch_elf_x86_64_with_options(
     } else {
         None
     };
+    let mut base_eh_hdr = match parse_base_eh_frame_hdr(&binary, &exe) {
+        Ok(h) => h,
+        Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+    };
 
-    // Index all functions defined by delta objects.
+    // Index all functions & cross-object data symbols defined by delta objects.
     let mut delta_defined_names: FxHashSet<&str> = FxHashSet::default();
+    let mut delta_data_sym_names: FxHashSet<&str> = FxHashSet::default();
     for obj in &parsed_objs {
         for func in &obj.funcs {
             if !delta_defined_names.insert(func.name.as_str()) {
@@ -1993,11 +1756,21 @@ pub fn patch_elf_x86_64_with_options(
                 )));
             }
         }
+        for s in obj.rodata_sects.iter().chain(obj.relro_sects.iter()) {
+            for (dname, _) in &s.defined_syms {
+                delta_data_sym_names.insert(dname.as_str());
+            }
+        }
     }
 
     for &root in required_roots {
         if root.is_empty() {
             continue;
+        }
+        if exe.ambiguous_syms.contains(root) {
+            return Ok(PatchOutcome::Fallback(format!(
+                "required delta root `{root}` is ambiguous across multiple distinct base ELF addresses"
+            )));
         }
         let Some(slot) = exe.text_slots.get(root) else {
             return Ok(PatchOutcome::Fallback(format!(
@@ -2041,9 +1814,16 @@ pub fn patch_elf_x86_64_with_options(
     let mut placed: Vec<PendingPlaced> = Vec::new();
     let empty_secs = FxHashMap::default();
     let empty_funcs = FxHashMap::default();
+    let empty_data = FxHashMap::default();
 
     for (obj_idx, pobj) in parsed_objs.iter().enumerate() {
         for (func_idx, func) in pobj.funcs.iter().enumerate() {
+            if exe.ambiguous_syms.contains(&func.name) {
+                return Ok(PatchOutcome::Fallback(format!(
+                    "function `{}` is ambiguous across multiple distinct base ELF addresses",
+                    func.name
+                )));
+            }
             let Some(slot) = exe.text_slots.get(&func.name) else {
                 placed.push(PendingPlaced {
                     obj_idx,
@@ -2062,13 +1842,19 @@ pub fn patch_elf_x86_64_with_options(
             let is_pie = exe.e_type == elf::ET_DYN;
             let has_pie_abs64 =
                 is_pie && func.relocs.iter().any(|r| r.r_type == elf::R_X86_64_64);
+            let refs_delta_data = func.relocs.iter().any(|r| {
+                matches!(&r.target, ElfObjRelocTarget::Symbol(n) if delta_data_sym_names.contains(n.as_str()))
+            });
             if !options.wide_mode
                 && !has_pie_abs64
                 && !func.uses_local_data
+                && !refs_delta_data
                 && !elf_func_refs_new_func(func, &new_func_names)
                 && func.code.len() <= slot.slot_size
             {
                 let mut relocated = func.code.clone();
+                let mut self_vaddr = FxHashMap::default();
+                self_vaddr.insert(func.name.clone(), slot.vaddr);
                 match apply_x86_64_elf_relocs(
                     &mut relocated,
                     slot.vaddr,
@@ -2076,23 +1862,35 @@ pub fn patch_elf_x86_64_with_options(
                     &exe,
                     &empty_secs,
                     &empty_funcs,
+                    &self_vaddr,
+                    &empty_data,
                     tls_info.as_ref(),
                     None,
                 ) {
                     Ok(()) => {
+                        let unwind_ok = fde_unwind_matches_base(
+                            &binary,
+                            &exe,
+                            base_eh_hdr.as_ref(),
+                            pobj,
+                            &func.name,
+                            slot.vaddr,
+                        );
                         let existing = &binary[slot.fileoff..slot.fileoff + relocated.len()];
-                        if existing == relocated.as_slice() {
+                        if existing == relocated.as_slice() && unwind_ok {
                             unchanged += 1;
                             continue;
                         }
-                        in_place_patches.push(PendingInPlace {
-                            name: func.name.clone(),
-                            vaddr: slot.vaddr,
-                            fileoff: slot.fileoff,
-                            slot_size: slot.slot_size,
-                            bytes: relocated,
-                        });
-                        continue;
+                        if unwind_ok {
+                            in_place_patches.push(PendingInPlace {
+                                name: func.name.clone(),
+                                vaddr: slot.vaddr,
+                                fileoff: slot.fileoff,
+                                slot_size: slot.slot_size,
+                                bytes: relocated,
+                            });
+                            continue;
+                        }
                     }
                     Err(reason) => {
                         return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
@@ -2113,17 +1911,70 @@ pub fn patch_elf_x86_64_with_options(
         ));
     }
 
-    // Prepare `.wz.patch` + `.wz.data` + `.eh_frame` delta + trampolines completely in memory
-    // before mutating `binary`.
+    // Prepare `.wz.patch` + `.wz.data` + `.eh_frame` / `PT_GNU_EH_FRAME` + trampolines completely
+    // in memory before committing to disk.
     let has_any_eh_frame = parsed_objs.iter().any(|o| o.eh_frame.is_some());
+    let needs_eh_hdr_reset = base_eh_hdr.as_ref().is_some_and(|h| h.had_prior_delta);
     let mut patch_seg_write: Option<(usize, Vec<u8>)> = None;
     let mut data_seg_write: Option<(usize, Vec<u8>)> = None;
     let mut eh_trailer_write: Option<(usize, [u8; EH_FRAME_TRAILER_LEN])> = None;
+    let mut eh_hdr_phdr_update: Option<(usize, u64, u64, u64)> = None;
     let mut pie_rela_commit: Option<(PieRelaPatchPlan, u64)> = None;
     let mut trampolines: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut patch_segment_bytes = 0u64;
 
-    if !placed.is_empty() || (has_any_eh_frame && !in_place_patches.is_empty()) {
+    if !placed.is_empty() || needs_eh_hdr_reset {
+        // Support on-demand `.wz.patch`/`.wz.data` `PT_LOAD` insertion on unprepared ELF binaries.
+        if exe.wz_patch_section().is_none() {
+            let est_code: usize = parsed_objs
+                .iter()
+                .map(|o| {
+                    o.funcs.iter().map(|f| f.code.len() + 64).sum::<usize>()
+                        + o.rodata_sects
+                            .iter()
+                            .map(|s| s.bytes.len() + s.align.max(16))
+                            .sum::<usize>()
+                })
+                .sum();
+            let est_eh: usize = base_eh_hdr
+                .as_ref()
+                .map_or(0, |h| h.base_entries.len() * 8 + 64)
+                + parsed_objs.iter().map(|o| o.funcs.len() * 64).sum::<usize>()
+                + 0x4000;
+            let est_data: usize = parsed_objs
+                .iter()
+                .flat_map(|o| o.relro_sects.iter())
+                .map(|s| s.bytes.len() + s.align.max(16))
+                .sum::<usize>()
+                + placed.len() * 16
+                + 0x4000;
+            if let Err(reason) = append_elf_slack_segments(
+                &mut binary,
+                &exe,
+                est_code.saturating_add(est_eh).max(ELF_PAGE_SIZE as usize),
+                est_data.max(ELF_PAGE_SIZE as usize),
+                None,
+                true,
+            ) {
+                return Ok(PatchOutcome::Fallback(reason));
+            }
+            let refreshed = match Elf64Info::parse_headers_and_plt_got(&binary, true) {
+                Ok(r) => r,
+                Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+            };
+            exe.e_phoff = refreshed.e_phoff;
+            exe.e_phnum = refreshed.e_phnum;
+            exe.shstrndx = refreshed.shstrndx;
+            exe.phdrs = refreshed.phdrs;
+            exe.shdrs = refreshed.shdrs;
+            exe.wz_patch_shndx = refreshed.wz_patch_shndx;
+            exe.wz_data_shndx = refreshed.wz_data_shndx;
+            base_eh_hdr = match parse_base_eh_frame_hdr(&binary, &exe) {
+                Ok(h) => h,
+                Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+            };
+        }
+
         let Some(wz_patch) = exe.wz_patch_section() else {
             return Ok(PatchOutcome::Fallback(
                 "ELF64 binary is not prepared with .wz.patch slack segment".into(),
@@ -2144,7 +1995,12 @@ pub fn patch_elf_x86_64_with_options(
                 eh.relocs
                     .iter()
                     .any(|r| matches!(r.target, ElfEhRelocTarget::LocalSection { .. }))
-            }) {
+            }) || pobj
+                .rodata_sects
+                .iter()
+                .chain(pobj.relro_sects.iter())
+                .any(|s| s.defined_syms.iter().any(|(n, _)| cross_obj_data_refs.contains(n)))
+            {
                 needed_objs[obj_idx] = true;
             }
         }
@@ -2153,7 +2009,8 @@ pub fn patch_elf_x86_64_with_options(
         let mut data_buf: Vec<u8> = Vec::new();
         let mut local_sec_addrs: Vec<FxHashMap<SectionIndex, u64>> =
             vec![FxHashMap::default(); parsed_objs.len()];
-        let mut placed_relro: Vec<(usize, usize, usize, u64)> = Vec::new(); // (obj_idx, relro_idx, off_in_data, vaddr)
+        let mut placed_data_addrs: FxHashMap<String, u64> = FxHashMap::default();
+        let mut placed_relro: Vec<(usize, usize, usize, u64)> = Vec::new();
 
         // Lay out reloc-free `.rodata` into `.wz.patch` and `.data.rel.ro` into `.wz.data`.
         for (obj_idx, &needed) in needed_objs.iter().enumerate() {
@@ -2172,7 +2029,11 @@ pub fn patch_elf_x86_64_with_options(
                 }
                 patch_buf.resize(off, 0xCC);
                 patch_buf.extend_from_slice(&rsect.bytes);
-                local_sec_addrs[obj_idx].insert(rsect.sec_idx, patch_vaddr + off as u64);
+                let vaddr = patch_vaddr + off as u64;
+                local_sec_addrs[obj_idx].insert(rsect.sec_idx, vaddr);
+                for (sname, soff) in &rsect.defined_syms {
+                    placed_data_addrs.insert(sname.clone(), vaddr + *soff as u64);
+                }
             }
             if !parsed_objs[obj_idx].relro_sects.is_empty() {
                 let Some(wz_data) = exe.wz_data_section() else {
@@ -2196,6 +2057,9 @@ pub fn patch_elf_x86_64_with_options(
                     data_buf.extend_from_slice(&dsect.bytes);
                     let vaddr = data_vaddr + off as u64;
                     local_sec_addrs[obj_idx].insert(dsect.sec_idx, vaddr);
+                    for (sname, soff) in &dsect.defined_syms {
+                        placed_data_addrs.insert(sname.clone(), vaddr + *soff as u64);
+                    }
                     placed_relro.push((obj_idx, r_idx, off, vaddr));
                 }
             }
@@ -2205,8 +2069,10 @@ pub fn patch_elf_x86_64_with_options(
         let mut func_offsets: Vec<usize> = Vec::with_capacity(placed.len());
         let mut placed_func_addrs: FxHashMap<String, u64> = FxHashMap::default();
         let mut all_patched_func_vaddrs: FxHashMap<String, u64> = FxHashMap::default();
+        let mut replaced_in_place_vaddrs: FxHashSet<u64> = FxHashSet::default();
         for p in &in_place_patches {
             all_patched_func_vaddrs.insert(p.name.clone(), p.vaddr);
+            replaced_in_place_vaddrs.insert(p.vaddr);
         }
         for p in &placed {
             let func = &parsed_objs[p.obj_idx].funcs[p.func_idx];
@@ -2229,7 +2095,7 @@ pub fn patch_elf_x86_64_with_options(
             }
         }
 
-        // Resolve relocations inside `.wz.data` sections (including `.gcc_except_table`).
+        // Resolve relocations inside `.wz.data` sections (including `.gcc_except_table` & jump tables).
         let is_pie = exe.e_type == elf::ET_DYN;
         let mut pie_relatives: Vec<(u64, u64)> = Vec::new();
         for &(obj_idx, r_idx, off, vaddr) in &placed_relro {
@@ -2242,6 +2108,8 @@ pub fn patch_elf_x86_64_with_options(
                 &exe,
                 &local_sec_addrs[obj_idx],
                 &all_patched_func_vaddrs,
+                &all_patched_func_vaddrs,
+                &placed_data_addrs,
                 tls_info.as_ref(),
                 is_pie.then_some(&mut pie_relatives),
             ) {
@@ -2252,6 +2120,9 @@ pub fn patch_elf_x86_64_with_options(
         }
 
         // Resolve relocations for every placed function and compute entry trampolines.
+        let wz_data_bounds = exe
+            .wz_data_section()
+            .map(|s| (s.sh_addr, s.sh_size as usize));
         for (idx, p) in placed.iter().enumerate() {
             let func = &parsed_objs[p.obj_idx].funcs[p.func_idx];
             let off = func_offsets[idx];
@@ -2264,18 +2135,23 @@ pub fn patch_elf_x86_64_with_options(
                 &exe,
                 &local_sec_addrs[p.obj_idx],
                 &placed_func_addrs,
+                &all_patched_func_vaddrs,
+                &placed_data_addrs,
                 tls_info.as_ref(),
                 is_pie.then_some(&mut pie_relatives),
             ) {
                 return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
             }
             if let Some((old_vaddr, old_fileoff, old_slot_size)) = p.trampoline_from {
-                let tramp = match encode_x86_64_trampoline_with_mode(
+                let tramp = match encode_elf_trampoline_for_patch(
                     old_vaddr,
                     new_vaddr,
                     old_slot_size,
                     is_pie,
                     options.wide_mode,
+                    wz_data_bounds,
+                    &mut data_buf,
+                    &mut pie_relatives,
                 ) {
                     Ok(t) => t,
                     Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
@@ -2284,7 +2160,9 @@ pub fn patch_elf_x86_64_with_options(
             }
         }
 
-        // Relocate delta `.eh_frame` CIE/FDE records (if present) and append into `.wz.patch`.
+        // Relocate delta `.eh_frame` CIE/FDE records (if present) and rebuild live `.eh_frame_hdr`.
+        let mut emitted_eh_vaddr: Option<u64> = None;
+        let mut new_fde_entries: Vec<(u64, u64)> = Vec::new();
         if has_any_eh_frame {
             let eh_start_off = align_up_usize(patch_buf.len(), 8);
             let eh_base_vaddr = patch_vaddr + eh_start_off as u64;
@@ -2294,12 +2172,13 @@ pub fn patch_elf_x86_64_with_options(
                 &exe,
                 &local_sec_addrs,
                 &all_patched_func_vaddrs,
+                &placed_data_addrs,
                 is_pie,
                 is_pie.then_some(&mut pie_relatives),
             ) {
-                Ok(Some((eh_bytes, cie_count, fde_count))) => {
+                Ok(Some(rel_eh)) => {
                     let needed_end = eh_start_off
-                        .checked_add(eh_bytes.len())
+                        .checked_add(rel_eh.bytes.len())
                         .and_then(|v| v.checked_add(EH_FRAME_TRAILER_LEN));
                     if needed_end.is_none_or(|end| end > patch_cap) {
                         return Ok(PatchOutcome::Fallback(
@@ -2307,27 +2186,61 @@ pub fn patch_elf_x86_64_with_options(
                         ));
                     }
                     patch_buf.resize(eh_start_off, 0xCC);
-                    patch_buf.extend_from_slice(&eh_bytes);
+                    patch_buf.extend_from_slice(&rel_eh.bytes);
                     let info = EhFrameDeltaInfo {
                         vaddr: eh_base_vaddr,
                         fileoff: (patch_fileoff + eh_start_off) as u64,
-                        byte_len: eh_bytes.len() as u64,
-                        cie_count,
-                        fde_count,
+                        byte_len: rel_eh.bytes.len() as u64,
+                        cie_count: rel_eh.cie_count,
+                        fde_count: rel_eh.fde_count,
                     };
                     eh_trailer_write = Some((
                         patch_fileoff + patch_cap - EH_FRAME_TRAILER_LEN,
                         info.encode_trailer(),
                     ));
+                    emitted_eh_vaddr = Some(eh_base_vaddr);
+                    new_fde_entries = rel_eh.fde_entries;
                 }
                 Ok(None) => {}
                 Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
             }
         }
 
+        if let Some(ref base_hdr) = base_eh_hdr
+            && (!new_fde_entries.is_empty() || base_hdr.had_prior_delta)
+        {
+            let merged = merge_eh_frame_hdr_entries(
+                &base_hdr.base_entries,
+                &new_fde_entries,
+                &replaced_in_place_vaddrs,
+            );
+            let hdr_off = align_up_usize(patch_buf.len(), 4);
+            let hdr_vaddr = patch_vaddr + hdr_off as u64;
+            let eh_ptr_target = emitted_eh_vaddr.unwrap_or(base_hdr.base_eh_frame_vaddr);
+            let hdr_bytes = match encode_eh_frame_hdr(hdr_vaddr, eh_ptr_target, &merged) {
+                Ok(b) => b,
+                Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+            };
+            let needed_end = hdr_off
+                .checked_add(hdr_bytes.len())
+                .and_then(|v| v.checked_add(EH_FRAME_TRAILER_LEN));
+            if needed_end.is_none_or(|end| end > patch_cap) {
+                return Ok(PatchOutcome::Fallback(
+                    "rebuilt .eh_frame_hdr exceeds .wz.patch slack capacity".into(),
+                ));
+            }
+            patch_buf.resize(hdr_off, 0xCC);
+            patch_buf.extend_from_slice(&hdr_bytes);
+            eh_hdr_phdr_update = Some((
+                base_hdr.phdr_idx,
+                (patch_fileoff + hdr_off) as u64,
+                hdr_vaddr,
+                hdr_bytes.len() as u64,
+            ));
+        }
+
         // Update PIE (`ET_DYN`) `DT_RELA` / `DT_RELASZ` / `DT_RELACOUNT` in `.wz.data`
-        // whenever `R_X86_64_64` emitted `R_X86_64_RELATIVE` entries (or prior `DT_RELA`
-        // already lives inside `.wz.data`).
+        // whenever `R_X86_64_64` or PIE wide trampolines emitted `R_X86_64_RELATIVE` entries.
         if is_pie && (!pie_relatives.is_empty() || dt_rela_lives_in_wz_data(&binary, &exe)) {
             let Some(wz_data) = exe.wz_data_section() else {
                 return Ok(PatchOutcome::Fallback(
@@ -2380,6 +2293,9 @@ pub fn patch_elf_x86_64_with_options(
     }
     if let Some((plan, new_rela_vaddr)) = pie_rela_commit {
         commit_pie_rela_dynamic_entries(&mut binary, &plan, new_rela_vaddr);
+    }
+    if let Some((phdr_idx, foff, vaddr, sz)) = eh_hdr_phdr_update {
+        commit_pt_gnu_eh_frame_phdr(&mut binary, exe.e_phoff, phdr_idx, foff, vaddr, sz);
     }
     if let Some((off, trailer)) = eh_trailer_write {
         binary[off..off + trailer.len()].copy_from_slice(&trailer);
@@ -3277,13 +3193,15 @@ mod tests {
         assert!(matches!(out, PatchOutcome::Fallback(ref m) if m.contains("PIE")), "{out:?}");
         assert_eq!(fs::read(&work).unwrap(), orig);
 
-        // 7. Growing function against UNPREPARED ELF (no `.wz.patch`) must fail closed.
+        // 7. Growing function against UNPREPARED ELF with no safe PHDR slot must fail closed.
         let unprep = dir.join("unprepared");
-        fs::write(&unprep, &raw).unwrap();
+        let mut unprep_raw = raw.clone();
+        write_le_u32(&mut unprep_raw, 64, 3); // Replace PT_PHDR with PT_INTERP (no PHDR slack & no PT_PHDR)
+        fs::write(&unprep, &unprep_raw).unwrap();
         write_fn_obj("normal_fn", &[0x90; 32], None, None, false);
         let out = patch_elf_x86_64_with_roots(&unprep, &[delta_o.as_path()], &["normal_fn"]).unwrap();
         assert!(matches!(out, PatchOutcome::Fallback(ref m) if m.contains(".wz.patch")), "{out:?}");
-        assert_eq!(fs::read(&unprep).unwrap(), raw);
+        assert_eq!(fs::read(&unprep).unwrap(), unprep_raw);
 
         // 8. Slack capacity overflow must fail closed.
         write_fn_obj("normal_fn", &[0x90; 0x2000], None, None, false);
@@ -3719,6 +3637,8 @@ mod tests {
                 &exe,
                 &empty_secs,
                 &empty_funcs,
+                &empty_funcs,
+                &empty_funcs,
                 None,
                 None,
             )
@@ -4029,7 +3949,7 @@ mod tests {
 
             let foff = eh_info.fileoff as usize;
             let relocated_slice = &patched[foff..foff + eh_info.byte_len as usize];
-            let reparsed = parse_eh_frame(relocated_slice).unwrap();
+            let reparsed = crate::eh_frame::parse_eh_frame(relocated_slice).unwrap();
             assert_eq!(reparsed.cies.len(), 1);
             assert_eq!(reparsed.fdes.len(), 1);
             let decoded_pc = decode_fde_pc_begin_vaddr(&reparsed.fdes[0], eh_info.vaddr).unwrap();

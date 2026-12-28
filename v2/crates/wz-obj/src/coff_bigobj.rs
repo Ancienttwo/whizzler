@@ -48,6 +48,7 @@ pub(super) trait CoffBackend {
     fn section_symbol(&mut self, sec: Self::SecId) -> Self::SymId;
     fn append_section_data(&mut self, sec: Self::SecId, data: &[u8], align: u64) -> u64;
     fn add_symbol(&mut self, decl: &SymbolDecl, is_extern: bool, in_comdat: bool) -> Self::SymId;
+    fn add_absolute_static_symbol(&mut self, name: Vec<u8>, value: u32) -> Self::SymId;
     fn add_external_anchor(
         &mut self,
         name: Vec<u8>,
@@ -73,6 +74,8 @@ pub(super) trait CoffBackend {
     ) -> u64;
     fn set_symbol_data(&mut self, sym: Self::SymId, sec: Self::SecId, offset: u64, size: u64);
     fn symbol_section_and_offset(&self, sym: Self::SymId) -> Option<(Self::SecId, u64, u64)>;
+    fn section_data_mut(&mut self, sec: Self::SecId) -> &mut [u8];
+    fn coff_symbol_index(&self, sym: Self::SymId) -> Option<u32>;
     fn add_relocation(
         &mut self,
         sec: Self::SecId,
@@ -84,21 +87,62 @@ pub(super) trait CoffBackend {
     fn add_comdat(&mut self, kind: ComdatKind, leader: Self::SymId, sections: Vec<Self::SecId>);
 }
 
-impl CoffBackend for Object<'static> {
+/// Wrapper over `object::write::Object` tracking exact COFF symbol table slot indices
+/// (including auxiliary section/weak records) in O(1) per symbol for `.llvm_addrsig`.
+pub(super) struct StdCoffBackend {
+    obj: Object<'static>,
+    next_sym_slot: u32,
+    sym_slots: FxHashMap<SymbolId, u32>,
+    section_has_sym: FxHashSet<SectionId>,
+}
+
+impl StdCoffBackend {
+    pub(super) fn new(obj: Object<'static>) -> Self {
+        Self {
+            obj,
+            next_sym_slot: 0,
+            sym_slots: FxHashMap::default(),
+            section_has_sym: FxHashSet::default(),
+        }
+    }
+
+    pub(super) fn into_inner(self) -> Object<'static> {
+        self.obj
+    }
+
+    fn record_slot(&mut self, sym_id: SymbolId, weak: bool, is_section: bool) {
+        let slot = if weak {
+            let s = self.next_sym_slot + 1;
+            self.next_sym_slot += 3;
+            s
+        } else if is_section {
+            let s = self.next_sym_slot;
+            self.next_sym_slot += 2;
+            s
+        } else {
+            let s = self.next_sym_slot;
+            self.next_sym_slot += 1;
+            s
+        };
+        self.sym_slots.insert(sym_id, slot);
+    }
+}
+
+impl CoffBackend for StdCoffBackend {
     type SecId = SectionId;
     type SymId = SymbolId;
 
     fn add_section(&mut self, name: Vec<u8>, kind: ObjSectionKind) -> SectionId {
-        Object::add_section(self, Vec::new(), name, kind)
+        self.obj.add_section(Vec::new(), name, kind)
     }
 
     fn standard_section(&mut self, section: StandardSection) -> SectionId {
-        self.section_id(section)
+        self.obj.section_id(section)
     }
 
     fn ensure_custom_data_flags(&mut self, sec: SectionId) {
-        if self.section_flags(self.section(sec)) == SectionFlags::None {
-            self.section_mut(sec).flags = SectionFlags::Coff {
+        if self.obj.section_flags(self.obj.section(sec)) == SectionFlags::None {
+            self.obj.section_mut(sec).flags = SectionFlags::Coff {
                 characteristics: coff::IMAGE_SCN_CNT_INITIALIZED_DATA
                     | coff::IMAGE_SCN_MEM_READ
                     | coff::IMAGE_SCN_MEM_WRITE,
@@ -107,15 +151,19 @@ impl CoffBackend for Object<'static> {
     }
 
     fn set_section_characteristics(&mut self, sec: SectionId, characteristics: u32) {
-        self.section_mut(sec).flags = SectionFlags::Coff { characteristics };
+        self.obj.section_mut(sec).flags = SectionFlags::Coff { characteristics };
     }
 
     fn section_symbol(&mut self, sec: SectionId) -> SymbolId {
-        Object::section_symbol(self, sec)
+        let sym_id = self.obj.section_symbol(sec);
+        if self.section_has_sym.insert(sec) {
+            self.record_slot(sym_id, false, true);
+        }
+        sym_id
     }
 
     fn append_section_data(&mut self, sec: SectionId, data: &[u8], align: u64) -> u64 {
-        Object::append_section_data(self, sec, data, align)
+        self.obj.append_section_data(sec, data, align)
     }
 
     fn add_symbol(&mut self, decl: &SymbolDecl, is_extern: bool, in_comdat: bool) -> SymbolId {
@@ -134,19 +182,33 @@ impl CoffBackend for Object<'static> {
         } else {
             matches!(decl.linkage, Linkage::Weak | Linkage::ExternalWeak) || decl.weak_import
         };
-        Object::add_symbol(
-            self,
-            Symbol {
-                name: decl.linker_name(ObjectFormat::Coff).into_bytes(),
-                value: 0,
-                size: 0,
-                kind,
-                scope,
-                weak,
-                section: SymbolSection::Undefined,
-                flags: SymbolFlags::None,
-            },
-        )
+        let sym_id = self.obj.add_symbol(Symbol {
+            name: decl.linker_name(ObjectFormat::Coff).into_bytes(),
+            value: 0,
+            size: 0,
+            kind,
+            scope,
+            weak,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        self.record_slot(sym_id, weak, false);
+        sym_id
+    }
+
+    fn add_absolute_static_symbol(&mut self, name: Vec<u8>, value: u32) -> SymbolId {
+        let sym_id = self.obj.add_symbol(Symbol {
+            name,
+            value: u64::from(value),
+            size: 0,
+            kind: ObjSymbolKind::Data,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: SymbolSection::Absolute,
+            flags: SymbolFlags::None,
+        });
+        self.record_slot(sym_id, false, false);
+        sym_id
     }
 
     fn add_external_anchor(
@@ -162,26 +224,23 @@ impl CoffBackend for Object<'static> {
             SymbolKind::Data => ObjSymbolKind::Data,
             SymbolKind::Tls => ObjSymbolKind::Tls,
         };
-        let sym_id = Object::add_symbol(
-            self,
-            Symbol {
-                name,
-                value: 0,
-                size: 0,
-                kind: obj_kind,
-                scope: SymbolScope::Dynamic,
-                weak: false,
-                section: SymbolSection::Undefined,
-                flags: SymbolFlags::None,
-            },
-        );
-        Object::set_symbol_data(self, sym_id, sec, offset, size);
+        let sym_id = self.obj.add_symbol(Symbol {
+            name,
+            value: 0,
+            size: 0,
+            kind: obj_kind,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        self.obj.set_symbol_data(sym_id, sec, offset, size);
+        self.record_slot(sym_id, false, false);
         sym_id
     }
 
     fn add_common_symbol(&mut self, name: Vec<u8>, size: u64, align: u64) -> SymbolId {
-        Object::add_common_symbol(
-            self,
+        let sym_id = self.obj.add_common_symbol(
             Symbol {
                 name,
                 value: 0,
@@ -194,7 +253,9 @@ impl CoffBackend for Object<'static> {
             },
             size,
             align,
-        )
+        );
+        self.record_slot(sym_id, false, false);
+        sym_id
     }
 
     fn add_symbol_data(
@@ -204,23 +265,31 @@ impl CoffBackend for Object<'static> {
         data: &[u8],
         align: u64,
     ) -> u64 {
-        Object::add_symbol_data(self, sym, sec, data, align)
+        self.obj.add_symbol_data(sym, sec, data, align)
     }
 
     fn add_symbol_bss(&mut self, sym: SymbolId, sec: SectionId, size: u64, align: u64) -> u64 {
-        Object::add_symbol_bss(self, sym, sec, size, align)
+        self.obj.add_symbol_bss(sym, sec, size, align)
     }
 
     fn set_symbol_data(&mut self, sym: SymbolId, sec: SectionId, offset: u64, size: u64) {
-        Object::set_symbol_data(self, sym, sec, offset, size);
+        self.obj.set_symbol_data(sym, sec, offset, size);
     }
 
     fn symbol_section_and_offset(&self, sym: SymbolId) -> Option<(SectionId, u64, u64)> {
-        let s = self.symbol(sym);
+        let s = self.obj.symbol(sym);
         match s.section {
             SymbolSection::Section(sec_id) => Some((sec_id, s.value, s.size)),
             _ => None,
         }
+    }
+
+    fn section_data_mut(&mut self, sec: SectionId) -> &mut [u8] {
+        self.obj.section_mut(sec).data_mut()
+    }
+
+    fn coff_symbol_index(&self, sym: SymbolId) -> Option<u32> {
+        self.sym_slots.get(&sym).copied()
     }
 
     fn add_relocation(
@@ -231,28 +300,25 @@ impl CoffBackend for Object<'static> {
         typ: u16,
         addend: i64,
     ) -> Result<(), ObjectError> {
-        Object::add_relocation(
-            self,
-            sec,
-            ObjReloc {
-                offset,
-                symbol: sym,
-                addend,
-                flags: RelocationFlags::Coff { typ },
-            },
-        )
-        .map_err(|e| ObjectError::EmitError(e.to_string()))
+        self.obj
+            .add_relocation(
+                sec,
+                ObjReloc {
+                    offset,
+                    symbol: sym,
+                    addend,
+                    flags: RelocationFlags::Coff { typ },
+                },
+            )
+            .map_err(|e| ObjectError::EmitError(e.to_string()))
     }
 
     fn add_comdat(&mut self, kind: ComdatKind, leader: SymbolId, sections: Vec<SectionId>) {
-        Object::add_comdat(
-            self,
-            Comdat {
-                kind,
-                symbol: leader,
-                sections,
-            },
-        );
+        self.obj.add_comdat(Comdat {
+            kind,
+            symbol: leader,
+            sections,
+        });
     }
 }
 
@@ -275,6 +341,7 @@ enum BigSymKind {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum BigSymSection {
     Undefined,
+    Absolute,
     Common,
     Section(BigSecId),
 }
@@ -318,6 +385,8 @@ pub(super) struct BigObjWriter {
     sections: Vec<BigSection>,
     standard_sections: FxHashMap<StandardSection, BigSecId>,
     symbols: Vec<BigSymbol>,
+    sym_slots: Vec<u32>,
+    next_sym_slot: u32,
     comdats: Vec<BigComdat>,
 }
 
@@ -329,12 +398,67 @@ impl BigObjWriter {
                 sections: Vec::new(),
                 standard_sections: FxHashMap::default(),
                 symbols: Vec::new(),
+                sym_slots: Vec::new(),
+                next_sym_slot: 0,
                 comdats: Vec::new(),
             }),
             Arch::Wasm32 => Err(ObjectError::EmitError(
                 "PE/COFF BigObj emission is unsupported for wasm32".into(),
             )),
         }
+    }
+
+    fn push_symbol(&mut self, sym: BigSymbol) -> BigSymId {
+        let is_section = sym.kind == BigSymKind::Section
+            && matches!(sym.section, BigSymSection::Section(_));
+        let slot = if sym.weak {
+            let s = self.next_sym_slot.saturating_add(1);
+            self.next_sym_slot = self.next_sym_slot.saturating_add(3);
+            s
+        } else if is_section {
+            let s = self.next_sym_slot;
+            self.next_sym_slot = self.next_sym_slot.saturating_add(2);
+            s
+        } else {
+            let s = self.next_sym_slot;
+            self.next_sym_slot = self.next_sym_slot.saturating_add(1);
+            s
+        };
+        let id = BigSymId(self.symbols.len());
+        self.symbols.push(sym);
+        self.sym_slots.push(slot);
+        id
+    }
+
+    fn compute_weak_fallback_suffix(&self) -> Vec<u8> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"wz-obj-bigobj-weak-suffix-v1\0");
+        h.update(&[match self.arch {
+            Arch::X86_64 => 1,
+            Arch::AArch64 => 2,
+            Arch::Wasm32 => 3,
+        }]);
+        h.update(&(self.sections.len() as u64).to_le_bytes());
+        for sec in &self.sections {
+            h.update(&(sec.name.len() as u64).to_le_bytes());
+            h.update(&sec.name);
+            h.update(&sec.size.to_le_bytes());
+            h.update(&(sec.data.len() as u64).to_le_bytes());
+            h.update(&sec.data);
+        }
+        h.update(&(self.symbols.len() as u64).to_le_bytes());
+        for sym in &self.symbols {
+            h.update(&(sym.name.len() as u64).to_le_bytes());
+            h.update(&sym.name);
+            h.update(&sym.value.to_le_bytes());
+            h.update(&sym.size.to_le_bytes());
+            h.update(&[u8::from(sym.weak)]);
+        }
+        let digest = h.finalize();
+        let mut lo = [0u8; 8];
+        lo.copy_from_slice(&digest.as_bytes()[..8]);
+        let hash64 = u64::from_le_bytes(lo);
+        format!("wz{hash64:016x}").into_bytes()
     }
 
     /// Serializes all recorded sections, symbols, COMDAT groups, relocations, and strings
@@ -424,16 +548,24 @@ impl BigObjWriter {
             {
                 unique_suffix = &sym.name;
             }
+            let fallback_suffix = if unique_suffix.is_empty() {
+                Some(self.compute_weak_fallback_suffix())
+            } else {
+                None
+            };
+            let effective_suffix = fallback_suffix.as_deref().unwrap_or(unique_suffix);
             for (idx, sym) in self.symbols.iter().enumerate() {
                 if sym.weak {
                     let mut def_name = Vec::with_capacity(
-                        6 + sym.name.len() + usize::from(!unique_suffix.is_empty()) + unique_suffix.len(),
+                        6 + sym.name.len()
+                            + usize::from(!effective_suffix.is_empty())
+                            + effective_suffix.len(),
                     );
                     def_name.extend_from_slice(b".weak.");
                     def_name.extend_from_slice(&sym.name);
-                    if !unique_suffix.is_empty() {
+                    if !effective_suffix.is_empty() {
                         def_name.push(b'.');
-                        def_name.extend_from_slice(unique_suffix);
+                        def_name.extend_from_slice(effective_suffix);
                     }
                     weak_default_names.insert(idx, def_name);
                 }
@@ -484,6 +616,7 @@ impl BigObjWriter {
                 index: slot,
                 aux_count,
             };
+            debug_assert_eq!(slot, self.sym_slots[idx]);
         }
         let total_symbol_slots = next_sym_slot;
 
@@ -643,7 +776,7 @@ impl BigObjWriter {
                     .expect("weak default meta populated");
                 let def_sec_num: i32 = match sym.section {
                     BigSymSection::Section(sec_id) => (sec_id.0 as i32) + 1,
-                    BigSymSection::Undefined => coff::IMAGE_SYM_ABSOLUTE,
+                    BigSymSection::Undefined | BigSymSection::Absolute => coff::IMAGE_SYM_ABSOLUTE,
                     BigSymSection::Common => {
                         return Err(ObjectError::EmitError(
                             "COFF BigObj weak external cannot have Common section".into(),
@@ -666,6 +799,7 @@ impl BigObjWriter {
             } else {
                 match sym.section {
                     BigSymSection::Undefined | BigSymSection::Common => coff::IMAGE_SYM_UNDEFINED,
+                    BigSymSection::Absolute => coff::IMAGE_SYM_ABSOLUTE,
                     BigSymSection::Section(sec_id) => (sec_id.0 as i32) + 1,
                 }
             };
@@ -683,7 +817,7 @@ impl BigObjWriter {
                         BigSymSection::Undefined | BigSymSection::Common => {
                             coff::IMAGE_SYM_CLASS_EXTERNAL
                         }
-                        BigSymSection::Section(_) => match sym.scope {
+                        BigSymSection::Absolute | BigSymSection::Section(_) => match sym.scope {
                             SymbolScope::Compilation => coff::IMAGE_SYM_CLASS_STATIC,
                             SymbolScope::Linkage | SymbolScope::Dynamic => {
                                 coff::IMAGE_SYM_CLASS_EXTERNAL
@@ -789,7 +923,7 @@ impl CoffBackend for BigObjWriter {
             | StandardSection::ReadOnlyDataWithRel
             | StandardSection::ReadOnlyString => (b".rdata", ObjSectionKind::ReadOnlyData),
             StandardSection::UninitializedData => (b".bss", ObjSectionKind::UninitializedData),
-            StandardSection::Tls => (b".tls$", ObjSectionKind::Data),
+            StandardSection::Tls => (b".tls$", ObjSectionKind::Tls),
             _ => (b".data", ObjSectionKind::Data),
         };
         let id = self.add_section(name.to_vec(), kind);
@@ -815,8 +949,7 @@ impl CoffBackend for BigObjWriter {
             return sym;
         }
         let name = self.sections[sec.0].name.clone();
-        let sym = BigSymId(self.symbols.len());
-        self.symbols.push(BigSymbol {
+        let sym = self.push_symbol(BigSymbol {
             name,
             value: 0,
             size: 0,
@@ -863,8 +996,7 @@ impl CoffBackend for BigObjWriter {
         } else {
             matches!(decl.linkage, Linkage::Weak | Linkage::ExternalWeak) || decl.weak_import
         };
-        let sym = BigSymId(self.symbols.len());
-        self.symbols.push(BigSymbol {
+        self.push_symbol(BigSymbol {
             name: decl.linker_name(ObjectFormat::Coff).into_bytes(),
             value: 0,
             size: 0,
@@ -872,8 +1004,19 @@ impl CoffBackend for BigObjWriter {
             scope,
             weak,
             section: BigSymSection::Undefined,
-        });
-        sym
+        })
+    }
+
+    fn add_absolute_static_symbol(&mut self, name: Vec<u8>, value: u32) -> BigSymId {
+        self.push_symbol(BigSymbol {
+            name,
+            value: u64::from(value),
+            size: 0,
+            kind: BigSymKind::Data,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: BigSymSection::Absolute,
+        })
     }
 
     fn add_external_anchor(
@@ -889,8 +1032,7 @@ impl CoffBackend for BigObjWriter {
             SymbolKind::Data => BigSymKind::Data,
             SymbolKind::Tls => BigSymKind::Tls,
         };
-        let sym = BigSymId(self.symbols.len());
-        self.symbols.push(BigSymbol {
+        self.push_symbol(BigSymbol {
             name,
             value: offset,
             size,
@@ -898,13 +1040,11 @@ impl CoffBackend for BigObjWriter {
             scope: SymbolScope::Dynamic,
             weak: false,
             section: BigSymSection::Section(sec),
-        });
-        sym
+        })
     }
 
     fn add_common_symbol(&mut self, name: Vec<u8>, size: u64, _align: u64) -> BigSymId {
-        let sym = BigSymId(self.symbols.len());
-        self.symbols.push(BigSymbol {
+        self.push_symbol(BigSymbol {
             name,
             value: 0,
             size,
@@ -912,8 +1052,7 @@ impl CoffBackend for BigObjWriter {
             scope: SymbolScope::Dynamic,
             weak: false,
             section: BigSymSection::Common,
-        });
-        sym
+        })
     }
 
     fn add_symbol_data(
@@ -960,6 +1099,14 @@ impl CoffBackend for BigObjWriter {
         }
     }
 
+    fn section_data_mut(&mut self, sec: BigSecId) -> &mut [u8] {
+        &mut self.sections[sec.0].data
+    }
+
+    fn coff_symbol_index(&self, sym: BigSymId) -> Option<u32> {
+        self.sym_slots.get(sym.0).copied()
+    }
+
     fn add_relocation(
         &mut self,
         sec: BigSecId,
@@ -976,36 +1123,52 @@ impl CoffBackend for BigObjWriter {
             .ok_or_else(|| ObjectError::EmitError("BigObj relocation addend overflow".into()))?;
         let section = &mut self.sections[sec.0];
         if adjusted != 0 {
-            let bits = coff_reloc_size_bits(self.arch, typ)?;
             let byte_off = rel_off as usize;
-            let data_len = section.data.len();
-            match bits {
-                32 => {
-                    let end = byte_off.checked_add(4).ok_or_else(|| {
-                        ObjectError::EmitError("BigObj relocation 32-bit end overflow".into())
-                    })?;
-                    let slot = section.data.get_mut(byte_off..end).ok_or_else(|| {
-                        ObjectError::EmitError(format!(
-                            "BigObj 32-bit relocation addend at offset {byte_off} out of bounds (len {data_len})"
-                        ))
-                    })?;
-                    slot.copy_from_slice(&(adjusted as u32).to_le_bytes());
-                }
-                64 => {
-                    let end = byte_off.checked_add(8).ok_or_else(|| {
-                        ObjectError::EmitError("BigObj relocation 64-bit end overflow".into())
-                    })?;
-                    let slot = section.data.get_mut(byte_off..end).ok_or_else(|| {
-                        ObjectError::EmitError(format!(
-                            "BigObj 64-bit relocation addend at offset {byte_off} out of bounds (len {data_len})"
-                        ))
-                    })?;
-                    slot.copy_from_slice(&(adjusted as u64).to_le_bytes());
-                }
-                _ => {
-                    return Err(ObjectError::EmitError(format!(
-                        "BigObj unsupported implicit addend width {bits} for relocation type 0x{typ:x}"
-                    )));
+            if self.arch == Arch::AArch64
+                && let Some(arm64_res) =
+                    crate::coff_arm64_unwind::try_encode_coff_arm64_reloc_addend_raw(
+                        &mut section.data,
+                        byte_off,
+                        typ,
+                        adjusted,
+                    )
+            {
+                arm64_res?;
+            } else {
+                let bits = coff_reloc_size_bits(self.arch, typ)?;
+                let data_len = section.data.len();
+                match bits {
+                    32 => {
+                        let end = byte_off.checked_add(4).ok_or_else(|| {
+                            ObjectError::EmitError("BigObj relocation 32-bit end overflow".into())
+                        })?;
+                        let slot = section.data.get_mut(byte_off..end).ok_or_else(|| {
+                            ObjectError::EmitError(format!(
+                                "BigObj 32-bit relocation addend at offset {byte_off} out of bounds (len {data_len})"
+                            ))
+                        })?;
+                        let existing = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+                        slot.copy_from_slice(&existing.wrapping_add(adjusted as u32).to_le_bytes());
+                    }
+                    64 => {
+                        let end = byte_off.checked_add(8).ok_or_else(|| {
+                            ObjectError::EmitError("BigObj relocation 64-bit end overflow".into())
+                        })?;
+                        let slot = section.data.get_mut(byte_off..end).ok_or_else(|| {
+                            ObjectError::EmitError(format!(
+                                "BigObj 64-bit relocation addend at offset {byte_off} out of bounds (len {data_len})"
+                            ))
+                        })?;
+                        let existing = u64::from_le_bytes([
+                            slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+                        ]);
+                        slot.copy_from_slice(&existing.wrapping_add(adjusted as u64).to_le_bytes());
+                    }
+                    _ => {
+                        return Err(ObjectError::EmitError(format!(
+                            "BigObj unsupported implicit addend width {bits} for relocation type 0x{typ:x}"
+                        )));
+                    }
                 }
             }
         }
@@ -1074,7 +1237,7 @@ fn default_bigobj_section_flags(kind: ObjSectionKind) -> (u32, bool) {
             coff::IMAGE_SCN_CNT_CODE | coff::IMAGE_SCN_MEM_EXECUTE | coff::IMAGE_SCN_MEM_READ,
             false,
         ),
-        ObjSectionKind::Data => (
+        ObjSectionKind::Data | ObjSectionKind::Tls => (
             coff::IMAGE_SCN_CNT_INITIALIZED_DATA
                 | coff::IMAGE_SCN_MEM_READ
                 | coff::IMAGE_SCN_MEM_WRITE,
@@ -1390,5 +1553,103 @@ mod tests {
         assert!(comm.is_common());
         assert_eq!(comm.size(), 64);
         let _ = common_sym;
+    }
+
+    #[test]
+    fn bigobj_tls_flags_unique_weak_defaults_and_wrapping_implicit_addends() {
+        // 1. ObjSectionKind::Tls gets INITIALIZED_DATA | READ | WRITE (never UNINITIALIZED_DATA).
+        let mut w1 = BigObjWriter::new(Arch::X86_64).unwrap();
+        let tls = w1.add_section(b".tls$".to_vec(), ObjSectionKind::Tls);
+        let local_fn = SymbolDecl {
+            id: crate::model::ObjSymbolId(1),
+            name: "local_only_a".to_owned(),
+            linkage: Linkage::Local,
+            visibility: crate::model::Visibility::Default,
+            kind: SymbolKind::Function,
+            weak_import: false,
+            verbatim_name: false,
+        };
+        let text = w1.add_section(b".text".to_vec(), ObjSectionKind::Text);
+        let lsym = w1.add_symbol(&local_fn, false, false);
+        w1.add_symbol_data(lsym, text, &[0x04, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0], 4);
+        let tls_decl = SymbolDecl {
+            id: crate::model::ObjSymbolId(2),
+            name: "tls_var".to_owned(),
+            linkage: Linkage::Local,
+            visibility: crate::model::Visibility::Default,
+            kind: SymbolKind::Tls,
+            weak_import: false,
+            verbatim_name: false,
+        };
+        let tsym = w1.add_symbol(&tls_decl, false, false);
+        w1.add_symbol_data(tsym, tls, &[0xaa, 0xbb, 0xcc, 0xdd], 4);
+        let ext_weak = SymbolDecl {
+            id: crate::model::ObjSymbolId(3),
+            name: "weak_hook".to_owned(),
+            linkage: Linkage::ExternalWeak,
+            visibility: crate::model::Visibility::Default,
+            kind: SymbolKind::Function,
+            weak_import: true,
+            verbatim_name: false,
+        };
+        let wsym = w1.add_symbol(&ext_weak, true, false);
+        w1.add_absolute_static_symbol(b"@feat.00".to_vec(), 0);
+        // Existing bytes at 0..4 are 4u32; adding ADDR32 +8 must produce 12u32 (not clobber to 8!).
+        w1.add_relocation(text, 0, wsym, coff::IMAGE_REL_AMD64_ADDR32, 8)
+            .unwrap();
+        // Existing bytes at 4..12 are 16u64; adding ADDR64 +24 must produce 40u64.
+        w1.add_relocation(text, 4, wsym, coff::IMAGE_REL_AMD64_ADDR64, 24)
+            .unwrap();
+
+        let bytes1 = w1.write().unwrap();
+        let parsed1 = File::parse(bytes1.as_slice()).expect("parse BigObj 1");
+        let tls_sec = parsed1.section_by_name(".tls$").expect("missing .tls$");
+        let object::SectionFlags::Coff { characteristics } = tls_sec.flags() else {
+            panic!("expected COFF section flags");
+        };
+        assert_ne!(characteristics & coff::IMAGE_SCN_CNT_INITIALIZED_DATA, 0);
+        assert_eq!(characteristics & coff::IMAGE_SCN_CNT_UNINITIALIZED_DATA, 0);
+        assert_ne!(characteristics & coff::IMAGE_SCN_MEM_READ, 0);
+        assert_ne!(characteristics & coff::IMAGE_SCN_MEM_WRITE, 0);
+
+        let text_data = parsed1.section_by_name(".text").unwrap().data().unwrap();
+        assert_eq!(u32::from_le_bytes(text_data[0..4].try_into().unwrap()), 12);
+        assert_eq!(u64::from_le_bytes(text_data[4..12].try_into().unwrap()), 40);
+
+        // Verify @feat.00 is present as absolute static symbol with value 0.
+        let feat = parsed1
+            .symbols()
+            .find(|s| s.name().ok() == Some("@feat.00"))
+            .expect("missing @feat.00");
+        assert_eq!(feat.address(), 0);
+
+        // 2. Second distinct module with NO defined external symbols must derive a distinct
+        //    `.weak.weak_hook.wz<16hex>` default name so two objects never collide at link time.
+        let mut w2 = BigObjWriter::new(Arch::X86_64).unwrap();
+        let text2 = w2.add_section(b".text".to_vec(), ObjSectionKind::Text);
+        let local_fn2 = SymbolDecl {
+            name: "local_only_b".to_owned(),
+            ..local_fn
+        };
+        let lsym2 = w2.add_symbol(&local_fn2, false, false);
+        w2.add_symbol_data(lsym2, text2, &[0xc3], 1);
+        let _wsym2 = w2.add_symbol(&ext_weak, true, false);
+        let bytes2 = w2.write().unwrap();
+        let parsed2 = File::parse(bytes2.as_slice()).expect("parse BigObj 2");
+
+        let weak_def1 = parsed1
+            .symbols()
+            .filter_map(|s| s.name().ok().map(str::to_owned))
+            .find(|n| n.starts_with(".weak.weak_hook."))
+            .expect("missing hashed weak default in BigObj 1");
+        let weak_def2 = parsed2
+            .symbols()
+            .filter_map(|s| s.name().ok().map(str::to_owned))
+            .find(|n| n.starts_with(".weak.weak_hook."))
+            .expect("missing hashed weak default in BigObj 2");
+        assert_ne!(
+            weak_def1, weak_def2,
+            "two distinct weak-only BigObj modules must not share the same .weak default name"
+        );
     }
 }

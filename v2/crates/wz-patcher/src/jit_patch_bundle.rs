@@ -1,4 +1,4 @@
-//! `WJ1` JIT hotpatch bundle: a self-contained, little-endian serialization of
+//! `WJ1` / `WJ2` JIT hotpatch bundle: a self-contained, little-endian serialization of
 //! patched functions, the read-only data they reference, and the external
 //! symbols they bind to, loaded by the in-process hotpatch runtime and verified
 //! fail-closed by [`crate::verify_patchable_bundle`].
@@ -7,11 +7,12 @@
 //! model and code generator; callers convert their compiled functions first.
 //!
 //! Layout:
-//! - header: `b"WJ1\0"`, function count, data count, external symbol count (`u32` each)
+//! - header: `b"WJ1\0"` (or `b"WJ2\0"` when any data relocation uses a non-`Absolute64` kind),
+//!   function count, data count, external symbol count (`u32` each)
 //! - external symbols: length-prefixed UTF-8 names, in first-reference order
 //!   (function relocations in function order, then data relocations in data order)
 //! - data entries: alignment, byte length, bytes, relocation count, then per
-//!   relocation `offset: u32`, target kind `u8`, target index `u32`, addend `i64`
+//!   relocation `offset: u32`, `[WJ2 only: kind: u8]`, target kind `u8`, target index `u32`, addend `i64`
 //! - function entries: length-prefixed name, export flag `u8`, code length, code,
 //!   relocation count, then per relocation `offset: u32`, relocation kind `u8`,
 //!   target kind `u8`, target index `u32`, addend `i64`
@@ -25,10 +26,13 @@ use rustc_hash::FxHashSet;
 
 use crate::PatchError;
 
-/// Wire magic identifying a `WJ1\0` JIT hotpatch bundle.
+/// Wire magic identifying a `WJ1\0` JIT hotpatch bundle (implicit `Absolute64` data relocations).
 pub const WJ1_MAGIC: &[u8; 4] = b"WJ1\0";
 
-/// Relocation kinds representable in a `WJ1` bundle.
+/// Wire magic identifying a `WJ2\0` JIT hotpatch bundle (explicit typed data relocations).
+pub const WJ2_MAGIC: &[u8; 4] = b"WJ2\0";
+
+/// Relocation kinds representable in a `WJ1`/`WJ2` bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JitRelocationKind {
     /// `BL`/`B` 26-bit PC-relative branch.
@@ -49,10 +53,47 @@ pub enum JitRelocationKind {
     X86_64Plt32,
     /// x86-64 32-bit GOT-relative displacement (`R_X86_64_GOTPCREL*`).
     X86_64GotPcRel,
+    /// PE/COFF x86-64 32-bit RIP-relative displacement (`IMAGE_REL_AMD64_REL32`).
+    CoffRel32,
+    /// PE/COFF 32-bit image-base-relative RVA (`IMAGE_REL_*_ADDR32NB`).
+    CoffAddr32Nb,
+    /// PE/COFF 32-bit section-relative offset (`IMAGE_REL_*_SECREL`).
+    CoffSecRel,
+    /// PE/COFF 16-bit 1-based section index (`IMAGE_REL_*_SECTION`).
+    CoffSection,
+    /// Explicit x86-64 32-bit PC-relative displacement (`PcRel32`).
+    X86_64PcRel32,
+    /// x86-64 Local-Exec TLS offset (`R_X86_64_TPOFF32`).
+    X86_64TlsLe,
+    /// x86-64 Initial-Exec TLS GOT offset (`R_X86_64_GOTTPOFF`).
+    X86_64TlsIe,
+    /// x86-64 General-Dynamic TLS GOT offset (`R_X86_64_TLSGD`).
+    X86_64TlsGd,
+    /// AArch64 Local-Exec TLS upper 12-bit offset (`R_AARCH64_TLSLE_ADD_TPREL_HI12`).
+    Arm64TlsLeHi12,
+    /// AArch64 Local-Exec TLS lower 12-bit offset (`R_AARCH64_TLSLE_ADD_TPREL_LO12_NC`).
+    Arm64TlsLeLo12,
+    /// AArch64 Initial-Exec TLS GOT page (`R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21`).
+    Arm64TlsIePage21,
+    /// AArch64 Initial-Exec TLS GOT page offset (`R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC`).
+    Arm64TlsIePageOff12,
+    /// AArch64 General-Dynamic TLS GOT page (`R_AARCH64_TLSDESC_ADR_PAGE21` / `TLSGD`).
+    Arm64TlsGdPage21,
+    /// AArch64 General-Dynamic TLS GOT page offset (`R_AARCH64_TLSDESC_LD64_LO12` / `TLSGD`).
+    Arm64TlsGdPageOff12,
+    /// PE/COFF ARM64 low 12-bit section-relative `ADD` (`IMAGE_REL_ARM64_SECREL_LOW12A`).
+    CoffArm64SecRelLow12A,
+    /// PE/COFF ARM64 high 12-bit section-relative `ADD` (`IMAGE_REL_ARM64_SECREL_HIGH12A`).
+    CoffArm64SecRelHigh12A,
+    /// PE/COFF ARM64 low 12-bit section-relative `LDR`/`STR` (`IMAGE_REL_ARM64_SECREL_LOW12L`).
+    CoffArm64SecRelLow12L,
+    /// Mach-O 64-bit subtractor relocation (`X86_64_RELOC_SUBTRACTOR` / `ARM64_RELOC_SUBTRACTOR`).
+    MachoSubtractor64,
 }
 
 impl JitRelocationKind {
-    fn code(self) -> u8 {
+    /// Stable wire code for this relocation kind (`1..=9` for `WJ1`, `10..=27` for extended COFF/TLS/Mach-O).
+    pub const fn code(self) -> u8 {
         match self {
             Self::Arm64Call26 => 1,
             Self::Arm64Page21 => 2,
@@ -63,10 +104,29 @@ impl JitRelocationKind {
             Self::X86_64Pc32 => 7,
             Self::X86_64Plt32 => 8,
             Self::X86_64GotPcRel => 9,
+            Self::CoffRel32 => 10,
+            Self::CoffAddr32Nb => 11,
+            Self::CoffSecRel => 12,
+            Self::CoffSection => 13,
+            Self::X86_64PcRel32 => 14,
+            Self::X86_64TlsLe => 15,
+            Self::X86_64TlsIe => 16,
+            Self::X86_64TlsGd => 17,
+            Self::Arm64TlsLeHi12 => 18,
+            Self::Arm64TlsLeLo12 => 19,
+            Self::Arm64TlsIePage21 => 20,
+            Self::Arm64TlsIePageOff12 => 21,
+            Self::Arm64TlsGdPage21 => 22,
+            Self::Arm64TlsGdPageOff12 => 23,
+            Self::CoffArm64SecRelLow12A => 24,
+            Self::CoffArm64SecRelHigh12A => 25,
+            Self::CoffArm64SecRelLow12L => 26,
+            Self::MachoSubtractor64 => 27,
         }
     }
 
-    fn from_code(code: u8) -> Option<Self> {
+    /// Decodes a wire code into a [`JitRelocationKind`].
+    pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::Arm64Call26),
             2 => Some(Self::Arm64Page21),
@@ -77,6 +137,24 @@ impl JitRelocationKind {
             7 => Some(Self::X86_64Pc32),
             8 => Some(Self::X86_64Plt32),
             9 => Some(Self::X86_64GotPcRel),
+            10 => Some(Self::CoffRel32),
+            11 => Some(Self::CoffAddr32Nb),
+            12 => Some(Self::CoffSecRel),
+            13 => Some(Self::CoffSection),
+            14 => Some(Self::X86_64PcRel32),
+            15 => Some(Self::X86_64TlsLe),
+            16 => Some(Self::X86_64TlsIe),
+            17 => Some(Self::X86_64TlsGd),
+            18 => Some(Self::Arm64TlsLeHi12),
+            19 => Some(Self::Arm64TlsLeLo12),
+            20 => Some(Self::Arm64TlsIePage21),
+            21 => Some(Self::Arm64TlsIePageOff12),
+            22 => Some(Self::Arm64TlsGdPage21),
+            23 => Some(Self::Arm64TlsGdPageOff12),
+            24 => Some(Self::CoffArm64SecRelLow12A),
+            25 => Some(Self::CoffArm64SecRelHigh12A),
+            26 => Some(Self::CoffArm64SecRelLow12L),
+            27 => Some(Self::MachoSubtractor64),
             _ => None,
         }
     }
@@ -84,7 +162,8 @@ impl JitRelocationKind {
     /// Number of bytes patched by this relocation kind.
     pub const fn byte_width(self) -> usize {
         match self {
-            Self::Absolute64 => 8,
+            Self::Absolute64 | Self::MachoSubtractor64 => 8,
+            Self::CoffSection => 2,
             Self::Arm64Call26
             | Self::Arm64Page21
             | Self::Arm64PageOff12
@@ -92,12 +171,28 @@ impl JitRelocationKind {
             | Self::Arm64GotPageOff12
             | Self::X86_64Pc32
             | Self::X86_64Plt32
-            | Self::X86_64GotPcRel => 4,
+            | Self::X86_64GotPcRel
+            | Self::CoffRel32
+            | Self::CoffAddr32Nb
+            | Self::CoffSecRel
+            | Self::X86_64PcRel32
+            | Self::X86_64TlsLe
+            | Self::X86_64TlsIe
+            | Self::X86_64TlsGd
+            | Self::Arm64TlsLeHi12
+            | Self::Arm64TlsLeLo12
+            | Self::Arm64TlsIePage21
+            | Self::Arm64TlsIePageOff12
+            | Self::Arm64TlsGdPage21
+            | Self::Arm64TlsGdPageOff12
+            | Self::CoffArm64SecRelLow12A
+            | Self::CoffArm64SecRelHigh12A
+            | Self::CoffArm64SecRelLow12L => 4,
         }
     }
 }
 
-/// Target of a relocation inside a `WJ1` bundle.
+/// Target of a relocation inside a `WJ1`/`WJ2` bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JitRelocationTarget<'a> {
     /// Index into the bundle's function list.
@@ -117,12 +212,25 @@ pub struct JitFunctionRelocation<'a> {
     pub addend: i64,
 }
 
-/// An absolute pointer relocation within a bundled data object.
+/// A typed relocation within a bundled data object.
 #[derive(Clone, Copy, Debug)]
 pub struct JitDataRelocation<'a> {
     pub offset: u32,
+    pub kind: JitRelocationKind,
     pub target: JitRelocationTarget<'a>,
     pub addend: i64,
+}
+
+impl<'a> JitDataRelocation<'a> {
+    /// Constructs a standard 64-bit absolute pointer relocation (`JitRelocationKind::Absolute64`).
+    pub const fn absolute64(offset: u32, target: JitRelocationTarget<'a>, addend: i64) -> Self {
+        Self {
+            offset,
+            kind: JitRelocationKind::Absolute64,
+            target,
+            addend,
+        }
+    }
 }
 
 /// A patched function: symbol name, export flag, machine code, and relocations.
@@ -142,7 +250,9 @@ pub struct JitData<'a> {
     pub relocations: Vec<JitDataRelocation<'a>>,
 }
 
-/// Serializes `functions` and `datas` into a `WJ1` hotpatch bundle.
+/// Serializes `functions` and `datas` into a `WJ1\0` (when all data relocations are
+/// `Absolute64`) or `WJ2\0` (when any data relocation uses an explicit non-`Absolute64` kind)
+/// hotpatch bundle.
 pub fn build_jit_patch_bundle(functions: &[JitFunction<'_>], datas: &[JitData<'_>]) -> Vec<u8> {
     let mut ext_syms: Vec<String> = Vec::new();
     let mut ext_index: HashMap<String, u32> = HashMap::new();
@@ -163,9 +273,14 @@ pub fn build_jit_patch_bundle(functions: &[JitFunction<'_>], datas: &[JitData<'_
         }
     };
 
-    type EncodedFnReloc = (u32, u8, u8, u32, i64);
-    type EncodedDataReloc = (u32, u8, u32, i64);
-    let fn_relocs: Vec<Vec<EncodedFnReloc>> = functions
+    let needs_wj2 = datas.iter().any(|d| {
+        d.relocations
+            .iter()
+            .any(|r| r.kind != JitRelocationKind::Absolute64)
+    });
+
+    type EncodedReloc = (u32, u8, u8, u32, i64);
+    let fn_relocs: Vec<Vec<EncodedReloc>> = functions
         .iter()
         .map(|f| {
             f.relocations
@@ -177,21 +292,21 @@ pub fn build_jit_patch_bundle(functions: &[JitFunction<'_>], datas: &[JitData<'_
                 .collect()
         })
         .collect();
-    let data_relocs: Vec<Vec<EncodedDataReloc>> = datas
+    let data_relocs: Vec<Vec<EncodedReloc>> = datas
         .iter()
         .map(|d| {
             d.relocations
                 .iter()
                 .map(|r| {
                     let (t_kind, t_idx) = resolve(r.target);
-                    (r.offset, t_kind, t_idx, r.addend)
+                    (r.offset, r.kind.code(), t_kind, t_idx, r.addend)
                 })
                 .collect()
         })
         .collect();
 
     let mut buf = Vec::with_capacity(4096);
-    buf.extend_from_slice(WJ1_MAGIC);
+    buf.extend_from_slice(if needs_wj2 { WJ2_MAGIC } else { WJ1_MAGIC });
     buf.extend_from_slice(&(functions.len() as u32).to_le_bytes());
     buf.extend_from_slice(&(datas.len() as u32).to_le_bytes());
     buf.extend_from_slice(&(ext_syms.len() as u32).to_le_bytes());
@@ -204,8 +319,11 @@ pub fn build_jit_patch_bundle(functions: &[JitFunction<'_>], datas: &[JitData<'_
         buf.extend_from_slice(&(d.bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(d.bytes);
         buf.extend_from_slice(&(rels.len() as u32).to_le_bytes());
-        for &(off, tk, ti, add) in rels {
+        for &(off, kind, tk, ti, add) in rels {
             buf.extend_from_slice(&off.to_le_bytes());
+            if needs_wj2 {
+                buf.push(kind);
+            }
             buf.push(tk);
             buf.extend_from_slice(&ti.to_le_bytes());
             buf.extend_from_slice(&add.to_le_bytes());
@@ -253,10 +371,11 @@ pub struct ParsedFunctionRelocation {
     pub addend: i64,
 }
 
-/// Decoded pointer relocation entry inside a [`ParsedJitData`].
+/// Decoded typed relocation entry inside a [`ParsedJitData`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedDataRelocation {
     pub offset: u32,
+    pub kind: JitRelocationKind,
     pub target: ParsedRelocationTarget,
     pub addend: i64,
 }
@@ -401,7 +520,7 @@ fn decode_target(
     }
 }
 
-/// Parses and validates a serialized `WJ1\0` JIT hotpatch bundle with strict
+/// Parses and validates a serialized `WJ1\0` or `WJ2\0` JIT hotpatch bundle with strict
 /// bounds checking and zero unbounded pre-allocations.
 pub fn parse_jit_patch_bundle(bundle: &[u8]) -> Result<ParsedJitBundle<'_>, PatchError> {
     if bundle.len() < 16 {
@@ -411,11 +530,15 @@ pub fn parse_jit_patch_bundle(bundle: &[u8]) -> Result<ParsedJitBundle<'_>, Patc
     }
     let mut r = Reader::new(bundle);
     let magic = r.take(4, "magic")?;
-    if magic != WJ1_MAGIC {
+    let is_wj2 = if magic == WJ1_MAGIC {
+        false
+    } else if magic == WJ2_MAGIC {
+        true
+    } else {
         return Err(PatchError::format(format!(
-            "invalid WJ1 bundle magic {magic:?}"
+            "invalid WJ1/WJ2 bundle magic {magic:?}"
         )));
-    }
+    };
     let fn_count = r.read_u32("fn_count")?;
     let data_count = r.read_u32("data_count")?;
     let ext_count = r.read_u32("ext_count")?;
@@ -439,6 +562,7 @@ pub fn parse_jit_patch_bundle(bundle: &[u8]) -> Result<ParsedJitBundle<'_>, Patc
         external_symbols.push(r.read_str("external symbol name")?);
     }
 
+    let data_reloc_entry_size = if is_wj2 { 18 } else { 17 };
     let mut datas = Vec::with_capacity(data_count as usize);
     for _ in 0..data_count {
         let alignment = r.read_u32("data alignment")?;
@@ -450,7 +574,7 @@ pub fn parse_jit_patch_bundle(bundle: &[u8]) -> Result<ParsedJitBundle<'_>, Patc
         let byte_len = r.read_u32("data byte length")? as usize;
         let bytes = r.take(byte_len, "data payload")?;
         let reloc_count = r.read_u32("data relocation count")? as usize;
-        if reloc_count.saturating_mul(17) > r.remaining() {
+        if reloc_count.saturating_mul(data_reloc_entry_size) > r.remaining() {
             return Err(PatchError::format(
                 "WJ1 data relocation count exceeds remaining bundle bytes",
             ));
@@ -458,11 +582,19 @@ pub fn parse_jit_patch_bundle(bundle: &[u8]) -> Result<ParsedJitBundle<'_>, Patc
         let mut relocations = Vec::with_capacity(reloc_count);
         for _ in 0..reloc_count {
             let offset = r.read_u32("data reloc offset")?;
+            let kind = if is_wj2 {
+                let kind_raw = r.read_u8("data reloc kind")?;
+                JitRelocationKind::from_code(kind_raw).ok_or_else(|| {
+                    PatchError::format(format!("WJ2 data has unknown relocation kind {kind_raw}"))
+                })?
+            } else {
+                JitRelocationKind::Absolute64
+            };
             let target_kind = r.read_u8("data reloc target kind")?;
             let target_index = r.read_u32("data reloc target index")?;
             let addend = r.read_i64("data reloc addend")?;
             let end = (offset as usize)
-                .checked_add(8)
+                .checked_add(kind.byte_width())
                 .ok_or_else(|| PatchError::format("WJ1 data reloc offset overflow"))?;
             if end > bytes.len() {
                 return Err(PatchError::format(format!(
@@ -473,6 +605,7 @@ pub fn parse_jit_patch_bundle(bundle: &[u8]) -> Result<ParsedJitBundle<'_>, Patc
             let target = decode_target(target_kind, target_index, fn_count, data_count, ext_count)?;
             relocations.push(ParsedDataRelocation {
                 offset,
+                kind,
                 target,
                 addend,
             });
@@ -604,17 +737,23 @@ mod tests {
                 bytes: &data_bytes,
                 relocations: vec![JitDataRelocation {
                     offset: 0,
+                    kind: JitRelocationKind::Absolute64,
                     target: JitRelocationTarget::Function(1),
                     addend: 0,
                 }],
             }],
         );
 
+        assert_eq!(&bytes[0..4], WJ1_MAGIC);
         let parsed = parse_jit_patch_bundle(&bytes).unwrap();
         assert_eq!(parsed.external_symbols, vec!["puts"]);
         assert_eq!(parsed.datas.len(), 1);
         assert_eq!(parsed.datas[0].alignment, 8);
         assert_eq!(parsed.datas[0].relocations.len(), 1);
+        assert_eq!(
+            parsed.datas[0].relocations[0].kind,
+            JitRelocationKind::Absolute64
+        );
         assert_eq!(
             parsed.datas[0].relocations[0].target,
             ParsedRelocationTarget::Function(1)
