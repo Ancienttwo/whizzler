@@ -647,30 +647,19 @@ fn maybe_adopt_restored_hot_shape(
 /// Computes optional config-path and canonical-cwd overrides from pre-discovered
 /// [`crate::toolfacts::cargo_layout::DiscoveredConfigs`].
 ///
-/// - Only reuses `discovered.all_files` when `cwd == discovered.canon_cwd` so symlinked
-///   lexical `cwd`s fall back to walking lexical ancestors.
-/// - On Windows, returns `None` for all three `CastRequest` overrides so `CastPlan` uses raw
-///   `std::fs::canonicalize` (`\\?\`) paths consistently across `cwd`, `checkout_top`,
-///   `yard`, and `cargo_config_paths`.
+/// Only reuses `discovered.all_files` when `cwd == discovered.canon_cwd` so symlinked
+/// lexical `cwd`s fall back to walking lexical ancestors.
 type CastConfigOverrides = (Option<Vec<PathBuf>>, Option<Vec<(PathBuf, Vec<u8>)>>, Option<PathBuf>);
 
 fn cast_request_config_overrides(
     cwd: &Path,
     ctx_configs: Option<&crate::toolfacts::cargo_layout::DiscoveredConfigs>,
 ) -> CastConfigOverrides {
-    #[cfg(windows)]
-    {
-        let _ = (cwd, ctx_configs);
-        (None, None, None)
-    }
-    #[cfg(not(windows))]
-    {
-        let matching = ctx_configs.filter(|d| cwd == d.canon_cwd);
-        let config_paths_for_cast = matching.map(|d| d.all_files.clone());
-        let config_contents_for_cast = matching.and_then(|d| d.raw_config_contents());
-        let canon_cwd_for_cast = ctx_configs.map(|d| d.canon_cwd.clone());
-        (config_paths_for_cast, config_contents_for_cast, canon_cwd_for_cast)
-    }
+    let matching = ctx_configs.filter(|d| cwd == d.canon_cwd);
+    let config_paths_for_cast = matching.map(|d| d.all_files.clone());
+    let config_contents_for_cast = matching.and_then(|d| d.raw_config_contents());
+    let canon_cwd_for_cast = ctx_configs.map(|d| d.canon_cwd.clone());
+    (config_paths_for_cast, config_contents_for_cast, canon_cwd_for_cast)
 }
 
 /// Runs a Cargo-driving command end to end.

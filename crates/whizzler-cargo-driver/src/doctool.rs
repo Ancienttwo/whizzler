@@ -118,7 +118,9 @@ pub fn dress_doc_words(words: &[String], setting: &DocSetting) -> (Vec<String>, 
     }
     let foreign = target != setting.host;
     if doctests && foreign {
-        if target == "x86_64-pc-windows-msvc" && !setting.host.contains("-windows-") {
+        if matches!(target.as_str(), "x86_64-pc-windows-msvc" | "aarch64-pc-windows-msvc")
+            && !setting.host.contains("-windows-")
+        {
             extra.push("-Clinker=rust-lld".to_string());
         } else if target.contains("-linux-musl") {
             extra.extend(["-Clinker=rust-lld".to_string(), "-Clinker-flavor=ld.lld".to_string()]);
@@ -258,8 +260,9 @@ mod tests {
     fn doctool_adds_cross_linkers() {
         let mac = DocSetting { codegen: None, ..nightly() };
         // (target words, linker flags appended); native doctests need nothing.
-        let cases: [(&[&str], &[&str]); 3] = [
+        let cases: [(&[&str], &[&str]); 4] = [
             (&["--target", "x86_64-pc-windows-msvc"], &["-Clinker=rust-lld"]),
+            (&["--target", "aarch64-pc-windows-msvc"], &["-Clinker=rust-lld"]),
             (&["--target=x86_64-unknown-linux-musl"], &["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"]),
             (&["--target", "aarch64-apple-darwin"], &[]),
         ];
@@ -268,6 +271,11 @@ mod tests {
             let (words, _) = dress(&asked, &mac);
             assert_eq!(words, [asked.as_slice(), appended].concat(), "{target:?}");
         }
+        // Windows host targeting ARM64 Windows keeps the native MSVC linker.
+        let win = DocSetting { host: "x86_64-pc-windows-msvc".into(), codegen: None, ..nightly() };
+        let asked = ["--test", "src/lib.rs", "--target", "aarch64-pc-windows-msvc"];
+        let (words, _) = dress(&asked, &win);
+        assert_eq!(words, s(&asked));
     }
 
     #[test]

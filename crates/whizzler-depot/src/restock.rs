@@ -368,10 +368,9 @@ mod tests {
         assert!(temp_leftovers(&target).is_empty());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn restock_hard_linked_dylib_preserves_sibling_mtime() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, SystemTime};
         use crate::fsguard::{same_file_identity, set_mtime_unfollowed};
 
@@ -401,7 +400,11 @@ mod tests {
             .unwrap();
         assert_eq!(placed1.method, Duplication::HardLinked);
         assert!(same_file_identity(&placed1.path, &bare));
-        assert_eq!(std::fs::metadata(&placed1.path).unwrap().permissions().mode() & 0o777, 0o555);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&placed1.path).unwrap().permissions().mode() & 0o777, 0o555);
+        }
         let wt1_before = InodeStamp::at(&placed1.path).unwrap();
         assert_eq!(wt1_before.mtime_ns, bare_before.mtime_ns, "hard-linked restore must not bump bare mtime");
 

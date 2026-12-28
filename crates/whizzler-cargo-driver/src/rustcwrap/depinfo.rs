@@ -15,8 +15,10 @@ pub const WORKSPACE_ALIAS: &str = "/whizzler-workspace";
 pub struct PathTemplates {
     /// (spelling, token), longest spelling first.
     pairs: Vec<(String, String)>,
-    /// (token, spelling used when expanding).
+    /// (token, spelling used when expanding plain/JSON text).
     expansions: Vec<(String, String)>,
+    /// (token, spelling used when expanding Makefile `.d` dependency lines).
+    make_expansions: Vec<(String, String)>,
     /// 256-bit bitmap of the first byte of every spelling in `pairs`.
     first_bytes: [u64; 4],
     /// Up to 3 distinct first bytes for SIMD `memchr`/`memchr2`/`memchr3` skipping.
@@ -31,10 +33,10 @@ pub struct TemplateRoot {
     pub spellings: Vec<PathBuf>,
 }
 
-/// A root spelling usable in a template: UTF-8, no trailing separator, no space, no marker.
+/// A root spelling usable in a template: UTF-8, no trailing separator, no control chars, no marker.
 fn templatable_text(spelling: &Path) -> Option<String> {
     let text = spelling.to_str()?.trim_end_matches(['/', '\\']);
-    let usable = !text.is_empty() && !text.contains(' ') && !text.contains(TEMPLATE_MARK);
+    let usable = !text.is_empty() && !text.contains(TEMPLATE_MARK) && !text.chars().any(char::is_control);
     usable.then(|| text.to_owned())
 }
 
@@ -43,23 +45,37 @@ fn json_spelling(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// The Makefile `.d` dep-info spelling of a path (literal spaces escaped as `\ `).
+fn make_spelling(s: &str) -> String {
+    s.replace(' ', "\\ ")
+}
+
 impl PathTemplates {
-    /// `None` when a root cannot be templated (not UTF-8, a space, or already a template).
+    /// `None` when a root cannot be templated (not UTF-8, control chars, or already a template).
     pub fn from_roots(roots: &[TemplateRoot]) -> Option<PathTemplates> {
         let mut out = PathTemplates::default();
         for root in roots {
             let texts = root.spellings.iter().map(|p| templatable_text(p)).collect::<Option<Vec<String>>>()?;
             let plain_token = format!("{TEMPLATE_MARK}:{}@@", root.name);
             let json_token = format!("{TEMPLATE_MARK}:{}:json@@", root.name);
+            let make_token = format!("{TEMPLATE_MARK}:{}:make@@", root.name);
             for (rank, text) in texts.into_iter().enumerate() {
-                let json = Some(json_spelling(&text)).filter(|j| *j != text);
-                if let Some(j) = &json {
-                    out.pairs.push((j.clone(), json_token.clone()));
+                let json_text = json_spelling(&text);
+                let make_text = make_spelling(&text);
+                if json_text != text {
+                    out.pairs.push((json_text.clone(), json_token.clone()));
+                }
+                if make_text != text {
+                    out.pairs.push((make_text.clone(), make_token.clone()));
                 }
                 out.pairs.push((text.clone(), plain_token.clone()));
                 if rank == 0 {
-                    out.expansions.extend(json.map(|j| (json_token.clone(), j)));
+                    out.expansions.push((json_token.clone(), json_text.clone()));
+                    out.expansions.push((make_token.clone(), make_text.clone()));
                     out.expansions.push((plain_token.clone(), text));
+                    out.make_expansions.push((json_token.clone(), json_text));
+                    out.make_expansions.push((make_token.clone(), make_text.clone()));
+                    out.make_expansions.push((plain_token.clone(), make_text));
                 }
             }
         }
@@ -147,6 +163,34 @@ impl PathTemplates {
         for (token, spelling) in &self.expansions {
             if out.contains(token.as_str()) {
                 out = out.replace(token.as_str(), spelling);
+            }
+        }
+        out
+    }
+
+    /// Replaces every token with this machine's spelling for a Makefile `.d` dep-info file:
+    /// non-comment dependency lines escape spaces in expanded roots as `\ ` so Cargo parses
+    /// space-containing paths as single words even when restoring a unit cached on a
+    /// spaceless root; `# env-dep:` comment lines use normal expansion.
+    pub fn expand_depinfo(&self, text: &str) -> String {
+        if !text.contains(TEMPLATE_MARK) {
+            return text.to_owned();
+        }
+        if self.make_expansions == self.expansions {
+            return self.expand(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        for segment in text.split_inclusive('\n') {
+            if segment.starts_with('#') {
+                out.push_str(&self.expand(segment));
+            } else {
+                let mut line = segment.to_owned();
+                for (token, spelling) in &self.make_expansions {
+                    if line.contains(token.as_str()) {
+                        line = line.replace(token.as_str(), spelling);
+                    }
+                }
+                out.push_str(&line);
             }
         }
         out
@@ -266,6 +310,8 @@ pub fn add_env_deps(text: &str, extra: &[(String, Option<String>)]) -> String {
 }
 
 /// Rewrites `/whizzler-workspace` back to the workspace root, so Cargo never sees it.
+/// On Makefile dependency lines (non-comment lines), literal spaces in `tree_top` are
+/// escaped as `\ ` so Cargo's dep-info parser keeps the path as a single word.
 pub fn unremap_workspace(text: &str, tree_top: Option<&Path>) -> String {
     let Some(top) = tree_top.and_then(Path::to_str) else {
         return text.to_string();
@@ -273,7 +319,20 @@ pub fn unremap_workspace(text: &str, tree_top: Option<&Path>) -> String {
     if !text.contains(WORKSPACE_ALIAS) {
         return text.to_string();
     }
-    text.replace(WORKSPACE_ALIAS, top.trim_end_matches('/'))
+    let clean = top.trim_end_matches(['/', '\\']);
+    if !clean.contains(' ') {
+        return text.replace(WORKSPACE_ALIAS, clean);
+    }
+    let escaped = make_spelling(clean);
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        if segment.starts_with('#') {
+            out.push_str(&segment.replace(WORKSPACE_ALIAS, clean));
+        } else {
+            out.push_str(&segment.replace(WORKSPACE_ALIAS, &escaped));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -301,11 +360,82 @@ mod tests {
     }
 
     #[test]
-    fn templates_refuse_spaces_and_template_marks() {
-        let spaced = TemplateRoot { name: "ws", spellings: vec![PathBuf::from("/my proj")] };
-        assert!(PathTemplates::from_roots(&[spaced]).is_none());
-        let marked = TemplateRoot { name: "ws", spellings: vec![PathBuf::from("/x/@@wz/y")] };
-        assert!(PathTemplates::from_roots(&[marked]).is_none());
+    fn templates_refuse_control_chars_and_template_marks() {
+        for bad in ["/bad\npath", "/bad\rpath", "/bad\tpath", "/bad\0path", "/x/@@wz/y"] {
+            let root = TemplateRoot { name: "ws", spellings: vec![PathBuf::from(bad)] };
+            assert!(PathTemplates::from_roots(&[root]).is_none(), "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn templates_handle_spaces_in_plain_json_and_makefile_depinfo_cross_worktree() {
+        let win_spaced = PathTemplates::from_roots(&[
+            TemplateRoot { name: "ws", spellings: vec![PathBuf::from(r"C:\Users\Jane Doe\repo")] },
+            TemplateRoot { name: "target", spellings: vec![PathBuf::from(r"C:\Users\Jane Doe\repo\target")] },
+            TemplateRoot { name: "cargo-home", spellings: vec![PathBuf::from(r"C:\Users\Jane Doe\.cargo")] },
+        ])
+        .unwrap();
+        let win_plain = PathTemplates::from_roots(&[
+            TemplateRoot { name: "ws", spellings: vec![PathBuf::from(r"D:\src\repo")] },
+            TemplateRoot { name: "target", spellings: vec![PathBuf::from(r"D:\src\repo\target")] },
+            TemplateRoot { name: "cargo-home", spellings: vec![PathBuf::from(r"D:\cargo")] },
+        ])
+        .unwrap();
+
+        // Plain text and JSON diagnostics round-trip cleanly with spaces.
+        assert_eq!(win_spaced.apply(r"C:\Users\Jane Doe\repo\src\lib.rs"), r"@@wz:ws@@\src\lib.rs");
+        assert_eq!(win_spaced.expand(r"@@wz:ws@@\src\lib.rs"), r"C:\Users\Jane Doe\repo\src\lib.rs");
+        let json = r#"{"artifact":"C:\\Users\\Jane Doe\\repo\\target\\a.rmeta"}"#;
+        let json_t = win_spaced.apply(json);
+        assert_eq!(json_t, r#"{"artifact":"@@wz:target:json@@\\a.rmeta"}"#);
+        assert_eq!(win_spaced.expand(&json_t), json);
+
+        // Makefile `.d` dep-info with escaped `\ ` spaces templates cleanly and expands to BOTH
+        // a spaceless worktree and another space-containing worktree without breaking Cargo parsing.
+        let dep_spaced = concat!(
+            r"C:\Users\Jane\ Doe\repo\target\debug\deps\foo.d: /whizzler-workspace/src/lib.rs C:\Users\Jane\ Doe\.cargo\registry\a.rs",
+            "\n# env-dep:CARGO_MANIFEST_DIR=C:\\\\Users\\\\Jane Doe\\\\repo\n",
+        );
+        let templated_from_spaced = win_spaced.apply(dep_spaced);
+        assert_eq!(
+            templated_from_spaced,
+            concat!(
+                r"@@wz:target:make@@\debug\deps\foo.d: /whizzler-workspace/src/lib.rs @@wz:cargo-home:make@@\registry\a.rs",
+                "\n# env-dep:CARGO_MANIFEST_DIR=@@wz:ws:json@@\n",
+            )
+        );
+        assert!(!win_spaced.mentions_any(templated_from_spaced.as_bytes()));
+        let expanded_on_plain = win_plain.expand_depinfo(&templated_from_spaced);
+        assert_eq!(
+            expanded_on_plain,
+            concat!(
+                r"D:\src\repo\target\debug\deps\foo.d: /whizzler-workspace/src/lib.rs D:\cargo\registry\a.rs",
+                "\n# env-dep:CARGO_MANIFEST_DIR=D:\\\\src\\\\repo\n",
+            )
+        );
+
+        // Reverse direction: cached on spaceless root -> restored onto space-containing root
+        // escapes spaces on Makefile lines while leaving `# env-dep:` lines unescaped.
+        let dep_plain = concat!(
+            r"D:\src\repo\target\debug\deps\foo.d: /whizzler-workspace/src/lib.rs D:\cargo\registry\a.rs",
+            "\n# env-dep:CARGO_MANIFEST_DIR=D:\\\\src\\\\repo\n",
+        );
+        let templated_from_plain = win_plain.apply(dep_plain);
+        let expanded_on_spaced = win_spaced.expand_depinfo(&templated_from_plain);
+        assert_eq!(expanded_on_spaced, dep_spaced);
+        let unremapped = unremap_workspace(&expanded_on_spaced, Some(Path::new(r"C:\Users\Jane Doe\repo\")));
+        let parsed = read_depinfo(&unremapped);
+        assert_eq!(
+            parsed.inputs,
+            vec![
+                r"C:\Users\Jane Doe\repo/src/lib.rs".to_string(),
+                r"C:\Users\Jane Doe\.cargo\registry\a.rs".to_string(),
+            ]
+        );
+        assert_eq!(
+            parsed.env_deps,
+            vec![("CARGO_MANIFEST_DIR".to_string(), Some(r"C:\\Users\\Jane Doe\\repo".to_string()))]
+        );
     }
 
     #[test]

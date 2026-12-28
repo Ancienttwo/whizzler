@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use wz_runtime::conductor::sha256::Sha256;
 
-use super::deploy::{KIT_LOCK_LEAF, adhoc_resign, hold_kit_lock, swap_into_place};
+use super::deploy::{
+    KIT_LOCK_LEAF, adhoc_resign, hold_kit_lock, swap_into_place, sweep_home_moved_aside_binaries,
+};
 use super::kit::seek_installed_whizzlerd;
 use super::version::BuildStamp;
 use crate::poolmap::{HAIL_TIMEOUT, dismiss_crew};
@@ -399,9 +401,11 @@ pub fn upgrade_kit(ctx: &Ctx, m: &Matches) -> RunCode {
         }
         Err(e) => return ctx.voice.failure(&lines::upgrade_refused(&format!("cannot lock the home ({e})"))),
     };
-    // Sweep any stale `.kit-rollback-*` dirs left behind by an earlier Windows self-upgrade
-    // whose renamed running binary could not be unlinked until that process exited.
+    // Sweep any stale `.kit-rollback-*` dirs and `.wz~*` moved-aside binaries left behind
+    // by an earlier Windows self-upgrade whose renamed running binary could not be unlinked
+    // until that process exited.
     sweep_stale_rollbacks(&ctx.home);
+    sweep_home_moved_aside_binaries(&ctx.home);
 
     // Halt running pool workers before swapping binaries/plugins so Windows DLLs and
     // daemons are not locked during replacement.
@@ -425,6 +429,7 @@ pub fn upgrade_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     write_missing_markers(&ctx.home, toolchains.first().map(String::as_str));
 
     halted += dismiss_crew(&ctx.home, HAIL_TIMEOUT);
+    sweep_home_moved_aside_binaries(&ctx.home);
     if halted > 0 {
         ctx.voice.status_pair(lines::status_halted(halted));
     }

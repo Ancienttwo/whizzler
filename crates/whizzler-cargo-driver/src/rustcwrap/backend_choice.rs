@@ -114,12 +114,8 @@ pub fn pick_backend(handoff: &Handoff, line: &RustcLine, place: &UnitPlace<'_>) 
     if place.host_side && handoff.macro_epoch.is_none() {
         return Err(LlvmWhy::HostMacrosOff);
     }
-    match line.crate_name.as_deref() {
-        Some("compiler_builtins") => return Err(LlvmWhy::CompilerBuiltins),
-        Some("proc_macro") if !target.starts_with("aarch64") && !target.starts_with("arm") => {
-            return Err(LlvmWhy::ProcMacroCrate);
-        }
-        _ => {}
+    if line.crate_name.as_deref() == Some("compiler_builtins") {
+        return Err(LlvmWhy::CompilerBuiltins);
     }
     if !is_v2 && line.pulls_native_static() {
         return Err(LlvmWhy::StaticNativeLib);
@@ -353,6 +349,12 @@ mod tests {
         let no_plugin = handoff(&[("__WHIZZLER_GEN_ENGINE", "llvm")]);
         assert_eq!(decide(&no_plugin, &line("--crate-name a a.rs")), Err(LlvmWhy::NoPlugin));
         let x86 = handoff(&[("__WHIZZLER_TC_HOST", "x86_64-apple-darwin")]);
-        assert_eq!(decide(&x86, &line("--crate-name proc_macro a.rs --crate-type lib")), Err(LlvmWhy::ProcMacroCrate));
+        assert_eq!(decide(&x86, &line("--crate-name proc_macro a.rs --crate-type lib")), Ok(()));
+        let x86_linux = handoff(&[("__WHIZZLER_TC_HOST", "x86_64-unknown-linux-gnu")]);
+        assert_eq!(decide(&x86_linux, &line("--crate-name proc_macro a.rs --crate-type lib")), Ok(()));
+        let x86_musl = handoff(&[("__WHIZZLER_TC_HOST", "x86_64-unknown-linux-musl")]);
+        assert_eq!(decide(&x86_musl, &line("--crate-name proc_macro a.rs --crate-type lib")), Ok(()));
+        let x86_win = handoff(&[("__WHIZZLER_TC_HOST", "x86_64-pc-windows-msvc"), ("__WHIZZLER_GEN_ENGINE", "whizzler-v2:aa")]);
+        assert_eq!(decide(&x86_win, &line("--crate-name proc_macro a.rs --crate-type lib")), Ok(()));
     }
 }

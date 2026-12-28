@@ -3,7 +3,6 @@
 //! file identity selects exactly one session, even if check and Clippy have
 //! different flags. A missing match simply starts an empty cache.
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 const FILES: [&str; 4] = [
@@ -18,7 +17,11 @@ pub(super) fn seed(root: &Path, name: &str, meta: &Path, stage: &Path, dest: &Pa
         return None;
     }
     let baseline = meta.symlink_metadata().ok()?;
-    if !baseline.is_file() || baseline.nlink() < 2 {
+    if !baseline.is_file() {
+        return None;
+    }
+    let baseline_stamp = whizzler_depot::InodeStamp::at(meta).ok()?;
+    if baseline_stamp.dev == 0 && baseline_stamp.ino == 0 {
         return None;
     }
     let prefix = format!("{name}-");
@@ -31,10 +34,19 @@ pub(super) fn seed(root: &Path, name: &str, meta: &Path, stage: &Path, dest: &Pa
                 continue;
             }
             let path = session.path();
-            let Ok(stamp) = path.join("metadata.rmeta").symlink_metadata() else {
+            let cand = path.join("metadata.rmeta");
+            let Ok(cand_meta) = cand.symlink_metadata() else {
                 continue;
             };
-            if !stamp.is_file() || (stamp.dev(), stamp.ino()) != (baseline.dev(), baseline.ino()) {
+            if !cand_meta.is_file() {
+                continue;
+            }
+            let Ok(cand_stamp) = whizzler_depot::InodeStamp::at(&cand) else {
+                continue;
+            };
+            if (cand_stamp.dev, cand_stamp.ino) != (baseline_stamp.dev, baseline_stamp.ino)
+                || !whizzler_depot::same_file_identity(meta, &cand)
+            {
                 continue;
             }
             let session_name = session.file_name();

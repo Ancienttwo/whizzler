@@ -426,7 +426,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], _require_unwind: bool) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
     use wz_patcher::x86_64_pe::{PePatchOptions, patch_pe_amd64_with_options};
@@ -455,7 +455,39 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], _require_unwind: bool) -> GraftVerdict {
+    use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
+    use wz_patcher::x86_64_elf::{ElfPatchOptions, patch_elf_x86_64_with_options};
+    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+        crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
+        if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+            return GraftVerdict::Refused("the patchable base is not ready".to_string());
+        }
+    }
+    if let Err(e) = whizzler_depot::duplicate_into(&dir.prepared, twin) {
+        return GraftVerdict::Refused(format!("cannot copy the base ({e})"));
+    }
+    let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    match patch_elf_x86_64_with_options(twin, &objs, &root_refs, ElfPatchOptions::default()) {
+        Ok(PatchOutcome::Patched(rep)) => {
+            let patched = rep.functions_trampolined + rep.functions_patched_in_place;
+            if patched == 0 {
+                let _ = whizzler_depot::refresh_mtime(twin);
+            }
+            GraftVerdict::Patched { image: twin.to_path_buf(), roots: patched }
+        }
+        Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
+        Err(e) => GraftVerdict::Refused(e.to_string()),
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+)))]
 fn graft_objects(_dir: &ImageDir, _twin: &Path, _objects: &[PathBuf], _roots: &[String], _require_unwind: bool) -> GraftVerdict {
     GraftVerdict::Refused("no patcher for this host".to_string())
 }

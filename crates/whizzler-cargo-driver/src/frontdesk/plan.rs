@@ -516,9 +516,11 @@ pub fn dev_dylib_eligible_for_build(inputs: &DevDylibBuildInputs<'_>) -> bool {
     if inputs.env_dev_dylib != Some(true) {
         return false;
     }
-    // Native Linux glibc or macOS only (never Windows, musl, wasm, or cross-compilation).
-    let native_os_ok =
-        inputs.host.contains("-apple-darwin") || inputs.host.ends_with("-unknown-linux-gnu");
+    // Native macOS, Linux (glibc/musl), or Windows MSVC only (never wasm, MinGW, or cross-compilation).
+    let native_os_ok = inputs.host.contains("-apple-darwin")
+        || inputs.host.ends_with("-unknown-linux-gnu")
+        || inputs.host.ends_with("-unknown-linux-musl")
+        || inputs.host.ends_with("-windows-msvc");
     native_os_ok && inputs.targets.iter().all(|target| target == inputs.host)
 }
 
@@ -614,9 +616,9 @@ pub fn hand_depot(env: &mut ConductorEnv, real_root: Option<&Path>, user_generic
     }
 }
 
-/// Hosts where host macros default to whizzler (Appendix A §2).
+/// Hosts where host macros default to whizzler (Appendix A §2): every engine-capable host.
 pub fn host_macros_by_default(host: &str) -> bool {
-    host == "aarch64-apple-darwin" || host.ends_with("-unknown-linux-gnu")
+    crate::toolfacts::host_loads_plugin(host)
 }
 
 /// `PATH` with `dir` first.
@@ -708,7 +710,8 @@ mod tests {
             Some("system")
         );
 
-        // Dev-dylib build-level eligibility fails closed on release, --no-dev-dylib, custom linker, cross, musl, Windows.
+        // Dev-dylib build-level eligibility allows native macOS, Linux (glibc/musl), and Windows MSVC,
+        // while failing closed on release, --no-dev-dylib, custom linker, cross, MinGW, wasm, or opt-out.
         let ok_build = DevDylibBuildInputs {
             host: "aarch64-apple-darwin",
             targets: &[],
@@ -719,11 +722,25 @@ mod tests {
             publishes_rlib: false,
         };
         assert!(dev_dylib_eligible_for_build(&ok_build));
+        for host in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            assert!(
+                dev_dylib_eligible_for_build(&DevDylibBuildInputs { host, ..ok_build.clone() }),
+                "expected dev-dylib eligible on {host}"
+            );
+        }
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { no_dev_dylib_flag: true, ..ok_build.clone() }));
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { release: true, ..ok_build.clone() }));
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { has_custom_linker: true, ..ok_build.clone() }));
-        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-pc-windows-msvc", ..ok_build.clone() }));
-        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-unknown-linux-musl", ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "x86_64-pc-windows-gnu", ..ok_build.clone() }));
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { host: "wasm32-unknown-unknown", ..ok_build.clone() }));
+        let cross = vec!["x86_64-unknown-linux-gnu".to_string()];
+        assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { targets: &cross, ..ok_build.clone() }));
         assert!(!dev_dylib_eligible_for_build(&DevDylibBuildInputs { env_dev_dylib: Some(false), ..ok_build }));
 
         // Unit-level eligibility allows only -O0 third-party registry lib/rlib crates.
@@ -861,10 +878,21 @@ mod tests {
 
     #[test]
     fn host_macro_defaults() {
-        assert!(host_macros_by_default("aarch64-apple-darwin"));
-        assert!(host_macros_by_default("x86_64-unknown-linux-gnu"));
-        assert!(!host_macros_by_default("x86_64-apple-darwin"));
-        assert!(!host_macros_by_default("x86_64-unknown-linux-musl"));
+        for host in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-unknown-linux-musl",
+            "aarch64-pc-windows-msvc",
+            "x86_64-pc-windows-msvc",
+        ] {
+            assert!(host_macros_by_default(host), "expected host_macros_by_default({host})");
+        }
+        assert!(!host_macros_by_default("x86_64-pc-windows-gnu"));
+        assert!(!host_macros_by_default("riscv64gc-unknown-linux-gnu"));
+        assert!(!host_macros_by_default("wasm32-unknown-unknown"));
     }
 
     #[test]

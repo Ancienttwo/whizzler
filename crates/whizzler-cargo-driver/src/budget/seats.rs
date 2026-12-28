@@ -780,7 +780,16 @@ pub fn clamp_child_qos(cmd: &mut Command, env: &ConductorEnv) {
             });
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Win32 `BELOW_NORMAL_PRIORITY_CLASS`: lowers child scheduling priority
+        // (equivalent to Unix `nice(10)` / macOS `PRIO_DARWIN_BG`) without altering
+        // console or stdio inheritance.
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cmd;
     }
@@ -956,6 +965,36 @@ mod tests {
         };
         clamp_child_qos(&mut clamped, &env);
         assert!(clamped.status().unwrap().success());
+
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::io::AsRawHandle;
+            use std::process::Stdio;
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetPriorityClass(process: *mut c_void) -> u32;
+            }
+            let findstr = std::env::var_os("SystemRoot")
+                .map(|r| PathBuf::from(r).join("System32").join("findstr.exe"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("findstr"));
+            let mut probe = Command::new(findstr);
+            probe
+                .arg("^")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            clamp_child_qos(&mut probe, &env);
+            let mut child = probe.spawn().unwrap();
+            let stdin = child.stdin.take();
+            // SAFETY: `child.as_raw_handle()` is a live process handle owned by `child`.
+            let priority = unsafe { GetPriorityClass(child.as_raw_handle()) };
+            drop(stdin);
+            let _ = child.wait();
+            assert_eq!(priority, BELOW_NORMAL_PRIORITY_CLASS, "clamped child must run at BELOW_NORMAL_PRIORITY_CLASS");
+        }
     }
 
     #[test]

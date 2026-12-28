@@ -1,4 +1,4 @@
-//! The x86-64 leaf path (§3.10): on x86-64 Linux and macOS there is no patch-linker,
+//! The x86-64 leaf path (§3.10): on x86-64 macOS there is no patch-linker,
 //! so the last full link of the one executable is kept as `<leaf>.x64base` (with a
 //! stamp and content digest beside it) and relocation-free leaf functions are
 //! replaced in a private copy of it. Anything the leaf patcher cannot do falls back.
@@ -17,7 +17,7 @@ pub const SNAPSHOT_EXT: &str = "x64base";
 
 /// Hosts whose fast edit takes the leaf path.
 pub fn leaf_host() -> bool {
-    cfg!(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))
+    cfg!(all(target_arch = "x86_64", target_os = "macos"))
 }
 
 /// `<delta dir>/<leaf>.x64base`.
@@ -56,7 +56,7 @@ fn keep_snapshot_inner(exe: &Path, line: &RustcLine, facts: &UnitFacts<'_>) -> O
     let snapshot = snapshot_of(exe);
     whizzler_depot::mint_owner_dirs(snapshot.parent()?).ok()?;
     let twin = whizzler_depot::scratch_twin(&snapshot);
-    if std::fs::copy(exe, &twin).is_err() {
+    if whizzler_depot::duplicate_into(exe, &twin).is_err() {
         let _ = std::fs::remove_file(&twin);
         return None;
     }
@@ -127,7 +127,7 @@ pub fn rewrite_record(bin: &SpliceTicket) {
 /// Patches a private copy of the snapshot with every pending delta.
 pub fn graft_leaf(bin: &SpliceTicket, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
     let twin = whizzler_depot::scratch_twin(&bin.output);
-    if let Err(e) = std::fs::copy(&bin.prev_bin, &twin) {
+    if let Err(e) = whizzler_depot::duplicate_into(&bin.prev_bin, &twin) {
         let _ = std::fs::remove_file(&twin);
         return GraftVerdict::Refused(format!("cannot copy the snapshot ({e})"));
     }

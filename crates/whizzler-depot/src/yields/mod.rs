@@ -1,4 +1,4 @@
-//! Build-script output caching behind a shell shim (§11.9; Unix only).
+//! Build-script output caching behind a transparent shim (§11.9; Unix and Windows).
 
 pub(crate) mod codec;
 
@@ -7,6 +7,8 @@ mod key;
 mod shim;
 mod snapshot;
 mod watch;
+#[cfg(windows)]
+mod win_shim;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -161,27 +163,19 @@ mod run {
     }
 
     /// Maximum bytes read from `<real>.wzid`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     const WZID_LIMIT_BYTES: u64 = 1024;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     const WZID_HEAD: &str = "wzid 1";
 
     /// Reuses `<real>.wzid`'s SHA-256 `HexKey` when `<real>` is a regular file and all
     /// five stat fields `(dev, ino, len, mod_ns, chg_ns)` match exactly (never following
     /// symlinks). Any mismatch—including an in-place same-size, same-mtime overwrite that
     /// advances `ctime`—returns `None` so callers fall back to `digest_file(real)`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn read_wzid_sha(real: &Path) -> Option<HexKey> {
-        use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(real).ok()?;
-        if !meta.file_type().is_file() {
-            return None;
-        }
-        let dev = meta.dev();
-        let ino = meta.ino();
-        let len = meta.len();
-        let mod_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-        let chg_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        let stamp = crate::fsguard::regular_stamp_from_meta(real, &meta)?;
 
         let mut direct = real.as_os_str().to_os_string();
         direct.push(".wzid");
@@ -211,17 +205,21 @@ mod run {
         if fields.next().is_some() {
             return None;
         }
-        (rec_dev == dev && rec_ino == ino && rec_len == len && rec_mod_ns == mod_ns && rec_chg_ns == chg_ns)
+        (rec_dev == stamp.dev
+            && rec_ino == stamp.ino
+            && rec_len == stamp.len
+            && rec_mod_ns == stamp.mtime_ns
+            && rec_chg_ns == stamp.ctime_ns)
             .then_some(sha)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn read_wzid_sha(_real: &Path) -> Option<HexKey> {
         None
     }
 
     fn prepare(real: &Path, root: &Path) -> Option<Job> {
-        if !cfg!(unix) || !cache_switched_on() || root_moved(root) || inspect_root(root) != RootState::Ready {
+        if !cfg!(any(unix, windows)) || !cache_switched_on() || root_moved(root) || inspect_root(root) != RootState::Ready {
             return None;
         }
         let out_dir = std::env::var_os(ENV_OUT_DIR)?;
@@ -273,7 +271,8 @@ mod run {
         let mut env_pairs: Vec<(String, String)> = Vec::new();
         for (k, v) in std::env::vars_os() {
             let (Ok(ks), Ok(vs)) = (k.into_string(), v.into_string()) else { continue };
-            if ks.starts_with("__WHIZZLER_") || ks.starts_with("WHIZZLER_") {
+            let upper = ks.to_ascii_uppercase();
+            if upper.starts_with("__WHIZZLER_") || upper.starts_with("WHIZZLER_") {
                 continue;
             }
             env_pairs.push((ks, vs));
@@ -836,6 +835,131 @@ mod run {
             }
             assert_eq!(String::from_utf8(printed).unwrap(), "cargo:rustc-cfg=fast_open\n");
             assert_eq!(yield_entries(&root), 1, "tiny manifest dir must still publish");
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    mod win_tests {
+        use super::*;
+        use crate::fsguard::InodeStamp;
+        use crate::testkit::{scratch_depot, scratch_dir, EnvGuard};
+        use crate::yields::shim::ENV_BUILD_SCRIPT_CACHE;
+        use std::time::Duration;
+
+        #[test]
+        fn yields_windows_reuses_wzid_and_invalidates_same_size_same_mtime_overwrite() {
+            let base = scratch_dir("yields-win-wzid");
+            let real = base.join("build_script_build-1.wz-inner.exe");
+            std::fs::write(&real, b"MZ0123456789abcd").unwrap();
+            let orig_stamp = InodeStamp::at(&real).unwrap();
+            let orig_mtime = std::fs::symlink_metadata(&real).unwrap().modified().unwrap();
+            let sentinel = HexKey::parse(&"b".repeat(64)).unwrap();
+            let wzid = base.join("build_script_build-1.wz-inner.exe.wzid");
+            let body = format!(
+                "wzid 1\nsha {sentinel}\nunit -\ncomplete 0\nstamp {} {} {} {} {}\n",
+                orig_stamp.dev, orig_stamp.ino, orig_stamp.len, orig_stamp.mtime_ns, orig_stamp.ctime_ns
+            );
+            std::fs::write(&wzid, body).unwrap();
+            assert_eq!(read_wzid_sha(&real), Some(sentinel));
+
+            std::thread::sleep(Duration::from_millis(40));
+            {
+                let mut f = std::fs::OpenOptions::new().write(true).open(&real).unwrap();
+                f.write_all(b"MZ9876543210zyxw").unwrap();
+                f.set_modified(orig_mtime).unwrap();
+            }
+            assert_eq!(
+                read_wzid_sha(&real),
+                None,
+                "same-size same-mtime overwrite advancing NTFS ChangeTime must invalidate .wzid"
+            );
+        }
+
+        #[test]
+        fn yields_windows_runner_caches_outputs_and_writes_open_script_receipt() {
+            let Some(comspec) = std::env::var_os("COMSPEC").map(PathBuf::from).filter(|p| p.is_file()) else {
+                return;
+            };
+            let base = super::super::win_shim::strip_short_verbatim(scratch_dir("yields-win-e2e"));
+            let (root, _depot) = scratch_depot("yields-win-e2e-depot");
+            let root = super::super::win_shim::strip_short_verbatim(root);
+            let real = base.join("build_script_build-1.wz-inner.exe");
+            std::fs::copy(&comspec, &real).unwrap();
+
+            let one_manifest = base.join("one");
+            let one_out = one_manifest.join("target").join("debug").join("build").join("demo-0123").join("out");
+            std::fs::create_dir_all(&one_out).unwrap();
+            std::fs::write(one_manifest.join("build.rs"), b"fn main() {}\n").unwrap();
+
+            let counter = base.join("runs.txt");
+            let helper_cmd = base.join("run_script.cmd");
+            std::fs::write(
+                &helper_cmd,
+                format!(
+                    "@echo off\r\necho run>>\"{}\"\r\necho generated in %OUT_DIR%>\"%OUT_DIR%\\gen.rs\"\r\necho cargo:rerun-if-changed=build.rs\r\necho cargo:rustc-env=GEN=%OUT_DIR%\\gen.rs\r\n",
+                    counter.display()
+                ),
+            )
+            .unwrap();
+            let mut env = EnvGuard::set(ENV_BUILD_SCRIPT_CACHE, None);
+            for name in [ENV_BUILD_SCRIPT_CACHE_LOG, ROOT_HANDOFF_VAR, ENV_CARGO_TARGET_DIR, ENV_CARGO_BUILD_TARGET_DIR] {
+                env.put(name, None);
+            }
+            env.put(ENV_OUT_DIR, Some(one_out.to_str().unwrap()));
+            env.put(ENV_CARGO_MANIFEST_DIR, Some(one_manifest.to_str().unwrap()));
+            env.put(ENV_CARGO_PKG_NAME, Some("demo"));
+
+            let args = vec![
+                real.as_os_str().to_owned(),
+                root.as_os_str().to_owned(),
+                OsString::from("/C"),
+                helper_cmd.as_os_str().to_owned(),
+            ];
+            let mut out1 = Vec::new();
+            assert_eq!(drive_runner(&args, &mut out1), 0);
+            assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 1);
+            let text1 = String::from_utf8(out1).unwrap();
+            assert!(text1.contains(&format!("cargo:rustc-env=GEN={}\\gen.rs", one_out.display())), "{text1}");
+
+            // Second checkout hits the depot cache without executing `real` again!
+            let two_manifest = base.join("two");
+            let two_out = two_manifest.join("target").join("debug").join("build").join("demo-0123").join("out");
+            std::fs::create_dir_all(&two_out).unwrap();
+            std::fs::write(two_manifest.join("build.rs"), b"fn main() {}\n").unwrap();
+            env.put(ENV_OUT_DIR, Some(two_out.to_str().unwrap()));
+            env.put(ENV_CARGO_MANIFEST_DIR, Some(two_manifest.to_str().unwrap()));
+
+            let mut out2 = Vec::new();
+            assert_eq!(drive_runner(&args, &mut out2), 0);
+            assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 1, "second checkout must hit cache");
+            let text2 = String::from_utf8(out2).unwrap();
+            assert!(text2.contains(&format!("cargo:rustc-env=GEN={}\\gen.rs", two_out.display())), "{text2}");
+            assert!(
+                std::fs::read_to_string(two_out.join("gen.rs")).unwrap().contains(two_out.to_str().unwrap()),
+                "OUT_DIR token in generated file must expand to second checkout"
+            );
+
+            // Open build script (no rerun-if-changed, empty OUT_DIR) writes `.wz-open-script.json` receipt.
+            let open_manifest = base.join("open");
+            let open_out = open_manifest.join("target").join("debug").join("build").join("open-0123").join("out");
+            std::fs::create_dir_all(&open_out).unwrap();
+            std::fs::write(open_manifest.join("build.rs"), b"fn main() {}\n").unwrap();
+            env.put(ENV_OUT_DIR, Some(open_out.to_str().unwrap()));
+            env.put(ENV_CARGO_MANIFEST_DIR, Some(open_manifest.to_str().unwrap()));
+            env.put(ENV_CARGO_PKG_NAME, Some("open_demo"));
+            let open_args = vec![
+                real.as_os_str().to_owned(),
+                root.as_os_str().to_owned(),
+                OsString::from("/C"),
+                OsString::from("echo cargo:rustc-cfg=win_open_ok"),
+            ];
+            let mut open_stdout = Vec::new();
+            assert_eq!(drive_runner(&open_args, &mut open_stdout), 0);
+            let receipt_path = open_out.parent().unwrap().join(".wz-open-script.json");
+            assert!(receipt_path.is_file(), "Windows open script must persist .wz-open-script.json");
+            let receipt: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&receipt_path).unwrap()).unwrap();
+            assert!(receipt["stdout"].as_str().unwrap().contains("cargo:rustc-cfg=win_open_ok"));
+            assert_eq!(receipt["exe"].as_str().unwrap(), real.to_str().unwrap());
         }
     }
 }

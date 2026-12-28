@@ -1,6 +1,7 @@
 //! `whizzler checkup`: read-only health checks (Appendix A §6 check IDs, D6.2 wording).
 //! It creates no directories; the depot write probe makes and removes one file (§12.21).
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use whizzler_depot::{Depot, RootState, inspect_root, legacy_settings_file, load_pins_strict, locate_root_with, pin_book_path};
@@ -9,12 +10,12 @@ use super::kit::{installed_whizzlerd, seek_installed_whizzlerd};
 use super::{bin_dir_reachable, kit_bin_dir, text_or_json};
 use crate::envplan::names;
 use crate::poolmap::{TRIAL_TIMEOUT, rendezvous_dir, socket_paths_fit, trial_launch};
-use crate::seams::{Ctx, RunCode, ToolchainView};
+use crate::seams::{Ctx, LinkerChoice, RunCode, ToolchainView};
 use crate::surface::parse::Matches;
 use crate::surface::values::ReportFormat;
 use crate::toolfacts::cargo_layout::LAYOUT_PROBE_SPAN;
 use crate::toolfacts::plugin_file::seek_plugin;
-use crate::toolfacts::run::{exe_leaf, find_program};
+use crate::toolfacts::run::{exe_leaf, find_on_path};
 use crate::toolfacts::{Trust, cargo_layout, host_loads_plugin, host_triple, trust_verdict};
 use crate::voice::lines;
 
@@ -120,7 +121,7 @@ pub fn examine(ctx: &Ctx) -> Vec<Finding> {
     out.extend(check_match_and_skew(view.as_ref()));
     out.push(check_whizzlerd(ctx, plugin_host));
     out.push(probe_rendezvous_row(&ctx.home));
-    out.push(probe_linker_row(view.as_ref()));
+    out.push(probe_linker_row(ctx, view.as_ref()));
     out.push(check_cc_cache(ctx));
     out.extend(probe_pin_book_rows(&ctx.home));
     let root = locate_root_with(&ctx.cwd, &ctx.home, std::env::var_os(names::STORE).as_deref()).path;
@@ -273,27 +274,117 @@ fn probe_rendezvous_row(home: &Path) -> Finding {
     }
 }
 
-fn probe_linker_row(view: Option<&ToolchainView>) -> Finding {
+fn probe_linker_row(ctx: &Ctx, view: Option<&ToolchainView>) -> Finding {
     if view.is_none() {
         return row("linker", Verdict::Skip, NEEDS_BUILD_PATH);
     }
-    if !host_triple().ends_with("-linux-gnu") {
-        return row("linker", Verdict::Skip, "not a Linux glibc host");
+    let choice = ctx.knobs.linker.as_deref().and_then(LinkerChoice::parse).unwrap_or(LinkerChoice::Auto);
+    let path_var = std::env::var_os(names::PATH);
+    let pathext = std::env::var_os("PATHEXT");
+    let resolved = crate::frontdesk::plan::resolve_fast_linker(
+        choice,
+        host_triple(),
+        &[],
+        path_var.as_deref(),
+        pathext.as_deref(),
+    );
+    probe_linker_finding(host_triple(), choice, resolved, path_var.as_deref(), pathext.as_deref())
+}
+
+fn probe_linker_finding(
+    host: &str,
+    choice: LinkerChoice,
+    resolved: Option<&str>,
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+) -> Finding {
+    if host.ends_with("-linux-gnu") || host.ends_with("-linux-musl") {
+        return match find_on_path("cc", path_var, pathext) {
+            Some(cc) => match resolved {
+                Some(fast @ ("wild" | "mold" | "lld")) => {
+                    row("linker", Verdict::Ok, format!("{} (fast linker: {fast})", cc.display()))
+                }
+                _ => row("linker", Verdict::Ok, cc.display().to_string()),
+            },
+            None => {
+                let hint = if host.ends_with("-linux-musl") {
+                    "install a C toolchain (for example musl-dev / gcc or clang)"
+                } else {
+                    "install a C toolchain (for example build-essential)"
+                };
+                hinted("linker", Verdict::Fail, "no cc on PATH", hint)
+            }
+        };
     }
-    match find_program("cc") {
-        Some(cc) => row("linker", Verdict::Ok, cc.display().to_string()),
-        None => hinted("linker", Verdict::Fail, "no cc on PATH", "install a C toolchain (for example build-essential)"),
+    if host.ends_with("-windows-msvc") {
+        let lld_link = find_on_path("lld-link", path_var, pathext);
+        let msvc_link = find_on_path("link", path_var, pathext);
+        return match resolved {
+            Some("lld-link") => match lld_link {
+                Some(path) => row("linker", Verdict::Ok, format!("{} (lld-link)", path.display())),
+                None => row("linker", Verdict::Ok, "lld-link"),
+            },
+            Some(val) if val == names::FAST_LINKER_AUTO_LLD_LINK => match (lld_link, msvc_link) {
+                (Some(lld), Some(msvc)) => row(
+                    "linker",
+                    Verdict::Ok,
+                    format!("{} (auto: lld-link; link.exe: {})", lld.display(), msvc.display()),
+                ),
+                (Some(lld), None) => row(
+                    "linker",
+                    Verdict::Ok,
+                    format!("{} (auto: lld-link; link.exe via MSVC toolchain)", lld.display()),
+                ),
+                _ => row("linker", Verdict::Ok, "lld-link (auto)"),
+            },
+            _ => {
+                if choice == LinkerChoice::Lld && lld_link.is_none() {
+                    hinted(
+                        "linker",
+                        Verdict::Warn,
+                        "lld-link not found on PATH; using MSVC link.exe",
+                        "install LLVM (lld-link) or unset WHIZZLER_LINKER",
+                    )
+                } else if let Some(msvc) = msvc_link {
+                    row(
+                        "linker",
+                        Verdict::Ok,
+                        format!("{} (MSVC link.exe; install lld-link for faster linking)", msvc.display()),
+                    )
+                } else {
+                    row(
+                        "linker",
+                        Verdict::Ok,
+                        "MSVC link.exe (resolved by rustc; install lld-link for faster linking)",
+                    )
+                }
+            }
+        };
     }
+    row("linker", Verdict::Skip, format!("not a Linux or Windows MSVC host ({host})"))
 }
 
 fn check_cc_cache(ctx: &Ctx) -> Finding {
-    if ctx.knobs.cc_off {
+    let path_var = std::env::var_os(names::PATH);
+    let pathext = std::env::var_os("PATHEXT");
+    check_cc_cache_for(ctx.knobs.cc_off, cfg!(windows), path_var.as_deref(), pathext.as_deref())
+}
+
+fn check_cc_cache_for(
+    cc_off: bool,
+    is_windows: bool,
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+) -> Finding {
+    if cc_off {
         return row("cc-cache", Verdict::Skip, format!("turned off by {}", names::CC_OFF));
     }
-    let compiler = if cfg!(windows) { "cl" } else { "cc" };
-    match find_program(compiler) {
+    if is_windows {
+        return row("cc-cache", Verdict::Skip, "C/C++ compiler caching is not yet enabled on Windows");
+    }
+    match find_on_path("cc", path_var, pathext) {
         Some(path) => row("cc-cache", Verdict::Ok, format!("{} is cached", path.display())),
-        None => row("cc-cache", Verdict::Skip, format!("no {compiler} on PATH")),
+        None => row("cc-cache", Verdict::Skip, "no cc on PATH"),
     }
 }
 
@@ -401,5 +492,162 @@ mod tests {
     fn checkup_ids_are_the_appendix_list() {
         assert_eq!(CHECK_IDS.len(), 16);
         assert!(CHECK_IDS.iter().all(|id| id.len() <= 14));
+    }
+
+    fn plant_tool(dir: &Path, name: &str) -> std::path::PathBuf {
+        let p = dir.join(exe_leaf(name));
+        std::fs::write(&p, b"").unwrap();
+        #[cfg(unix)]
+        super::super::burrow::chmod(&p, 0o755);
+        p
+    }
+
+    #[test]
+    fn checkup_cc_cache_skips_on_windows_and_respects_cc_off() {
+        let dir = super::super::burrow::scratch_den("checkup-cc");
+        plant_tool(&dir, "cl");
+        let cc_path = plant_tool(&dir, "cc");
+        let path_var = dir.as_os_str();
+
+        // On Windows, cc-cache must report Skip even when `cl.exe` is on PATH.
+        let win = check_cc_cache_for(false, true, Some(path_var), None);
+        assert_eq!(win.check, "cc-cache");
+        assert_eq!(win.verdict, Verdict::Skip);
+        assert_eq!(win.detail, "C/C++ compiler caching is not yet enabled on Windows");
+
+        // Explicit `WHIZZLER_CC_OFF` takes precedence everywhere.
+        let off = check_cc_cache_for(true, true, Some(path_var), None);
+        assert_eq!(off.verdict, Verdict::Skip);
+        assert!(off.detail.contains(names::CC_OFF));
+
+        // Non-Windows reports Ok when `cc` is present and Skip when missing.
+        let unix_ok = check_cc_cache_for(false, false, Some(path_var), None);
+        assert_eq!(unix_ok.verdict, Verdict::Ok);
+        assert_eq!(unix_ok.detail, format!("{} is cached", cc_path.display()));
+
+        let empty = dir.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let unix_missing = check_cc_cache_for(false, false, Some(empty.as_os_str()), None);
+        assert_eq!(unix_missing.verdict, Verdict::Skip);
+        assert_eq!(unix_missing.detail, "no cc on PATH");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkup_linker_row_supports_linux_musl_and_windows_msvc() {
+        use crate::frontdesk::plan::resolve_fast_linker_with_probe;
+
+        let dir = super::super::burrow::scratch_den("checkup-linker");
+        let empty = dir.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+
+        // Linux musl + glibc with `cc` and a fast linker (`mold` / `wild`).
+        let linux_bin = dir.join("linux-bin");
+        std::fs::create_dir(&linux_bin).unwrap();
+        let cc = plant_tool(&linux_bin, "cc");
+        plant_tool(&linux_bin, "mold");
+        for host in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+            let resolved = resolve_fast_linker_with_probe(
+                LinkerChoice::Auto,
+                host,
+                &[],
+                Some(linux_bin.as_os_str()),
+                None,
+                |_| true,
+            );
+            let f = probe_linker_finding(host, LinkerChoice::Auto, resolved, Some(linux_bin.as_os_str()), None);
+            assert_eq!(f.verdict, Verdict::Ok, "{host}: {f:?}");
+            assert_eq!(f.detail, format!("{} (fast linker: mold)", cc.display()));
+
+            let missing = probe_linker_finding(host, LinkerChoice::Auto, Some("system"), Some(empty.as_os_str()), None);
+            assert_eq!(missing.verdict, Verdict::Fail);
+            assert!(missing.hint.as_deref().is_some_and(|h| h.contains("musl")));
+        }
+
+        // Windows MSVC (x86_64 and aarch64): lld-link + link.exe, lld-link only, link.exe only, neither, explicit lld missing.
+        let win_both = dir.join("win-both");
+        std::fs::create_dir(&win_both).unwrap();
+        let lld_both = plant_tool(&win_both, "lld-link");
+        let link_both = plant_tool(&win_both, "link");
+
+        let win_lld_only = dir.join("win-lld");
+        std::fs::create_dir(&win_lld_only).unwrap();
+        let lld_only = plant_tool(&win_lld_only, "lld-link");
+
+        let win_link_only = dir.join("win-link");
+        std::fs::create_dir(&win_link_only).unwrap();
+        let link_only = plant_tool(&win_link_only, "link");
+
+        for host in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            let res_both = resolve_fast_linker_with_probe(
+                LinkerChoice::Auto,
+                host,
+                &[],
+                Some(win_both.as_os_str()),
+                None,
+                |_| false,
+            );
+            let f_both = probe_linker_finding(host, LinkerChoice::Auto, res_both, Some(win_both.as_os_str()), None);
+            assert_eq!(f_both.verdict, Verdict::Ok);
+            assert!(f_both.detail.contains(&lld_both.display().to_string()), "{}", f_both.detail);
+            assert!(f_both.detail.contains(&link_both.display().to_string()), "{}", f_both.detail);
+
+            let res_lld = resolve_fast_linker_with_probe(
+                LinkerChoice::Auto,
+                host,
+                &[],
+                Some(win_lld_only.as_os_str()),
+                None,
+                |_| false,
+            );
+            let f_lld = probe_linker_finding(host, LinkerChoice::Auto, res_lld, Some(win_lld_only.as_os_str()), None);
+            assert_eq!(f_lld.verdict, Verdict::Ok);
+            assert!(f_lld.detail.contains(&lld_only.display().to_string()));
+            assert!(f_lld.detail.contains("MSVC toolchain"));
+
+            let res_link = resolve_fast_linker_with_probe(
+                LinkerChoice::Auto,
+                host,
+                &[],
+                Some(win_link_only.as_os_str()),
+                None,
+                |_| false,
+            );
+            let f_link = probe_linker_finding(host, LinkerChoice::Auto, res_link, Some(win_link_only.as_os_str()), None);
+            assert_eq!(f_link.verdict, Verdict::Ok);
+            assert!(f_link.detail.contains(&link_only.display().to_string()));
+            assert!(f_link.detail.contains("MSVC link.exe"));
+
+            let res_none = resolve_fast_linker_with_probe(
+                LinkerChoice::Auto,
+                host,
+                &[],
+                Some(empty.as_os_str()),
+                None,
+                |_| false,
+            );
+            let f_none = probe_linker_finding(host, LinkerChoice::Auto, res_none, Some(empty.as_os_str()), None);
+            assert_eq!(f_none.verdict, Verdict::Ok);
+            assert!(f_none.detail.contains("MSVC link.exe"));
+
+            let res_explicit_missing = resolve_fast_linker_with_probe(
+                LinkerChoice::Lld,
+                host,
+                &[],
+                Some(empty.as_os_str()),
+                None,
+                |_| false,
+            );
+            let f_warn = probe_linker_finding(host, LinkerChoice::Lld, res_explicit_missing, Some(empty.as_os_str()), None);
+            assert_eq!(f_warn.verdict, Verdict::Warn);
+            assert!(f_warn.detail.contains("lld-link not found"));
+        }
+
+        // macOS stays Skip.
+        let mac = probe_linker_finding("aarch64-apple-darwin", LinkerChoice::Auto, Some("ld64"), Some(empty.as_os_str()), None);
+        assert_eq!(mac.verdict, Verdict::Skip);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

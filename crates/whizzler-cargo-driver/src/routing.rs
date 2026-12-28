@@ -7,7 +7,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::envplan::names;
@@ -57,6 +57,51 @@ pub enum Role {
     UserCommand,
 }
 
+/// Resolves the path of a build-script shim paired with `<exe>.wz-shim` from `argv[0]`.
+/// On Windows, also checks `<argv[0]>.exe` and (when `argv[0]` lacks a directory or `.exe`
+/// extension) `std::env::current_exe()` when its file stem matches `argv[0]`.
+pub(crate) fn resolve_build_script_shim_path(argv0: &OsStr) -> Option<PathBuf> {
+    let leaf = program_leaf(argv0);
+    if leaf.is_empty() || leaf_is(&leaf, "whizzler") {
+        return None;
+    }
+    let direct = Path::new(argv0);
+    #[cfg(windows)]
+    {
+        let has_exe_ext = direct
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !has_exe_ext {
+            let mut with_exe = argv0.to_os_string();
+            with_exe.push(".exe");
+            let cand = PathBuf::from(with_exe);
+            if whizzler_depot::read_build_script_shim(&cand).is_some() {
+                return Some(cand);
+            }
+        }
+    }
+    if whizzler_depot::read_build_script_shim(direct).is_some() {
+        return Some(direct.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let has_exe_ext = direct
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let has_dir = direct.parent().is_some_and(|p| !p.as_os_str().is_empty());
+        if (!has_dir || !has_exe_ext)
+            && let Ok(exe) = std::env::current_exe()
+            && program_leaf(exe.as_os_str()) == leaf
+            && whizzler_depot::read_build_script_shim(&exe).is_some()
+        {
+            return Some(exe);
+        }
+    }
+    None
+}
+
 /// Classifies the process from `argv` and an environment lookup.
 pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Role {
     let marker = |name: &str| env(name).is_some_and(|v| !v.is_empty());
@@ -67,11 +112,10 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     if leaf_is(&argv0_leaf, IDENTITY_PROBE_ALIAS) && marker(names::ROLE_CC) {
         return Role::CompilerIdentity;
     }
-    if cfg!(unix)
-        && !argv0_leaf.is_empty()
+    if !argv0_leaf.is_empty()
         && !leaf_is(&argv0_leaf, "whizzler")
         && let Some(argv0) = argv.first()
-        && whizzler_depot::read_build_script_shim(Path::new(argv0)).is_some()
+        && resolve_build_script_shim_path(argv0).is_some()
     {
         return Role::BuildScriptSymlink;
     }
@@ -438,20 +482,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tc);
     }
 
-    #[cfg(unix)]
     #[test]
     fn routing_build_script_symlink_shim_detects_sidecar_only_off_whizzler_leaf() {
         let dir = crate::chores::burrow::scratch_den("routing-bs-symlink");
         let payload = b"whizzler-build-script-shim 1\n/tmp/real\n/tmp/depot\n";
-        let shim = dir.join("build-script-build");
-        let wz = dir.join("whizzler");
+        let bs_leaf = format!("build-script-build{}", std::env::consts::EXE_SUFFIX);
+        let wz_leaf = format!("whizzler{}", std::env::consts::EXE_SUFFIX);
+        let shim = dir.join(&bs_leaf);
+        let wz = dir.join(&wz_leaf);
+        let bs_sidecar = format!("{bs_leaf}.wz-shim");
+        let wz_sidecar = format!("{wz_leaf}.wz-shim");
         crate::chores::burrow::plant_files(
             &dir,
-            &[("build-script-build.wz-shim", payload), ("whizzler.wz-shim", payload)],
+            &[(&bs_sidecar, payload), (&wz_sidecar, payload)],
         );
         let none = with_env(&[]);
+        assert_eq!(resolve_build_script_shim_path(shim.as_os_str()), Some(shim.clone()));
         assert_eq!(classify_role(&[shim.into_os_string()], &none), Role::BuildScriptSymlink);
         assert_eq!(classify_role(&[wz.into_os_string(), OsString::from("build")], &none), Role::UserCommand);
+        #[cfg(windows)]
+        {
+            // On Windows, `argv[0]` without `.exe` still resolves `<path>.exe.wz-shim`.
+            let no_ext = dir.join("build-script-build");
+            assert_eq!(resolve_build_script_shim_path(no_ext.as_os_str()), Some(dir.join(&bs_leaf)));
+            assert_eq!(classify_role(&[no_ext.into_os_string()], &none), Role::BuildScriptSymlink);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -464,15 +464,16 @@ impl Depot {
         }
         // 3. Write a new object.
         let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(path, &src_meta);
+        let leaf = path.file_name().unwrap_or_default();
+        let executable = has_exec_bit(&src_meta);
+        let wants_hl = wants_hard_link(leaf, executable);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
-        if !plugin && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
+        if !plugin && !wants_hl && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
             return self.ingest_packed(path, expected, size);
         }
         let staging = self.dock_path("ingest")?;
-        let leaf = path.file_name().unwrap_or_default();
-        let executable = has_exec_bit(&src_meta);
         let mut method = None;
-        if wants_hard_link(leaf, executable) && std::fs::hard_link(path, &staging).is_ok() {
+        if wants_hl && std::fs::hard_link(path, &staging).is_ok() {
             method = Some(Duplication::HardLinked);
         }
         let method = match method {
@@ -697,16 +698,15 @@ impl Depot {
         }
         let size = src_meta.len();
         let executable = has_exec_bit(&src_meta);
+        let leaf = path.file_name().unwrap_or_default();
+        let wants_hl = wants_hard_link(leaf, executable);
         let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(path, &src_meta);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
 
         // Packed path: read once, check needles, hash once, reuse or LZ4-pack.
-        if packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
+        if !wants_hl && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
             return self.absorb_packed_digest(path, executable, forbidden, reject_if_dirty);
         }
-
-        let leaf = path.file_name().unwrap_or_default();
-        let wants_hl = wants_hard_link(leaf, executable);
         // Fast move-in-place for owned dock-staged files when cloning, hard-linking, and
         // LZ4 packing do not apply (e.g. Windows NTFS bare ingest): skips creating a second
         // dock temp file and eliminates 2x write amplification.
@@ -1747,7 +1747,7 @@ mod tests {
 
         let first = depot.put_file(&dylib, &key).unwrap();
         let bare = depot.bare_path(&key);
-        let live = if cfg!(target_os = "macos") {
+        let live = if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert_eq!(first.method, Duplication::HardLinked);
             assert!(same_file_identity(&dylib, &bare));
             dylib

@@ -5,10 +5,9 @@ pub(crate) mod codec;
 pub(crate) mod companion;
 pub(crate) mod gitdir;
 mod hotfeed;
-#[cfg(unix)]
 mod gitsha1;
-#[cfg(unix)]
 mod index;
+mod index_plat;
 pub(crate) mod inputs;
 mod key;
 mod noop_seal;
@@ -39,10 +38,7 @@ use self::codec::{
 };
 use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
 use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop, StatSeed};
-#[cfg(not(windows))]
 use self::inputs::{print_of_with_max_mtime_cached, DirStatCacheCtx};
-#[cfg(windows)]
-use self::inputs::print_of_with_max_mtime;
 use self::scriptfeeds::{script_feeds_with_seeds, FeedScope};
 use self::key::{
     bound_key, cargo_config_files, cargo_config_files_from, cargo_config_files_from_contents, config_arg_contents,
@@ -159,7 +155,7 @@ struct FoundCast {
     key: HexKey,
     path: PathBuf,
     record: CastRecord,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     record_digest: HexKey,
     mtime: Option<SystemTime>,
 }
@@ -180,9 +176,8 @@ pub struct CastPlan {
     test_mode: bool,
     head: String,
     git_dir: PathBuf,
-    #[cfg_attr(not(unix), allow(dead_code))]
     common_dir: PathBuf,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux", target_os = "windows")), allow(dead_code))]
     max_tracked_mtime_ns: Option<i128>,
     pre_build_index_mtime: Option<SystemTime>,
     found: Option<FoundCast>,
@@ -678,8 +673,7 @@ impl Depot {
         shelf: &Path,
         found: Option<&FoundCast>,
     ) -> Result<(Cleanliness, Option<i128>, Vec<String>), String> {
-        #[cfg_attr(not(unix), allow(unused_mut))] let mut index_saw_dirty = false;
-        #[cfg(unix)]
+        let mut index_saw_dirty = false;
         if let Some(found) = found {
             let outcome = index::check_index_cached(&self.base(), place, yard, &found.record.tree, self.verify_reads());
             match outcome.verdict {
@@ -716,14 +710,14 @@ impl Depot {
         let (mut file, meta) = open_regular_unfollowed(&path).ok()?;
         let mtime = meta.modified().ok();
         let bytes = read_capped(&mut file, CAST_RECORD_LIMIT_BYTES).ok()?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let record_digest = crate::hexkey::hash_of_bytes(&bytes);
         let record = CastRecord::decode(&bytes)?;
         Some(FoundCast {
             key: *key,
             path,
             record,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             record_digest,
             mtime,
         })
@@ -782,7 +776,7 @@ impl Depot {
             }
             CastTry::Restored { artifacts, hot_state_restored, hot_shape }
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let snapshot_missing = if dirty_seed {
             false
         } else {
@@ -790,7 +784,7 @@ impl Depot {
                 SnapshotOutcome::Restored { artifacts, mtimes_refreshed } => {
                     if trace_on() {
                         say_cast_trace(&format!(
-                            "whole-shelf clonefile restored {artifacts} artifact(s) (mtimes_refreshed={mtimes_refreshed})"
+                            "whole-shelf CoW restored {artifacts} artifact(s) (mtimes_refreshed={mtimes_refreshed})"
                         ));
                     }
                     return finish(artifacts, false, None);
@@ -805,12 +799,12 @@ impl Depot {
         };
         match self.restore_cast(plan, &found.key, &found.record) {
             Ok((artifacts, hot_state_restored, hot_shape)) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 if snapshot_missing
                     && !dirty_seed
                     && !hot_state_restored
                     && !self.verify_reads()
-                    && !clones_switched_off()
+                    && crate::cow::supports_dir_cow_pair(&self.base(), &plan.shelf)
                     && let Ok(_latch) = self.try_latch(LatchKind::Cast, found.key.as_str())
                 {
                     let _ = self.record_cast_snapshot(&found.key, &found.record, &found.record_digest, plan, false);
@@ -841,7 +835,6 @@ impl StatCacheSlot {
         }
     }
 
-    #[cfg(not(windows))]
     fn get_by_stamp(&self, stamp: InodeStamp) -> Option<[u8; 32]> {
         match self {
             StatCacheSlot::One(d, cur) => (*cur == stamp).then_some(*d),
@@ -943,7 +936,6 @@ impl CastStatCache {
         self.entries.get(path)?.get(digest)
     }
 
-    #[cfg(not(windows))]
     fn get_by_stamp(&self, path: &Path, stamp: InodeStamp) -> Option<[u8; 32]> {
         self.entries.get(path)?.get_by_stamp(stamp)
     }
@@ -1450,19 +1442,11 @@ impl Depot {
                 });
             }
             if !verify && matches!(expected, SeenPrint::Dir(_)) {
-                #[cfg(not(windows))]
-                let (actual, dir_max_mtime, dir_seeds) = {
-                    let lookup_dir = |child_path: &Path, stamp: InodeStamp| stat_cache.get_by_stamp(child_path, stamp);
-                    let dir_ctx = DirStatCacheCtx { lookup: &lookup_dir, now };
+                let lookup_dir = |child_path: &Path, stamp: InodeStamp| stat_cache.get_by_stamp(child_path, stamp);
+                let dir_ctx = DirStatCacheCtx { lookup: &lookup_dir, now };
+                let (actual, dir_max_mtime, dir_seeds) =
                     print_of_with_max_mtime_cached(&path, &plan.yard, Some(&dir_ctx))
-                        .map_err(|_| cast_refused_input(label))?
-                };
-                #[cfg(windows)]
-                let (actual, dir_max_mtime, dir_seeds) = {
-                    let (actual, dir_max_mtime) =
-                        print_of_with_max_mtime(&path, &plan.yard).map_err(|_| cast_refused_input(label))?;
-                    (actual, dir_max_mtime, Vec::new())
-                };
+                        .map_err(|_| cast_refused_input(label))?;
                 if &actual != expected {
                     return Err(cast_refused_input(label));
                 }
@@ -1833,7 +1817,6 @@ impl Depot {
         })();
         match outcome {
             Ok(artifacts) => {
-                #[cfg(unix)]
                 if !self.verify_reads() {
                     let place = GitPlace {
                         checkout_top: plan.checkout_top.clone(),
@@ -1915,15 +1898,12 @@ impl Depot {
             return Err(CaptureStop::NotRecorded(format!("{} is not a regular file", item.path.display())));
         }
         let executable = if cfg!(unix) { has_exec_bit(&meta) } else { item.executable };
-        #[cfg(unix)]
         if !self.verify_reads()
             && let Some((key, size, holds_root)) =
                 try_reuse_wzid_object(&item.path, &meta, &scene.needles, bare_root, readied_shards, buf)
         {
             return Ok((CastArtifact { rel: item.rel.clone(), key, size, executable }, holds_root));
         }
-        #[cfg(not(unix))]
-        let _ = bare_root;
         let (key, size, holds_root) = self
             .stage_object(&item.path, executable, &scene.needles, dock_dir, readied_shards, buf)
             .map_err(CaptureStop::NotRecorded)?;
@@ -2135,8 +2115,8 @@ impl Depot {
             if let Err(why) = self.record_companion(key, scene, primary_rels) {
                 trace(&format!("companion capture skipped: {why}"));
             }
-            #[cfg(target_os = "macos")]
-            if !self.verify_reads() && !clones_switched_off() {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if !self.verify_reads() && crate::cow::supports_dir_cow_pair(&self.base(), &scene.shelf) {
                 let record_digest = crate::hexkey::hash_of_bytes(text.as_bytes());
                 let scene_plan = CastPlan {
                     portable: scene.portable,
@@ -2185,7 +2165,7 @@ pub(crate) fn cast_snapshot_meta_owner(bytes: &[u8]) -> Option<(HexKey, HexKey)>
     Some((HexKey::from_digest(&cast_key), HexKey::from_digest(&record_digest)))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SnapshotMeta {
     cast_key: HexKey,
@@ -2194,7 +2174,7 @@ struct SnapshotMeta {
     has_delta_dir: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl SnapshotMeta {
     fn encode(&self) -> [u8; CAST_SNAPSHOT_META_BYTES] {
         let mut out = [0u8; CAST_SNAPSHOT_META_BYTES];
@@ -2226,7 +2206,7 @@ impl SnapshotMeta {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Debug)]
 enum SnapshotOutcome {
     Restored { artifacts: usize, mtimes_refreshed: bool },
@@ -2253,7 +2233,7 @@ fn canonical_longest_existing(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn cast_snapshot_key(
     cast_key: &HexKey,
     record_digest: &HexKey,
@@ -2286,7 +2266,7 @@ pub(crate) fn system_time_to_ns(t: SystemTime) -> Option<i128> {
 /// Folds the mtime of a regular file (when present) into `acc`. Missing files leave `acc`
 /// untouched; symlinks, non-files, or any non-`NotFound` stat error conservatively clear
 /// `acc` to `None` so callers fall back to refreshing companion mtimes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn fold_stat_mtime_ns(path: &Path, acc: &mut Option<i128>) {
     if acc.is_none() {
         return;
@@ -2306,21 +2286,21 @@ fn fold_stat_mtime_ns(path: &Path, acc: &mut Option<i128>) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn shelf_has_delta_or_splice(shelf: &Path) -> bool {
     std::fs::symlink_metadata(shelf.join(".whizzler-delta")).is_ok()
         || std::fs::symlink_metadata(shelf.join(".wz-splice")).is_ok()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SNAPSHOT_PARALLEL_FROM_COUNT: usize = 64;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SNAPSHOT_THREADS_COUNT: usize = 8;
 
 /// Places `artifacts` from `bare_root` into freshly created `staging`, pre-creating
 /// unique parent directories sequentially and cloning artifacts in parallel when
 /// `artifacts.len() >= SNAPSHOT_PARALLEL_FROM_COUNT` with no duplicate relative paths.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn place_snapshot_artifacts(staging: &Path, bare_root: &Path, artifacts: &[CastArtifact]) -> bool {
     let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_rels: HashSet<String> = HashSet::with_capacity(artifacts.len());
@@ -2386,7 +2366,7 @@ fn place_snapshot_artifacts(staging: &Path, bare_root: &Path, artifacts: &[CastA
     !worker_panicked && !failed.load(Ordering::Relaxed)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl Depot {
     fn snapshot_key_for_plan(
         &self,
@@ -2480,7 +2460,7 @@ impl Depot {
         plan: &CastPlan,
         check_live_shelf_for_delta: bool,
     ) -> bool {
-        if self.verify_reads() || clones_switched_off() {
+        if self.verify_reads() || !crate::cow::supports_dir_cow_pair(&self.base(), &plan.shelf) {
             return false;
         }
         if check_live_shelf_for_delta && shelf_has_delta_or_splice(&plan.shelf) {
@@ -2520,13 +2500,7 @@ impl Depot {
             return false;
         };
         let staging = shard_dir.join(format!(".wz~{}.{}.{}", snap_key.as_str(), std::process::id(), next_seq()));
-        let make_dir = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut b = std::fs::DirBuilder::new();
-            b.mode(0o700);
-            b.create(&staging)
-        };
-        if make_dir.is_err() {
+        if crate::fsguard::mint_owner_dir(&staging).is_err() {
             return false;
         }
         let assembled = (|| -> Option<SystemTime> {
@@ -2592,7 +2566,7 @@ impl Depot {
     }
 
     fn try_restore_cast_snapshot(&self, plan: &CastPlan, found: &FoundCast) -> SnapshotOutcome {
-        if self.verify_reads() || clones_switched_off() {
+        if self.verify_reads() || !crate::cow::supports_dir_cow_pair(&self.base(), &plan.shelf) {
             return SnapshotOutcome::Fallback;
         }
         let tracing = trace_on();
@@ -2920,7 +2894,6 @@ pub(crate) fn list_artifacts_for(listing: &[u8], shelf: &Path, include_test_dirs
     Ok(found.into_values().collect())
 }
 
-#[cfg(unix)]
 fn read_wzid_sha_if_matching(artifact: &Path, expected: &InodeStamp) -> Option<HexKey> {
     let mut wzid_name = artifact.as_os_str().to_os_string();
     wzid_name.push(".wzid");
@@ -2960,7 +2933,6 @@ fn read_wzid_sha_if_matching(artifact: &Path, expected: &InodeStamp) -> Option<H
 /// Reuses a matching `<artifact>.wzid` bare content SHA-256 when the bare object
 /// already exists, avoiding SHA-256 hashing and `clonefile`/hard-link staging while
 /// still running the full streaming `NeedleScan` for `holds_root`.
-#[cfg(unix)]
 fn try_reuse_wzid_object(
     src: &Path,
     meta: &std::fs::Metadata,
@@ -2969,8 +2941,7 @@ fn try_reuse_wzid_object(
     readied_shards: &HashSet<String>,
     buf: &mut Vec<u8>,
 ) -> Option<(HexKey, u64, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let expected = InodeStamp::of(meta);
+    let expected = crate::fsguard::regular_stamp_from_meta(src, meta)?;
     let key = read_wzid_sha_if_matching(src, &expected)?;
     let shard = key.shard();
     let shard_dir = bare_root.join(shard);
@@ -2985,13 +2956,11 @@ fn try_reuse_wzid_object(
     if dest_meta.file_type().is_symlink() || !dest_meta.is_file() || dest_meta.len() != expected.len {
         return None;
     }
-    if dest_meta.nlink() == 1 {
-        // Refresh mtime before streaming `src` so a concurrent `depot trim` cannot unlink
-        // `dest` mid-scan; fall back to `stage_object` if the refresh fails.
-        crate::fsguard::refresh_mtime_if_unshared(&dest).ok()?;
-    }
+    // Refresh mtime when `nlink == 1` before streaming `src` so a concurrent `depot trim`
+    // cannot unlink `dest` mid-scan; returns `Ok(false)` untouched when `nlink > 1`.
+    let refreshed = crate::fsguard::refresh_mtime_if_unshared(&dest).ok()?;
     let (mut input, open_meta) = open_regular_unfollowed(src).ok()?;
-    if InodeStamp::of(&open_meta) != expected {
+    if crate::fsguard::regular_stamp_of_file(&input, &open_meta) != Some(expected) {
         return None;
     }
     if buf.is_empty() {
@@ -3008,10 +2977,10 @@ fn try_reuse_wzid_object(
         total += n as u64;
     }
     let after_meta = input.metadata().ok()?;
-    if total != expected.len || !after_meta.is_file() || InodeStamp::of(&after_meta) != expected {
+    if total != expected.len || crate::fsguard::regular_stamp_of_file(&input, &after_meta) != Some(expected) {
         return None;
     }
-    if dest_meta.nlink() > 1 {
+    if !refreshed {
         let still = std::fs::symlink_metadata(&dest).ok()?;
         if still.file_type().is_symlink() || !still.is_file() || still.len() != expected.len {
             return None;
@@ -4597,7 +4566,7 @@ mod tests {
         assert!(!place_snapshot_artifacts(&fail_dir, &bare_root, &bad));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn store_artifacts_wzid_reuse_preserves_holds_root_and_rejects_stale_stamp() {
         let s = scene("cast-store-wzid");
@@ -4610,7 +4579,7 @@ mod tests {
         let art_path = shelf.join("libfoo.rlib");
         std::fs::write(&art_path, &body).unwrap();
         let meta = std::fs::symlink_metadata(&art_path).unwrap();
-        let stamp = InodeStamp::of(&meta);
+        let stamp = InodeStamp::at(&art_path).unwrap();
         let key = crate::hexkey::hash_of_bytes(&body);
         let bare_dir = s.depot.ready_dir(&[AREA_BARE, key.shard()]).unwrap();
         let bare_path = bare_dir.join(key.as_str());
@@ -4862,7 +4831,7 @@ mod tests {
         std::fs::write(&dir_file, b"asset").unwrap();
         let _ = crate::fsguard::set_mtime_unfollowed(&dir_file, past);
         let _ = crate::fsguard::set_mtime_unfollowed(&dir_in, past);
-        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        #[cfg(not(target_os = "macos"))]
         std::thread::sleep(std::time::Duration::from_millis(40));
         let expected_dir_mtime = system_time_to_ns(std::fs::metadata(&dir_in).unwrap().modified().unwrap()).unwrap();
         let SeenPrint::Dir(dir_key) = print_of(&dir_in, &plan.yard).expect("dir print") else {
@@ -4879,7 +4848,6 @@ mod tests {
             .expect("dir check");
         assert_eq!(dir_tally, StatCheckTally { stat_hits: count, hashed: 0 });
         assert_eq!(dir_max, expected_max_mtime.map(|m| m.max(expected_dir_mtime)));
-        #[cfg(not(windows))]
         {
             let dir_file_stamp = regular_inode_stamp(&dir_file, SystemTime::now()).expect("dir file stamp").0;
             let cached_after_dir = s

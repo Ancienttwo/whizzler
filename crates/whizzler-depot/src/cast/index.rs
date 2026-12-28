@@ -1,19 +1,21 @@
-//! Git index v2/v3/v4 fast cleanliness check (§11.8.3, Unix only). Answers *clean*,
+//! Git index v2/v3/v4 fast cleanliness check (§11.8.3, cross-platform). Answers *clean*,
 //! *unknown* (run `git status`) or *never* (do not restore).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use wz_runtime::conductor::sha256::Sha256;
 
 use super::gitdir::{GitPlace, ObjectFormat};
+use super::index_plat::{
+    entry_stat_matches_stat, file_stamp, file_stamp_after, join_index_name, kind_matches_stat, meta_mtime_ns,
+    os_name_bytes, push_index_component, read_link_target_bytes, stamp_is_quiesced, stamp_mtime_secs, stat_entry,
+};
 use super::{read_i128_le, read_u32_le, read_u64_le};
 use crate::fsguard::{open_regular_unfollowed, read_capped, swap_in_owner_note, InodeStamp};
 use crate::layout::AREA_WZ;
@@ -21,9 +23,9 @@ use crate::layout::AREA_WZ;
 const INDEX_SIGNATURE: &[u8; 4] = b"DIRC";
 const INDEX_LIMIT_BYTES: u64 = 1 << 30;
 const MODE_FILE: u32 = 0o100644;
-const MODE_EXEC: u32 = 0o100755;
-const MODE_LINK: u32 = 0o120000;
-const MODE_GITLINK: u32 = 0o160000;
+pub(super) const MODE_EXEC: u32 = 0o100755;
+pub(super) const MODE_LINK: u32 = 0o120000;
+pub(super) const MODE_GITLINK: u32 = 0o160000;
 const GITIGNORE_LIMIT_BYTES: u64 = 64 << 10;
 const FLAG_ASSUME_VALID: u16 = 1 << 15;
 const FLAG_EXTENDED: u16 = 1 << 14;
@@ -43,7 +45,6 @@ const INDEX_STAT_CACHE_BYTES: usize = 136;
 const INDEX_BLOB_CACHE_MAGIC: &[u8; 8] = b"WZIB\x01\0\0\0";
 const INDEX_BLOB_CACHE_LIMIT_BYTES: u64 = 32 << 20;
 const INDEX_BLOB_CACHE_MAX_ENTRIES: usize = 100_000;
-const INDEX_QUIESCENCE: Duration = Duration::from_secs(2);
 
 /// The answer of the fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,13 +438,13 @@ fn index_sidecar_paths_for_place(
     index_sidecar_paths_from_canonical(depot_base, &canonical)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn index_sidecar_paths(depot_base: &Path, git_dir: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
     let canonical = std::fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
     index_sidecar_paths_from_canonical(depot_base, &canonical)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn index_sidecar_path(depot_base: &Path, git_dir: &Path) -> (PathBuf, [u8; 32]) {
     let (idx_path, _, hash) = index_sidecar_paths(depot_base, git_dir);
     (idx_path, hash)
@@ -647,31 +648,6 @@ fn save_merged_blob_cache(
     }
 }
 
-fn meta_is_quiesced_2s(meta: &std::fs::Metadata, now: SystemTime) -> bool {
-    let since_epoch = |secs: i64, nsec: i64| -> Option<(SystemTime, u32)> {
-        let ns = u32::try_from(nsec).ok()?;
-        if secs < 0 || ns >= 1_000_000_000 {
-            return None;
-        }
-        Some((SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, ns))?, ns))
-    };
-    let settled = |(t, ns): (SystemTime, u32)| {
-        let guard = if cfg!(target_os = "macos") && ns != 0 {
-            crate::fsguard::fine_guard()
-        } else {
-            INDEX_QUIESCENCE
-        };
-        t.checked_add(guard).is_some_and(|ready| ready < now)
-    };
-    let Some(mtime) = since_epoch(meta.mtime(), meta.mtime_nsec()) else { return false };
-    let Some(ctime) = since_epoch(meta.ctime(), meta.ctime_nsec()) else { return false };
-    settled(mtime) && settled(ctime)
-}
-
-fn meta_mtime_ns(meta: &std::fs::Metadata) -> i128 {
-    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
-}
-
 fn read_capped_into(file: &mut std::fs::File, cap: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
     buf.clear();
     file.take(cap.saturating_add(1)).read_to_end(buf)?;
@@ -724,8 +700,8 @@ fn check_index_inner(
     };
     let index_path = place.git_dir.join("index");
     let Ok((mut file, meta)) = open_regular_unfollowed(&index_path) else { return unknown(false, 0) };
-    let stamp = InodeStamp::of(&meta);
-    let quiesced = meta_is_quiesced_2s(&meta, now);
+    let Some(stamp) = file_stamp(&file, &meta) else { return unknown(false, 0) };
+    let quiesced = stamp_is_quiesced(stamp, now);
     let sidecar_target = if !verify_reads {
         depot_base.map(|base| index_sidecar_paths_for_place(base, place, true))
     } else {
@@ -751,8 +727,7 @@ fn check_index_inner(
         None => (super::gitdir::object_format(place), false),
     };
     let Ok(bytes) = read_capped(&mut file, INDEX_LIMIT_BYTES) else { return unknown(cache_hit, 0) };
-    let after_same = bytes.len() as u64 == stamp.len
-        && file.metadata().ok().is_some_and(|m| m.is_file() && InodeStamp::of(&m) == stamp);
+    let after_same = bytes.len() as u64 == stamp.len && file_stamp_after(&file) == Some(stamp);
     if cache_hit && !after_same {
         return unknown(false, 0);
     }
@@ -778,7 +753,7 @@ fn check_index_inner(
     }
     let ctx = BlobCheckCtx {
         top: &place.checkout_top,
-        index_mtime: meta.mtime(),
+        index_mtime: stamp_mtime_secs(stamp),
         format,
         verify_reads,
         now,
@@ -844,38 +819,37 @@ fn check_index_inner(
 pub(crate) fn prepopulate_blob_cache(depot_base: &Path, place: &GitPlace, now: SystemTime) {
     let index_path = place.git_dir.join("index");
     let Ok((mut file, meta)) = open_regular_unfollowed(&index_path) else { return };
-    let stamp = InodeStamp::of(&meta);
+    let Some(stamp) = file_stamp(&file, &meta) else { return };
     let format = super::gitdir::object_format(place);
     let Ok(bytes) = read_capped(&mut file, INDEX_LIMIT_BYTES) else { return };
-    let after_same = bytes.len() as u64 == stamp.len
-        && file.metadata().ok().is_some_and(|m| m.is_file() && InodeStamp::of(&m) == stamp);
+    let after_same = bytes.len() as u64 == stamp.len && file_stamp_after(&file) == Some(stamp);
     if !after_same {
         return;
     }
     let Ok(entries) = decode_git_index_inner(&bytes, format, true) else { return };
     let Some(id) = tree_id_of(&entries, format) else { return };
     let (idx_path, blobs_path, git_dir_hash) = index_sidecar_paths_for_place(depot_base, place, true);
-    if meta_is_quiesced_2s(&meta, now) && id.len() == format.id_bytes() {
+    if stamp_is_quiesced(stamp, now) && id.len() == format.id_bytes() {
         let mut tree_oid = [0u8; 32];
         tree_oid[..id.len()].copy_from_slice(&id);
         let sidecar = IndexStatSidecar { git_dir_hash, format, stamp, tree_oid };
         let _ = swap_in_owner_note(&idx_path, &sidecar.encode());
     }
     let prev_blobs = load_index_blob_sidecar(&blobs_path, &git_dir_hash, format);
-    let index_mtime = meta.mtime();
+    let index_mtime = stamp_mtime_secs(stamp);
     let collect_one = |entry: &StagedRow<'_>, scratch: &mut Vec<u8>| -> Option<(Vec<u8>, BlobCacheEntry)> {
         if matches!(entry.mode, MODE_LINK | MODE_GITLINK) {
             return None;
         }
-        let path = place.checkout_top.join(std::ffi::OsStr::from_bytes(entry.name.as_ref()));
-        let fmeta = std::fs::symlink_metadata(&path).ok()?;
-        if fmeta.file_type().is_symlink() || !fmeta.is_file() || !kind_matches(entry.mode, &fmeta) {
+        let path = join_index_name(&place.checkout_top, entry.name.as_ref())?;
+        let fstat = stat_entry(&path)?;
+        if fstat.is_symlink || !fstat.is_file || !kind_matches_stat(entry.mode, &fstat) {
             return None;
         }
-        if !meta_is_quiesced_2s(&fmeta, now) {
+        if !stamp_is_quiesced(fstat.stamp, now) {
             return None;
         }
-        let fstamp = InodeStamp::of(&fmeta);
+        let fstamp = fstat.stamp;
         if prev_blobs
             .as_ref()
             .and_then(|c| c.entries.get(entry.name.as_ref()))
@@ -883,11 +857,11 @@ pub(crate) fn prepopulate_blob_cache(depot_base: &Path, place: &GitPlace, now: S
         {
             return None;
         }
-        if entry_stat_matches(&fmeta, entry, index_mtime) {
+        if entry_stat_matches_stat(&fstat, entry, index_mtime) {
             return BlobCacheEntry::from_row(entry, fstamp).map(|e| (entry.name.to_vec(), e));
         }
         let (mut f, open_meta) = open_regular_unfollowed(&path).ok()?;
-        if InodeStamp::of(&open_meta) != fstamp || !meta_is_quiesced_2s(&open_meta, now) {
+        if file_stamp(&f, &open_meta) != Some(fstamp) {
             return None;
         }
         if read_capped_into(&mut f, open_meta.len(), scratch).is_err() {
@@ -898,8 +872,7 @@ pub(crate) fn prepopulate_blob_cache(depot_base: &Path, place: &GitPlace, now: S
         if format.hash(&[header, scratch]) != entry.id {
             return None;
         }
-        let after = f.metadata().ok()?;
-        if !after.is_file() || InodeStamp::of(&after) != fstamp || !meta_is_quiesced_2s(&after, now) {
+        if file_stamp_after(&f) != Some(fstamp) {
             return None;
         }
         BlobCacheEntry::from_row(entry, fstamp).map(|e| (entry.name.to_vec(), e))
@@ -1010,27 +983,6 @@ fn collect_worker_results<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>,
     out
 }
 
-fn kind_matches(mode: u32, meta: &std::fs::Metadata) -> bool {
-    match mode {
-        MODE_LINK => meta.file_type().is_symlink(),
-        MODE_GITLINK => meta.is_dir(),
-        MODE_EXEC => meta.is_file() && meta.mode() & 0o100 != 0,
-        _ => meta.is_file() && meta.mode() & 0o100 == 0,
-    }
-}
-
-fn entry_stat_matches(meta: &std::fs::Metadata, entry: &StagedRow<'_>, index_mtime: i64) -> bool {
-    meta.ctime() as u32 == entry.ctime_s
-        && meta.ctime_nsec() as u32 == entry.ctime_ns
-        && meta.mtime() as u32 == entry.mtime_s
-        && meta.mtime_nsec() as u32 == entry.mtime_ns
-        && meta.ino() as u32 == entry.ino
-        && meta.uid() == entry.uid
-        && meta.gid() == entry.gid
-        && meta.len() as u32 == entry.size
-        && meta.mtime() < index_mtime
-}
-
 /// Checks every entry against the work tree; `None` on the first mismatch.
 fn check_entries(ctx: &BlobCheckCtx<'_>, entries: &[StagedRow<'_>]) -> Option<EntriesChecked> {
     let run_one = |entry: &StagedRow<'_>, scratch: &mut Vec<u8>, acc: &mut EntriesChecked| -> bool {
@@ -1105,9 +1057,9 @@ fn check_entries(ctx: &BlobCheckCtx<'_>, entries: &[StagedRow<'_>]) -> Option<En
     Some(merged)
 }
 
-fn symlink_mtime_ns(top: &Path, path: &Path, lstat_meta: &std::fs::Metadata) -> Option<i128> {
+fn symlink_mtime_ns_from_ns(top: &Path, path: &Path, lstat_mtime_ns: i128) -> Option<i128> {
     let target_meta = std::fs::metadata(path).ok()?;
-    let mut max_ns = meta_mtime_ns(lstat_meta).max(meta_mtime_ns(&target_meta));
+    let mut max_ns = lstat_mtime_ns.max(meta_mtime_ns(&target_meta)?);
     if target_meta.is_file() {
         return Some(max_ns);
     }
@@ -1122,7 +1074,7 @@ fn symlink_mtime_ns(top: &Path, path: &Path, lstat_meta: &std::fs::Metadata) -> 
     if !target_canon_meta.is_dir() {
         return None;
     }
-    max_ns = max_ns.max(meta_mtime_ns(&target_canon_meta));
+    max_ns = max_ns.max(meta_mtime_ns(&target_canon_meta)?);
     // Bounded recursive walk using `symlink_metadata`: conservatively bail out on any
     // nested symlink, special file, unreadable entry, depth > SYMLINK_DIR_MAX_DEPTH,
     // or > SYMLINK_DIR_MAX_ENTRIES entries.
@@ -1142,7 +1094,7 @@ fn symlink_mtime_ns(top: &Path, path: &Path, lstat_meta: &std::fs::Metadata) -> 
             if ft.is_symlink() {
                 return None;
             }
-            max_ns = max_ns.max(meta_mtime_ns(&entry_meta));
+            max_ns = max_ns.max(meta_mtime_ns(&entry_meta)?);
             if ft.is_dir() {
                 if depth >= SYMLINK_DIR_MAX_DEPTH {
                     return None;
@@ -1157,11 +1109,11 @@ fn symlink_mtime_ns(top: &Path, path: &Path, lstat_meta: &std::fs::Metadata) -> 
 }
 
 /// Checks one tracked index entry against disk, consulting `IndexBlobCache` for
-/// 2-second-quiesced non-symlink regular files when `!verify_reads`.
+/// quiesced non-symlink regular files when `!verify_reads`.
 fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch: &mut Vec<u8>) -> Option<EntryCheck> {
-    let path = ctx.top.join(std::ffi::OsStr::from_bytes(entry.name.as_ref()));
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !kind_matches(entry.mode, &meta) {
+    let path = join_index_name(ctx.top, entry.name.as_ref())?;
+    let stat = stat_entry(&path)?;
+    if !kind_matches_stat(entry.mode, &stat) {
         return None;
     }
     if entry.mode == MODE_GITLINK {
@@ -1173,31 +1125,34 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
         }
         return Some(EntryCheck {
             outcome: EntryOutcome::StatMatched,
-            mtime_ns: Some(meta_mtime_ns(&meta)),
+            mtime_ns: Some(stat.stamp.mtime_ns),
             seed: None,
         });
     }
-    if entry_stat_matches(&meta, entry, ctx.index_mtime) {
-        let mtime_ns = if entry.mode == MODE_LINK { symlink_mtime_ns(ctx.top, &path, &meta) } else { Some(meta_mtime_ns(&meta)) };
+    if entry_stat_matches_stat(&stat, entry, ctx.index_mtime) {
+        let mtime_ns = if entry.mode == MODE_LINK {
+            symlink_mtime_ns_from_ns(ctx.top, &path, stat.stamp.mtime_ns)
+        } else {
+            Some(stat.stamp.mtime_ns)
+        };
         return Some(EntryCheck { outcome: EntryOutcome::StatMatched, mtime_ns, seed: None });
     }
     if entry.mode == MODE_LINK {
-        let target = std::fs::read_link(&path).ok()?;
-        let bytes = target.as_os_str().as_bytes();
+        let bytes = read_link_target_bytes(&path)?;
         let mut hbuf = [0u8; 32];
         let header = blob_hash_header(bytes.len(), &mut hbuf);
-        return (ctx.format.hash(&[header, bytes]) == entry.id).then(|| EntryCheck {
+        return (ctx.format.hash(&[header, &bytes]) == entry.id).then(|| EntryCheck {
             outcome: EntryOutcome::Hashed,
-            mtime_ns: symlink_mtime_ns(ctx.top, &path, &meta),
+            mtime_ns: symlink_mtime_ns_from_ns(ctx.top, &path, stat.stamp.mtime_ns),
             seed: None,
         });
     }
-    let mtime_ns = Some(meta_mtime_ns(&meta));
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let mtime_ns = Some(stat.stamp.mtime_ns);
+    if stat.is_symlink || !stat.is_file {
         return None;
     }
-    let fstamp = InodeStamp::of(&meta);
-    let quiesced = !ctx.verify_reads && meta_is_quiesced_2s(&meta, ctx.now);
+    let fstamp = stat.stamp;
+    let quiesced = !ctx.verify_reads && stamp_is_quiesced(fstamp, ctx.now);
     if quiesced
         && let Some(cache) = ctx.prev_blobs()
         && let Some(cached) = cache.entries.get(entry.name.as_ref())
@@ -1213,11 +1168,8 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
         return None;
     }
     let seed = if quiesced
-        && InodeStamp::of(&open_meta) == fstamp
-        && file
-            .metadata()
-            .ok()
-            .is_some_and(|after| after.is_file() && InodeStamp::of(&after) == fstamp && meta_is_quiesced_2s(&after, ctx.now))
+        && file_stamp(&file, &open_meta) == Some(fstamp)
+        && file_stamp_after(&file) == Some(fstamp)
     {
         BlobCacheEntry::from_row(entry, fstamp).map(|e| (entry.name.to_vec(), e))
     } else {
@@ -1525,7 +1477,7 @@ fn walk_is_clean(
                 }
                 let Ok(entry) = entry else { return false };
                 let name = entry.file_name();
-                let name_bytes = name.as_bytes();
+                let Some(name_bytes) = os_name_bytes(&name) else { return false };
                 if base_len == 0 && name_bytes == b".git" {
                     continue;
                 }
@@ -1638,7 +1590,9 @@ fn walk_is_clean(
                 let parent_rel_len = top_frame.rel_len;
                 let start = names_buf.len() - name_len;
                 let name_bytes = &names_buf[start..];
-                dir_buf.push(std::ffi::OsStr::from_bytes(name_bytes));
+                if !push_index_component(&mut dir_buf, name_bytes) {
+                    return false;
+                }
                 rel_buf.truncate(parent_rel_len);
                 if parent_rel_len > 0 {
                     rel_buf.push(b'/');
@@ -1655,9 +1609,23 @@ fn walk_is_clean(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    fn meta_is_quiesced_2s(meta: &std::fs::Metadata, now: SystemTime) -> bool {
+        stamp_is_quiesced(InodeStamp::of(meta), now)
+    }
+
+    fn meta_mtime_ns(meta: &std::fs::Metadata) -> i128 {
+        i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+    }
+
+    fn symlink_mtime_ns(top: &Path, path: &Path, lstat_meta: &std::fs::Metadata) -> Option<i128> {
+        symlink_mtime_ns_from_ns(top, path, meta_mtime_ns(lstat_meta))
+    }
 
     #[derive(Clone, Debug)]
     pub(crate) struct OwnedEntry {
@@ -2095,18 +2063,18 @@ pub(crate) mod tests {
         if coarse_meta.mtime_nsec() == 0 {
             assert!(!meta_is_quiesced_2s(&coarse_meta, coarse_time + Duration::from_millis(500)));
         }
-        #[cfg(target_os = "macos")]
         {
             let fine_file = top.join("fine-ts-check");
             std::fs::write(&fine_file, b"ok").unwrap();
             let fine_meta = std::fs::symlink_metadata(&fine_file).unwrap();
             let max_ns = meta_mtime_ns(&fine_meta)
                 .max(i128::from(fine_meta.ctime()) * 1_000_000_000 + i128::from(fine_meta.ctime_nsec()));
-            let just_after = SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(max_ns).unwrap() + 1);
+            let guard = crate::fsguard::fine_guard();
+            let at_stamp = SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(max_ns).unwrap()) + guard;
+            let just_after = at_stamp + Duration::from_nanos(1);
             if fine_meta.mtime_nsec() != 0 && fine_meta.ctime_nsec() != 0 {
-                assert!(meta_is_quiesced_2s(&fine_meta, just_after), "macOS nanosecond timestamps quiesce without a 2s wait");
-                let at_stamp = SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(max_ns).unwrap());
-                assert!(!meta_is_quiesced_2s(&fine_meta, at_stamp), "timestamp equal to now is not yet quiesced");
+                assert!(meta_is_quiesced_2s(&fine_meta, just_after), "nanosecond timestamps quiesce via fine_guard without a 2s wait");
+                assert!(!meta_is_quiesced_2s(&fine_meta, at_stamp), "timestamp at exact fine_guard boundary is not yet quiesced");
             }
             std::fs::remove_file(&fine_file).unwrap();
         }

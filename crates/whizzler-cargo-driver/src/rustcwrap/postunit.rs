@@ -8,9 +8,7 @@ use whizzler_depot::HexKey;
 
 use crate::envplan::names;
 use crate::rustcwrap::depinfo::{add_env_deps, unremap_workspace};
-use crate::rustcwrap::wzid::write_wzid;
-#[cfg(unix)]
-use crate::rustcwrap::wzid::{read_wzid, wzid_path, WzidStamp};
+use crate::rustcwrap::wzid::{read_wzid, write_wzid, wzid_path, WzidStamp};
 use crate::rustcwrap::UnitJob;
 use crate::seams::{ClockLog, ClockRow, UnitFacts};
 
@@ -75,24 +73,18 @@ pub fn requires_sync_shelve(job: &UnitJob<'_>, outputs: &[PathBuf]) -> bool {
             .any(|p| whizzler_depot::frozen_exec_leaf(p.file_name().unwrap_or_default()))
 }
 
-#[cfg(unix)]
 fn pre_rename_identity(path: &Path) -> Option<(u64, u64, u64, i128)> {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.file_type().is_file().then(|| {
-        (
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-        )
-    })
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let stamp = whizzler_depot::InodeStamp::at(path).ok()?;
+    Some((stamp.dev, stamp.ino, stamp.len, stamp.mtime_ns))
 }
 
 /// Removes the stale pre-rename `<exe>.wzid` and writes `<inner>.wzid` with the exact
 /// post-rename `FileStamp` only when `inner` still carries the exact `(dev, ino, len, mod_ns)`
 /// observed on `exe` immediately before `wrap_build_script` renamed it.
-#[cfg(unix)]
 fn transfer_wzid_to_inner(
     exe: &Path,
     inner: &Path,
@@ -106,15 +98,22 @@ fn transfer_wzid_to_inner(
     }
 }
 
-/// Removes any leftover build-script shim sidecars (`<stem>.wz-inner`, `<stem>.wz-inner.wzid`,
-/// `<stem>.wz-shim`) when wrapping is skipped so downstream checks (such as `hotedit`'s
-/// `verify_open_package_script`) can never observe a stale inner executable after a `build.rs` edit.
-#[cfg(unix)]
+/// Removes any leftover build-script shim sidecars (`<exe>.wz-inner`, `<exe>.wz-inner.wzid`,
+/// `<exe>.wz-shim`, plus Windows `<stem>.wz-inner.exe`) when wrapping is skipped so downstream
+/// checks (such as `hotedit`'s `verify_open_package_script`) can never observe a stale inner
+/// executable after a `build.rs` edit.
 fn remove_stale_shim_sidecars(dir: &Path, stem: &str) {
-    let inner = dir.join(format!("{stem}.wz-inner"));
+    let exe_leaf = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
+    let inner = dir.join(format!("{exe_leaf}.wz-inner"));
     let _ = std::fs::remove_file(&inner);
     let _ = std::fs::remove_file(wzid_path(&inner));
-    let _ = std::fs::remove_file(dir.join(format!("{stem}.wz-shim")));
+    let _ = std::fs::remove_file(dir.join(format!("{exe_leaf}.wz-shim")));
+    #[cfg(windows)]
+    {
+        let alt_inner = dir.join(format!("{stem}.wz-inner{}", std::env::consts::EXE_SUFFIX));
+        let _ = std::fs::remove_file(&alt_inner);
+        let _ = std::fs::remove_file(wzid_path(&alt_inner));
+    }
 }
 
 /// Maximum source size (bytes) of an external zero-dependency `build.rs` considered trivial
@@ -158,34 +157,30 @@ fn is_trivial_build_script(job: &UnitJob<'_>) -> bool {
         || text.contains("include!"))
 }
 
-/// Wraps a freshly linked build-script binary with the depot's shim (Unix, depot present).
+/// Wraps a freshly linked build-script binary with the depot's shim (when a depot is present).
 pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
-    if !cfg!(unix) || !job.line.is_setup_script() || !job.line.links_artifact() {
+    if !job.line.is_setup_script() || !job.line.links_artifact() {
         return;
     }
     let (Some(dir), Some(stem)) = (job.line.out_dir.as_deref(), job.line.artifact_stem()) else { return };
     let Some(root) = depot_root else {
-        #[cfg(unix)]
         remove_stale_shim_sidecars(dir, &stem);
         return;
     };
-    #[cfg(not(unix))]
-    let _ = root;
     if !default_on_flag_is_on(job.base_env.get(names::BUILD_SCRIPT_CACHE)) || is_trivial_build_script(job) {
-        #[cfg(unix)]
         remove_stale_shim_sidecars(dir, &stem);
         return;
     }
-    let exe = dir.join(&stem);
+    let exe_leaf = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
+    let exe = dir.join(&exe_leaf);
     if exe.is_file() {
-        #[cfg(unix)]
-        {
-            let pre_identity = pre_rename_identity(&exe);
-            let recorded = read_wzid(&exe);
-            if whizzler_depot::wrap_build_script(&exe, root) == whizzler_depot::ShimOutcome::Wrapped {
-                let inner = dir.join(format!("{stem}.wz-inner"));
-                transfer_wzid_to_inner(&exe, &inner, pre_identity, recorded);
-            }
+        let pre_identity = pre_rename_identity(&exe);
+        let recorded = read_wzid(&exe);
+        if whizzler_depot::wrap_build_script(&exe, root) == whizzler_depot::ShimOutcome::Wrapped {
+            let inner = whizzler_depot::read_build_script_shim(&exe)
+                .map(|(real, _)| real)
+                .unwrap_or_else(|| dir.join(format!("{exe_leaf}.wz-inner")));
+            transfer_wzid_to_inner(&exe, &inner, pre_identity, recorded);
         }
     }
 }
@@ -310,7 +305,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn transfer_wzid_to_inner_removes_stale_pre_rename_wzid_and_checks_identity() {
         let dir = crate::chores::burrow::scratch_den("postunit-transfer-wzid");
@@ -345,7 +339,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn shim_build_script_skips_trivial_zero_dep_scripts_and_keeps_nontrivial_ones() {
         let dir = crate::chores::burrow::scratch_den("postunit-trivial-build-script");
@@ -513,38 +506,41 @@ mod tests {
         );
 
         // 10. Symlinked build.rs fails closed (not skipped).
-        let target_rs = registry.join("real_trivial.rs");
-        let link_rs = registry.join("link_trivial.rs");
-        std::fs::write(&target_rs, "fn main() { println!(\"cargo:rustc-cfg=ok\"); }\n").unwrap();
-        std::os::unix::fs::symlink(&target_rs, &link_rs).unwrap();
-        let line = read_rustc_line(vec![
-            "--crate-name".into(),
-            "build_script_build".into(),
-            link_rs.to_string_lossy().into_owned(),
-            "--crate-type".into(),
-            "bin".into(),
-            "--emit=dep-info,link".into(),
-            "--cap-lints".into(),
-            "allow".into(),
-            "--out-dir".into(),
-            out_dir.to_string_lossy().into_owned(),
-        ])
-        .unwrap();
-        let link_job = UnitJob {
-            handoff: &handoff,
-            line: &line,
-            programs: &[],
-            cwd: workspace.clone(),
-            base_env: &env,
-            dress: UnitDress::default(),
-            relocation: UnitRelocation::default(),
-            krate: "build_script_build".into(),
-            engine: "llvm".into(),
-            rustc_id: "r1".into(),
-            target: "aarch64-apple-darwin".into(),
-            plugin_unit: false,
-        };
-        assert!(!is_trivial_build_script(&link_job), "symlinked build.rs must fail closed");
+        #[cfg(unix)]
+        {
+            let target_rs = registry.join("real_trivial.rs");
+            let link_rs = registry.join("link_trivial.rs");
+            std::fs::write(&target_rs, "fn main() { println!(\"cargo:rustc-cfg=ok\"); }\n").unwrap();
+            std::os::unix::fs::symlink(&target_rs, &link_rs).unwrap();
+            let line = read_rustc_line(vec![
+                "--crate-name".into(),
+                "build_script_build".into(),
+                link_rs.to_string_lossy().into_owned(),
+                "--crate-type".into(),
+                "bin".into(),
+                "--emit=dep-info,link".into(),
+                "--cap-lints".into(),
+                "allow".into(),
+                "--out-dir".into(),
+                out_dir.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+            let link_job = UnitJob {
+                handoff: &handoff,
+                line: &line,
+                programs: &[],
+                cwd: workspace.clone(),
+                base_env: &env,
+                dress: UnitDress::default(),
+                relocation: UnitRelocation::default(),
+                krate: "build_script_build".into(),
+                engine: "llvm".into(),
+                rustc_id: "r1".into(),
+                target: "aarch64-apple-darwin".into(),
+                plugin_unit: false,
+            };
+            assert!(!is_trivial_build_script(&link_job), "symlinked build.rs must fail closed");
+        }
 
         // 11. Skipping shimming (trivial script OR cache disabled) removes stale `.wz-inner`,
         // `.wz-inner.wzid`, and `.wz-shim` sidecars while preserving the freshly linked executable.
@@ -557,10 +553,11 @@ mod tests {
             let src = src_dir.join(format!("{case}.rs"));
             std::fs::write(&src, "fn main() { println!(\"cargo:rustc-cfg=ok\"); }\n").unwrap();
             let stem = format!("build_script_build-{case}");
-            let exe = out_dir.join(&stem);
-            let inner = out_dir.join(format!("{stem}.wz-inner"));
+            let exe_leaf = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
+            let exe = out_dir.join(&exe_leaf);
+            let inner = out_dir.join(format!("{exe_leaf}.wz-inner"));
             let inner_wzid = wzid_path(&inner);
-            let shim_sidecar = out_dir.join(format!("{stem}.wz-shim"));
+            let shim_sidecar = out_dir.join(format!("{exe_leaf}.wz-shim"));
             std::fs::write(&exe, b"fresh exe").unwrap();
             std::fs::write(&inner, b"stale inner").unwrap();
             std::fs::write(&inner_wzid, b"stale wzid").unwrap();

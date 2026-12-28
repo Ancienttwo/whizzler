@@ -72,6 +72,65 @@ pub fn swap_into_place(new: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
+/// Prefix used by [`whizzler_depot::scratch_twin`] for staged twins and Windows
+/// moved-aside executables/DLLs (`.wz~<leaf>.<pid>.<seq>`).
+const MOVED_ASIDE_PREFIX: &str = ".wz~";
+
+/// Best-effort removes stale `.wz~*` moved-aside files in `dir` left behind by prior
+/// Windows self-replacements (or crashed installs). Still-locked files, directories,
+/// and symlinks are ignored cleanly. Returns the number of files removed.
+pub fn sweep_moved_aside_binaries(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| n.starts_with(MOVED_ASIDE_PREFIX)) {
+            continue;
+        }
+        // Only remove plain files (never follow symlinks or remove directories).
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if remove_stale_aside_file(&entry.path()) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn remove_stale_aside_file(path: &Path) -> bool {
+    if std::fs::remove_file(path).is_ok() {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.permissions().readonly()
+    {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(path, perms);
+        return std::fs::remove_file(path).is_ok();
+    }
+    false
+}
+
+/// Best-effort sweeps stale `.wz~*` moved-aside binaries across `<home>/bin`,
+/// `<home>/backend`, and any per-toolchain subdirectories under `<home>/backend/*`.
+pub(crate) fn sweep_home_moved_aside_binaries(home: &Path) -> usize {
+    let mut removed = sweep_moved_aside_binaries(&kit_bin_dir(home));
+    let backend = home.join(BACKEND_DIR);
+    removed += sweep_moved_aside_binaries(&backend);
+    if let Ok(entries) = std::fs::read_dir(&backend) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                removed += sweep_moved_aside_binaries(&entry.path());
+            }
+        }
+    }
+    removed
+}
+
 /// Ad-hoc re-signs a copied Mach-O so the kernel accepts it (macOS only; best effort).
 pub fn adhoc_resign(file: &Path) {
     if cfg!(target_os = "macos") {
@@ -410,6 +469,7 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
         }
         Err(e) => return ctx.voice.failure(&lines::deploy_failed(&format!("cannot lock {} ({e})", ctx.home.display()))),
     };
+    sweep_home_moved_aside_binaries(&ctx.home);
 
     // Stage every file as a temp twin inside its destination directory, then rename
     // them all into place; a staging failure leaves the installed files untouched.
@@ -484,6 +544,7 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     if halted > 0 {
         ctx.voice.status_pair(lines::status_halted(halted));
     }
+    sweep_home_moved_aside_binaries(&ctx.home);
 
     if daemon_skip.is_none()
         && let Err(why) = trial_launch(&daemon_dest, TRIAL_TIMEOUT)
@@ -617,6 +678,63 @@ mod tests {
         let explicit = dir.join("custom-daemon");
         assert_eq!(resolve_daemon_source(Some(&explicit), Some(&new_dir), &here), explicit);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deploy_sweep_moved_aside_binaries_removes_stale_twins_and_ignores_locked_or_unrelated() {
+        let dir = super::super::burrow::scratch_den("sweep-aside");
+        let home = dir.join("home");
+        super::super::burrow::plant_files(
+            &home,
+            &[
+                ("bin/whizzler.exe", b"live"),
+                ("bin/.wz~whizzler.exe.1001.0", b"stale1"),
+                ("bin/.wz~whizzlerd-v2.exe.1001.1", b"stale2"),
+                ("backend/rustc_codegen_whizzler_v2.dll", b"dll"),
+                ("backend/.wz~rustc_codegen_whizzler_v2.dll.1001.2", b"stale-dll"),
+                ("backend/nightly-2026/.wz~whizzlerd-v2.exe.1001.3", b"stale-slot"),
+                ("backend/nightly-2026/keep.txt", b"keep"),
+            ],
+        );
+        // A directory starting with `.wz~` must never be removed.
+        let aside_dir = home.join("bin/.wz~subdir");
+        std::fs::create_dir(&aside_dir).unwrap();
+
+        #[cfg(windows)]
+        let locked_path = home.join("bin/.wz~locked.exe.9999.0");
+        #[cfg(windows)]
+        let locked_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_path)
+                .unwrap()
+        };
+
+        let removed = sweep_home_moved_aside_binaries(&home);
+        assert_eq!(removed, 4, "all four unlocked stale .wz~* files must be swept");
+        assert!(home.join("bin/whizzler.exe").is_file());
+        assert!(home.join("backend/rustc_codegen_whizzler_v2.dll").is_file());
+        assert!(home.join("backend/nightly-2026/keep.txt").is_file());
+        assert!(aside_dir.is_dir(), "directories starting with .wz~ must be preserved");
+        assert!(!home.join("bin/.wz~whizzler.exe.1001.0").exists());
+        assert!(!home.join("bin/.wz~whizzlerd-v2.exe.1001.1").exists());
+        assert!(!home.join("backend/.wz~rustc_codegen_whizzler_v2.dll.1001.2").exists());
+        assert!(!home.join("backend/nightly-2026/.wz~whizzlerd-v2.exe.1001.3").exists());
+
+        #[cfg(windows)]
+        {
+            assert!(locked_path.exists(), "still-locked .wz~* binary must be skipped cleanly");
+            drop(locked_handle);
+            assert_eq!(sweep_moved_aside_binaries(&home.join("bin")), 1);
+            assert!(!locked_path.exists(), "unlocked .wz~* binary swept on subsequent run");
+        }
+
+        assert_eq!(sweep_moved_aside_binaries(&dir.join("missing")), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
