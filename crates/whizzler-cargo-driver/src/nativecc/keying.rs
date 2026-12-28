@@ -70,8 +70,72 @@ pub struct PathMasks {
     marks: Vec<String>,
 }
 
+fn trim_trailing_seps(raw: &str) -> &str {
+    #[cfg(windows)]
+    {
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.ends_with(':') { raw } else { trimmed }
+    }
+    #[cfg(not(windows))]
+    {
+        raw.trim_end_matches('/')
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim_drive(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest;
+        }
+    }
+    raw
+}
+
+fn is_abs_prefix(raw: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let p = Path::new(raw);
+        p.is_absolute() && p.parent().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.len() > 1 && raw.starts_with('/')
+    }
+}
+
 fn maskable(raw: &str) -> bool {
-    raw.len() > 1 && raw.starts_with('/') && !raw.contains(MASK_MARK)
+    is_abs_prefix(raw) && !raw.contains(MASK_MARK)
+}
+
+#[cfg(windows)]
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_string();
+    }
+    let h_lower = haystack.to_ascii_lowercase();
+    let n_lower = needle.to_ascii_lowercase();
+    if h_lower.len() != haystack.len() || n_lower.len() != needle.len() {
+        return haystack.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0;
+    while let Some(rel) = h_lower[cursor..].find(&n_lower) {
+        let start = cursor + rel;
+        let end = start + needle.len();
+        if haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
+            out.push_str(&haystack[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            let next = haystack[start..].chars().next().map_or(haystack.len(), |c| start + c.len_utf8());
+            out.push_str(&haystack[cursor..next]);
+            cursor = next;
+        }
+    }
+    out.push_str(&haystack[cursor..]);
+    out
 }
 
 /// Per-compile `canonicalize` cache avoiding 6–16 redundant `realpath` walks
@@ -124,31 +188,83 @@ impl PathMasks {
         let mut unmask_pairs: Vec<(&'static str, String)> = Vec::new();
         let mut marks = Vec::new();
         let push_alias = |pairs: &mut Vec<(&'static str, String)>, mask: &'static str, raw: String| {
-            if maskable(&raw) && !pairs.iter().any(|(_, existing)| existing == &raw) {
-                pairs.push((mask, raw));
+            let mut push_one = |candidate: String| {
+                let exists = pairs.iter().any(|(_, existing)| {
+                    if cfg!(windows) { existing.eq_ignore_ascii_case(&candidate) } else { existing == &candidate }
+                });
+                if maskable(&candidate) && !exists {
+                    pairs.push((mask, candidate));
+                }
+            };
+            #[cfg(windows)]
+            {
+                let trimmed = trim_trailing_seps(&raw).to_string();
+                let stripped = strip_verbatim_drive(&trimmed).to_string();
+                let fwd = stripped.replace('\\', "/");
+                push_one(stripped);
+                push_one(fwd);
+                push_one(trimmed);
+            }
+            #[cfg(not(windows))]
+            {
+                push_one(raw);
+            }
+        };
+        let mut push_mark_variants = |raw: &str| {
+            let trimmed = trim_trailing_seps(raw);
+            if !is_abs_prefix(trimmed) {
+                return;
+            }
+            #[cfg(windows)]
+            {
+                let stripped = strip_verbatim_drive(trimmed);
+                for variant in [trimmed, stripped] {
+                    marks.push(variant.to_string());
+                    let fwd = variant.replace('\\', "/");
+                    marks.push(fwd.clone());
+                    marks.push(variant.to_ascii_lowercase());
+                    marks.push(fwd.to_ascii_lowercase());
+                    // MSVC CodeView commonly lowercases only the drive letter (`c:\Work\One`).
+                    let bytes = variant.as_bytes();
+                    if bytes.len() >= 2 && bytes[0].is_ascii_uppercase() && bytes[1] == b':' {
+                        let mut drv_lower = variant.to_string();
+                        drv_lower.replace_range(0..1, &(bytes[0].to_ascii_lowercase() as char).to_string());
+                        marks.push(drv_lower.replace('\\', "/"));
+                        marks.push(drv_lower);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                marks.push(trimmed.to_string());
             }
         };
         let mut add_spellings = |p: &Path, canon: &mut CanonCache| {
-            let raw = p.to_string_lossy().trim_end_matches('/').to_string();
-            if raw.len() > 1 {
-                marks.push(raw);
-            }
+            let raw = p.to_string_lossy();
+            push_mark_variants(&raw);
             if let Some(real) = canon.get(p) {
-                let real = real.to_string_lossy().to_string();
-                if real.len() > 1 {
-                    marks.push(real);
-                }
+                let real = real.to_string_lossy();
+                push_mark_variants(&real);
             }
         };
-        let cwd_raw = cwd.to_string_lossy().trim_end_matches('/').to_string();
+        let cwd_raw_owned = trim_trailing_seps(&cwd.to_string_lossy()).to_string();
+        #[cfg(windows)]
+        let cwd_raw = strip_verbatim_drive(&cwd_raw_owned).to_string();
+        #[cfg(not(windows))]
+        let cwd_raw = cwd_raw_owned;
         add_spellings(cwd, canon);
-        if let Some(pwd) = pwd.filter(|p| p.starts_with('/')) {
-            let mut cwd_trimmed = cwd.as_os_str().as_encoded_bytes();
-            while let Some(rest) = cwd_trimmed.strip_suffix(b"/") {
-                cwd_trimmed = rest;
-            }
-            let pwd_raw = pwd.trim_end_matches('/');
-            if pwd_raw.as_bytes() != cwd_trimmed {
+        if let Some(pwd) = pwd.filter(|p| is_abs_prefix(p)) {
+            let pwd_raw = trim_trailing_seps(pwd);
+            let same_text = if cfg!(windows) {
+                pwd_raw.replace('/', "\\").eq_ignore_ascii_case(&cwd_raw.replace('/', "\\"))
+            } else {
+                let mut cwd_trimmed = cwd.as_os_str().as_encoded_bytes();
+                while let Some(rest) = cwd_trimmed.strip_suffix(b"/") {
+                    cwd_trimmed = rest;
+                }
+                pwd_raw.as_bytes() == cwd_trimmed
+            };
+            if !same_text {
                 let pwd_path = Path::new(pwd);
                 add_spellings(pwd_path, canon);
                 if maskable(&cwd_raw) && canon.same_dir(pwd_path, cwd) {
@@ -158,7 +274,11 @@ impl PathMasks {
         }
         if let Some(yard) = out_dir.and_then(|d| yard_of_out_dir(Path::new(d))) {
             add_spellings(&yard, canon);
-            let yard_raw = yard.to_string_lossy().trim_end_matches('/').to_string();
+            let yard_owned = trim_trailing_seps(&yard.to_string_lossy()).to_string();
+            #[cfg(windows)]
+            let yard_raw = strip_verbatim_drive(&yard_owned).to_string();
+            #[cfg(not(windows))]
+            let yard_raw = yard_owned;
             if maskable(&yard_raw) {
                 unmask_pairs.push((TARGET_MASK, yard_raw.clone()));
                 push_alias(&mut pairs, TARGET_MASK, yard_raw);
@@ -174,14 +294,21 @@ impl PathMasks {
                 push_alias(&mut pairs, CWD_MASK, real_cwd.to_string_lossy().to_string());
             }
         }
-        if let Some(manifest) = manifest_dir.filter(|m| m.starts_with('/')) {
+        if let Some(manifest) = manifest_dir.filter(|m| is_abs_prefix(m)) {
             let manifest_path = Path::new(manifest);
-            let manifest_raw = manifest.trim_end_matches('/').to_string();
+            let manifest_owned = trim_trailing_seps(manifest).to_string();
+            #[cfg(windows)]
+            let manifest_raw = strip_verbatim_drive(&manifest_owned).to_string();
+            #[cfg(not(windows))]
+            let manifest_raw = manifest_owned;
             if maskable(&manifest_raw) {
                 add_spellings(manifest_path, canon);
+                let already_present = pairs.iter().any(|(_, existing)| {
+                    if cfg!(windows) { existing.eq_ignore_ascii_case(&manifest_raw) } else { existing == &manifest_raw }
+                });
                 if maskable(&cwd_raw) && canon.same_dir(manifest_path, cwd) {
                     push_alias(&mut pairs, CWD_MASK, manifest_raw);
-                } else if !pairs.iter().any(|(_, existing)| existing == &manifest_raw) {
+                } else if !already_present {
                     unmask_pairs.push((MANIFEST_MASK, manifest_raw.clone()));
                     push_alias(&mut pairs, MANIFEST_MASK, manifest_raw);
                     if let Some(real_manifest) = canon.get(manifest_path) {
@@ -203,7 +330,14 @@ impl PathMasks {
         }
         let mut out = text.to_string();
         for (mask, raw) in &self.pairs {
-            out = out.replace(raw.as_str(), mask);
+            #[cfg(windows)]
+            {
+                out = replace_ascii_case_insensitive(&out, raw.as_str(), mask);
+            }
+            #[cfg(not(windows))]
+            {
+                out = out.replace(raw.as_str(), mask);
+            }
         }
         Ok(out)
     }
@@ -219,7 +353,21 @@ impl PathMasks {
 
     /// True when the bytes name a templated directory (any spelling).
     pub fn mentioned_in(&self, bytes: &[u8]) -> bool {
-        self.marks.iter().any(|m| memmem::find(bytes, m.as_bytes()).is_some())
+        #[cfg(windows)]
+        {
+            if self.marks.is_empty() || bytes.is_empty() {
+                return false;
+            }
+            let lower = bytes.to_ascii_lowercase();
+            self.marks.iter().any(|m| {
+                let needle = m.to_ascii_lowercase();
+                memmem::find(&lower, needle.as_bytes()).is_some()
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            self.marks.iter().any(|m| memmem::find(bytes, m.as_bytes()).is_some())
+        }
     }
 
     /// Raw spellings of the templated directories (for streaming needle scans).
@@ -310,6 +458,7 @@ fn remappable_prefix(raw: &str) -> bool {
 }
 
 /// Computes both [`PathMasks`] and [`DebugRemapPlan`] while sharing one `canonicalize` cache.
+#[cfg(unix)]
 pub(crate) fn plan_masks_and_remaps(
     line: &CcLine,
     tool: &ToolPrint,
@@ -484,7 +633,7 @@ pub fn forge_keys(facts: &KeyFacts<'_>, masks: &PathMasks) -> Result<CcKeys, Str
     Ok(CcKeys { shared: one_key(facts, Some(masks))?, exact: one_key(facts, None)? })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::nativecc::argscan::read_cc_line;

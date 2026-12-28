@@ -1,9 +1,9 @@
 //! A native application owns the state. Reloaded Rust receives a copy of
 //! the input and returns owned UTF-8, for example a JSON view or command.
 
-#[cfg(all(unix, debug_assertions))]
+#[cfg(all(any(unix, windows), debug_assertions))]
 use crate::channel::{Dispatch, attach};
-#[cfg(all(unix, debug_assertions))]
+#[cfg(all(any(unix, windows), debug_assertions))]
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Bind a Rust source file or local crate directory to its native renderer.
@@ -22,9 +22,9 @@ macro_rules! live_module {
 /// One reloadable Rust renderer. Use a static or keep it in application state.
 pub struct LiveModule {
     native: fn(&str) -> String,
-    #[cfg(all(unix, debug_assertions))]
+    #[cfg(all(any(unix, windows), debug_assertions))]
     path: &'static str,
-    #[cfg(all(unix, debug_assertions))]
+    #[cfg(all(any(unix, windows), debug_assertions))]
     channel: OnceLock<Option<Arc<Dispatch<Mutex<guest::Instance>>>>>,
 }
 
@@ -33,16 +33,16 @@ impl LiveModule {
     pub const fn new(_path: &'static str, native: fn(&str) -> String) -> Self {
         Self {
             native,
-            #[cfg(all(unix, debug_assertions))]
+            #[cfg(all(any(unix, windows), debug_assertions))]
             path: _path,
-            #[cfg(all(unix, debug_assertions))]
+            #[cfg(all(any(unix, windows), debug_assertions))]
             channel: OnceLock::new(),
         }
     }
 
     /// Pass plain text or serialized state to the current generation.
     pub fn render(&self, input: &str) -> String {
-        #[cfg(all(unix, debug_assertions))]
+        #[cfg(all(any(unix, windows), debug_assertions))]
         if let Some(output) = self.try_render(input, Some) {
             return output;
         }
@@ -52,14 +52,14 @@ impl LiveModule {
     /// Validate and decode the result before it affects the app. Returning
     /// None for an update rolls it back and retries the prior version.
     pub fn render_checked<T>(&self, input: &str, decode: impl Fn(&str) -> Option<T>) -> Option<T> {
-        #[cfg(all(unix, debug_assertions))]
+        #[cfg(all(any(unix, windows), debug_assertions))]
         if let Some(value) = self.try_render(input, |output| decode(&output)) {
             return Some(value);
         }
         decode(&(self.native)(input))
     }
 
-    #[cfg(all(unix, debug_assertions))]
+    #[cfg(all(any(unix, windows), debug_assertions))]
     #[doc(hidden)]
     pub fn try_render<T>(&self, input: &str, decode: impl Fn(String) -> Option<T>) -> Option<T> {
         if input.len() > guest::MAX_TEXT {
@@ -69,7 +69,11 @@ impl LiveModule {
             .channel
             .get_or_init(|| {
                 let path = std::path::Path::new(self.path).canonicalize().ok()?;
-                if path != std::path::Path::new(&std::env::var_os("WHIZZLER_LIVE_MODULE")?) {
+                let expected = std::env::var_os("WHIZZLER_LIVE_MODULE")?;
+                let expected = std::path::Path::new(&expected)
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(expected));
+                if path != expected {
                     return None;
                 }
                 attach(
@@ -95,7 +99,7 @@ impl LiveModule {
     }
 }
 
-#[cfg(all(unix, debug_assertions))]
+#[cfg(all(any(unix, windows), debug_assertions))]
 mod guest {
     use wasmi::{
         Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,

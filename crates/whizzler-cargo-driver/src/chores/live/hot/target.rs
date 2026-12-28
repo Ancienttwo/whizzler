@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::{Ctx, Matches, adapter::Adapter, compile::Compiler, wasm};
@@ -25,7 +24,54 @@ pub(crate) struct Target {
     library: bool,
 }
 
-pub(super) type Stamp = BTreeMap<PathBuf, (u64, u64, i64, i64, i64, i64)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    #[cfg(unix)]
+    raw: (u64, u64, i64, i64, i64, i64),
+    #[cfg(windows)]
+    raw: (u64, u64, u64, u32),
+    #[cfg(not(any(unix, windows)))]
+    raw: (u64, Option<std::time::SystemTime>),
+}
+
+impl FileStamp {
+    fn from_meta(m: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                raw: (
+                    m.ino(),
+                    m.len(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                ),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                raw: (
+                    m.file_size(),
+                    m.last_write_time(),
+                    m.creation_time(),
+                    m.file_attributes(),
+                ),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {
+                raw: (m.len(), m.modified().ok()),
+            }
+        }
+    }
+}
+
+pub(super) type Stamp = BTreeMap<PathBuf, FileStamp>;
 pub(super) type Files = BTreeMap<PathBuf, Vec<u8>>;
 
 impl Target {
@@ -54,11 +100,11 @@ impl Target {
         };
         let package = if library { &identity } else { &host };
         let source = if library {
-            identity.join("src/lib.rs")
+            identity.join("src").join("lib.rs")
         } else if request.is_some() {
             identity.clone()
         } else {
-            identity.join("src/hot.rs")
+            identity.join("src").join("hot.rs")
         };
         if !source.is_file() || source.extension().is_none_or(|e| e != "rs") {
             return Err(fail(&format!(
@@ -215,16 +261,37 @@ fn scan(dir: &Path, files: &mut Stamp) -> io::Result<()> {
 
 fn note(path: &Path, files: &mut Stamp) -> io::Result<()> {
     let m = fs::metadata(path)?;
-    files.insert(
-        path.to_owned(),
-        (
-            m.ino(),
-            m.len(),
-            m.ctime(),
-            m.ctime_nsec(),
-            m.mtime(),
-            m.mtime_nsec(),
-        ),
-    );
+    files.insert(path.to_owned(), FileStamp::from_meta(&m));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_target_scan_detects_rust_source_changes_and_skips_non_rs() {
+        let dir = crate::chores::burrow::scratch_den("hot-target");
+        crate::chores::burrow::plant_files(
+            &dir,
+            &[
+                ("src/hot.rs", b"pub fn step(n: i64) -> i64 { n + 1 }"),
+                ("src/notes.txt", b"ignored"),
+            ],
+        );
+        let mut before = Stamp::new();
+        scan(&dir.join("src"), &mut before).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(before.contains_key(&dir.join("src").join("hot.rs")));
+
+        fs::write(
+            dir.join("src").join("hot.rs"),
+            b"pub fn step(n: i64) -> i64 { n + 200 }",
+        )
+        .unwrap();
+        let mut after = Stamp::new();
+        scan(&dir.join("src"), &mut after).unwrap();
+        assert_ne!(before, after);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

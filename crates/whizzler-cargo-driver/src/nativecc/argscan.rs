@@ -142,7 +142,7 @@ fn language_of_x(word: &str) -> Result<Option<CcLang>, String> {
 }
 
 /// A `-f…` flag that may be cached.
-fn f_flag_allowed(word: &str) -> bool {
+pub(crate) fn f_flag_allowed(word: &str) -> bool {
     // Substrings that refuse a `-f` flag (hidden inputs, extra outputs, randomness).
     const REFUSED: [&str; 25] = [
         "profile",

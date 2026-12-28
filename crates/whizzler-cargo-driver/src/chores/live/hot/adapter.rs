@@ -1,18 +1,25 @@
 //! Insert a call boundary into a disposable dev build. No source, manifest,
 //! lockfile or target in the application's checkout is rewritten.
 
+#[cfg(unix)]
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use syn::spanned::Spanned;
+#[cfg(unix)]
 use syn::{FnArg, Item, ItemFn, Pat, ReturnType, Type};
+#[cfg(unix)]
 use toml_edit::{DocumentMut, InlineTable, Item as TomlItem, Table, Value};
 
 use super::{Ctx, Matches};
 use crate::toolfacts::cargo_layout::{LAYOUT_PROBE_SPAN, cargo_metadata};
 
+#[cfg(unix)]
 pub(super) struct Adapter {
     workspace: PathBuf,
     host: PathBuf,
@@ -25,6 +32,76 @@ pub(super) struct Adapter {
     fixed: Option<blake3::Hash>,
 }
 
+#[cfg(not(unix))]
+pub(super) struct Adapter {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+impl Adapter {
+    pub(super) fn detect(
+        ctx: &Ctx,
+        m: &Matches,
+        meta: &serde_json::Value,
+        _package: &Path,
+        _source: &Path,
+        _identity: &Path,
+    ) -> io::Result<Option<Self>> {
+        let host = ctx.cwd.canonicalize()?;
+        let host_manifest = host.join("Cargo.toml");
+        let find = |metadata: &serde_json::Value| {
+            metadata["packages"].as_array().and_then(|items| {
+                items.iter().position(|p| {
+                    p["manifest_path"].as_str().is_some_and(|s| {
+                        Path::new(s).canonicalize().ok().as_ref() == Some(&host_manifest)
+                    })
+                })
+            })
+        };
+        let host_meta;
+        let metadata = if find(meta).is_some() {
+            meta
+        } else {
+            host_meta = cargo_metadata(&host, ctx.toolchain_arg.as_deref(), LAYOUT_PROBE_SPAN)
+                .ok_or_else(|| io::Error::other("cannot read the host manifest"))?;
+            &host_meta
+        };
+        let pkg = &metadata["packages"]
+            [find(metadata).ok_or_else(|| io::Error::other("run live from the host package"))?];
+        if pkg["dependencies"]
+            .as_array()
+            .is_some_and(|deps| deps.iter().any(|d| d["name"] == "whizzler-live"))
+        {
+            if m.has("--hot-fn") {
+                return Err(io::Error::other(
+                    "this host uses whizzler-live directly, omit --hot-fn",
+                ));
+            }
+            return Ok(None);
+        }
+        Err(io::Error::other(
+            "automatic --hot-file/--hot-crate adaptation requires a Unix host; on Windows add whizzler-live and use whizzler_live::live_module! (or whizzler_live::hot! with --hot)",
+        ))
+    }
+
+    pub(super) fn name(&self) -> &str {
+        unreachable!("automatic adapter is never constructed on non-Unix hosts")
+    }
+
+    pub(super) fn guest(&self, _bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        unreachable!("automatic adapter is never constructed on non-Unix hosts")
+    }
+
+    pub(super) fn bridge(&self, _original: &str) -> String {
+        unreachable!("automatic adapter is never constructed on non-Unix hosts")
+    }
+
+    pub(super) fn prepare(&self, _scratch: &Path) -> io::Result<PathBuf> {
+        unreachable!("automatic adapter is never constructed on non-Unix hosts")
+    }
+}
+
+#[cfg(unix)]
 #[derive(Debug, Eq, PartialEq)]
 struct Entry {
     name: String,
@@ -35,6 +112,7 @@ struct Entry {
     offset: usize,
 }
 
+#[cfg(unix)]
 impl Entry {
     fn context(&self, text: &str) -> blake3::Hash {
         let mut h = blake3::Hasher::new();
@@ -45,6 +123,7 @@ impl Entry {
     }
 }
 
+#[cfg(unix)]
 fn supported(ty: &str) -> bool {
     matches!(
         ty,
@@ -52,6 +131,7 @@ fn supported(ty: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn entry(item: &ItemFn, source: &str) -> Option<Entry> {
     let sig = &item.sig;
     if sig.asyncness.is_some()
@@ -127,6 +207,7 @@ fn entry(item: &ItemFn, source: &str) -> Option<Entry> {
     })
 }
 
+#[cfg(unix)]
 fn select(text: &str, requested: Option<&str>) -> io::Result<Entry> {
     // Parse the exact source so token byte ranges are also valid offsets
     // into the native file (parse_file strips BOMs and shebangs).
@@ -169,6 +250,7 @@ fn select(text: &str, requested: Option<&str>) -> io::Result<Entry> {
     }
 }
 
+#[cfg(unix)]
 impl Adapter {
     pub(super) fn detect(
         ctx: &Ctx,
@@ -354,6 +436,7 @@ impl Adapter {
 
 // Materialize only paths that need changes, plus Cargo's writable lockfile.
 // All other sources are read from the original workspace.
+#[cfg(unix)]
 fn mirror_tree(from: &Path, to: &Path, selected: &[&PathBuf]) -> io::Result<()> {
     fs::create_dir(to)?;
     for item in fs::read_dir(from)? {
@@ -385,6 +468,7 @@ fn mirror_tree(from: &Path, to: &Path, selected: &[&PathBuf]) -> io::Result<()> 
 
 // The installed CLI is self-contained. No path back to the checkout that
 // built Whizzler is required at runtime.
+#[cfg(unix)]
 fn runtime_source(dir: &Path) -> io::Result<()> {
     fs::create_dir(dir)?;
     fs::write(
@@ -403,7 +487,7 @@ wasmi = { version = "2.0.6", default-features = false, features = ["std", "stabl
     )?;
     fs::write(
         dir.join("lib.rs"),
-        "mod channel; mod rich; pub use rich::LiveModule;\n",
+        "#![allow(dead_code)]\nmod channel; mod rich; pub use rich::LiveModule;\n",
     )?;
     fs::write(
         dir.join("channel.rs"),
@@ -415,7 +499,7 @@ wasmi = { version = "2.0.6", default-features = false, features = ["std", "stabl
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

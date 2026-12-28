@@ -232,7 +232,7 @@ fn apply_native_alias_path(
     depot: Option<&Depot>,
     layers: Option<&ConfigLayers>,
 ) {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if ctx.knobs.cc_off
             || depot.is_none()
@@ -250,7 +250,7 @@ fn apply_native_alias_path(
             env.set(names::PATH, path);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (env, ctx, depot, layers);
     }

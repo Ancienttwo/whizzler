@@ -203,7 +203,7 @@ strip = "symbols"
             )?;
         }
         let target = root.join("target");
-        let output = Command::new(self.rustc.with_file_name("cargo"))
+        let output = Command::new(self.rustc.with_file_name(crate::toolfacts::run::exe_leaf("cargo")))
             .current_dir(&dir)
             .env("RUSTC", &self.rustc)
             .env_remove("RUSTFLAGS")
@@ -230,12 +230,12 @@ strip = "symbols"
             && let Some(files) = dependencies_from_cargo(
                 &output.stdout,
                 names,
-                &target.join(TARGET).join("debug/deps"),
+                &target.join(TARGET).join("debug").join("deps"),
             )
         {
             let _ = package.libraries.set(files);
         }
-        Ok(target.join(TARGET).join("debug/whizzler_view.wasm"))
+        Ok(target.join(TARGET).join("debug").join("whizzler_view.wasm"))
     }
 }
 

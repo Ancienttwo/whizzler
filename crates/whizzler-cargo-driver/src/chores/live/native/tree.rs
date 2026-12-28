@@ -321,6 +321,74 @@ impl Read for Verification<'_> {
 
 const COPY_CHUNK: usize = 8 * 1024 * 1024;
 
+#[cfg(target_os = "linux")]
+fn try_ficlone_fd(source: &fs::File, dest: &fs::File, len: u64) -> bool {
+    use std::collections::HashMap;
+    use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
+
+    if len == 0 || whizzler_depot::clones_switched_off() {
+        return false;
+    }
+    let (Ok(src_meta), Ok(dst_meta)) = (source.metadata(), dest.metadata()) else {
+        return false;
+    };
+    let dev = src_meta.dev();
+    if dev != dst_meta.dev() {
+        return false;
+    }
+    static MEMO: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = memo.lock()
+        && map.get(&dev) == Some(&false)
+    {
+        return false;
+    }
+    // SAFETY: `source` and `dest` are valid open regular-file descriptors on the same device.
+    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE as _, source.as_raw_fd()) };
+    if rc == 0 {
+        if let Ok(mut map) = memo.lock() {
+            map.insert(dev, true);
+        }
+        return true;
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | libc::EXDEV | libc::EPERM)
+    ) && let Ok(mut map) = memo.lock()
+    {
+        map.insert(dev, false);
+    }
+    false
+}
+
+fn copy_bounded(
+    source: &fs::File,
+    dest: &mut fs::File,
+    path: &Path,
+    mode: u32,
+    len: u64,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    // Bound each copy while keeping the kernel's file-to-file fast
+    // path. Probe one extra byte so a growing source still fails.
+    let mut left = len + 1;
+    while left != 0 {
+        check_cancel(cancel)?;
+        let limit = left.min(COPY_CHUNK as u64);
+        let copied = io::copy(&mut source.take(limit), dest)?;
+        left -= copied;
+        if copied < limit {
+            break;
+        }
+    }
+    if left != 1 {
+        return Err(changed(path));
+    }
+    dest.set_permissions(fs::Permissions::from_mode(mode))
+}
+
 fn copy_checked(
     src: &Path,
     dst: &Path,
@@ -332,35 +400,35 @@ fn copy_checked(
 ) -> io::Result<()> {
     let source = open(src, path, mode, len)?;
     let output = dst.join(path);
-    // Clone from the already-open descriptor where possible. Neither a hard
+    // Clone from the already-open descriptor where possible (APFS `fclonefileat` on macOS,
+    // `FICLONE` with per-device capability memoization on Linux Btrfs/XFS). Neither a hard
     // link nor a symlink to the checkout is safe for writable build inputs.
     #[cfg(target_os = "macos")]
-    let cloned = {
-        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-        let name = std::ffi::CString::new(output.as_os_str().as_bytes())?;
-        // SAFETY: source and the terminated destination name remain live.
-        unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) == 0 }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let cloned = false;
-    if !cloned {
+    {
+        let cloned = !whizzler_depot::clones_switched_off() && {
+            use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+            let name = std::ffi::CString::new(output.as_os_str().as_bytes())?;
+            // SAFETY: source and the terminated destination name remain live.
+            unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) == 0 }
+        };
+        if !cloned {
+            let mut dest = fs::File::create_new(&output)?;
+            copy_bounded(&source, &mut dest, path, mode, len, cancel)?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
         let mut dest = fs::File::create_new(&output)?;
-        // Bound each copy while keeping the kernel's file-to-file fast
-        // path. Probe one extra byte so a growing source still fails.
-        let mut left = len + 1;
-        while left != 0 {
-            check_cancel(cancel)?;
-            let limit = left.min(COPY_CHUNK as u64);
-            let copied = io::copy(&mut (&source).take(limit), &mut dest)?;
-            left -= copied;
-            if copied < limit {
-                break;
-            }
+        if try_ficlone_fd(&source, &dest, len) {
+            dest.set_permissions(fs::Permissions::from_mode(mode))?;
+        } else {
+            copy_bounded(&source, &mut dest, path, mode, len, cancel)?;
         }
-        if left != 1 {
-            return Err(changed(path));
-        }
-        dest.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let mut dest = fs::File::create_new(&output)?;
+        copy_bounded(&source, &mut dest, path, mode, len, cancel)?;
     }
     let copy = open(dst, path, mode, len)?;
     if digest(

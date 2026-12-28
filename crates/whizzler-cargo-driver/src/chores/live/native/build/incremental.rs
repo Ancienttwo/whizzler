@@ -124,13 +124,18 @@ pub unsafe extern "C" fn wz_{0}_bind(
         let key = (index, image);
         let kind = if image { "cdylib" } else { "rlib" };
         let name = format!("wz_unit_{index}");
+        let prefix = if image {
+            std::env::consts::DLL_PREFIX
+        } else {
+            "lib"
+        };
         let ext = if image {
             std::env::consts::DLL_EXTENSION
         } else {
             "rlib"
         };
         let out = self.root.join(kind);
-        let file = out.join(format!("lib{name}.{ext}"));
+        let file = out.join(format!("{prefix}{name}.{ext}"));
         if self
             .outputs
             .0

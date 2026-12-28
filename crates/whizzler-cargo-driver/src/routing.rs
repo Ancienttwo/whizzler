@@ -24,8 +24,11 @@ pub const MODE_NOTE_HOTEDIT: &str = "__note-hotedit";
 pub const MODE_PREWARM_POOL: &str = "__prewarm-pool";
 /// The ccache compiler-check probe alias (Appendix A §4).
 pub const IDENTITY_PROBE_ALIAS: &str = "whizzler-cc-id";
+/// Internal handoff carrying the intercepted compiler alias when a thin wrapper
+/// (`whizzler-cc.exe` on Windows) delegates to `whizzler.exe` without `exec`/`arg0`.
+pub const CC_ARGV0_HANDOFF: &str = "__WHIZZLER_CC_ARGV0";
 /// argv[0] names that make the binary a C/C++ compiler (§2.1 row 1).
-pub const CC_ALIAS_LEAVES: [&str; 6] = ["cc", "c++", "clang", "clang++", "gcc", "g++"];
+pub const CC_ALIAS_LEAVES: [&str; 8] = ["cc", "c++", "clang", "clang++", "gcc", "g++", "cl", "clang-cl"];
 
 /// What this process is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +114,17 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     }
     if leaf_is(&argv0_leaf, IDENTITY_PROBE_ALIAS) && marker(names::ROLE_CC) {
         return Role::CompilerIdentity;
+    }
+    if leaf_is(&argv0_leaf, "whizzler")
+        && let Some(handed) = env(CC_ARGV0_HANDOFF).filter(|v| !v.is_empty())
+    {
+        let handed_leaf = program_leaf(&handed);
+        if CC_ALIAS_LEAVES.iter().any(|name| leaf_is(&handed_leaf, name)) {
+            return Role::NativeCompiler;
+        }
+        if leaf_is(&handed_leaf, IDENTITY_PROBE_ALIAS) && marker(names::ROLE_CC) {
+            return Role::CompilerIdentity;
+        }
     }
     if !argv0_leaf.is_empty()
         && !leaf_is(&argv0_leaf, "whizzler")
@@ -301,6 +315,25 @@ mod tests {
             assert_eq!(classify_role(&argv(&[&path, "-c", "a.c"]), &none), Role::NativeCompiler, "{name}");
         }
         assert_eq!(classify_role(&argv(&["/x/ccx", "build"]), &none), Role::UserCommand);
+        // Thin wrapper handoff (`whizzler-cc.exe` -> `whizzler.exe` on Windows).
+        let handed_cl = with_env(&[(CC_ARGV0_HANDOFF, "cl")]);
+        assert_eq!(classify_role(&argv(&["whizzler", "/c", "a.c"]), &handed_cl), Role::NativeCompiler);
+        let handed_id = with_env(&[(CC_ARGV0_HANDOFF, IDENTITY_PROBE_ALIAS), ("__WHIZZLER_ROLE_CC", "1")]);
+        assert_eq!(classify_role(&argv(&["whizzler", "/usr/bin/cl"]), &handed_id), Role::CompilerIdentity);
+        #[cfg(windows)]
+        {
+            for win_leaf in [
+                r"C:\alias\cl.exe",
+                r"C:\alias\CL.EXE",
+                r"C:\alias\Cl.Exe",
+                r"C:\alias\clang-cl.exe",
+                r"C:\alias\CLANG-CL.EXE",
+            ] {
+                assert_eq!(classify_role(&argv(&[win_leaf, "/c", "a.c"]), &none), Role::NativeCompiler, "{win_leaf}");
+            }
+            let handed_win = with_env(&[(CC_ARGV0_HANDOFF, r"C:\alias\CL.EXE")]);
+            assert_eq!(classify_role(&argv(&[r"C:\bin\whizzler.exe", "/c", "a.c"]), &handed_win), Role::NativeCompiler);
+        }
     }
 
     #[test]

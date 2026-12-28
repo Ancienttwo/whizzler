@@ -40,7 +40,7 @@ use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::mono::CodegenUnitNameBuilder;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
-use rustc_session::config::{Lto, OutputFilenames, OutputType};
+use rustc_session::config::{Lto, OutputFilenames, OutputType, SwitchWithOptPath};
 use rustc_span::Symbol;
 use wz_runtime::codegen_threads::{ThreadLease, acquire_module_threads};
 use wz_target::{Arch, OptLevel};
@@ -54,11 +54,59 @@ use crate::driver::{
 use crate::pre_lto::encode_wzlt_bundle_full;
 use crate::rustc_compat::{CrateType, opt_level_from_rustc, recommended_stack_size};
 
+/// Minimum stack size (8 MiB) for background codegen worker threads.
+/// Windows defaults OS thread stacks to 1 MiB, which can overflow during deep IR/isel recursion.
+const MIN_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Environment kill-switch (`WHIZZLER_PARALLEL_CGU=0` or `false`) disabling the `-O0` parallel path.
+const PARALLEL_CGU_ENV: &str = "WHIZZLER_PARALLEL_CGU";
+
+/// Returns `true` when `WHIZZLER_PARALLEL_CGU` explicitly disables parallel fused CGU compilation.
+fn parse_parallel_cgu_disabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Returns `true` when `crate_types` consists exclusively of `CrateType::Rlib`.
+fn is_rlib_only(crate_types: &[CrateType]) -> bool {
+    !crate_types.is_empty() && crate_types.iter().all(|ct| *ct == CrateType::Rlib)
+}
+
+/// Computes whether MSVC import-stub generation requires falling back to `rustc_codegen_ssa`.
+///
+/// `WzCodegenBackend` lowers Windows `dllimport`/`dllexport` metadata directly in `win_dll.rs`
+/// and emits self-contained CodeView `.debug$S`/`.debug$T` inside each `.rcgu.o` (zero shared
+/// PDB locking), so `-O0` Windows `rlib` crates compile safely in parallel without LLVM's
+/// `create_msvc_imps` path. Keep the gate active for ThinLTO or mixed `rlib`+DLL crate types.
+fn msvc_imps_blocks_parallel(
+    is_like_windows: bool,
+    lto_thin: bool,
+    linker_plugin_lto: bool,
+    crate_types: &[CrateType],
+) -> bool {
+    is_like_windows
+        && (lto_thin || (crate_types.contains(&CrateType::Rlib) && !is_rlib_only(crate_types)))
+        && !linker_plugin_lto
+}
+
+/// Ensures every background codegen worker receives at least [`MIN_WORKER_STACK_SIZE`] (8 MiB).
+#[inline]
+fn effective_worker_stack_size(recommended: usize) -> usize {
+    recommended.max(MIN_WORKER_STACK_SIZE)
+}
+
 /// Pure-data snapshot of all eligibility preconditions for the `-O0` parallel fused path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ParallelFusedEligibility {
+    pub disabled_by_env: bool,
     pub opt_level: OptLevel,
     pub lto_none: bool,
+    pub pgo_active: bool,
     pub linker_plugin_lto: bool,
     pub target_requires_lto: bool,
     pub target_obj_is_bitcode: bool,
@@ -80,8 +128,10 @@ impl ParallelFusedEligibility {
     /// Returns `true` iff every soundness and feature gate permits using the parallel
     /// fused `-O0` pipeline instead of `rustc_codegen_ssa::base::codegen_crate`.
     pub(crate) fn is_eligible(&self) -> bool {
-        self.opt_level == OptLevel::None
+        !self.disabled_by_env
+            && self.opt_level == OptLevel::None
             && self.lto_none
+            && !self.pgo_active
             && !self.linker_plugin_lto
             && !self.target_requires_lto
             && !self.target_obj_is_bitcode
@@ -110,16 +160,24 @@ pub(crate) fn can_use_parallel_fused_o0(
 ) -> bool {
     let sess = tcx.sess;
     let output_types = &sess.opts.output_types;
+    let env = backend.env();
     let allow_incr_work_product = sess
         .opts
         .incremental
         .as_deref()
-        .is_some_and(|dir| incremental_dir_matches_mode(dir, &backend.env()));
+        .is_some_and(|dir| incremental_dir_matches_mode(dir, &env));
 
-    // Matches `rustc_codegen_ssa::back::write::msvc_imps_needed(tcx)`.
-    let msvc_imps_needed = sess.target.is_like_windows
-        && (sess.lto() == Lto::Thin || tcx.crate_types().contains(&CrateType::Rlib))
-        && !sess.opts.cg.linker_plugin_lto.enabled();
+    let disabled_by_env = parse_parallel_cgu_disabled(std::env::var(PARALLEL_CGU_ENV).ok().as_deref());
+    let pgo_active = env.pgo_mode != wz_runtime::WzPgoMode::Off
+        || sess.opts.cg.profile_use.is_some()
+        || !matches!(sess.opts.cg.profile_generate, SwitchWithOptPath::Disabled);
+
+    let msvc_imps_needed = msvc_imps_blocks_parallel(
+        sess.target.is_like_windows,
+        sess.lto() == Lto::Thin,
+        sess.opts.cg.linker_plugin_lto.enabled(),
+        tcx.crate_types(),
+    );
 
     // Defer target CPU validation diagnostics to `rustc_codegen_ssa::base::codegen_crate`.
     let invalid_target_cpu = (sess.target.need_explicit_cpu && sess.opts.cg.target_cpu.is_none())
@@ -131,8 +189,10 @@ pub(crate) fn can_use_parallel_fused_o0(
             .is_some_and(|cpu| sess.target.unsupported_cpus.contains(&cpu.into()));
 
     let eligibility = ParallelFusedEligibility {
+        disabled_by_env,
         opt_level: opt_level_from_rustc(sess.opts.optimize),
         lto_none: sess.lto() == Lto::No,
+        pgo_active,
         linker_plugin_lto: sess.opts.cg.linker_plugin_lto.enabled(),
         target_requires_lto: sess.target.requires_lto,
         target_obj_is_bitcode: sess.target.obj_is_bitcode,
@@ -643,7 +703,7 @@ pub(crate) fn start_parallel_fused_codegen(
     } else {
         cgu_count.min(pool_threads).max(1)
     };
-    let stack_size = recommended_stack_size(tcx.sess);
+    let stack_size = effective_worker_stack_size(recommended_stack_size(tcx.sess));
 
     let shared = Arc::new(SharedPool::new(
         Arc::clone(tcx.output_filenames(())),
@@ -740,8 +800,10 @@ mod tests {
 
     fn base_eligible() -> ParallelFusedEligibility {
         ParallelFusedEligibility {
+            disabled_by_env: false,
             opt_level: OptLevel::None,
             lto_none: true,
+            pgo_active: false,
             linker_plugin_lto: false,
             target_requires_lto: false,
             target_obj_is_bitcode: false,
@@ -770,12 +832,14 @@ mod tests {
         assert!(single.is_eligible());
 
         let cases: Vec<(&str, Box<dyn Fn(&mut ParallelFusedEligibility)>)> = vec![
+            ("disabled_by_env", Box::new(|e| e.disabled_by_env = true)),
             ("opt_level_less", Box::new(|e| e.opt_level = OptLevel::Less)),
             (
                 "opt_level_default",
                 Box::new(|e| e.opt_level = OptLevel::Default),
             ),
             ("lto_active", Box::new(|e| e.lto_none = false)),
+            ("pgo_active", Box::new(|e| e.pgo_active = true)),
             ("linker_plugin_lto", Box::new(|e| e.linker_plugin_lto = true)),
             ("target_requires_lto", Box::new(|e| e.target_requires_lto = true)),
             (
@@ -810,6 +874,82 @@ mod tests {
             mutate(&mut e);
             assert!(!e.is_eligible(), "gate `{name}` must reject parallel fused path");
         }
+    }
+
+    #[test]
+    fn windows_o0_rlib_eligibility_and_crate_type_guards() {
+        // Pure Windows `-O0` `rlib` crate: self-contained CodeView + `win_dll.rs` -> eligible!
+        assert!(!msvc_imps_blocks_parallel(
+            true,
+            false,
+            false,
+            &[CrateType::Rlib],
+        ));
+        let mut win_rlib = base_eligible();
+        win_rlib.msvc_imps_needed =
+            msvc_imps_blocks_parallel(true, false, false, &[CrateType::Rlib]);
+        assert!(win_rlib.is_eligible());
+
+        // Windows pure executable remains eligible.
+        assert!(!msvc_imps_blocks_parallel(
+            true,
+            false,
+            false,
+            &[CrateType::Executable],
+        ));
+
+        // Mixed `rlib` + `dylib` (or `cdylib`) stays fail-closed on Windows.
+        assert!(msvc_imps_blocks_parallel(
+            true,
+            false,
+            false,
+            &[CrateType::Rlib, CrateType::Dylib],
+        ));
+        assert!(msvc_imps_blocks_parallel(
+            true,
+            false,
+            false,
+            &[CrateType::Rlib, CrateType::Cdylib],
+        ));
+
+        // Windows ThinLTO stays fail-closed.
+        assert!(msvc_imps_blocks_parallel(
+            true,
+            true,
+            false,
+            &[CrateType::Rlib],
+        ));
+
+        // Non-Windows targets are never blocked by MSVC import stubs.
+        assert!(!msvc_imps_blocks_parallel(
+            false,
+            false,
+            false,
+            &[CrateType::Rlib, CrateType::Dylib],
+        ));
+    }
+
+    #[test]
+    fn parallel_cgu_env_kill_switch_and_worker_stack_floor() {
+        assert!(!parse_parallel_cgu_disabled(None));
+        assert!(!parse_parallel_cgu_disabled(Some("")));
+        assert!(!parse_parallel_cgu_disabled(Some("1")));
+        assert!(!parse_parallel_cgu_disabled(Some("true")));
+        assert!(parse_parallel_cgu_disabled(Some("0")));
+        assert!(parse_parallel_cgu_disabled(Some(" 0 ")));
+        assert!(parse_parallel_cgu_disabled(Some("false")));
+        assert!(parse_parallel_cgu_disabled(Some("FALSE")));
+        assert!(parse_parallel_cgu_disabled(Some("off")));
+        assert!(parse_parallel_cgu_disabled(Some("no")));
+
+        // Windows OS default 1 MiB thread stack must be raised to at least 8 MiB.
+        assert_eq!(effective_worker_stack_size(0), 8 * 1024 * 1024);
+        assert_eq!(effective_worker_stack_size(1024 * 1024), 8 * 1024 * 1024);
+        assert_eq!(effective_worker_stack_size(8 * 1024 * 1024), 8 * 1024 * 1024);
+        assert_eq!(
+            effective_worker_stack_size(16 * 1024 * 1024),
+            16 * 1024 * 1024
+        );
     }
 
     #[test]
@@ -1043,6 +1183,69 @@ mod tests {
         for m in &state.compiled_regular {
             let obj_path = m.object.as_ref().expect("regular object must be written");
             assert!(obj_path.exists(), "missing emitted object {}", obj_path.display());
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_worker_pool_compiles_rlib_cgus_in_parallel_with_8mb_stack() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wz-parallel-cgu-win-rlib-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let target = wz_target::TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let remaining = Arc::new(AtomicUsize::new(3));
+        let mut tm = test_target_machine(Arc::clone(&remaining));
+        tm.target = target;
+        tm.settings.target_triple = "x86_64-pc-windows-msvc".to_owned();
+
+        let shared = Arc::new(SharedPool::new(test_output_filenames(&tmp), 3, 2));
+        let stack = effective_worker_stack_size(1024 * 1024);
+        assert_eq!(stack, MIN_WORKER_STACK_SIZE);
+        let h0 = spawn_worker(0, stack, Arc::clone(&shared)).unwrap();
+        let h1 = spawn_worker(1, stack, Arc::clone(&shared)).unwrap();
+
+        let flags = EmitArtifactFlags {
+            emit_ir: false,
+            emit_bc: false,
+            emit_asm: false,
+            emit_obj: EmitObj::ObjectCode(BitcodeSection::None),
+        };
+        for name in ["win_rlib.02", "win_rlib.00", "win_rlib.01"] {
+            let ir = wz_ir::Module::new(target);
+            let m = WzModule::from_ir(name.to_owned(), ir).with_target_machine(tm.clone());
+            shared.push(CodegenWorkItem {
+                module: ModuleCodegen::new_regular(name.to_owned(), m),
+                flags,
+            });
+        }
+        shared.mark_lowering_done_and_close();
+
+        h0.join().unwrap();
+        h1.join().unwrap();
+
+        let mut state = shared.queue.lock().unwrap();
+        assert!(state.first_error.is_none(), "unexpected error: {:?}", state.first_error);
+        assert_eq!(remaining.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(state.compiled_regular.len(), 3);
+        sort_compiled_modules(&mut state.compiled_regular);
+        let names: Vec<&str> = state
+            .compiled_regular
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["win_rlib.00", "win_rlib.01", "win_rlib.02"]);
+        for m in &state.compiled_regular {
+            let obj_path = m.object.as_ref().expect("COFF object must be written");
+            assert!(
+                obj_path.exists() && std::fs::metadata(obj_path).unwrap().len() > 0,
+                "missing or empty Windows COFF object {}",
+                obj_path.display()
+            );
         }
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);

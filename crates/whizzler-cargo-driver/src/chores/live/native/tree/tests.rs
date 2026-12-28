@@ -279,3 +279,34 @@ fn build_worker_shares_verified_sources_but_owns_its_edits() {
     assert_eq!(base.read(path).unwrap(), b"original");
     assert_eq!(candidate.read(path).unwrap(), b"original+worker");
 }
+
+#[test]
+fn cow_clone_or_fallback_preserves_modes_empty_files_and_isolated_inodes() {
+    let tmp = scratch();
+    let root = tmp.0.join("workspace");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let payload = vec![0xA5u8; 64 * 1024];
+    fs::write(root.join("src/data.bin"), &payload).unwrap();
+    fs::write(root.join("src/empty.rs"), b"").unwrap();
+    let script = root.join("src/tool.sh");
+    fs::write(&script, b"#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let snap = snapshot(&root).unwrap();
+    let staged = tmp.0.join("staged");
+    write_tree(&staged, &snap).unwrap();
+
+    assert_eq!(fs::read(staged.join("src/data.bin")).unwrap(), payload);
+    assert_eq!(fs::read(staged.join("src/empty.rs")).unwrap(), b"");
+    assert_eq!(
+        fs::metadata(staged.join("src/tool.sh")).unwrap().mode() & 0o777,
+        0o755
+    );
+    // Staged copy must never alias the source checkout inode (never hard-linked).
+    assert_ne!(
+        fs::metadata(staged.join("src/data.bin")).unwrap().ino(),
+        fs::metadata(root.join("src/data.bin")).unwrap().ino()
+    );
+    fs::write(staged.join("src/data.bin"), b"mutated").unwrap();
+    assert_eq!(fs::read(root.join("src/data.bin")).unwrap(), payload);
+}

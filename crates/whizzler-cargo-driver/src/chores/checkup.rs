@@ -365,9 +365,28 @@ fn probe_linker_finding(
 }
 
 fn check_cc_cache(ctx: &Ctx) -> Finding {
-    let path_var = std::env::var_os(names::PATH);
+    let raw_path = std::env::var_os(names::PATH);
+    let native_wrappers = std::env::var_os(names::NATIVE_WRAPPERS);
+    let clean_path = crate::nativecc::alias::path_past_shim_dens_in(raw_path.as_deref(), native_wrappers.as_deref())
+        .or(raw_path);
     let pathext = std::env::var_os("PATHEXT");
-    check_cc_cache_for(ctx.knobs.cc_off, cfg!(windows), path_var.as_deref(), pathext.as_deref())
+    check_cc_cache_for(ctx.knobs.cc_off, cfg!(windows), clean_path.as_deref(), pathext.as_deref())
+}
+
+fn find_windows_cc_on_path(path_var: Option<&OsStr>, pathext: Option<&OsStr>) -> Option<(&'static str, std::path::PathBuf)> {
+    const WIN_TOOLS: [&str; 4] = ["cl", "clang-cl", "clang", "gcc"];
+    for tool in WIN_TOOLS {
+        if let Some(found) = find_on_path(tool, path_var, pathext) {
+            return Some((tool, found));
+        }
+        if !cfg!(windows) {
+            let with_exe = format!("{tool}.exe");
+            if let Some(found) = find_on_path(&with_exe, path_var, pathext) {
+                return Some((tool, found));
+            }
+        }
+    }
+    None
 }
 
 fn check_cc_cache_for(
@@ -380,7 +399,23 @@ fn check_cc_cache_for(
         return row("cc-cache", Verdict::Skip, format!("turned off by {}", names::CC_OFF));
     }
     if is_windows {
-        return row("cc-cache", Verdict::Skip, "C/C++ compiler caching is not yet enabled on Windows");
+        return match find_windows_cc_on_path(path_var, pathext) {
+            Some((tool @ ("cl" | "clang-cl"), path)) => row(
+                "cc-cache",
+                Verdict::Ok,
+                format!("{} is cached ({tool} /showIncludes shadow cache)", path.display()),
+            ),
+            Some((_, path)) => row(
+                "cc-cache",
+                Verdict::Ok,
+                format!("{} is cached (Windows shadow interception ready)", path.display()),
+            ),
+            None => row(
+                "cc-cache",
+                Verdict::Skip,
+                "no C/C++ compiler on PATH (checked cl.exe, clang-cl.exe, clang.exe, gcc.exe)",
+            ),
+        };
     }
     match find_on_path("cc", path_var, pathext) {
         Some(path) => row("cc-cache", Verdict::Ok, format!("{} is cached", path.display())),
@@ -505,28 +540,48 @@ mod tests {
     #[test]
     fn checkup_cc_cache_skips_on_windows_and_respects_cc_off() {
         let dir = super::super::burrow::scratch_den("checkup-cc");
-        plant_tool(&dir, "cl");
+        let cl_dir = dir.join("cl-only");
+        let clang_cl_dir = dir.join("clang-cl-only");
+        let gcc_dir = dir.join("gcc-only");
+        let empty = dir.join("empty");
+        for d in [&cl_dir, &clang_cl_dir, &gcc_dir, &empty] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let cl_path = plant_tool(&cl_dir, "cl");
+        let clang_cl_path = plant_tool(&clang_cl_dir, "clang-cl");
+        let gcc_path = plant_tool(&gcc_dir, "gcc");
         let cc_path = plant_tool(&dir, "cc");
-        let path_var = dir.as_os_str();
 
-        // On Windows, cc-cache must report Skip even when `cl.exe` is on PATH.
-        let win = check_cc_cache_for(false, true, Some(path_var), None);
-        assert_eq!(win.check, "cc-cache");
-        assert_eq!(win.verdict, Verdict::Skip);
-        assert_eq!(win.detail, "C/C++ compiler caching is not yet enabled on Windows");
+        // On Windows, cc-cache actively detects cl.exe, clang-cl.exe, clang.exe, and gcc.exe.
+        let win_cl = check_cc_cache_for(false, true, Some(cl_dir.as_os_str()), None);
+        assert_eq!(win_cl.check, "cc-cache");
+        assert_eq!(win_cl.verdict, Verdict::Ok);
+        assert!(win_cl.detail.contains(&cl_path.display().to_string()), "{}", win_cl.detail);
+        assert!(win_cl.detail.contains("/showIncludes"), "{}", win_cl.detail);
+
+        let win_clang_cl = check_cc_cache_for(false, true, Some(clang_cl_dir.as_os_str()), None);
+        assert_eq!(win_clang_cl.verdict, Verdict::Ok);
+        assert!(win_clang_cl.detail.contains(&clang_cl_path.display().to_string()), "{}", win_clang_cl.detail);
+
+        let win_gcc = check_cc_cache_for(false, true, Some(gcc_dir.as_os_str()), None);
+        assert_eq!(win_gcc.verdict, Verdict::Ok);
+        assert!(win_gcc.detail.contains(&gcc_path.display().to_string()), "{}", win_gcc.detail);
+
+        // Windows skips gracefully when no C compiler is on PATH.
+        let win_missing = check_cc_cache_for(false, true, Some(empty.as_os_str()), None);
+        assert_eq!(win_missing.verdict, Verdict::Skip);
+        assert!(win_missing.detail.contains("cl.exe"), "{}", win_missing.detail);
 
         // Explicit `WHIZZLER_CC_OFF` takes precedence everywhere.
-        let off = check_cc_cache_for(true, true, Some(path_var), None);
+        let off = check_cc_cache_for(true, true, Some(cl_dir.as_os_str()), None);
         assert_eq!(off.verdict, Verdict::Skip);
         assert!(off.detail.contains(names::CC_OFF));
 
         // Non-Windows reports Ok when `cc` is present and Skip when missing.
-        let unix_ok = check_cc_cache_for(false, false, Some(path_var), None);
+        let unix_ok = check_cc_cache_for(false, false, Some(dir.as_os_str()), None);
         assert_eq!(unix_ok.verdict, Verdict::Ok);
         assert_eq!(unix_ok.detail, format!("{} is cached", cc_path.display()));
 
-        let empty = dir.join("empty");
-        std::fs::create_dir(&empty).unwrap();
         let unix_missing = check_cc_cache_for(false, false, Some(empty.as_os_str()), None);
         assert_eq!(unix_missing.verdict, Verdict::Skip);
         assert_eq!(unix_missing.detail, "no cc on PATH");

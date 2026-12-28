@@ -199,6 +199,8 @@ fn fits_in_tail_call_arg_regs(
         }
         if matches!(ty, TypeId::F32 | TypeId::F64) {
             fpr += 1;
+        } else if ty == TypeId::I128 {
+            gpr += 2;
         } else {
             gpr += 1;
         }

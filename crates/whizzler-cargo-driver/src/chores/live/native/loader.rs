@@ -1,7 +1,11 @@
 //! Part of the generated host. Resolve only exports from this exact image.
 
 use std::collections::BTreeSet;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
+use std::path::Path;
+
+#[cfg(unix)]
+use std::ffi::CStr;
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -12,6 +16,7 @@ struct DlInfo {
     address: *mut c_void,
 }
 
+#[cfg(unix)]
 #[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
@@ -21,6 +26,19 @@ unsafe extern "C" {
     fn dladdr(address: *const c_void, info: *mut DlInfo) -> i32;
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryExW(
+        lib_file_name: *const u16,
+        file: *mut c_void,
+        flags: u32,
+    ) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+    fn GetLastError() -> u32;
+}
+
+#[cfg(unix)]
 fn loader_error() {
     // Inspect this thread's most recent loader failure before another call.
     let error = unsafe { dlerror() };
@@ -28,6 +46,23 @@ fn loader_error() {
         let detail = unsafe { CStr::from_ptr(error) }.to_string_lossy();
         eprintln!("native library failed to load ({detail})");
     }
+}
+
+#[cfg(windows)]
+fn loader_error() {
+    let code = unsafe { GetLastError() };
+    eprintln!("native library failed to load (win32 error {code})");
+}
+
+/// Formats the platform-native image path for one staged revision (`v{version}_{index}.{dll|so|dylib}`).
+pub(super) fn image_filename(dir: &str, version: usize, index: usize) -> String {
+    Path::new(dir)
+        .join(format!(
+            "v{version}_{index}.{}",
+            std::env::consts::DLL_EXTENSION
+        ))
+        .to_string_lossy()
+        .into_owned()
 }
 
 // Handles deliberately survive process lifetime, including rejected images.
@@ -39,6 +74,7 @@ pub(super) struct Image {
 }
 
 impl Image {
+    #[cfg(unix)]
     pub(super) fn open(file: String) -> Option<Self> {
         let path = CString::new(file).ok()?;
         // NOW | LOCAL, plus FIRST on Darwin to exclude dependency exports.
@@ -55,6 +91,26 @@ impl Image {
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn open(file: String) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        if file.contains('\0') {
+            return None;
+        }
+        let wide: Vec<u16> = std::ffi::OsStr::new(&file)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path; `file` handle must be null.
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if handle.is_null() {
+            loader_error();
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    #[cfg(unix)]
     pub(super) fn symbol(&self, name: String) -> Option<*mut c_void> {
         let name = CString::new(name).ok()?;
         let ptr = unsafe { dlsym(self.handle, name.as_ptr()) };
@@ -76,6 +132,19 @@ impl Image {
                 eprintln!("native symbol came from a different library");
                 return None;
             }
+        }
+        Some(ptr)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn symbol(&self, name: String) -> Option<*mut c_void> {
+        let name = CString::new(name).ok()?;
+        // Windows GetProcAddress resolves exports strictly within `self.handle`
+        // (it never searches transitive dependencies).
+        let ptr = unsafe { GetProcAddress(self.handle, name.as_ptr()) };
+        if ptr.is_null() {
+            loader_error();
+            return None;
         }
         Some(ptr)
     }

@@ -2,26 +2,33 @@
 //! remains the only owner of the current revision, ticket and application.
 mod channel;
 mod control;
+#[cfg(unix)]
 mod worker;
 
+#[cfg(unix)]
 use super::{Build, Ctx, Files, Options, Session, watch};
+#[cfg(unix)]
 use channel::Channel;
+#[cfg(unix)]
 use control::Ticket;
 pub(super) use control::approve;
+#[cfg(unix)]
+use crate::chores::live::ipc::LiveStream;
+#[cfg(unix)]
 use std::{
     ffi::OsString,
     io::{self, Write},
-    os::unix::{
-        net::{UnixListener, UnixStream},
-        process::CommandExt,
-    },
+    os::unix::{net::UnixListener, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command},
     thread,
 };
+#[cfg(unix)]
 pub(super) use worker::Commands;
+#[cfg(unix)]
 use worker::{Ready, Worker};
 
+#[cfg(unix)]
 pub(super) fn spawn(ctx: &Ctx, exe: &Path, args: &[OsString]) -> io::Result<Child> {
     Command::new(exe)
         .current_dir(&ctx.cwd)
@@ -30,6 +37,7 @@ pub(super) fn spawn(ctx: &Ctx, exe: &Path, args: &[OsString]) -> io::Result<Chil
         .spawn()
 }
 
+#[cfg(unix)]
 pub(super) struct Restarts<'a> {
     worker: Worker,
     active: PathBuf,
@@ -39,6 +47,7 @@ pub(super) struct Restarts<'a> {
     offer: Option<(Ticket, Ready)>,
 }
 
+#[cfg(unix)]
 impl<'a> Restarts<'a> {
     pub(super) fn new<'scope, 'env>(
         scope: &'scope thread::Scope<'scope, 'env>,
@@ -140,6 +149,7 @@ impl<'a> Restarts<'a> {
     }
 }
 
+#[cfg(unix)]
 impl Ready {
     fn verify(&self, session: &Session<'_>, app: &mut Child, revision: usize) -> io::Result<()> {
         if self.revision != revision || !session.current(&self.files) {
@@ -155,13 +165,15 @@ impl Ready {
     }
 }
 
+#[cfg(unix)]
 pub(super) struct Replacement {
     build: Build,
     child: Child,
     channel: Channel,
-    client: UnixStream,
+    client: LiveStream,
 }
 
+#[cfg(unix)]
 impl Replacement {
     pub(super) fn install(mut self, app: &mut Child) -> io::Result<(Build, Channel)> {
         // Both exact children are alive. Release the old app's resources

@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -40,6 +41,7 @@ pub(crate) struct HeaderInodeStamp {
 }
 
 impl HeaderInodeStamp {
+    #[cfg(unix)]
     pub(crate) fn from_meta(meta: &std::fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
@@ -49,6 +51,42 @@ impl HeaderInodeStamp {
             mtime_nsec: meta.mtime_nsec(),
             ctime_sec: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    /// Reads an inode/NTFS file-identity stamp for a non-symlink regular file at `path`.
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            Some(Self::from_meta(&meta))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return None;
+            }
+            let s = whizzler_depot::InodeStamp::at(path).ok()?;
+            if s.dev == 0 && s.ino == 0 {
+                return None;
+            }
+            let split_ns = |ns: i128| -> Option<(i64, i64)> {
+                let sec = i64::try_from(ns.div_euclid(1_000_000_000)).ok()?;
+                let nsec = i64::try_from(ns.rem_euclid(1_000_000_000)).ok()?;
+                Some((sec, nsec))
+            };
+            let (mtime_sec, mtime_nsec) = split_ns(s.mtime_ns)?;
+            let (ctime_sec, ctime_nsec) = split_ns(s.ctime_ns)?;
+            Some(Self { dev: s.dev, ino: s.ino, len: s.len, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
         }
     }
 }
@@ -191,26 +229,50 @@ pub(crate) fn hdr_memo_path(memo_root: &Path, header_path: &Path) -> PathBuf {
 /// skipping the two `fcntl(F_GETFL/F_SETFL)` syscalls of `open_unfollowed` since
 /// regular files never return `EAGAIN` and `fstat().is_file()` rejects non-regular files.
 pub(crate) fn open_regular_unfollowed(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok((file, meta))
     }
-    Ok((file, meta))
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let lmeta = std::fs::symlink_metadata(path)?;
+            if (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "reparse point refused"));
+            }
+        }
+        let file = whizzler_depot::open_unfollowed(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok((file, meta))
+    }
 }
 
 pub(crate) fn read_hdr_memo_at(path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
     let (file, meta) = open_regular_unfollowed(path).ok()?;
-    // SAFETY: `geteuid` has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o077 != 0
-        || meta.len() > HDR_MEMO_MAX_BYTES
-    {
+    if meta.len() > HDR_MEMO_MAX_BYTES {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return None;
+        }
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(HDR_MEMO_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
@@ -218,19 +280,22 @@ pub(crate) fn read_hdr_memo_at(path: &Path, expected: HeaderInodeStamp) -> Optio
     (memo.stamp == expected).then_some(memo)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
     read_hdr_memo_at(&hdr_memo_path(memo_root, header_path), expected)
 }
 
 fn existing_memo_matches(path: &Path, expected_bytes: &[u8]) -> bool {
     let Ok((file, meta)) = open_regular_unfollowed(path) else { return false };
-    // SAFETY: `geteuid` has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o077 != 0
-        || meta.len() != expected_bytes.len() as u64
-    {
+    if meta.len() != expected_bytes.len() as u64 {
         return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return false;
+        }
     }
     let mut existing = Vec::with_capacity(expected_bytes.len());
     file.take(expected_bytes.len() as u64 + 1).read_to_end(&mut existing).is_ok()
@@ -260,17 +325,13 @@ pub(crate) fn write_hdr_memo_cached(
     whizzler_depot::swap_in_owner_note(path, &bytes).is_ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn write_hdr_memo(memo_root: &Path, header_path: &Path, memo: &HeaderMemo) {
     let mut ensured = HashSet::new();
     let _ = write_hdr_memo_cached(&hdr_memo_path(memo_root, header_path), memo, &mut ensured, false);
 }
 
 pub(crate) fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeStamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    let stamp = HeaderInodeStamp::from_meta(&meta);
+    let stamp = HeaderInodeStamp::from_path(path)?;
     stamp_quiesced(stamp, epoch).then_some(stamp)
 }

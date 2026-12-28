@@ -10,13 +10,14 @@ pub(super) use target::Target;
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use super::ipc::{LiveListener, LiveStream};
+use super::watch::ManagedChild;
 use super::{Ctx, Matches, RunCode, spawn_app, watch};
 
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(3);
@@ -28,11 +29,20 @@ impl Scratch {
     fn create() -> io::Result<Self> {
         // Keep the socket address well under the Unix path limit, including
         // on macOS where the default temporary directory can be very long.
+        #[cfg(unix)]
         let path = Path::new("/tmp").join(format!(
             "whizzler-live-{}",
             crate::session::mint_token_hex()
         ));
+        #[cfg(not(unix))]
+        let path = std::env::temp_dir().join(format!(
+            "whizzler-live-{}",
+            crate::session::mint_token_hex()
+        ));
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&path)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&path)?;
         Ok(Self(path))
     }
 }
@@ -90,7 +100,7 @@ fn incompatible_flags(words: &[std::ffi::OsString]) -> bool {
 fn launch(ctx: &Ctx, m: &Matches, debounce: Duration, target: &Target) -> io::Result<RunCode> {
     let temp = Scratch::create()?;
     let socket = temp.0.join("app");
-    let listener = UnixListener::bind(&socket)?;
+    let listener = LiveListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
     // Confirm the initial module also compiles in isolation. This warms
     // rustc and its backend before the first interactive save.
@@ -154,8 +164,8 @@ impl Live<'_> {
     /// Some(exit) means the app was already reaped. None means Ctrl-C.
     fn follow(
         &self,
-        listener: &UnixListener,
-        app: &mut Child,
+        listener: &LiveListener,
+        app: &mut ManagedChild,
         initial: blake3::Hash,
         warm: &[u8],
     ) -> io::Result<Option<RunCode>> {
@@ -170,8 +180,15 @@ impl Live<'_> {
                 return Ok(Some(RunCode::from_child_exit(status)));
             }
             match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
+                Ok(stream) => break stream,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    std::thread::sleep(POLL)
+                }
                 Err(e) => return Err(e),
             }
         };
@@ -308,9 +325,10 @@ impl Live<'_> {
     }
 }
 
-fn publish(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<Option<String>> {
+fn publish(stream: &mut LiveStream, bytes: &[u8]) -> io::Result<Option<String>> {
     stream.write_all(&(bytes.len() as u32).to_le_bytes())?;
     stream.write_all(bytes)?;
+    stream.flush()?;
     let mut line = String::new();
     BufReader::new(stream.take(512)).read_line(&mut line)?;
     if line == "OK\n" {
@@ -350,5 +368,55 @@ mod tests {
         ] {
             assert!(!incompatible_flags(&[flag.into()]), "{flag}");
         }
+    }
+
+    #[test]
+    fn hot_ipc_publish_roundtrip_handles_ok_err_and_reset() {
+        let scratch = Scratch::create().unwrap();
+        let socket = scratch.0.join("app");
+        let listener = LiveListener::bind(&socket).unwrap();
+
+        std::thread::scope(|scope| {
+            let guest = scope.spawn(|| {
+                let mut stream = LiveStream::connect(&socket).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut hello = [0u8; 40];
+                hello[..4].copy_from_slice(b"WZH1");
+                hello[4..8].copy_from_slice(&std::process::id().to_le_bytes());
+                hello[8..40].copy_from_slice(blake3::hash(b"hot-source").as_bytes());
+                stream.write_all(&hello).unwrap();
+                stream.flush().unwrap();
+
+                for (expected, reply) in [
+                    (b"wzir-v1".as_slice(), b"OK\n".as_slice()),
+                    (b"bad".as_slice(), b"ERR invalid live module\n".as_slice()),
+                    (b"".as_slice(), b"OK\n".as_slice()),
+                ] {
+                    let mut len_hdr = [0u8; 4];
+                    stream.read_exact(&mut len_hdr).unwrap();
+                    let len = u32::from_le_bytes(len_hdr) as usize;
+                    let mut body = vec![0u8; len];
+                    stream.read_exact(&mut body).unwrap();
+                    assert_eq!(body, expected);
+                    stream.write_all(reply).unwrap();
+                    stream.flush().unwrap();
+                }
+            });
+
+            let mut conn = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut hello = [0u8; 40];
+            conn.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello[..4], b"WZH1");
+            assert_eq!(&hello[8..], blake3::hash(b"hot-source").as_bytes());
+
+            assert_eq!(publish(&mut conn, b"wzir-v1").unwrap(), None);
+            assert_eq!(
+                publish(&mut conn, b"bad").unwrap().as_deref(),
+                Some("invalid live module")
+            );
+            assert_eq!(publish(&mut conn, b"").unwrap(), None);
+            guest.join().unwrap();
+        });
     }
 }

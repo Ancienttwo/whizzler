@@ -10,9 +10,13 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Child, Command, Output};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,49 +40,56 @@ const XCODE_SELECT_SPOTS: [&str; 2] = ["/var/db/xcode_select_link", "/usr/share/
 /// Runs a probe to the end, killing it after `limit`. Unlike a polling wait, the
 /// answer is taken the moment the probe closes its pipes and exits.
 pub fn tethered_output(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    let mut child = cmd.stderr(Stdio::piped()).stdout(Stdio::piped()).stdin(Stdio::null()).spawn()?;
-    let pid = child.id();
-    // `true` once the child is reaped: the watchdog never signals a recycled pid.
-    let reaped = Arc::new(Mutex::new(false));
-    let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
-    let watchdog = {
-        let reaped = Arc::clone(&reaped);
-        std::thread::spawn(move || {
-            if cancelled.recv_timeout(limit) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                return false;
+    #[cfg(unix)]
+    {
+        let mut child = cmd.stderr(Stdio::piped()).stdout(Stdio::piped()).stdin(Stdio::null()).spawn()?;
+        let pid = child.id();
+        // `true` once the child is reaped: the watchdog never signals a recycled pid.
+        let reaped = Arc::new(Mutex::new(false));
+        let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+        let watchdog = {
+            let reaped = Arc::clone(&reaped);
+            std::thread::spawn(move || {
+                if cancelled.recv_timeout(limit) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    return false;
+                }
+                let guard = reaped.lock().unwrap_or_else(|p| p.into_inner());
+                if !*guard && let Ok(pid) = libc::pid_t::try_from(pid) {
+                    // SAFETY: the child has not been reaped, so `pid` is still ours.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                true
+            })
+        };
+        let (stdout, stderr) = drain_pipes(&mut child);
+        let status = loop {
+            let mut guard = reaped.lock().unwrap_or_else(|p| p.into_inner());
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    *guard = true;
+                    break Ok(status);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    *guard = true;
+                    break Err(e);
+                }
             }
-            let guard = reaped.lock().unwrap_or_else(|p| p.into_inner());
-            if !*guard && let Ok(pid) = libc::pid_t::try_from(pid) {
-                // SAFETY: the child has not been reaped, so `pid` is still ours.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
-            true
-        })
-    };
-    let (stdout, stderr) = drain_pipes(&mut child);
-    let status = loop {
-        let mut guard = reaped.lock().unwrap_or_else(|p| p.into_inner());
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                *guard = true;
-                break Ok(status);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                *guard = true;
-                break Err(e);
-            }
+            drop(guard);
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        drop(cancel);
+        let fired = watchdog.join().unwrap_or(false);
+        let status = status?;
+        if fired {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("it did not finish within {} s", limit.as_secs())));
         }
-        drop(guard);
-        std::thread::sleep(Duration::from_micros(200));
-    };
-    drop(cancel);
-    let fired = watchdog.join().unwrap_or(false);
-    let status = status?;
-    if fired {
-        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("it did not finish within {} s", limit.as_secs())));
+        Ok(Output { status, stdout, stderr })
     }
-    Ok(Output { status, stdout, stderr })
+    #[cfg(not(unix))]
+    {
+        crate::toolfacts::run::run_bounded(cmd, limit)
+    }
 }
 
 /// Reads a child's stdout and stderr to the end together (stdout on a scoped thread),
@@ -126,6 +137,16 @@ impl ToolPrint {
         self.gnu || self.is_clang()
     }
 
+    /// True when the recorded identity is an MSVC `cl.exe` compiler.
+    pub fn is_msvc_cl(&self) -> bool {
+        self.text.starts_with("portable-msvc/")
+    }
+
+    /// True when the recorded identity is a `clang-cl` compiler.
+    pub fn is_clang_cl(&self) -> bool {
+        self.text.starts_with("portable-clang-cl/")
+    }
+
     fn banner_text(&self) -> Option<&str> {
         let (_, rest) = self.text.split_once("\nbanner\n")?;
         let mut offset = 0usize;
@@ -146,17 +167,154 @@ impl ToolPrint {
 
 /// `stat` line fields of a file, following symlinks.
 fn stat_line(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    Ok(format!(
-        "{} {} {} {}.{} {}.{}",
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec()
-    ))
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        Ok(format!(
+            "{} {} {} {}.{} {}.{}",
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+        if let Ok(st) = whizzler_depot::InodeStamp::at(path) {
+            return Ok(format!("{} {} {} {} {}", st.dev, st.ino, st.len, st.mtime_ns, st.ctime_ns));
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Ok(format!("0 0 {} {mtime} {mtime}", meta.len()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MsvcToolKind {
+    Cl,
+    ClangCl,
+}
+
+fn msvc_tool_kind_of(path: &Path) -> Option<MsvcToolKind> {
+    let raw = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let stem = raw
+        .strip_suffix(".exe")
+        .or_else(|| raw.strip_suffix(".cmd"))
+        .or_else(|| raw.strip_suffix(".bat"))
+        .unwrap_or(&raw);
+    match stem {
+        "cl" => Some(MsvcToolKind::Cl),
+        "clang-cl" => Some(MsvcToolKind::ClangCl),
+        _ => None,
+    }
+}
+
+fn normalize_msvc_cl_banner(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("usage:") {
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
+fn sketch_msvc_cl(
+    invoked: &Path,
+    canonical: &Path,
+    compiler_sha: whizzler_depot::HexKey,
+    env: &ConductorEnv,
+    mut seen: Vec<PathBuf>,
+) -> Result<(ToolPrint, Vec<PathBuf>), String> {
+    // `cl.exe` rejects `--version` and `-v`; invoking it with no arguments prints its
+    // version/architecture banner to stderr and exits 0.
+    let mut cmd = Command::new(invoked);
+    env.apply(&mut cmd);
+    cmd.env("VSLANG", "1033");
+    let out = tethered_output(&mut cmd, PROBE_WAIT)
+        .map_err(|e| format!("`{}` banner probe failed: {e}", invoked.display()))?;
+    let mut combined = String::from_utf8_lossy(&out.stderr).into_owned();
+    if combined.trim().is_empty() {
+        combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    }
+    if !out.status.success() && combined.trim().is_empty() {
+        return Err(format!("`{}` banner probe exited with {}", invoked.display(), out.status));
+    }
+    let banner = normalize_msvc_cl_banner(&combined);
+    let mut text = format!("portable-msvc/k1\ncompiler-sha {compiler_sha}\nbanner\n{banner}");
+    if let Some(dir) = canonical.parent() {
+        for part in ["c1.dll", "c1xx.dll", "c2.dll"] {
+            let p = dir.join(part);
+            seen.push(p.clone());
+            if p.is_file() {
+                let sha = tool_digest(&p)?;
+                text.push_str(&format!("part {part} {sha}\n"));
+            } else {
+                text.push_str(&format!("part {part} absent\n"));
+            }
+        }
+    }
+    Ok((ToolPrint { text, sdk_roots: Vec::new(), gnu: false }, seen))
+}
+
+fn sketch_clang_cl(
+    invoked: &Path,
+    canonical: &Path,
+    compiler_sha: whizzler_depot::HexKey,
+    env: &ConductorEnv,
+    mut seen: Vec<PathBuf>,
+) -> Result<(ToolPrint, Vec<PathBuf>), String> {
+    let banner = probe_output(invoked, &["--version"], env)?;
+    let normalized = normalize_banner_for_portable_identity(&banner.replace("\r\n", "\n"));
+    let mut text = format!("portable-clang-cl/k1\ncompiler-sha {compiler_sha}\nbanner\n{normalized}");
+    let mut installed_dir: Option<PathBuf> = None;
+    let mut installed_clang_fingerprinted = false;
+    if let Some(dir) = banner.lines().find_map(|l| l.trim().strip_prefix("InstalledDir: ")) {
+        let dir_path = PathBuf::from(dir.trim());
+        seen.push(dir_path.clone());
+        let exe = if cfg!(windows) { "clang-cl.exe" } else { "clang-cl" };
+        let sibling = dir_path.join(exe);
+        seen.push(sibling.clone());
+        if sibling.is_file() {
+            let sha = tool_digest(&sibling)?;
+            text.push_str(&format!("installed clang-cl {sha}\n"));
+            installed_clang_fingerprinted = true;
+        }
+        installed_dir = Some(dir_path);
+    }
+    let mut sdk_roots = Vec::new();
+    if let Ok(raw_res) = probe_stdout(invoked, &["/clang:-print-resource-dir"], env)
+        && let Some((raw_inc, real_inc)) = clang_builtin_include_dir(
+            Path::new(&raw_res),
+            canonical,
+            installed_dir.as_deref(),
+            installed_clang_fingerprinted,
+        )
+    {
+        let rel_layout = normalized_resource_include_layout(&real_inc, canonical, installed_dir.as_deref());
+        text.push_str(&format!("resource-include {rel_layout}\n"));
+        if !raw_inc.components().any(|c| matches!(c, Component::ParentDir)) {
+            seen.push(raw_inc.clone());
+            sdk_roots.push(raw_inc);
+        }
+        if !seen.contains(&real_inc) {
+            seen.push(real_inc.clone());
+        }
+        if !sdk_roots.contains(&real_inc) {
+            sdk_roots.push(real_inc);
+        }
+    }
+    Ok((ToolPrint { text, sdk_roots, gnu: false }, seen))
 }
 
 fn probe_raw(real: &Path, words: &[&str], env: &ConductorEnv) -> Result<Output, String> {
@@ -448,6 +606,12 @@ fn sketch_with_witnesses(
     seen.extend(canonical.parent().map(Path::to_path_buf));
     let (compiler_sha, _) =
         digest_file(canonical).map_err(|e| format!("cannot hash {}: {e}", canonical.display()))?;
+    if let Some(kind) = msvc_tool_kind_of(invoked).or_else(|| msvc_tool_kind_of(canonical)) {
+        return match kind {
+            MsvcToolKind::Cl => sketch_msvc_cl(invoked, canonical, compiler_sha, env, seen),
+            MsvcToolKind::ClangCl => sketch_clang_cl(invoked, canonical, compiler_sha, env, seen),
+        };
+    }
     let mut text = format!("portable-cc/k2\ncompiler-sha {compiler_sha}\n");
     let invoked = invoked.to_path_buf();
     let apple = apple_shim_like(&invoked, canonical);
@@ -644,8 +808,11 @@ mod tests {
     fn nativecc_banner_names_config_files_and_programs() {
         let banner = "clang version 17\nConfiguration file: /etc/clang/x.cfg\nReading specs from /usr/lib/gcc/specs\n";
         assert_eq!(banner_config_files(banner), vec!["/etc/clang/x.cfg".to_string(), "/usr/lib/gcc/specs".to_string()]);
-        let listing = "install: /usr/lib/gcc/x/12/\nprograms: =/usr/libexec/gcc/x/12/:/usr/bin/\nlibraries: =/lib\n";
-        assert_eq!(program_dirs(listing), vec![PathBuf::from("/usr/libexec/gcc/x/12/"), PathBuf::from("/usr/bin/")]);
+        #[cfg(unix)]
+        {
+            let listing = "install: /usr/lib/gcc/x/12/\nprograms: =/usr/libexec/gcc/x/12/:/usr/bin/\nlibraries: =/lib\n";
+            assert_eq!(program_dirs(listing), vec![PathBuf::from("/usr/libexec/gcc/x/12/"), PathBuf::from("/usr/bin/")]);
+        }
     }
 
     #[test]
@@ -706,6 +873,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn nativecc_sight_tool_print_caches_clang_builtin_include_in_sdk_roots() {
         use std::os::unix::fs::PermissionsExt;

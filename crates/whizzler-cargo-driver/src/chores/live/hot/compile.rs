@@ -1,6 +1,9 @@
 //! Recompile the edited file in isolation with the selected Whizzler
 //! backend. No linking, executable-memory changes or dynamic loading.
 
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,11 +60,13 @@ impl Compiler {
             ]
             .concat(),
         )?;
+        let mut backend_flag = OsString::from("-Zcodegen-backend=");
+        backend_flag.push(normalize_backend_path(&self.backend));
         let mut cmd = Command::new(&self.tc.rustc);
         cmd.current_dir(&dir)
             .env("WHIZZLER_V2_EMITTER", "ir-only")
             .env("WZ_MIR_DUMP_IR_DIR", &dir)
-            .arg(format!("-Zcodegen-backend={}", self.backend.display()))
+            .arg(backend_flag)
             .arg(format!("--edition={edition}"))
             .args([
                 "--crate-name=whizzler_live_edit",
@@ -74,6 +79,19 @@ impl Compiler {
                 "-Cembed-bitcode=no",
                 "hot.rs",
             ]);
+        #[cfg(windows)]
+        {
+            let mut extra = Vec::new();
+            if let Some(bin_dir) = self.tc.rustc.parent() {
+                extra.push(bin_dir);
+            }
+            if let Some(backend_dir) = self.backend.parent() {
+                extra.push(backend_dir);
+            }
+            if let Some(path_val) = prepend_path_entries(&extra, std::env::var_os("PATH").as_deref()) {
+                cmd.env("PATH", path_val);
+            }
+        }
         if let Some(tc) = &self.tc.name {
             cmd.env("RUSTUP_TOOLCHAIN", tc);
         }
@@ -100,6 +118,47 @@ impl Compiler {
     }
 }
 
+/// Strips a Windows `\\?\` extended-length verbatim prefix from ordinary drive paths
+/// (e.g., `\\?\C:\foo\backend.dll` -> `C:\foo\backend.dll`) so `-Zcodegen-backend=`
+/// passes a clean path to `rustc` / `LoadLibraryExW`.
+#[cfg(any(windows, test))]
+fn strip_win_verbatim_str(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        rest
+    } else {
+        raw
+    }
+}
+
+fn normalize_backend_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str() {
+        return PathBuf::from(strip_win_verbatim_str(s));
+    }
+    path.to_path_buf()
+}
+
+#[cfg(any(windows, test))]
+fn prepend_path_entries(extra: &[&Path], existing: Option<&OsStr>) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for &dir in extra {
+        if !dir.as_os_str().is_empty() && !dirs.iter().any(|d| d == dir) {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(existing) = existing {
+        for entry in std::env::split_paths(existing) {
+            if !entry.as_os_str().is_empty() && !dirs.iter().any(|d| d == &entry) {
+                dirs.push(entry);
+            }
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 // The public macro in whizzler-live uses the same export names, including
 // visibility, signedness and argument order. Rust type checks the original
 // bodies and lowers calls between functions into the same module.
@@ -119,3 +178,41 @@ macro_rules! __live_source {
     };
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_win_verbatim_normalizes_drive_paths_only() {
+        assert_eq!(
+            strip_win_verbatim_str(r"\\?\C:\Users\dev\rustc_codegen_whizzler_v2.dll"),
+            r"C:\Users\dev\rustc_codegen_whizzler_v2.dll"
+        );
+        assert_eq!(
+            strip_win_verbatim_str(r"\\?\UNC\server\share\backend.dll"),
+            r"\\?\UNC\server\share\backend.dll"
+        );
+        assert_eq!(
+            strip_win_verbatim_str("/usr/local/lib/librustc_codegen_whizzler_v2.so"),
+            "/usr/local/lib/librustc_codegen_whizzler_v2.so"
+        );
+    }
+
+    #[test]
+    fn prepend_path_entries_deduplicates_and_preserves_order() {
+        let a = Path::new("/toolchain/bin");
+        let b = Path::new("/whizzler/backend");
+        let existing = std::env::join_paths([b, Path::new("/usr/bin")]).unwrap();
+        let joined = prepend_path_entries(&[a, b, a], Some(&existing)).unwrap();
+        let items: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            items,
+            vec![
+                PathBuf::from("/toolchain/bin"),
+                PathBuf::from("/whizzler/backend"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+    }
+}

@@ -11,6 +11,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -72,6 +73,15 @@ const ENV_HEARD_INTERNAL: &[&str] = &[names::CC_SDK, names::CC_DEVDIR];
 
 /// True when a variable cannot change what a compiler probe answers.
 pub(crate) fn env_unheard(name: &str) -> bool {
+    if cfg!(windows) {
+        if ENV_HEARD_INTERNAL.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+            return false;
+        }
+        return ENV_UNHEARD_EXACT.iter().any(|e| name.eq_ignore_ascii_case(e))
+            || ENV_UNHEARD_PREFIXES.iter().any(|p| {
+                name.len() >= p.len() && name[..p.len()].eq_ignore_ascii_case(p)
+            });
+    }
     if ENV_HEARD_INTERNAL.contains(&name) {
         return false;
     }
@@ -133,13 +143,16 @@ fn kind_word(meta: &std::fs::Metadata) -> &'static str {
         "file"
     } else if ft.is_symlink() {
         "link"
-    } else if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
-        "special"
     } else {
+        #[cfg(unix)]
+        if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
+            return "special";
+        }
         "other"
     }
 }
 
+#[cfg(unix)]
 fn meta_words(meta: &std::fs::Metadata, grain: PeekGrain) -> String {
     match grain {
         PeekGrain::Presence => format!("{} {} {}", kind_word(meta), meta.dev(), meta.ino()),
@@ -157,6 +170,38 @@ fn meta_words(meta: &std::fs::Metadata, grain: PeekGrain) -> String {
     }
 }
 
+#[cfg(not(unix))]
+fn meta_words_for(path: &Path, meta: &std::fs::Metadata, grain: PeekGrain) -> String {
+    #[cfg(windows)]
+    if let Ok(s) = whizzler_depot::InodeStamp::at(path)
+        && (s.dev != 0 || s.ino != 0)
+    {
+        return match grain {
+            PeekGrain::Presence => format!("{} {} {}", kind_word(meta), s.dev, s.ino),
+            PeekGrain::Full => format!(
+                "{} {} {} {} {} {}",
+                kind_word(meta),
+                s.dev,
+                s.ino,
+                s.len,
+                s.mtime_ns,
+                s.ctime_ns
+            ),
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    match grain {
+        PeekGrain::Presence => format!("{} 0 0", kind_word(meta)),
+        PeekGrain::Full => format!("{} 0 0 {} {mtime_ns}", kind_word(meta), meta.len()),
+    }
+}
+
 /// How `path` looks now. `Err` when that cannot be told, or (with `settled_by`, for
 /// `Full`) when it changed at or after that time.
 pub fn peek_mark(path: &Path, grain: PeekGrain, settled_by: Option<SystemTime>) -> Result<String, String> {
@@ -171,9 +216,13 @@ pub fn peek_mark(path: &Path, grain: PeekGrain, settled_by: Option<SystemTime>) 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("absent".into()),
         Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
     };
+    #[cfg(unix)]
+    let fmt_meta = |_p: &Path, m: &std::fs::Metadata| meta_words(m, grain);
+    #[cfg(not(unix))]
+    let fmt_meta = |p: &Path, m: &std::fs::Metadata| meta_words_for(p, m, grain);
     if !link_meta.file_type().is_symlink() {
         settled(&link_meta)?;
-        return Ok(meta_words(&link_meta, grain));
+        return Ok(fmt_meta(path, &link_meta));
     }
     settled(&link_meta)?;
     let target = std::fs::read_link(path).map_err(|e| format!("cannot read the link {}: {e}", path.display()))?;
@@ -181,12 +230,12 @@ pub fn peek_mark(path: &Path, grain: PeekGrain, settled_by: Option<SystemTime>) 
     let behind = match std::fs::metadata(path) {
         Ok(meta) => {
             settled(&meta)?;
-            meta_words(&meta, grain)
+            fmt_meta(path, &meta)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => "dangling".into(),
         Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
     };
-    Ok(format!("link {} -> {target} = {behind}", meta_words(&link_meta, grain)))
+    Ok(format!("link {} -> {target} = {behind}", fmt_meta(path, &link_meta)))
 }
 
 /// One memoized probe answer with its witnesses and a few named notes.
@@ -291,9 +340,15 @@ fn sheet_path(shelf: &Path, key: &str, kind: &str) -> PathBuf {
 pub fn recall_answer_sheet(shelf: &Path, key: &str, kind: &str) -> Option<AnswerSheet> {
     let file = whizzler_depot::open_unfollowed(&sheet_path(shelf, key, kind)).ok()?;
     let meta = file.metadata().ok()?;
-    // SAFETY: geteuid has no preconditions.
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.len() > ANSWER_SHEET_CAP_BYTES {
+    if !meta.is_file() || meta.len() > ANSWER_SHEET_CAP_BYTES {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return None;
+        }
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(ANSWER_SHEET_CAP_BYTES).read_to_end(&mut bytes).ok()?;
@@ -328,11 +383,13 @@ mod tests {
         let dir = answers_dir("sheet");
         std::fs::write(dir.join("cfg"), b"one").unwrap();
         std::fs::create_dir_all(dir.join("inc")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("cfg"), dir.join("cfg-link")).unwrap();
         let later = SystemTime::now() + std::time::Duration::from_secs(5);
         let mut sheet = AnswerSheet::with_body("banner\nline two\n".into());
         sheet.note("gnu", "0").unwrap();
         sheet.witness(&dir.join("cfg"), PeekGrain::Full, later).unwrap();
+        #[cfg(unix)]
         sheet.witness(&dir.join("cfg-link"), PeekGrain::Full, later).unwrap();
         sheet.witness(&dir.join("inc"), PeekGrain::Presence, later).unwrap();
         sheet.witness(&dir.join("gone"), PeekGrain::Presence, later).unwrap();
@@ -342,8 +399,11 @@ mod tests {
         let back = recall_answer_sheet(&shelf, "k1", "tool").expect("recalled");
         assert_eq!(back, sheet);
         assert_eq!(back.noted("gnu").collect::<Vec<_>>(), vec!["0"]);
-        let mode = std::fs::metadata(shelf.join("k1.tool")).unwrap().mode() & 0o777;
-        assert_eq!(mode, 0o600, "answers are owner-only");
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(shelf.join("k1.tool")).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600, "answers are owner-only");
+        }
         // A path that appears where the answer saw none voids it.
         std::fs::create_dir_all(dir.join("gone")).unwrap();
         assert!(recall_answer_sheet(&shelf, "k1", "tool").is_none());

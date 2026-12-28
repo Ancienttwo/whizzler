@@ -661,7 +661,7 @@ impl FunctionPass for RangeInclusiveOptPass {
             cfg_opt.level == OptLevel::Aggressive && affine_differences::run(func, dom, loops);
         let indices = index_ranges::simplify(func, cfg, dom, loops);
         if cfg_opt.level == OptLevel::Aggressive
-            && cfg_opt.target.target.arch == wz_target::Arch::AArch64
+            && matches!(cfg_opt.target.target.arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
             && conditional_exchange::convert(func, cfg, loops)
         {
             cfg_changed = true;

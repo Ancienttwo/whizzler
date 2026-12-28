@@ -1,9 +1,7 @@
 //! Fast-path bypass screening, macOS Apple `xcrun` shim bypass, and throwaway
 //! configure-probe `dsymutil` suppression for the C/C++ compiler wrapper.
 
-#[cfg(unix)]
 use std::ffi::OsString;
-#[cfg(unix)]
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -14,7 +12,6 @@ use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 
 /// True for standalone compiler flags that take the next argv word as their value.
-#[cfg(unix)]
 pub(super) fn takes_next_arg(flag: &str) -> bool {
     matches!(
         flag,
@@ -43,7 +40,6 @@ pub(super) fn takes_next_arg(flag: &str) -> bool {
 }
 
 /// True when a file leaf belongs to an autoconf, mklove, or CMake throwaway probe.
-#[cfg(unix)]
 fn is_throwaway_probe_leaf(name: &str) -> bool {
     name == "conftest"
         || name.starts_with("conftest.")
@@ -54,7 +50,6 @@ fn is_throwaway_probe_leaf(name: &str) -> bool {
 
 /// True when an `-o` destination path is a non-cacheable probe/throwaway output
 /// (stdout `-`, `/dev/null`, `a.out`, autoconf `conftest*`, or mklove `_mkltmp*`).
-#[cfg(unix)]
 pub(super) fn is_probe_output(out: &str) -> bool {
     if out == "-" || out == "/dev/null" {
         return true;
@@ -80,7 +75,6 @@ pub(super) fn should_bypass_cache(args: &[OsString]) -> bool {
 /// probes). Built-in-only exclusions (`-MMD`, `-Wp,*`, `-Wl,*`, non-allowlisted `-Wa,*`,
 /// `-save-temps*`, `-flto*`, `-fsanitize=*`, `-fprofile-*`, `-include-pch*`, `-march=native`,
 /// `probe.*`, `flag_check.c`) are bypassed only when the built-in cache handles the call.
-#[cfg(unix)]
 pub(super) fn should_bypass_cache_for(args: &[OsString], ccache_active: bool) -> bool {
     let mut saw_compile = false;
     let mut i = 0usize;
@@ -181,6 +175,15 @@ pub(super) fn should_bypass_cache_for(args: &[OsString], ccache_active: bool) ->
         i += 1;
     }
     !saw_compile
+}
+
+/// Dispatches fast bypass screening by compiler family (MSVC `cl`/`clang-cl` vs GCC/Clang).
+pub(super) fn should_bypass_cache_for_driver(driver: &str, args: &[OsString], ccache_active: bool) -> bool {
+    if super::msvc::is_msvc_driver(driver) {
+        super::msvc::should_bypass_msvc_cache(args)
+    } else {
+        should_bypass_cache_for(args, ccache_active)
+    }
 }
 
 /// True when an Apple Clang compile+link invocation is a throwaway autoconf/mklove/CMake

@@ -212,6 +212,10 @@ fn actions_loader_refuses_partial_or_duplicate_groups_before_loading() {
         Some((7, vec![vec![3, 1], vec![2]]))
     );
     assert_eq!(loader::request("8 \n", 3), Some((8, vec![])));
+    assert!(
+        loader::image_filename("/tmp/wz", 7, 1)
+            .ends_with(&format!("v7_1.{}", std::env::consts::DLL_EXTENSION))
+    );
     for bad in [
         "7 ",
         "7 1",
