@@ -69,6 +69,8 @@ pub struct Assembler {
     marker_labels: Vec<bool>,
     /// Symbol relocations emitted directly by `Assembler` helpers (e.g. TLS Local-Exec).
     extra_sym_relocs: Vec<RelocFixup>,
+    /// RIP-relative local-label fixups emitted directly by `Assembler` extension helpers.
+    extra_rip_label_fixups: Vec<(u32, LabelId, i32, u8)>,
     const_pool: Vec<ConstantPoolEntry>,
     jump_tables: Vec<JumpTableDef>,
     min_patchable_prefix: usize,
@@ -106,6 +108,7 @@ impl Assembler {
             labels: Vec::new(),
             marker_labels: Vec::new(),
             extra_sym_relocs: Vec::new(),
+            extra_rip_label_fixups: Vec::new(),
             const_pool: Vec::new(),
             jump_tables: Vec::new(),
             min_patchable_prefix: 0,
@@ -123,6 +126,25 @@ impl Assembler {
     #[inline]
     pub fn encoder_mut(&mut self) -> &mut Encoder {
         &mut self.enc
+    }
+
+    /// Records a symbol relocation fixup emitted by `encode_ext` helpers.
+    #[inline]
+    pub(crate) fn push_sym_reloc(&mut self, fixup: RelocFixup) {
+        self.extra_sym_relocs.push(fixup);
+    }
+
+    /// Records a RIP-relative local-label fixup emitted by `encode_ext` helpers.
+    #[inline]
+    pub(crate) fn push_rip_label_fixup(
+        &mut self,
+        offset: u32,
+        label: LabelId,
+        addend: i32,
+        imm_bytes: u8,
+    ) {
+        self.extra_rip_label_fixups
+            .push((offset, label, addend, imm_bytes));
     }
 
     /// Borrows the queued constant pool entries.
@@ -455,6 +477,14 @@ impl Assembler {
                 PendingFixup::SymReloc(_) => {}
             }
         }
+        for &(_, label, _, _) in &self.extra_rip_label_fixups {
+            let idx = label.0 as usize;
+            let valid = idx < label_count
+                && (self.labels[idx].is_some() || is_trailing_data_label[idx]);
+            if !valid {
+                return Err(EncodeError::UnboundLabel(label));
+            }
+        }
         for jt in &self.jump_tables {
             for &target in &jt.targets {
                 code_label_off(target)?;
@@ -550,7 +580,9 @@ impl Assembler {
         }
 
         // Remap all fixups into resolved post-relaxation fixups.
-        let mut resolved_fixups = Vec::with_capacity(raw_fixups.len() + self.extra_sym_relocs.len());
+        let mut resolved_fixups = Vec::with_capacity(
+            raw_fixups.len() + self.extra_sym_relocs.len() + self.extra_rip_label_fixups.len(),
+        );
         for (idx, fixup) in raw_fixups.into_iter().enumerate() {
             match fixup {
                 PendingFixup::LabelJmp { offset, label } => {
@@ -615,6 +647,14 @@ impl Assembler {
         for mut r in self.extra_sym_relocs {
             r.offset = remapped_offset(r.offset, &relaxables);
             resolved_fixups.push(ResolvedFixup::Sym(r));
+        }
+        for (offset, label, addend, imm_bytes) in self.extra_rip_label_fixups {
+            resolved_fixups.push(ResolvedFixup::RipRel32 {
+                offset: remapped_offset(offset, &relaxables),
+                label,
+                addend,
+                imm_bytes,
+            });
         }
 
         // Enforce patchable prologue contract (`07-wz-x86_64.md` §5):

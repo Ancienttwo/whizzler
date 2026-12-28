@@ -22,7 +22,7 @@ use remat::{
 };
 
 use rustc_hash::FxHashMap;
-use wz_ir::BlockId;
+use wz_ir::{BlockId, TrapCode};
 use wz_obj::{ItaniumAction, ItaniumCallSite, ItaniumLsda, ObjSymbolId, Relocation, UnwindRecord};
 use wz_regalloc::{AllocOutput, Inst, InstPoint, PReg, RegClass};
 use wz_target::{ObjectFormat, X86_64Features};
@@ -158,24 +158,29 @@ pub(crate) fn emit_function_detailed(
     let mut sw_prologue_emitted = false;
 
     // 1. Emit function prologue and record exact end-of-instruction offsets for unwind tables.
-    //    When SysV64 shrink-wrapping is active, entry block 0 omits the prologue; it is emitted
-    //    at `slow_bb` entry instead.
-    let prolog_events = if shrink_wrap.is_some() {
+    //    When SysV64 shrink-wrapping is active or the function is naked, entry block 0 omits the prologue.
+    let prolog_events = if shrink_wrap.is_some() || frame.is_naked {
         Vec::new()
     } else {
         emit_prologue(&mut asm, frame, cfg)?
     };
 
+    // Naked functions emit ONLY the user's assembly: never insert patchable NOP prefixes.
+    let patchable_min_prefix = if frame.is_naked {
+        0
+    } else {
+        cfg.patchable_min_prefix
+    };
     // If a non-empty prologue is shorter than `patchable_min_prefix`, pad immediately after
     // the prologue (before binding any block labels) so `Assembler::finish` never prepends
     // NOPs before offset 0 and invalidates recorded `PrologEvent` offsets.
-    if !prolog_events.is_empty() && cfg.patchable_min_prefix > 0 {
+    if !prolog_events.is_empty() && patchable_min_prefix > 0 {
         let prolog_end = asm.offset() as usize;
-        if prolog_end < cfg.patchable_min_prefix {
-            asm.nop_len(cfg.patchable_min_prefix - prolog_end);
+        if prolog_end < patchable_min_prefix {
+            asm.nop_len(patchable_min_prefix - prolog_end);
         }
     }
-    asm.pad_patchable_prologue(cfg.patchable_min_prefix);
+    asm.pad_patchable_prologue(patchable_min_prefix);
 
     let ctx = EmitCtx {
         vcode,
@@ -192,42 +197,44 @@ pub(crate) fn emit_function_detailed(
     let mut empty_jmp_target: Vec<Option<MBlock>> = vec![None; num_blocks];
     let mut skip_empty_jmp = vec![false; num_blocks];
     let mut jcc_trampoline_override: Vec<Option<(MBlock, MBlock)>> = vec![None; num_blocks];
-    for (bi, blk) in vcode.blocks.iter().enumerate().skip(1) {
-        if blk.end == blk.start + 1
-            && let MKind::Jmp { target } = vcode.insts[blk.start as usize].kind
-            && target != bi as MBlock
-            && alloc.edits_at(InstPoint::use_pt(Inst(blk.start))).is_empty()
-            && alloc.edits_at(InstPoint::def_pt(Inst(blk.start))).is_empty()
-            && shrink_wrap.is_none_or(|(r, s)| bi as MBlock != r && bi as MBlock != s)
-            && !vcode.itanium_invokes.iter().any(|&(_, _, lp)| lp == bi as MBlock)
-        {
-            empty_jmp_target[bi] = Some(target);
+    if !frame.is_naked {
+        for (bi, blk) in vcode.blocks.iter().enumerate().skip(1) {
+            if blk.end == blk.start + 1
+                && let MKind::Jmp { target } = vcode.insts[blk.start as usize].kind
+                && target != bi as MBlock
+                && alloc.edits_at(InstPoint::use_pt(Inst(blk.start))).is_empty()
+                && alloc.edits_at(InstPoint::def_pt(Inst(blk.start))).is_empty()
+                && shrink_wrap.is_none_or(|(r, s)| bi as MBlock != r && bi as MBlock != s)
+                && !vcode.itanium_invokes.iter().any(|&(_, _, lp)| lp == bi as MBlock)
+            {
+                empty_jmp_target[bi] = Some(target);
+            }
         }
-    }
-    for (bi, &tramp_opt) in empty_jmp_target
-        .iter()
-        .enumerate()
-        .skip(1)
-        .take(num_blocks.saturating_sub(2))
-    {
-        let prev_bi = bi - 1;
-        let fall_bi = bi + 1;
-        let Some(tramp_tgt) = tramp_opt else {
-            continue;
-        };
-        if vcode.blocks[bi].preds.as_slice() != [wz_regalloc::Block(prev_bi as u32)] {
-            continue;
-        }
-        let last_idx = vcode.blocks[prev_bi].end.saturating_sub(1);
-        if let MKind::Jcc { taken, not_taken, .. } = vcode.insts[last_idx as usize].kind
-            && alloc.edits_at(InstPoint::def_pt(Inst(last_idx))).is_empty()
+        for (bi, &tramp_opt) in empty_jmp_target
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(num_blocks.saturating_sub(2))
         {
-            if not_taken == bi as MBlock && taken == fall_bi as MBlock {
-                skip_empty_jmp[bi] = true;
-                jcc_trampoline_override[prev_bi] = Some((taken, tramp_tgt));
-            } else if taken == bi as MBlock && not_taken == fall_bi as MBlock {
-                skip_empty_jmp[bi] = true;
-                jcc_trampoline_override[prev_bi] = Some((tramp_tgt, not_taken));
+            let prev_bi = bi - 1;
+            let fall_bi = bi + 1;
+            let Some(tramp_tgt) = tramp_opt else {
+                continue;
+            };
+            if vcode.blocks[bi].preds.as_slice() != [wz_regalloc::Block(prev_bi as u32)] {
+                continue;
+            }
+            let last_idx = vcode.blocks[prev_bi].end.saturating_sub(1);
+            if let MKind::Jcc { taken, not_taken, .. } = vcode.insts[last_idx as usize].kind
+                && alloc.edits_at(InstPoint::def_pt(Inst(last_idx))).is_empty()
+            {
+                if not_taken == bi as MBlock && taken == fall_bi as MBlock {
+                    skip_empty_jmp[bi] = true;
+                    jcc_trampoline_override[prev_bi] = Some((taken, tramp_tgt));
+                } else if taken == bi as MBlock && not_taken == fall_bi as MBlock {
+                    skip_empty_jmp[bi] = true;
+                    jcc_trampoline_override[prev_bi] = Some((tramp_tgt, not_taken));
+                }
             }
         }
     }
@@ -240,7 +247,7 @@ pub(crate) fn emit_function_detailed(
     // Loop rotation is SEH-safe because `pending_invoke_spans` binds labels directly around
     // emitted `Invoke` instructions and `build_ip_to_state_map` sorts resolved spans by IP;
     // rotatable headers contain only `Cmp/Test + Jcc` and never emit invoke spans.
-    if shrink_wrap.is_none() {
+    if shrink_wrap.is_none() && !frame.is_naked {
         for (bi, blk) in vcode.blocks.iter().enumerate().skip(1) {
             if blk.end == blk.start + 2
                 && !skip_empty_jmp[bi]
@@ -311,7 +318,7 @@ pub(crate) fn emit_function_detailed(
     let mut jcc_promoted_override: Vec<Option<(MBlock, MBlock)>> = vec![None; num_blocks];
     // Hot-latch promotion is SEH-safe: block 0 never moves, `L` contains only pure ALU/LEA +
     // `Jmp`, and any `Invoke` spans in other blocks carry self-contained label pairs sorted by IP.
-    if shrink_wrap.is_none() && num_blocks >= 3 {
+    if shrink_wrap.is_none() && !frame.is_naked && num_blocks >= 3 {
         let mut bi = 0usize;
         while bi + 2 < num_blocks {
             let b_blk = &vcode.blocks[bi];
@@ -542,7 +549,17 @@ pub(crate) fn emit_function_detailed(
             }
 
             let minst = &vcode.insts[inst_idx as usize];
+            let suppress_naked_term = frame.is_naked
+                && matches!(
+                    minst.kind,
+                    MKind::Ret
+                        | MKind::Ud2
+                        | MKind::Trap {
+                            code: TrapCode::Unreachable
+                        }
+                );
             if cfg.emit_debug
+                && !suppress_naked_term
                 && let Some(ir_raw) = minst.ir_inst
                 && last_ir_inst != Some(ir_raw)
                 && !matches!(minst.kind, MKind::Nop | MKind::FixedDefs | MKind::FixedUses)
@@ -754,9 +771,21 @@ pub(crate) fn emit_function_detailed(
                         &mut pending_sw_cfi,
                     )?;
                 }
+            } else if suppress_naked_term {
+                // Naked functions emit ONLY their `naked_asm!` body: zero compiler epilogue/`ret`
+                // and zero trailing `ud2`.
             } else if !simd::emit_simd_inst(&mut asm, inst_id, kind_ref, alloc, frame, cfg)? {
                 let forwarded_jmp;
-                let emit_kind = if inst_idx + 1 == blk.end
+                let naked_asm;
+                let emit_kind = if frame.is_naked
+                    && let MKind::InlineAsm(data) = kind_ref
+                    && data.noreturn
+                {
+                    let mut patched = data.clone();
+                    patched.noreturn = false;
+                    naked_asm = MKind::InlineAsm(patched);
+                    &naked_asm
+                } else if inst_idx + 1 == blk.end
                     && let MKind::Jmp { target } = *kind_ref
                 {
                     let resolved = resolve_empty_jmp(target);
@@ -1083,6 +1112,9 @@ fn emit_prologue(
     frame: &FrameLayout,
     cfg: &EmitConfig,
 ) -> Result<Vec<PrologEvent>, CodegenError> {
+    if frame.is_naked {
+        return Ok(Vec::new());
+    }
     let mut events = Vec::new();
 
     match frame.seh_kind {
@@ -1299,6 +1331,9 @@ pub(super) fn emit_epilogue_teardown(
     cfg: &EmitConfig,
     suppress_vzeroupper: bool,
 ) -> Result<(), CodegenError> {
+    if frame.is_naked {
+        return Ok(());
+    }
     if vcode.uses_wide_avx
         && !cfg.returns_wide_avx
         && !suppress_vzeroupper
@@ -1343,6 +1378,9 @@ pub(super) fn emit_epilogue(
     frame: &FrameLayout,
     cfg: &EmitConfig,
 ) -> Result<(), CodegenError> {
+    if frame.is_naked {
+        return Ok(());
+    }
     emit_epilogue_teardown(asm, vcode, frame, cfg, false)?;
     asm.ret();
     Ok(())

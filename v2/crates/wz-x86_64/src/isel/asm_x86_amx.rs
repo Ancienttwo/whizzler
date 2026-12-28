@@ -31,6 +31,8 @@ pub enum AmxAsmInst {
         tmm: u8,
         base: AsmRegRef,
         stride: AsmRegRef,
+        scale: u8,
+        disp: i32,
     },
     /// `tdp*` / `tcmm* tmm_dst, tmm_src1, tmm_src2` (`RMV` encoding: `reg=dst`, `rm=src1`, `vvvv=src2`).
     TileDot {
@@ -105,7 +107,10 @@ pub(super) fn collect_amx_literal_fixed_regs(
 fn parse_tmm(raw: &str, att_syntax: bool) -> Result<u8, CodegenError> {
     let trimmed = raw.trim();
     let trimmed = if att_syntax {
-        trimmed.strip_prefix('%').unwrap_or(trimmed)
+        trimmed
+            .strip_prefix("%%")
+            .or_else(|| trimmed.strip_prefix('%'))
+            .unwrap_or(trimmed)
     } else {
         trimmed
     };
@@ -124,9 +129,82 @@ fn parse_tmm(raw: &str, att_syntax: bool) -> Result<u8, CodegenError> {
     Ok(n)
 }
 
-/// Parses an AMX SIB memory operand `[base + stride]` or `[base + stride*1]`.
-fn parse_amx_sib(raw: &str, slots: &[ArgSlot]) -> Result<(AsmRegRef, AsmRegRef), CodegenError> {
+/// Parses an AMX SIB memory operand:
+/// - Intel: `[base + stride]`, `[base + stride*scale]`, `[base + stride*scale + disp]`
+/// - AT&T: `(%base, %stride)`, `(%base, %stride, scale)`, `disp(%base, %stride, scale)`
+fn parse_amx_sib(
+    raw: &str,
+    att_syntax: bool,
+    slots: &[ArgSlot],
+) -> Result<(AsmRegRef, AsmRegRef, u8, i32), CodegenError> {
     let mut s = raw.trim();
+    if att_syntax {
+        let lparen = s.find('(').ok_or_else(|| {
+            CodegenError::unsupported(&format!("AMX AT&T SIB operand `{raw}`"))
+        })?;
+        if !s.ends_with(')') {
+            return Err(CodegenError::unsupported(&format!(
+                "AMX AT&T SIB operand `{raw}`"
+            )));
+        }
+        let disp_s = s[..lparen].trim();
+        let disp = if disp_s.is_empty() {
+            0i32
+        } else {
+            let v = parse_int_literal(disp_s)?;
+            i32::try_from(v).map_err(|_| {
+                CodegenError::unsupported(&format!("AMX SIB displacement overflow `{raw}`"))
+            })?
+        };
+        let inner = &s[lparen + 1..s.len() - 1];
+        let mut parts: Vec<&str> = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(inner[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(inner[start..].trim());
+        if !(2..=3).contains(&parts.len()) {
+            return Err(CodegenError::unsupported(&format!(
+                "AMX AT&T SIB operand `{raw}` requires disp(%base, %stride[, scale])"
+            )));
+        }
+        let (base, bsz) = parse_reg_token(parts[0], true, slots)?;
+        if bsz != GprSize::B64 {
+            return Err(CodegenError::unsupported(&format!(
+                "AMX base must be 64-bit GPR in `{raw}`"
+            )));
+        }
+        let (stride, ssz) = parse_reg_token(parts[1], true, slots)?;
+        if ssz != GprSize::B64 {
+            return Err(CodegenError::unsupported(&format!(
+                "AMX stride must be 64-bit GPR in `{raw}`"
+            )));
+        }
+        let scale = if parts.len() == 3 && !parts[2].is_empty() {
+            let v = parse_int_literal(parts[2])?;
+            match v {
+                1 | 2 | 4 | 8 => v as u8,
+                _ => {
+                    return Err(CodegenError::unsupported(&format!(
+                        "AMX stride scale `{v}` must be 1, 2, 4, or 8 in `{raw}`"
+                    )));
+                }
+            }
+        } else {
+            1u8
+        };
+        return Ok((base, stride, scale, disp));
+    }
+
     let lower = s.to_ascii_lowercase();
     for pfx in ["byte ptr", "dword ptr", "qword ptr", "zmmword ptr"] {
         if lower.starts_with(pfx) {
@@ -153,13 +231,17 @@ fn parse_amx_sib(raw: &str, slots: &[ArgSlot]) -> Result<(AsmRegRef, AsmRegRef),
                 parts.push(inner[start..idx].trim());
                 start = idx + 1;
             }
+            '-' if depth == 0 && idx > start && !inner[start..idx].trim().is_empty() => {
+                parts.push(inner[start..idx].trim());
+                start = idx;
+            }
             _ => {}
         }
     }
     parts.push(inner[start..].trim());
-    if parts.len() != 2 {
+    if !(2..=3).contains(&parts.len()) {
         return Err(CodegenError::unsupported(&format!(
-            "AMX SIB operand `{raw}` requires [base + stride*1]"
+            "AMX SIB operand `{raw}` requires [base + stride*scale]"
         )));
     }
     let (base, bsz) = parse_reg_token(parts[0], false, slots)?;
@@ -168,15 +250,19 @@ fn parse_amx_sib(raw: &str, slots: &[ArgSlot]) -> Result<(AsmRegRef, AsmRegRef),
             "AMX base must be 64-bit GPR in `{raw}`"
         )));
     }
-    let stride_tok = if let Some((lhs, rhs)) = parts[1].split_once('*') {
-        if parse_int_literal(rhs.trim())? != 1 {
-            return Err(CodegenError::unsupported(&format!(
-                "AMX stride scale must be 1 in `{raw}`"
-            )));
-        }
-        lhs.trim()
+    let (stride_tok, scale) = if let Some((lhs, rhs)) = parts[1].split_once('*') {
+        let v = parse_int_literal(rhs.trim())?;
+        let sc = match v {
+            1 | 2 | 4 | 8 => v as u8,
+            _ => {
+                return Err(CodegenError::unsupported(&format!(
+                    "AMX stride scale `{v}` must be 1, 2, 4, or 8 in `{raw}`"
+                )));
+            }
+        };
+        (lhs.trim(), sc)
     } else {
-        parts[1]
+        (parts[1], 1u8)
     };
     let (stride, ssz) = parse_reg_token(stride_tok, false, slots)?;
     if ssz != GprSize::B64 {
@@ -184,7 +270,15 @@ fn parse_amx_sib(raw: &str, slots: &[ArgSlot]) -> Result<(AsmRegRef, AsmRegRef),
             "AMX stride must be 64-bit GPR in `{raw}`"
         )));
     }
-    Ok((base, stride))
+    let disp = if let Some(d_tok) = parts.get(2) {
+        let v = parse_int_literal(d_tok)?;
+        i32::try_from(v).map_err(|_| {
+            CodegenError::unsupported(&format!("AMX SIB displacement overflow `{raw}`"))
+        })?
+    } else {
+        0i32
+    };
+    Ok((base, stride, scale, disp))
 }
 
 fn lookup_tile_dot(mnem: &str) -> Option<(u8, u8, u8)> {
@@ -261,13 +355,15 @@ pub(super) fn try_parse_amx_statement(
             (raw_operands[0], raw_operands[1])
         };
         let tmm = parse_tmm(tmm_s, att_syntax)?;
-        let (base, stride) = parse_amx_sib(mem_s, slots)?;
+        let (base, stride, scale, disp) = parse_amx_sib(mem_s, att_syntax, slots)?;
         return Ok(Some(AmxAsmInst::TileMem {
             pp,
             opcode,
             tmm,
             base,
             stride,
+            scale,
+            disp,
         }));
     }
     if raw_operands.len() == 3
@@ -379,6 +475,8 @@ pub(super) fn emit_amx_asm(
             tmm,
             base,
             stride,
+            scale,
+            disp,
         } => {
             let b = resolve_gpr(*base)?;
             let s = resolve_gpr(*stride)?;
@@ -387,15 +485,24 @@ pub(super) fn emit_amx_asm(
                     "AMX tileload/tilestore stride cannot be rsp",
                 ));
             }
+            let ss = match *scale {
+                1 => 0u8,
+                2 => 1u8,
+                4 => 2u8,
+                8 => 3u8,
+                _ => return Err(CodegenError::unsupported("invalid AMX SIB scale")),
+            };
             let enc = asm.encoder_mut();
             emit_vex3(enc, false, s.high_bit(), b.high_bit(), 2, false, 0, false, *pp);
             let base_low3 = b.low3();
-            let sib = (s.low3() << 3) | base_low3;
-            if base_low3 == 5 {
-                // `rbp`/`r13` base requires `mod = 01` with `disp8 = 0`.
-                enc.emit_raw(&[*opcode, 0x44 | ((tmm & 7) << 3), sib, 0x00]);
-            } else {
+            let sib = (ss << 6) | (s.low3() << 3) | base_low3;
+            if *disp == 0 && base_low3 != 5 {
                 enc.emit_raw(&[*opcode, 0x04 | ((tmm & 7) << 3), sib]);
+            } else if let Ok(d8) = i8::try_from(*disp) {
+                enc.emit_raw(&[*opcode, 0x44 | ((tmm & 7) << 3), sib, d8 as u8]);
+            } else {
+                enc.emit_raw(&[*opcode, 0x84 | ((tmm & 7) << 3), sib]);
+                enc.emit_raw(&disp.to_le_bytes());
             }
             Ok(())
         }

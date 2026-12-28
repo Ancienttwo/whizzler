@@ -6,7 +6,7 @@ use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
 use wz_target::CallingConv;
 
 use crate::CodegenError;
-use crate::enc::regs::{Gpr, GprSize, KReg, VecReg, VecWidth};
+use crate::enc::regs::{Gpr, GprSize, KReg, SymRef, VecReg, VecWidth};
 use crate::regs::{
     SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_k, preg_xmm,
     preg_ymm, preg_zmm, vec_reg_of,
@@ -15,6 +15,11 @@ use crate::vcode::{
     AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp, AsmVecBinOp,
     AsmVecRegRef, AsmVecTernImmOp, AsmVecTernOp, AsmZeroOp, InlineAsmData, MKind, def_any, use_any,
 };
+
+#[path = "asm_x86_cf.rs"]
+mod asm_x86_cf;
+#[path = "asm_x86_ext2.rs"]
+mod asm_x86_ext2;
 
 use super::{LowerCtx, ValRep};
 
@@ -31,7 +36,7 @@ pub(super) enum ArgSlot {
     Gpr { op_idx: u16, default_size: GprSize },
     Vec { op_idx: u16, default_width: VecWidth },
     Const(i128),
-    Sym,
+    Sym(SymRef),
 }
 
 const fn reg_class_vec_width(class: RegClass) -> VecWidth {
@@ -354,22 +359,20 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                 arg_slots.push(ArgSlot::Const(*val));
             }
             AsmOperandKind::Sym(gref) => {
-                // Validate referenced symbol exists in module tables.
-                match *gref {
-                    GlobalRef::Func(fid) => {
-                        let _ = ctx.mi.func_sym(fid)?;
-                    }
-                    GlobalRef::Data(did) => {
-                        let _ = ctx.mi.data_sym(did)?;
-                    }
-                }
-                arg_slots.push(ArgSlot::Sym);
+                let sym = match *gref {
+                    GlobalRef::Func(fid) => ctx.mi.func_sym(fid)?,
+                    GlobalRef::Data(did) => ctx.mi.data_sym(did)?.0,
+                };
+                arg_slots.push(ArgSlot::Sym(sym));
             }
         }
     }
 
     let allow_evex = ctx.features.supports_avx512();
     let insts = parse_template_evex(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops, allow_evex, allow_evex && ctx.features.avx512vl)?;
+    if asm_x86_cf::insts_contain_call(&insts) {
+        ctx.has_calls = true;
+    }
 
     // Reserve literal physical GPRs/vector banks/opmasks referenced in the template.
     let mut reserved_literal_gprs = PRegSet::empty();
@@ -401,7 +404,7 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         }
     }
     for g in Gpr::ALL {
-        if matches!(g, Gpr::Rsp | Gpr::Rbp) {
+        if matches!(g, Gpr::Rsp | Gpr::Rbp | Gpr::R11) {
             continue;
         }
         let p = preg_gpr(g);
@@ -575,6 +578,9 @@ fn collect_literal_fixed_regs(
             record_literal_vec(*src3, out_vec_banks);
         }
         AsmInst::Ext(e) => super::asm_x86_ext::collect_ext_literal_fixed_regs(e, out_gprs, out_vec_banks, uses_wide_avx),
+        AsmInst::Cf(c) => asm_x86_cf::collect_cf_literal_fixed_regs(c, out_gprs),
+        AsmInst::Ext2(e) => asm_x86_ext2::collect_ext2_literal_fixed_regs(e, out_gprs, out_vec_banks, uses_wide_avx),
+        AsmInst::MemOp(m) => asm_x86_cf::collect_memop_literal_fixed_regs(m, out_gprs, out_vec_banks, uses_wide_avx),
     }
 }
 
@@ -797,29 +803,6 @@ fn strip_asm_comments(template: &str) -> Result<String, CodegenError> {
     Ok(out)
 }
 
-fn strip_leading_prefixes<'a>(mut stmt: &'a str, prefixes: &mut AsmPrefixes) -> &'a str {
-    loop {
-        let mut split_at = stmt.len();
-        for (idx, ch) in stmt.char_indices() {
-            if ch.is_whitespace() {
-                split_at = idx;
-                break;
-            }
-        }
-        let lower = stmt[..split_at].to_ascii_lowercase();
-        match lower.as_str() {
-            "lock" => prefixes.lock = true,
-            "xacquire" => prefixes.xacquire = true,
-            "xrelease" => prefixes.xrelease = true,
-            _ => return stmt,
-        }
-        stmt = stmt[split_at..].trim_start();
-        if stmt.is_empty() {
-            return stmt;
-        }
-    }
-}
-
 fn validate_unary_prefixes(
     op: AsmUnOp,
     dst: &AsmOperand,
@@ -849,7 +832,7 @@ fn template_mentions_cmpxchg(template: &str) -> bool {
             while !rest.is_empty() {
                 let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
                 let tok = rest[..end].to_ascii_lowercase();
-                if matches!(tok.as_str(), "lock" | "xacquire" | "xrelease") {
+                if matches!(tok.as_str(), "lock" | "xacquire" | "xrelease") || tok.ends_with(':') {
                     rest = rest[end..].trim_start();
                     continue;
                 }
@@ -915,34 +898,7 @@ fn parse_template(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[
 }
 
 fn parse_template_evex(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand], allow_evex: bool, allow_evex_vl: bool) -> Result<Vec<AsmInst>, CodegenError> {
-    let cleaned = strip_asm_comments(template)?;
-    let mut insts = Vec::new();
-    let mut pending_prefixes = AsmPrefixes::default();
-    for raw_line in cleaned.split('\n') {
-        for stmt in raw_line.split(';') {
-            let trimmed = stmt.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let after_prefix = strip_leading_prefixes(trimmed, &mut pending_prefixes);
-            if pending_prefixes.xacquire && pending_prefixes.xrelease {
-                return Err(CodegenError::unsupported(
-                    "conflicting inline asm prefixes `xacquire` and `xrelease`",
-                ));
-            }
-            if after_prefix.is_empty() {
-                continue;
-            }
-            let prefixes = std::mem::take(&mut pending_prefixes);
-            insts.push(parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops, allow_evex, allow_evex_vl)?);
-        }
-    }
-    if !pending_prefixes.is_empty() {
-        return Err(CodegenError::unsupported(
-            "dangling inline asm prefix without following instruction",
-        ));
-    }
-    Ok(insts)
+    asm_x86_cf::parse_template_with_labels(template, att_syntax, slots, m_ops, allow_evex, allow_evex_vl)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1972,7 +1928,7 @@ pub(super) fn parse_operand(
                     width,
                 })
             }
-            ArgSlot::Sym => Err(CodegenError::unsupported(
+            ArgSlot::Sym(_) => Err(CodegenError::unsupported(
                 "inline asm symbol operand inside instruction",
             )),
         };

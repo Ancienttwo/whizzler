@@ -6,6 +6,7 @@ mod asm;
 mod asm_tests;
 pub(crate) mod asm_x86_ext;
 mod asm_x86_sys;
+mod naked;
 mod scalar;
 mod simd;
 mod tail_call;
@@ -383,6 +384,11 @@ pub(crate) fn lower_function_with_cfg(
         }
     };
 
+    if naked::is_naked_func(func) {
+        return naked::lower_naked_function(mi, func, cfg, features, seh)
+            .map_err(|e| e.in_function(&func.name));
+    }
+
     let func_abi = plan_func_abi(&mi.module.target, &func.sig)
         .map_err(|e| CodegenError::from(e).in_function(&func.name))?;
     let abi = func_abi.abi;
@@ -406,19 +412,13 @@ pub(crate) fn lower_function_with_cfg(
 
     let sret_vreg = if is_seh_funclet {
         None
-    } else {
-        match func_abi.ret {
-            RetLoc::Indirect {
-                sret_param_index, ..
-            } => {
-                let pid = func.params[sret_param_index];
-                match val_reps[pid.index()] {
-                    ValRep::Single(v) => Some(v),
-                    _ => None,
-                }
-            }
+    } else if let RetLoc::Indirect { sret_param_index, .. } = func_abi.ret {
+        match val_reps[func.params[sret_param_index].index()] {
+            ValRep::Single(v) => Some(v),
             _ => None,
         }
+    } else {
+        None
     };
 
     let force_fp = seh.is_some();

@@ -53,6 +53,8 @@ pub enum SehFrameKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrameLayout {
     pub abi: AbiKind,
+    /// Whether this function uses `CallingConv::Naked` (emits zero prologue/epilogue/padding/traps).
+    pub is_naked: bool,
     /// Whether `rbp` is pushed and set up as a frame pointer (`push rbp; mov rbp, rsp`).
     pub uses_fp: bool,
     /// Whether this function is a SysV64 leaf using the 128-byte red zone (`stack_alloc == 0`).
@@ -348,6 +350,28 @@ impl FrameLayout {
         is_seh_parent: bool,
         is_seh_funclet: bool,
     ) -> Self {
+        if cc == CallingConv::Naked {
+            return Self {
+                abi,
+                is_naked: true,
+                uses_fp: false,
+                uses_red_zone: false,
+                stack_realign: 0,
+                xmm_save_alloc: 0,
+                needs_chkstk: false,
+                needs_inline_stack_probe: false,
+                seh_kind: SehFrameKind::None,
+                saved_gprs: Vec::new(),
+                saved_xmms: Vec::new(),
+                stack_alloc: 0,
+                rsp_to_ret_addr: 0,
+                ir_slot_offsets: vec![0; ir_slots.len()],
+                ir_slot_aligns: vec![1; ir_slots.len()],
+                spill_slot_offsets: vec![0; spills.slots.len()],
+                outgoing_area: 0,
+                shrink_wrap: None,
+            };
+        }
         let is_slot_used =
             |idx: usize| used_ir_slots.is_none_or(|u| u.get(idx).copied().unwrap_or(false));
         // 1. Collect clobbered callee-saved GPRs and XMMs for `(abi, cc)` in deterministic ABI order.
@@ -462,6 +486,7 @@ impl FrameLayout {
             if !overflowed && -neg_cursor <= SYSV64_RED_ZONE_SIZE as i32 {
                 return Self {
                     abi,
+                    is_naked: false,
                     uses_fp: false,
                     uses_red_zone: true,
                     stack_realign: 0,
@@ -608,11 +633,9 @@ impl FrameLayout {
             }
         };
 
-        let is_naked = cc == CallingConv::Naked;
-        let needs_chkstk =
-            !is_naked && abi == AbiKind::Win64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
+        let needs_chkstk = abi == AbiKind::Win64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
         let needs_inline_stack_probe =
-            !is_naked && abi == AbiKind::SysV64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
+            abi == AbiKind::SysV64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
         let rsp_to_ret_addr = (push_bytes + xmm_save_alloc + stack_alloc) as i32;
 
         // Sanity check: no saved GPR overlaps RSP.
@@ -624,6 +647,7 @@ impl FrameLayout {
 
         Self {
             abi,
+            is_naked: false,
             uses_fp,
             uses_red_zone: false,
             stack_realign,
@@ -702,7 +726,8 @@ impl FrameLayout {
         // frameless fast-path entry and a separate framed slow-path entry) across `wz-x86_64` and
         // `wz-obj`. Keep non-frameless Win64 functions on standard full-frame `.pdata`/`.xdata`
         // unwind records so `RtlVirtualUnwind` is exact at every PC.
-        if format == ObjectFormat::Coff
+        if self.is_naked
+            || format == ObjectFormat::Coff
             || self.abi != AbiKind::SysV64
             || self.seh_kind != SehFrameKind::None
             || self.uses_fp
@@ -1006,5 +1031,56 @@ mod tests {
         assert!(fl_seh.ir_slot_offsets[1] != 0);
         assert_eq!(fl_seh.ir_slot_offsets[0], 0);
         assert_eq!(fl_seh.ir_slot_offsets[2], 0);
+    }
+
+    #[test]
+    fn naked_frame_is_completely_empty_on_win64_and_sysv64() {
+        let mut clobbers = PRegSet::default();
+        clobbers.insert(preg_gpr(Gpr::Rbx));
+        clobbers.insert(preg_gpr(Gpr::Rbp));
+        clobbers.insert(preg_xmm(6));
+        let slots = [StackSlot {
+            size: 8192,
+            align: 64,
+            addr_taken: true,
+            name: None,
+        }];
+        let spills = SpillSlotTable {
+            slots: vec![SpillSlotDesc {
+                class: RegClass::Vec256,
+                size: 32,
+                align: 32,
+                offset: 0,
+            }],
+            frame_size: 32,
+            max_align: 32,
+        };
+        for abi in [AbiKind::Win64, AbiKind::SysV64] {
+            let fl = FrameLayout::compute_with_cc(
+                abi,
+                CallingConv::Naked,
+                &slots,
+                &spills,
+                clobbers,
+                true,
+                64,
+                true,
+                true,
+            );
+            assert!(fl.is_naked);
+            assert!(!fl.uses_fp);
+            assert!(!fl.uses_red_zone);
+            assert_eq!(fl.stack_realign, 0);
+            assert_eq!(fl.xmm_save_alloc, 0);
+            assert!(!fl.needs_chkstk);
+            assert!(!fl.needs_inline_stack_probe);
+            assert_eq!(fl.seh_kind, SehFrameKind::None);
+            assert!(fl.saved_gprs.is_empty());
+            assert!(fl.saved_xmms.is_empty());
+            assert_eq!(fl.stack_alloc, 0);
+            assert_eq!(fl.rsp_to_ret_addr, 0);
+            assert_eq!(fl.outgoing_area, 0);
+            assert_eq!(fl.shrink_wrap, None);
+        }
     }
 }

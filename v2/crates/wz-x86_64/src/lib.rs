@@ -14,6 +14,7 @@ pub mod cfg;
 pub mod emit;
 pub mod enc;
 pub mod frame;
+pub mod global_asm;
 pub mod isel;
 pub mod regs;
 pub mod seh;
@@ -39,6 +40,7 @@ use crate::abi::AbiKind;
 use crate::emit::{EmitConfig, emit_function_detailed};
 use crate::enc::asm::{ConstantPoolEntry, ExternalConstPoolFixup, translate_const_pool_reloc};
 pub use crate::enc::SymRef;
+pub use crate::global_asm::{GlobalAsmData, GlobalAsmExtern, GlobalAsmFunction, GlobalAsmOutput};
 use crate::frame::FrameLayout;
 use crate::isel::{ModuleInfo, lower_function};
 
@@ -162,6 +164,14 @@ pub struct CompiledModule {
     /// `SectionKind::{Literal4, Literal8, Literal16, Rodata}` (`Linkage::Local`,
     /// `address_significant: false`).
     pub const_pools: Vec<DataObject>,
+    /// Functions assembled from module-level `global_asm!` blocks.
+    pub global_asm_functions: Vec<GlobalAsmFunction>,
+    /// Static data objects and empty section anchors assembled from `global_asm!` blocks.
+    pub global_asm_data: Vec<GlobalAsmData>,
+    /// External symbols referenced by `global_asm!` blocks that were not declared in IR.
+    pub global_asm_externs: Vec<GlobalAsmExtern>,
+    /// Existing IR symbol IDs marked `.weak`/`.weak_reference` by `global_asm!`.
+    pub global_asm_weak_externs: Vec<SymRef>,
 }
 
 struct CompiledOne {
@@ -264,9 +274,6 @@ pub fn compile_module_with_mono_cache_and_threads(
         return Err(CodegenError::new(
             "wz-x86_64: symbol tables shorter than the module".into(),
         ));
-    }
-    if !module.global_asm.is_empty() {
-        return Err(CodegenError::unsupported("module-level global_asm"));
     }
 
     let mut mi = ModuleInfo::new(
@@ -682,11 +689,101 @@ pub fn compile_module_with_mono_cache_and_threads(
         }
     }
 
+    let mut next_sym = mi.peek_next_sym();
+    let mut global_asm_out = if module.global_asm.is_empty() {
+        GlobalAsmOutput::default()
+    } else {
+        global_asm::assemble_global_asm(module, &mi.func_syms, &mi.data_syms, &mut next_sym)?
+    };
+
+    if !global_asm_out.functions.is_empty() || !global_asm_out.externs.is_empty() {
+        let helper_linker_name = |name: &str| -> String {
+            if let Some(raw) = name.strip_prefix('\x01') {
+                raw.to_owned()
+            } else if format == ObjectFormat::MachO {
+                format!("_{name}")
+            } else {
+                name.to_owned()
+            }
+        };
+
+        // If `global_asm!` defines a runtime helper (e.g. `__chkstk` / `memcpy`), redirect
+        // IR/funclet relocs from the synthetic helper extern to the defined `global_asm!` symbol.
+        let mut defined_gasm_by_name: FxHashMap<String, SymRef> = FxHashMap::default();
+        for gf in &global_asm_out.functions {
+            defined_gasm_by_name.insert(gf.name.clone(), gf.sym);
+        }
+        let mut helper_remaps: FxHashMap<u32, ObjSymbolId> = FxHashMap::default();
+        helper_externs.retain(|h| {
+            let lname = helper_linker_name(&h.name);
+            if let Some(&gf_sym) = defined_gasm_by_name.get(&lname) {
+                helper_remaps.insert(h.sym.0, ObjSymbolId(gf_sym.0));
+                false
+            } else {
+                true
+            }
+        });
+        if !helper_remaps.is_empty() {
+            for cf in &mut functions {
+                for r in &mut cf.relocs {
+                    if let Some(&dst) = helper_remaps.get(&r.symbol.0) {
+                        r.symbol = dst;
+                    }
+                }
+            }
+            for fl in &mut funclets {
+                for r in &mut fl.relocs {
+                    if let Some(&dst) = helper_remaps.get(&r.symbol.0) {
+                        r.symbol = dst;
+                    }
+                }
+            }
+        }
+
+        // If `global_asm!` references an extern symbol already emitted in `helper_externs`,
+        // deduplicate by redirecting `global_asm!` relocs to the existing helper symbol.
+        let mut helper_by_name: FxHashMap<String, SymRef> = FxHashMap::default();
+        for h in &helper_externs {
+            helper_by_name.insert(helper_linker_name(&h.name), h.sym);
+        }
+        let mut gasm_ext_remaps: FxHashMap<u32, ObjSymbolId> = FxHashMap::default();
+        global_asm_out.externs.retain(|ge| {
+            if !ge.weak_import
+                && let Some(&h_sym) = helper_by_name.get(&ge.name)
+            {
+                gasm_ext_remaps.insert(ge.sym.0, ObjSymbolId(h_sym.0));
+                false
+            } else {
+                true
+            }
+        });
+        if !gasm_ext_remaps.is_empty() {
+            for gf in &mut global_asm_out.functions {
+                for r in &mut gf.relocs {
+                    if let Some(&dst) = gasm_ext_remaps.get(&r.symbol.0) {
+                        r.symbol = dst;
+                    }
+                }
+            }
+            for gd in &mut global_asm_out.data {
+                for r in &mut gd.relocs {
+                    if let Some(&dst) = gasm_ext_remaps.get(&r.symbol.0) {
+                        r.symbol = dst;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(CompiledModule {
         functions,
         funclets,
         helper_externs,
         const_pools,
+        global_asm_functions: global_asm_out.functions,
+        global_asm_data: global_asm_out.data,
+        global_asm_externs: global_asm_out.externs,
+        global_asm_weak_externs: global_asm_out.weak_extern_syms,
     })
 }
 

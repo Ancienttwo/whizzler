@@ -2,6 +2,7 @@
 
 pub mod asm;
 pub mod encode;
+pub(crate) mod encode_ext;
 pub mod regs;
 
 pub use asm::{AssembledCode, Assembler, ConstantPoolEntry, JumpTableDef};

@@ -780,7 +780,12 @@ pub fn plan_call_abi(
 ) -> Result<CallAbiLayout, AbiError> {
     let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
     let fixed = fixed_arg_count.unwrap_or(sig.params.len());
-    let mut clobbers = call_clobbers_for_target(target, sig.calling_conv, features);
+    let clobber_cc = if sig.calling_conv == CallingConv::Naked {
+        target.default_c_call_conv()
+    } else {
+        sig.calling_conv
+    };
+    let mut clobbers = call_clobbers_for_target(target, clobber_cc, features);
     let add_ret_clobbers = |set: &mut PRegSet, ret: &RetLoc| {
         if let RetLoc::Regs(regs) = ret {
             for &p in regs {
@@ -830,6 +835,7 @@ pub fn plan_call_abi(
 /// Computes the function-definition ABI layout for `sig`.
 pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayout, AbiError> {
     let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
+    let is_naked = sig.calling_conv == CallingConv::Naked;
     match abi {
         AbiKind::Win64 => {
             let (params, outgoing, sret_info) =
@@ -843,7 +849,11 @@ pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayo
                 incoming_stack_bytes: outgoing.saturating_sub(WIN64_SHADOW_SPACE),
                 shadow_space_bytes: WIN64_SHADOW_SPACE,
                 max_red_zone_bytes: 0,
-                chkstk_threshold: Some(WIN64_CHKSTK_THRESHOLD),
+                chkstk_threshold: if is_naked {
+                    None
+                } else {
+                    Some(WIN64_CHKSTK_THRESHOLD)
+                },
             })
         }
         AbiKind::SysV64 => {
@@ -856,7 +866,7 @@ pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayo
                 ret,
                 incoming_stack_bytes,
                 shadow_space_bytes: 0,
-                max_red_zone_bytes: SYSV64_RED_ZONE_SIZE,
+                max_red_zone_bytes: if is_naked { 0 } else { SYSV64_RED_ZONE_SIZE },
                 chkstk_threshold: None,
             })
         }
@@ -1094,5 +1104,37 @@ mod tests {
     fn arm64_cc_fails_closed() {
         let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
         assert!(plan_func_abi(&linux_target(), &sig).is_err());
+    }
+
+    #[test]
+    fn naked_cc_uses_default_c_abi_for_calls_and_disables_frame_features() {
+        let feats = X86_64Features::baseline();
+        for target in [win_target(), linux_target()] {
+            let sig_naked = Signature::new(
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Naked,
+            );
+            let sig_c = Signature::new(
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::C,
+            );
+            let call_naked =
+                plan_call_abi(&target, &sig_naked, &sig_naked.params, None, feats).unwrap();
+            let call_c = plan_call_abi(&target, &sig_c, &sig_c.params, None, feats).unwrap();
+            assert_eq!(call_naked.abi, call_c.abi);
+            assert_eq!(call_naked.args, call_c.args);
+            assert_eq!(call_naked.ret, call_c.ret);
+            assert_eq!(call_naked.outgoing_arg_bytes, call_c.outgoing_arg_bytes);
+            assert_eq!(call_naked.shadow_space_bytes, call_c.shadow_space_bytes);
+            assert_eq!(call_naked.clobbers, call_c.clobbers);
+
+            let func_naked = plan_func_abi(&target, &sig_naked).unwrap();
+            assert_eq!(func_naked.abi, call_c.abi);
+            assert_eq!(func_naked.calling_conv, CallingConv::Naked);
+            assert_eq!(func_naked.max_red_zone_bytes, 0);
+            assert_eq!(func_naked.chkstk_threshold, None);
+        }
     }
 }

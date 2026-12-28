@@ -23,6 +23,10 @@ use wz_target::CallingConv;
 use crate::enc::regs::{Cc, Gpr, GprSize, LabelId, Scale, Segment, SymRef, SymReloc, VecReg, VecWidth};
 use crate::simd::ShufflePlan;
 
+#[path = "vcode_asm.rs"]
+mod vcode_asm;
+pub use vcode_asm::*;
+
 /// Machine basic block index (dense RPO index matching `wz_regalloc::Block`).
 pub type MBlock = u32;
 
@@ -562,6 +566,12 @@ pub enum AsmInst {
     },
     /// Table-driven extended SSE–AVX2, crypto, and scalar/system inline assembly instruction.
     Ext(crate::isel::asm_x86_ext::ExtAsmInst),
+    /// Local label binding and control flow (`jmp`/`jcc`/`call`/`ret`).
+    Cf(AsmCfInst),
+    /// Extended x86-64 string, atomic, system, bit, BMI/ADX, and opmask-ALU instructions.
+    Ext2(AsmExt2Inst),
+    /// Core scalar/vector instruction using extended memory addressing (SIB, RIP-rel, `fs:`/`gs:`).
+    MemOp(AsmMemInst),
 }
 
 /// Lowered x86-64 inline assembly payload attached to [`MKind::InlineAsm`].

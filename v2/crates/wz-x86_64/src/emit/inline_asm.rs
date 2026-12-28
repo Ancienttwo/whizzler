@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "inline_asm_ext.rs"]
+mod inline_asm_ext;
+
 fn resolve_asm_reg(ctx: &EmitCtx<'_>, inst: Inst, r: AsmRegRef) -> Result<Gpr, CodegenError> {
     match r {
         AsmRegRef::Op(op_idx) => gpr_op(ctx.alloc, inst, usize::from(op_idx)),
@@ -56,6 +59,17 @@ pub(super) fn emit_inline_asm(
     inst: Inst,
     data: &InlineAsmData,
 ) -> Result<(), CodegenError> {
+    let mut num_labels = 0u32;
+    for ai in &data.insts {
+        if let AsmInst::Cf(crate::vcode::AsmCfInst::Label(id)) = *ai {
+            num_labels = num_labels.max(id + 1);
+        }
+    }
+    let mut local_labels: Vec<LabelId> = Vec::with_capacity(num_labels as usize);
+    for _ in 0..num_labels {
+        local_labels.push(asm.create_label());
+    }
+
     for ai in &data.insts {
         match ai {
             AsmInst::Zero(op) => match op {
@@ -215,6 +229,15 @@ pub(super) fn emit_inline_asm(
                 let mut rg = |r| resolve_asm_reg(ctx, inst, r);
                 let mut rv = |v| resolve_asm_vec_reg(ctx, inst, v);
                 crate::isel::asm_x86_ext::emit_ext_asm(asm, &mut rg, &mut rv, ext)?;
+            }
+            AsmInst::Cf(cf) => {
+                inline_asm_ext::emit_cf_asm(asm, ctx, inst, &local_labels, *cf)?;
+            }
+            AsmInst::Ext2(ext2) => {
+                inline_asm_ext::emit_ext2_asm(asm, ctx, inst, &local_labels, *ext2)?;
+            }
+            AsmInst::MemOp(mop) => {
+                inline_asm_ext::emit_memop_asm(asm, ctx, inst, &local_labels, *mop)?;
             }
         }
     }
@@ -390,6 +413,26 @@ fn emit_inline_asm_binary(
             (AsmOperand::Reg { reg: d, .. }, AsmOperand::Imm(v)) => {
                 let dg = resolve_asm_reg(ctx, inst, d)?;
                 asm.test_ri(size, GprRm::Reg(dg), to_i32(v)?)?;
+            }
+            (
+                AsmOperand::MemBaseDisp { base, disp, .. },
+                AsmOperand::Reg { reg: s, .. },
+            ) => {
+                let bg = resolve_asm_reg(ctx, inst, base)?;
+                let sg = resolve_asm_reg(ctx, inst, s)?;
+                asm.test_rm(size, GprRm::Mem(Mem::base(bg, disp)), sg)?;
+            }
+            (
+                AsmOperand::Reg { reg: d, .. },
+                AsmOperand::MemBaseDisp { base, disp, .. },
+            ) => {
+                let dg = resolve_asm_reg(ctx, inst, d)?;
+                let bg = resolve_asm_reg(ctx, inst, base)?;
+                asm.test_rm(size, GprRm::Mem(Mem::base(bg, disp)), dg)?;
+            }
+            (AsmOperand::MemBaseDisp { base, disp, .. }, AsmOperand::Imm(v)) => {
+                let bg = resolve_asm_reg(ctx, inst, base)?;
+                asm.test_ri(size, GprRm::Mem(Mem::base(bg, disp)), to_i32(v)?)?;
             }
             _ => {
                 return Err(CodegenError::unsupported(
